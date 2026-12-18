@@ -78,11 +78,23 @@ pub fn publish(
         loader::publish_bias(store, &directory, layer)?;
     }
     if complete {
-        store.write(
-            "/model/tokenizer",
-            &fs::read(directory.join("tokenizer.json"))?,
-        )?;
         super::publish_tables(store, &directory)?;
+        let tensor = Tensor::read(store, "/model/deepseek/embed/weight")?;
+        let mapping = catalog::map(&directory.join(&tensor.shard))?;
+        let shape = [super::projection::VOCABULARY, experts::WIDTH];
+        let mut source = crate::weight::Source::default();
+        source.import_matrix(
+            tensor.data(&tensor.shard, &mapping, Dtype::BF16, &shape)?,
+            "deepseek/embed/weight",
+            shape,
+            Dtype::BF16,
+        )?;
+        catalog::Catalog::publish_locked(
+            store,
+            super::super::Architecture::DeepSeekV41,
+            source,
+            &directory.join("tokenizer.json"),
+        )?;
     }
     super::execution::publish(store)?;
     store.write(PLACEMENT, b"[0,1,2,3,4,5,6,7]")?;
@@ -143,7 +155,11 @@ pub(super) fn index_tensors(
             };
             let path = name.replace('.', "/");
             let key = format!("/model/deepseek/{path}");
-            if backbone && !name.contains(".ffn.") && !name.contains(".engram.") {
+            if backbone
+                && name != "embed.weight"
+                && !name.contains(".ffn.")
+                && !name.contains(".engram.")
+            {
                 let data = tensor.data(shard, &mapping, tensor.dtype, &tensor.shape)?;
                 for (page, bytes) in data.chunks(crate::weight::PAGE_BYTES).enumerate() {
                     store.write(&format!("/weights/deepseek/{path}/{page}"), bytes)?;

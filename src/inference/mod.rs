@@ -5,7 +5,7 @@ use crate::{
     catalog::Catalog,
     inference::chat::Message,
     nn::{
-        MultiheadAttention, TransformerDecoder, Workspace,
+        TransformerDecoder, Workspace,
         modules::transformer::{Execution, Plan},
     },
     storage::{
@@ -27,7 +27,6 @@ pub struct Engine {
     weights: Weights,
     store: InferenceStore,
     work: Workspace,
-    attention: MultiheadAttention,
 }
 
 pub struct Prompt {
@@ -49,12 +48,10 @@ impl Engine {
         let decoder = architecture.load(&mut store, &weights)?;
         let plan = decoder.plan();
         let work = Workspace::new(plan.maximum)?;
-        let attention = MultiheadAttention::new(plan.head_width)?;
         Ok(Self {
             decoder,
             plan,
             work,
-            attention,
             tokenizer,
             weights,
             store: InferenceStore::open(store)?,
@@ -133,7 +130,6 @@ impl Engine {
             store: self.store.storage(),
             weights: &self.weights,
             work: &mut self.work,
-            attention: &self.attention,
             session: &mut session,
             configuration: &configuration,
         };

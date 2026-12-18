@@ -45,6 +45,13 @@ impl DeviceHistory {
         })
     }
 
+    pub(crate) fn row_address(&self, layer: usize, position: usize) -> u64 {
+        let page = &self.pages[position / PAGE_ROWS];
+        let offset = (layer * PAGE_ROWS + position % PAGE_ROWS) * self.stride;
+        assert!(layer < self.addresses.len() && offset + self.stride <= page.elements());
+        page.address().wrapping_add(offset) as u64
+    }
+
     pub fn upload(&mut self, layer: usize, position: usize, data: &[f32]) -> Result<()> {
         let offset = (layer * PAGE_ROWS + position % PAGE_ROWS) * self.stride;
         self.pages[position / PAGE_ROWS].upload(offset, data)

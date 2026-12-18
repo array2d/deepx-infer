@@ -32,7 +32,7 @@ impl TransformerDecoder for Parameters {
         Plan {
             context: 1_048_576,
             vocabulary: VOCABULARY,
-            stops: [248044, 248046],
+            stops: vec![248044, 248046],
             layout: Layout {
                 layers: 10,
                 stride: 1024,
@@ -42,11 +42,10 @@ impl TransformerDecoder for Parameters {
             },
             template: Template::Qwen4,
             maximum: 16384,
-            head_width: 256,
         }
     }
 
-    fn forward(&self, execution: &mut Execution<'_>, token: u32) -> Result<Vec<f32>> {
+    fn forward(&mut self, execution: &mut Execution<'_>, token: u32) -> Result<Vec<f32>> {
         execution.forward(self, token)
     }
 
@@ -204,9 +203,14 @@ impl Execution<'_> {
         row.extend(self.project(&format!("{prefix}.attn_v"), input)?);
         self.session.append(self.store, layer, &row)?;
         let length = self.index(prefix, input, layer)?;
-        let mut result =
-            self.attention
-                .forward(self.work, &query, &self.session.history, layer, length, 2)?;
+        let mut result = crate::nn::MultiheadAttention::new(256)?.forward(
+            self.work,
+            &query,
+            &self.session.history,
+            layer,
+            length,
+            2,
+        )?;
         for (output, head) in result
             .as_chunks_mut::<256>()
             .0

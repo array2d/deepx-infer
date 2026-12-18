@@ -9,8 +9,25 @@ def load(store, directory, complete=True):
     configuration = json.loads((directory / "config.json").read_text())
     if configuration["model_type"] != "deepseek_v41" or configuration["quantization_config"]["expert_dtype"] != "fp4":
         raise ValueError("expected DeepSeek V4.1 with four-bit experts")
+    parameters = configuration["text_config"]
+    expected = dict(vocab_size=129280, num_attention_heads=64, num_key_value_heads=1, head_dim=512,
+                    qk_rope_head_dim=64, q_lora_rank=1280, o_lora_rank=1024, o_groups=8,
+                    sliding_window=128, compress_ratios=[0] * 2 + [2] * 18 + [1] * 20,
+                    kv_source_layer_ids=[2, 8, 14, 20], index_topk=512, candidate_block_size=8,
+                    candidate_topk_blocks=2048, hc_mult=4, hc_sinkhorn_iters=20, hc_eps=1e-6,
+                    engram_layer_ids=[1, 14], engram_pad_token_id=2, rms_norm_eps=1e-20,
+                    rope_theta=10000, compress_rope_theta=160000,
+                    rope_scaling=dict(rope_type="yarn", factor=16, beta_fast=32, beta_slow=1,
+                                      original_max_position_embeddings=65536))
+    if complete:
+        if configuration["eos_token_id"] != 1 or configuration["bos_token_id"] != 0:
+            raise ValueError("unexpected sentence boundaries")
+        for key, value in expected.items():
+            actual = parameters[key][:40] if key == "compress_ratios" else parameters[key]
+            if actual != value:
+                raise ValueError(f"unsupported DeepSeek text configuration {key}")
     return publish("deepseek_v41", store=store, directory=directory,
-                   parameters=configuration["text_config"], complete=complete)
+                   parameters=parameters, complete=complete)
 
 
 def main():

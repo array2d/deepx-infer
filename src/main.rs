@@ -11,19 +11,28 @@ fn main() -> Result<()> {
     match arguments.as_slice() {
         [command, path] if command == "configuration" => {
             let mut store = Store::open(Path::new(path))?;
-            if store.contains(deepseek::READY)? {
+            let placement = if store.contains(deepseek::READY)? {
                 let _guard = store.lock("inference")?;
-                let devices = deepseek::experts::placement(store.read(deepseek::PLACEMENT)?)?;
-                println!("{}", serde_json::json!({(deepseek::PLACEMENT):devices}));
-                return Ok(());
+                Some(deepseek::experts::placement(
+                    store.read(deepseek::PLACEMENT)?,
+                )?)
+            } else {
+                None
+            };
+            let mut settings = if placement.is_some() && !store.contains("/model/published")? {
+                serde_json::json!({})
+            } else {
+                serde_json::to_value(InferenceStore::open(store)?.load()?)?
+            };
+            if let Some(devices) = placement {
+                settings[deepseek::PLACEMENT] = serde_json::json!(devices);
             }
-            let configuration = InferenceStore::open(store)?.load()?;
-            println!("{}", serde_json::to_string_pretty(&configuration)?);
+            println!("{}", serde_json::to_string_pretty(&settings)?);
             Ok(())
         }
         [command, path, key, value] if command == "configure" => {
             let mut store = Store::open(Path::new(path))?;
-            if store.contains(deepseek::READY)? {
+            if key == deepseek::PLACEMENT && store.contains(deepseek::READY)? {
                 return deepseek::configure(&mut store, key, value);
             }
             InferenceStore::open(store)?.set(key, value)

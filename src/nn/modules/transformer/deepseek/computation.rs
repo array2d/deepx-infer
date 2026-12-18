@@ -7,8 +7,8 @@ use anyhow::{Context, Result, ensure};
 use std::ffi::c_int;
 
 unsafe extern "C" {
-    fn quantize_vector(source: *const f32, result: *mut f32, columns: c_int) -> c_int;
-    fn project_quantized(
+    pub(super) fn quantize_vector(source: *const f32, result: *mut f32, columns: c_int) -> c_int;
+    pub(super) fn project_quantized(
         weight: *const u8,
         scale: *const u8,
         input: *const f32,

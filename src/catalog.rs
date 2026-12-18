@@ -25,6 +25,15 @@ impl Catalog {
         tokenizer: &Path,
     ) -> Result<()> {
         let _guard = publishing(store)?;
+        Self::publish_locked(store, architecture, source, tokenizer)
+    }
+
+    pub(crate) fn publish_locked(
+        store: &mut Store,
+        architecture: Architecture,
+        source: Source<'_>,
+        tokenizer: &Path,
+    ) -> Result<()> {
         let tokenizer = std::fs::read(tokenizer)?;
         Tokenizer::from_bytes(&tokenizer).map_err(anyhow::Error::from_boxed)?;
         let catalog = Self {

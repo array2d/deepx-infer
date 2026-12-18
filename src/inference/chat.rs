@@ -11,6 +11,7 @@ pub struct Message {
 #[derive(Clone, Copy, serde::Serialize, Deserialize)]
 pub enum Template {
     DeepSeekReasoning,
+    DeepSeekV41,
     DenseQwen,
     Qwen4,
 }
@@ -18,6 +19,34 @@ pub enum Template {
 impl Template {
     pub fn render(&self, messages: &[Message], configuration: &Configuration) -> Result<String> {
         ensure!(!messages.is_empty(), "missing messages");
+        if matches!(self, Self::DeepSeekV41) {
+            let mut prompt = String::from("<｜begin▁of▁sentence｜>");
+            let (system, dialogue) = match messages {
+                [first, rest @ ..] if first.role == "system" => (first.content.as_str(), rest),
+                _ => (configuration.system_prompt.as_str(), messages),
+            };
+            ensure!(
+                dialogue.len() % 2 == 1 && !system.contains("<｜"),
+                "expected a text conversation ending with a user"
+            );
+            if !system.is_empty() {
+                prompt.push_str(&format!("<｜System｜>{system}"));
+            }
+            for (index, message) in dialogue.iter().enumerate() {
+                ensure!(!message.content.contains("<｜"), "reserved chat delimiter");
+                match (index % 2, message.role.as_str()) {
+                    (0, "user") => prompt.push_str(&format!(
+                        "<｜User｜>{}<｜Assistant｜>{}",
+                        message.content, configuration.assistant_prefix
+                    )),
+                    (1, "assistant") => {
+                        prompt.push_str(&format!("{}<｜end▁of▁sentence｜>", message.content))
+                    }
+                    _ => anyhow::bail!("expected alternating user and assistant"),
+                }
+            }
+            return Ok(prompt);
+        }
         if matches!(self, Self::DeepSeekReasoning) {
             let mut prompt = String::from("<｜begin▁of▁sentence｜>");
             prompt.push_str(&configuration.system_prompt);
@@ -94,6 +123,23 @@ mod tests {
         )?;
         assert!(hybrid.starts_with("<|im_start|>system\nReasoning effort is set to off."));
         assert_eq!(hybrid.matches("<think></think>").count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn deepseek_text_turns() -> Result<()> {
+        let messages: Vec<Message> = serde_json::from_str(
+            r#"[{"role":"user","content":"one"},{"role":"assistant","content":"two"},{"role":"user","content":"three"}]"#,
+        )?;
+        let configuration = Configuration {
+            system_prompt: String::new(),
+            assistant_prefix: "</think>".into(),
+            ..Configuration::default()
+        };
+        assert_eq!(
+            Template::DeepSeekV41.render(&messages, &configuration)?,
+            "<｜begin▁of▁sentence｜><｜User｜>one<｜Assistant｜></think>two<｜end▁of▁sentence｜><｜User｜>three<｜Assistant｜></think>"
+        );
         Ok(())
     }
 }

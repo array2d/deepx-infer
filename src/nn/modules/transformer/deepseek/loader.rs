@@ -135,5 +135,10 @@ pub fn resident(store: &mut Store, only: Option<usize>) -> Result<serde_json::Va
         .iter()
         .map(|partition| partition.report(layers.len(), 0))
         .collect();
-    Ok(serde_json::json!({"devices":report}))
+    let projection_bytes = if only.is_none() && store.read(super::READY)? == br#""text""# {
+        super::projection::Projections::resident(store, devices[0].device)?
+    } else {
+        0
+    };
+    Ok(serde_json::json!({"devices":report,"projection_bytes":projection_bytes}))
 }

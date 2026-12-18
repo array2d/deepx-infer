@@ -146,6 +146,12 @@ impl Configuration {
         let _guard = store.lock("inference")?;
         let mut configuration = Self::default();
         match architecture {
+            Architecture::DeepSeekV41 => {
+                configuration.maximum_context_tokens = 512;
+                configuration.model_name = "DeepSeek-V4.1-Flash".into();
+                configuration.system_prompt.clear();
+                configuration.assistant_prefix = "</think>".into();
+            }
             Architecture::DenseQwen(parameters) => {
                 configuration.maximum_context_tokens = parameters.maximum_positions;
                 configuration

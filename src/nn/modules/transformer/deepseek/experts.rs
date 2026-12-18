@@ -170,6 +170,10 @@ pub struct Experts {
 }
 
 impl Experts {
+    pub(super) fn primary(&self) -> i32 {
+        self.workers[0].partition.device
+    }
+
     pub fn load(store: &mut Store, only: Option<usize>) -> Result<Self> {
         let (devices, layers) = partitions(store, only)?;
         let primary = devices[0].device;

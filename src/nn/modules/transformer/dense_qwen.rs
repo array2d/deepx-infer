@@ -254,7 +254,7 @@ impl TransformerDecoderLayer {
         }
         row.extend(self.value.forward(&input, work)?);
         session.append(store, index, &row)?;
-        let attention = execution.attention.forward(
+        let attention = crate::nn::MultiheadAttention::new(parameters.head_width())?.forward(
             work,
             &query,
             &session.history,
@@ -319,7 +319,7 @@ impl TransformerDecoder for DenseQwen {
         Plan {
             context: parameters.maximum_positions,
             vocabulary: parameters.vocabulary_size,
-            stops: [parameters.end_token, parameters.beginning_token],
+            stops: vec![parameters.end_token, parameters.beginning_token],
             layout: Layout {
                 layers: parameters.hidden_layers,
                 stride: parameters.cache_width() * 2,
@@ -331,7 +331,6 @@ impl TransformerDecoder for DenseQwen {
                 .max(parameters.hidden_size)
                 .max(parameters.query_width())
                 .max(parameters.intermediate_size),
-            head_width: parameters.head_width(),
         }
     }
 
@@ -340,7 +339,7 @@ impl TransformerDecoder for DenseQwen {
         self.output.forward(&normalized, execution.work)
     }
 
-    fn forward(&self, execution: &mut Execution<'_>, token: u32) -> Result<Vec<f32>> {
+    fn forward(&mut self, execution: &mut Execution<'_>, token: u32) -> Result<Vec<f32>> {
         let mut hidden =
             self.embedding
                 .forward(execution.store, execution.weights, token as usize)?;

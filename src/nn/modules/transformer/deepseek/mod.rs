@@ -1,9 +1,12 @@
+mod attention;
 mod computation;
 pub mod engram;
 pub mod execution;
 pub mod experts;
 pub mod loader;
+mod projection;
 pub mod structure;
+pub(super) mod text;
 
 use crate::{
     storage::Store,

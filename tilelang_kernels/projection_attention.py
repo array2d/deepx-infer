@@ -2,6 +2,7 @@ from pathlib import Path
 import re
 import tilelang
 import tilelang.language as language
+from deepseek_attention import shared_attention, launch_attention
 from experts import expert_functions, expert_launches
 
 page_rows = 128
@@ -98,9 +99,9 @@ def attention(width):
 widths = (64, 128, 256)
 sources = [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
-    for function in [projection, projection_signed8, *map(attention, widths), *expert_functions]
+    for function in [projection, projection_signed8, *map(attention, widths), shared_attention, *expert_functions]
 ]
-sources.append(expert_launches)
+sources.extend([expert_launches, launch_attention])
 sources.append("""
 extern "C" int project_signed8(const unsigned char* weight, const float* vector, float* result, int rows, int columns) {
     projection_signed8_kernel<<<rows, 32>>>(result, vector, weight, columns, rows);
