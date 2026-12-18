@@ -6,7 +6,7 @@ use std::ptr::{self, NonNull};
 
 unsafe extern "C" {
     fn kvspaceConnect(address: *const c_char) -> *mut c_void;
-    fn kvspaceFree(handle: *mut c_void, key: *const c_char) -> c_int;
+    fn kvspaceFree(handle: *mut c_void, key: *const c_char, anchor: *const c_void) -> c_int;
     fn kvspaceCpdir(
         handle: *mut c_void,
         source: *const c_char,
@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn kvspaceRealloc(
         handle: *mut c_void,
         key: *const c_char,
+        anchor: *const c_void,
         length: u64,
         attributes: u64,
         offset: *mut u64,
@@ -118,6 +119,7 @@ impl Store {
             kvspaceRealloc(
                 self.handle.as_ptr(),
                 name.as_ptr(),
+                ptr::null(),
                 length as u64,
                 0,
                 &mut offset,
@@ -134,7 +136,7 @@ impl Store {
 
     pub fn invalidate(&mut self, key: &str) -> Result<()> {
         let name = CString::new(key)?;
-        let status = unsafe { kvspaceFree(self.handle.as_ptr(), name.as_ptr()) };
+        let status = unsafe { kvspaceFree(self.handle.as_ptr(), name.as_ptr(), ptr::null()) };
         ensure!(status == 0, "release {key} returned {status}");
         Ok(())
     }

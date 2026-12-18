@@ -1,6 +1,6 @@
 PYTHON ?= python3
 CUDA_HOME ?= /usr/local/cuda
-KVSPACE_LIBRARY ?= $(abspath ../kvspace/build)
+KVSPACE_LIBRARY ?= $(abspath target/kvspace-v0.3.34/build-library)
 TILELANG_LIBRARY := $(abspath target)
 export CUDA_HOME KVSPACE_LIBRARY TILELANG_LIBRARY
 
