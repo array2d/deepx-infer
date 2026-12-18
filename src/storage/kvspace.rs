@@ -12,6 +12,12 @@ unsafe extern "C" {
         source: *const c_char,
         destination: *const c_char,
     ) -> c_int;
+    fn kvspaceListlen(
+        handle: *mut c_void,
+        key: *const c_char,
+        count: *mut i64,
+        maximum_name: *mut u32,
+    ) -> c_int;
     fn kvspaceDeltree(handle: *mut c_void, key: *const c_char) -> c_int;
     fn kvspaceClose(handle: *mut c_void);
     fn kvspaceXvalueInProcessAddress(handle: *mut c_void) -> *mut u8;
@@ -58,7 +64,7 @@ impl Store {
         exclusive(&self.directory, name)
     }
 
-    fn resolve(&mut self, key: &str) -> Result<Option<usize>> {
+    pub(super) fn resolve(&mut self, key: &str) -> Result<Option<usize>> {
         let name = CString::new(key)?;
         let mut offset = 0;
         let status = unsafe {
@@ -131,6 +137,25 @@ impl Store {
         let status = unsafe { kvspaceFree(self.handle.as_ptr(), name.as_ptr()) };
         ensure!(status == 0, "release {key} returned {status}");
         Ok(())
+    }
+
+    pub(super) fn has_children(&self, path: &str) -> Result<bool> {
+        let name = CString::new(path)?;
+        let mut count = 0;
+        let mut maximum_name = 0;
+        let status = unsafe {
+            kvspaceListlen(
+                self.handle.as_ptr(),
+                name.as_ptr(),
+                &mut count,
+                &mut maximum_name,
+            )
+        };
+        match status {
+            0 => Ok(count > 0),
+            -2 => Ok(false),
+            _ => anyhow::bail!("list {path} returned {status}"),
+        }
     }
 
     pub(super) fn copy_tree(&mut self, source: &str, destination: &str) -> Result<()> {

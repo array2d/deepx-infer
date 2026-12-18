@@ -4,7 +4,9 @@ use anyhow::{Result, ensure};
 use std::fs::File;
 
 mod key_value_cache;
+mod shared_prefix;
 pub use key_value_cache::{CacheActivity, PAGE_ROWS};
+use shared_prefix::PageHash;
 
 #[derive(Clone, Copy)]
 pub enum Restoration {
@@ -21,6 +23,7 @@ pub struct Layout {
 
 struct SessionLock {
     _guard: File,
+    name: String,
     cache: String,
     committed: String,
 }
@@ -29,15 +32,20 @@ impl SessionLock {
     fn acquire(store: &Store, name: &str) -> Result<Self> {
         ensure!(!name.is_empty() && name.len() <= 100, "invalid session");
         Ok(Self {
+            name: name.into(),
             _guard: store.lock(&format!("session-{name}"))?,
             cache: format!("/sessions/{name}/cache"),
-            committed: format!("/sessions/{name}/checkpoint"),
+            committed: format!("/sessions/{name}/ready"),
         })
     }
 }
 
 pub fn release(store: &mut Store, name: &str) -> Result<()> {
-    let _lock = SessionLock::acquire(store, name)?;
+    let lock = SessionLock::acquire(store, name)?;
+    if store.contains(&lock.committed)? {
+        store.invalidate(&lock.committed)?;
+    }
+    lock.release_prefix(store)?;
     store.delete_tree(&format!("/sessions/{name}/"))
 }
 
@@ -58,6 +66,7 @@ pub fn fork(store: &mut Store, source: &str, destination: &str) -> Result<()> {
         !store.contains(&destination.committed)?,
         "destination session already exists"
     );
+    destination.inherit_prefix(store, &source)?;
     store.copy_tree(
         &format!("{}/", source.cache),
         &format!("{}/", destination.cache),
@@ -72,7 +81,7 @@ pub struct Session {
     stride: usize,
     resident: usize,
     tokens: Vec<u32>,
-    previous_pages: usize,
+    shared: Option<Vec<PageHash>>,
 }
 
 impl Session {
@@ -83,56 +92,59 @@ impl Session {
         capacity: usize,
         layout: Layout,
     ) -> Result<Self> {
-        let Layout {
-            layers,
-            stride,
-            restoration,
-        } = layout;
         let lock = SessionLock::acquire(store, name)?;
-        let prefix = &lock.cache;
-        let key = format!("{prefix}/tokens");
-        let mut tokens = Vec::new();
-        let mut previous_pages = 0;
+        let consumed = &prompt[..prompt.len() - 1];
         let committed = store.contains(&lock.committed)?;
-        if committed {
-            let existing: &[u32] = bytemuck::try_cast_slice(store.read(&key)?)
+        let previous = if committed {
+            let bytes = store.read(&format!("{}/tokens", lock.cache))?;
+            let history: &[u32] = bytemuck::try_cast_slice(bytes)
                 .map_err(|_| anyhow::anyhow!("invalid token history"))?;
-
-            let consumed = &prompt[..prompt.len() - 1];
-            let length = match restoration {
+            let length = match layout.restoration {
                 Restoration::CommonPrefix => consumed
                     .iter()
-                    .zip(existing)
+                    .zip(history)
                     .take_while(|(left, right)| left == right)
                     .count(),
-                Restoration::Checkpoint { .. } if consumed.starts_with(existing) => existing.len(),
+                Restoration::Checkpoint { .. } if consumed.starts_with(history) => history.len(),
                 Restoration::Checkpoint { .. } => 0,
             };
-            tokens.extend_from_slice(&existing[..length]);
-            previous_pages = existing.len().div_ceil(PAGE_ROWS);
-        }
-        let position = tokens.len();
-        let resident = match restoration {
-            Restoration::CommonPrefix => capacity,
-            Restoration::Checkpoint { resident_rows } => capacity.min(resident_rows),
-        };
-        let (history, activity) =
-            Self::restore_pages(store, prefix, layers, stride, resident, position)?;
-        if committed {
             store.invalidate(&lock.committed)?;
-        }
-        if position == 0 {
-            store.delete_tree(&format!("{prefix}/"))?;
-            previous_pages = 0;
-        }
+            length
+        } else {
+            0
+        };
+        let (position, resident, shared) = match layout.restoration {
+            Restoration::CommonPrefix => {
+                let shared = lock.match_prefix(store, consumed, previous, committed)?;
+                (
+                    previous.max(shared.len() * PAGE_ROWS),
+                    capacity,
+                    Some(shared),
+                )
+            }
+            Restoration::Checkpoint { resident_rows } => {
+                if previous == 0 {
+                    store.delete_tree(&format!("{}/", lock.cache))?;
+                }
+                (previous, capacity.min(resident_rows), None)
+            }
+        };
+        let (history, activity) = Self::restore_pages(
+            store,
+            &lock.cache,
+            layout,
+            resident,
+            position,
+            shared.as_deref().unwrap_or_default(),
+        )?;
         Ok(Self {
             lock,
             activity,
             history,
-            stride,
+            stride: layout.stride,
             resident,
-            tokens,
-            previous_pages,
+            tokens: consumed[..position].to_vec(),
+            shared,
         })
     }
 
@@ -170,9 +182,10 @@ impl Session {
         self.tokens.push(token);
     }
 
-    pub fn commit(self, store: &mut Store) -> Result<CacheActivity> {
-        for page in self.position().div_ceil(PAGE_ROWS)..self.previous_pages {
-            store.delete_tree(&format!("{}/pages/{page}/", self.lock.cache))?;
+    pub fn commit(mut self, store: &mut Store) -> Result<CacheActivity> {
+        if let Some(pages) = self.shared {
+            self.activity.published_pages =
+                self.lock.publish_prefix(store, &self.tokens, &pages)?;
         }
         store.write(
             &format!("{}/tokens", self.lock.cache),

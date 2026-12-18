@@ -19,6 +19,7 @@ with TemporaryDirectory(dir="target") as store:
             binary, "generate", store, str(trial), "128", prompt
         ]))
         assert result["cached"] == 0 and len(result["tokens"]) == 128
+        subprocess.run([binary, "release-session", store, str(trial)], check=True)
         rates.append(result["decode_tokens_per_second"])
         print(arguments.model.name, result["prompt_tokens"], rates[-1], flush=True)
 print(arguments.model.name, "median", median(rates), "tokens/s")

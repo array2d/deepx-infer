@@ -23,6 +23,8 @@ def generate(session, text, cached):
     consumed = result["prompt_tokens"] + len(result["tokens"]) - 1
     assert result["cached"] == cached, result
     assert activity == {
+        "shared_tokens": cached // 128 * 128,
+        "published_pages": consumed // 128 - cached // 128,
         "restored_pages": layers * ((cached + 127) // 128),
         "restored_bytes": layers * cached * row_bytes,
         "written_rows": layers * (consumed - cached),
@@ -32,24 +34,36 @@ def generate(session, text, cached):
     return result
 
 
+def release(session):
+    subprocess.run([binary, "release-session", store, session], check=True)
+
+
 with TemporaryDirectory(dir="target") as store:
     subprocess.run([binary, "publish", store, arguments.model], check=True)
-    cold, restored = [], []
+    cold, shared, restored = [], [], []
     for trial in range(3):
-        session = f"original-{trial}"
-        first = generate(session, prompt, 0)
+        original = f"original-{trial}"
+        independent = f"independent-{trial}"
+        first = generate(original, prompt, 0)
         assert first["prompt_tokens"] == 131
-        repeat = generate(session, prompt, 130)
-        assert first["tokens"] == repeat["tokens"]
+        second = generate(independent, prompt, 128)
+        release(original)
+        repeat = generate(independent, prompt, 130)
+        assert first["tokens"] == second["tokens"] == repeat["tokens"]
         cold.append(first["first_token_seconds"])
+        shared.append(second["first_token_seconds"])
         restored.append(repeat["first_token_seconds"])
-    subprocess.run([binary, "fork-session", store, session, "branch"], check=True)
-    rejected = subprocess.run([binary, "fork-session", store, session, "branch"], capture_output=True)
+        if trial < 2:
+            release(independent)
+    subprocess.run([binary, "fork-session", store, independent, "branch"], check=True)
+    rejected = subprocess.run([binary, "fork-session", store, independent, "branch"], capture_output=True)
     assert rejected.returncode and b"already exists" in rejected.stderr
     branch = generate("branch", divergence, 128)
-    assert generate(session, prompt, 130)["tokens"] == first["tokens"]
-    subprocess.run([binary, "release-session", store, session], check=True)
-    assert generate(session, divergence, 0)["tokens"] == branch["tokens"]
+    assert generate(independent, prompt, 130)["tokens"] == first["tokens"]
+    release(independent)
     assert generate("branch", divergence, branch["prompt_tokens"] - 1)["tokens"] == branch["tokens"]
+    release("branch")
+    assert generate("fresh", divergence, 0)["tokens"] == branch["tokens"]
     print(json.dumps(dict(model=arguments.model.name, cold_seconds=median(cold),
-                          restored_seconds=median(restored), speedup=median(cold)/median(restored))))
+                          shared_seconds=median(shared), restored_seconds=median(restored),
+                          shared_speedup=median(cold)/median(shared))))

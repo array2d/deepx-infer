@@ -1,0 +1,248 @@
+use super::{PAGE_ROWS, SessionLock, Store};
+use anyhow::{Result, ensure};
+use sha2::{Digest, Sha256};
+
+pub(super) type PageHash = [u8; 32];
+
+pub(super) fn directory(hash: &PageHash) -> String {
+    use std::fmt::Write;
+    let mut path = String::from("/prefixes/");
+    for byte in hash {
+        write!(&mut path, "{byte:02x}").unwrap();
+    }
+    path
+}
+
+fn chain(parent: PageHash, tokens: &[u32]) -> impl Iterator<Item = (PageHash, &[u32; PAGE_ROWS])> {
+    tokens
+        .as_chunks::<PAGE_ROWS>()
+        .0
+        .iter()
+        .scan(parent, |parent, block| {
+            let mut digest = Sha256::new();
+            digest.update(*parent);
+            for token in block {
+                digest.update(token.to_le_bytes());
+            }
+            *parent = digest.finalize().into();
+            Some((*parent, block))
+        })
+}
+
+fn published(store: &mut Store, path: &str, block: &[u32]) -> Result<bool> {
+    let key = format!("{path}/tokens");
+    if !store.contains(&key)? {
+        return Ok(false);
+    }
+    ensure!(
+        store.read(&key)? == bytemuck::cast_slice::<u32, u8>(block),
+        "prefix token mismatch at {path}"
+    );
+    Ok(true)
+}
+
+impl SessionLock {
+    fn manifest(&self) -> String {
+        format!("/sessions/{}/prefixes", self.name)
+    }
+
+    fn owned(&self, store: &mut Store) -> Result<Vec<PageHash>> {
+        let key = self.manifest();
+        if !store.contains(&key)? {
+            return Ok(Vec::new());
+        }
+        Ok(bytemuck::cast_slice(store.read(&key)?).to_vec())
+    }
+
+    fn replace_owners(
+        &self,
+        store: &mut Store,
+        previous: &[PageHash],
+        next: &[PageHash],
+    ) -> Result<()> {
+        let retained = previous
+            .iter()
+            .zip(next)
+            .take_while(|(left, right)| left == right)
+            .count();
+        for hash in &previous[retained..] {
+            let path = directory(hash);
+            let owner = format!("{path}/owners/{}", self.name);
+            if store.contains(&owner)? {
+                store.invalidate(&owner)?;
+            }
+            if !store.has_children(&format!("{path}/owners/"))? {
+                store.delete_tree(&format!("{path}/"))?;
+            }
+        }
+        if previous != next {
+            store.write(&self.manifest(), bytemuck::cast_slice(next))?;
+            for hash in &next[retained..] {
+                store.write(&format!("{}/owners/{}", directory(hash), self.name), &[])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_prefix(&self, store: &mut Store) -> Result<()> {
+        let _guard = store.lock("prefixes")?;
+        let previous = self.owned(store)?;
+        self.replace_owners(store, &previous, &[])
+    }
+
+    pub(super) fn inherit_prefix(&self, store: &mut Store, source: &Self) -> Result<()> {
+        let _guard = store.lock("prefixes")?;
+        let previous = self.owned(store)?;
+        let next = source.owned(store)?;
+        self.replace_owners(store, &previous, &[])?;
+        self.replace_owners(store, &[], &next)
+    }
+
+    pub(super) fn match_prefix(
+        &self,
+        store: &mut Store,
+        consumed: &[u32],
+        local: usize,
+        committed: bool,
+    ) -> Result<Vec<PageHash>> {
+        let _guard = store.lock("prefixes")?;
+        let mut previous = self.owned(store)?;
+        if !committed && !previous.is_empty() {
+            self.replace_owners(store, &previous, &[])?;
+            previous.clear();
+        }
+        let mut matched = Vec::new();
+        for (hash, block) in chain([0; 32], consumed) {
+            if !published(store, &directory(&hash), block)? {
+                break;
+            }
+            matched.push(hash);
+        }
+        ensure!(
+            local / PAGE_ROWS <= matched.len(),
+            "missing committed prefix"
+        );
+        let tail = matched.len();
+        let pages = format!("{}/pages", self.cache);
+        if local <= tail * PAGE_ROWS {
+            store.delete_tree(&format!("{pages}/"))?;
+        } else if let Some(hash) = previous.get(tail) {
+            store.delete_tree(&format!("{pages}/"))?;
+            store.copy_tree(
+                &format!("{}/layers/", directory(hash)),
+                &format!("{pages}/{tail}/"),
+            )?;
+        }
+        self.replace_owners(store, &previous, &matched)?;
+        Ok(matched)
+    }
+
+    pub(super) fn publish_prefix(
+        &self,
+        store: &mut Store,
+        tokens: &[u32],
+        shared: &[PageHash],
+    ) -> Result<usize> {
+        let start = shared.len();
+        if tokens.len() / PAGE_ROWS == start {
+            return Ok(0);
+        }
+        let parent = shared.last().copied().unwrap_or([0; 32]);
+        let blocks = &tokens[start * PAGE_ROWS..];
+        let mut next = shared.to_vec();
+        next.extend(chain(parent, blocks).map(|(hash, _)| hash));
+        let _guard = store.lock("prefixes")?;
+        self.replace_owners(store, shared, &next)?;
+        let mut created = 0;
+        for (page, hash) in next.iter().enumerate().skip(start) {
+            let block = &tokens[page * PAGE_ROWS..(page + 1) * PAGE_ROWS];
+            let path = directory(hash);
+            let private = format!("{}/pages/{page}/", self.cache);
+            if !published(store, &path, block)? {
+                store.copy_tree(&private, &format!("{path}/layers/"))?;
+                store.write(&format!("{path}/tokens"), bytemuck::cast_slice(block))?;
+                created += 1;
+            }
+            store.delete_tree(&private)?;
+        }
+
+        Ok(created)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::session::{Layout, Restoration, Session, fork, release};
+
+    const LAYOUT: Layout = Layout {
+        layers: 1,
+        stride: 128,
+        restoration: Restoration::CommonPrefix,
+    };
+
+    fn fill(store: &mut Store, mut session: Session, tokens: &[u32]) -> Result<usize> {
+        for &token in &tokens[session.position()..] {
+            session.append(store, 0, &[token as f32; 128])?;
+            session.advance(token);
+        }
+        Ok(session.commit(store)?.published_pages)
+    }
+
+    #[test]
+    fn independent_publishers_converge_and_release_last_owner() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let mut first = Store::open(temporary.path())?;
+        let mut second = Store::open(temporary.path())?;
+        let tokens = [1; PAGE_ROWS];
+        let path =
+            "/prefixes/0763f150206acd84ee1e742794bd3f622e4571579b8132a6c73ac6f2fcf1519b/layers/0";
+        let left = Session::start(&mut first, "left", &tokens, 129, LAYOUT)?;
+        let right = Session::start(&mut second, "right", &tokens, 129, LAYOUT)?;
+        assert_eq!(fill(&mut first, left, &tokens)?, 1);
+        let offset = first.resolve(path)?.unwrap();
+        assert_eq!(fill(&mut second, right, &tokens)?, 0);
+        assert_eq!(second.resolve(path)?, Some(offset));
+        let shared = Session::start(&mut second, "other", &[1; 129], 129, LAYOUT)?;
+        assert_eq!(shared.position(), 128);
+        assert_eq!(shared.activity.shared_tokens, 128);
+        shared.commit(&mut second)?;
+        fork(&mut first, "other", "branch")?;
+        for name in ["left", "right", "other", "branch"] {
+            assert!(!first.contains(&format!("/sessions/{name}/cache/pages/0/0"))?);
+            assert_eq!(first.resolve(path)?, Some(offset));
+            release(&mut first, name)?;
+        }
+        assert_eq!(second.resolve(path)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn history_changes_the_next_page_and_rewind_is_private() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let mut store = Store::open(temporary.path())?;
+        let tokens = [1; 256];
+        let mut changed = tokens;
+        changed[0] = 2;
+        assert_ne!(
+            chain([0; 32], &tokens).nth(1).unwrap().0,
+            chain([0; 32], &changed).nth(1).unwrap().0
+        );
+        let original = Session::start(&mut store, "original", &tokens, 257, LAYOUT)?;
+        assert_eq!(fill(&mut store, original, &tokens)?, 2);
+        let shared = Session::start(&mut store, "other", &[1; 257], 257, LAYOUT)?;
+        assert_eq!(shared.position(), 256);
+        shared.commit(&mut store)?;
+        let shorter = Session::start(&mut store, "original", &[1, 1, 9], 3, LAYOUT)?;
+        assert_eq!(shorter.position(), 2);
+        fill(&mut store, shorter, &[1, 1, 9])?;
+        let private = store.read("/sessions/original/cache/pages/0/0")?;
+        assert_eq!(bytemuck::cast_slice::<_, f32>(private)[256], 9.0);
+        let (hash, _) = chain([0; 32], &tokens).next().unwrap();
+        let shared = store.read(&format!("{}/layers/0", directory(&hash)))?;
+        assert_eq!(bytemuck::cast_slice::<_, f32>(shared)[256], 1.0);
+        let unrelated = Session::start(&mut store, "unrelated", &changed, 257, LAYOUT)?;
+        assert_eq!(unrelated.position(), 0);
+        Ok(())
+    }
+}

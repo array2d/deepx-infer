@@ -109,6 +109,14 @@ with tempfile.TemporaryDirectory(dir="target") as store:
             pieces = [json.loads(event)["choices"][0]["delta"].get("content", "") for event in events]
             assert pieces[0] == pieces[-1] == "" and all(pieces[1:-1])
             assert "".join(pieces) == isolated["text"]
+        document = dict(body, messages=[dict(role="user", content=" topic" * 140)])
+        with request(dict(document, session="reader-a")) as response:
+            original = json.load(response)
+        with request(dict(document, session="reader-b")) as response:
+            independent = json.load(response)
+        assert independent["choices"] == original["choices"]
+        details = independent["usage"]["prompt_tokens_details"]
+        assert details["cached_tokens"] == details["key_value_cache"]["shared_tokens"] == 128
         sampled = dict(body, temperature=0.8, top_k=20, top_p=0.95, seed=42)
         with request(sampled) as left, request(sampled) as right:
             assert json.load(left)["choices"] == json.load(right)["choices"]

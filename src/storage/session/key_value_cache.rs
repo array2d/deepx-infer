@@ -1,10 +1,15 @@
-use super::{DeviceBuffer, Session, Store};
+use super::{
+    DeviceBuffer, Layout, Session, Store,
+    shared_prefix::{PageHash, directory},
+};
 use anyhow::{Result, ensure};
 
 pub const PAGE_ROWS: usize = 128;
 
 #[derive(Default, serde::Serialize)]
 pub struct CacheActivity {
+    pub shared_tokens: usize,
+    pub published_pages: usize,
     pub restored_pages: usize,
     pub restored_bytes: usize,
     pub written_rows: usize,
@@ -15,25 +20,34 @@ impl Session {
     pub(super) fn restore_pages(
         store: &mut Store,
         prefix: &str,
-        layers: usize,
-        stride: usize,
+        layout: Layout,
         resident: usize,
         position: usize,
+        shared: &[PageHash],
     ) -> Result<(Vec<DeviceBuffer>, CacheActivity)> {
-        let mut activity = CacheActivity::default();
-        let mut history = Vec::with_capacity(layers);
+        let mut activity = CacheActivity {
+            shared_tokens: shared.len() * PAGE_ROWS,
+            ..Default::default()
+        };
+        let stride = layout.stride;
+        let mut history = (0..layout.layers)
+            .map(|_| DeviceBuffer::new(resident * stride))
+            .collect::<Result<Vec<_>>>()?;
         let restored = position.min(resident);
-        for layer in 0..layers {
-            let mut memory = DeviceBuffer::new(resident * stride)?;
-            for start in (0..restored).step_by(PAGE_ROWS) {
-                let bytes = store.read(&format!("{prefix}/pages/{}/{layer}", start / PAGE_ROWS))?;
+        for start in (0..restored).step_by(PAGE_ROWS) {
+            let page = start / PAGE_ROWS;
+            let path = match shared.get(page) {
+                Some(hash) => format!("{}/layers", directory(hash)),
+                None => format!("{prefix}/pages/{page}"),
+            };
+            let length = (restored - start).min(PAGE_ROWS) * stride * 4;
+            for (layer, memory) in history.iter_mut().enumerate() {
+                let bytes = store.read(&format!("{path}/{layer}"))?;
                 ensure!(bytes.len() == PAGE_ROWS * stride * 4, "invalid cache page");
-                let length = (restored - start).min(PAGE_ROWS) * stride * 4;
                 memory.upload(start * stride, bytemuck::cast_slice(&bytes[..length]))?;
                 activity.restored_pages += 1;
                 activity.restored_bytes += length;
             }
-            history.push(memory);
         }
         Ok((history, activity))
     }

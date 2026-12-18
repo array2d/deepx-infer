@@ -66,28 +66,47 @@ binary=target/release/inkstone
 - 一个存储目录只发布一个模型。权重在 `/weights/`，配置和分词器在 `/model/`。目录锁串行化发布，最后创建 `/model/published`。发布后禁止原地换权重。
 - 模型目录沿用提交 `728ba21` 的权重布局。会话的缓存键和提交标记已更改，旧会话首次访问从头计算。升级前停止使用旧程序的写入进程，避免新旧进程交替修改同一会话。
 - 两种格式都按完整行分成每页最多 64 MiB 的值，键为 `/weights/<name>/<page>`。Qwen2 在每个进程的显存中保存独立的 float32/e8m23 权重副本。共享存储使用 KVSpace 的文件映射，稀疏文件的逻辑长度可能远大于实际占用，用 `du -sh` 查看实际用量。
-- `/sessions/<name>/cache/pages/<page>/<layer>` 每页 128 行，行内先键后值。同一页的首行调用 `kvspaceRealloc`，后续各行用 `kvspaceResolveOffset` 重新定位并原地写入。会话缩短时按页号删除不再需要的完整尾页。会话独占文件锁覆盖恢复、推理和提交。首个写操作前撤销完成标记，所有层写完后发布词元列表和完成标记。中断后从头重算。相同提示词保留最后一个词元用于重新计算输出分布。
-- Qwen2 可复用最长公共前缀。Qwen4 的递归矩阵、卷积历史和索引与缓存同步提交，只在完整检查点匹配时恢复。超过 512 个完整块时，注意力选取分数最高的 512 块，加上末尾未满四行的部分。
-- Rust 对共享内存的借用受一次存储调用限制。显卡读取进程自己的分配，不跨调用保留 KVSpace 值地址。其他程序不得绕开本项目的锁写入这些键。不同会话独立，释放会话保留模型和互斥锁文件。
+- 每层缓存页包含 128 个词元，每行先存键向量 K，再存值向量 V。主机共享内存由 KVSpace 管理，显存由各推理进程独立分配。Rust 只在一次存储调用的借用期内使用值地址。
+- 一个存储目录是一个信任边界。目录内的 Qwen2 会话自动共享完整前缀页，命中量和延迟会透露前缀是否存在。需要隔离的用户应使用不同存储目录。仅使用本程序的锁协议写入。
+- Qwen4 的递归矩阵、卷积历史、稀疏索引和注意力缓存一起提交，只在完整检查点匹配时恢复。该路径保留会话私有页。超过 512 个完整块时，注意力选取分数最高的 512 块，加上末尾未满四行的部分。
 
-## 用 KVSpace 复用注意力缓存
+## Qwen2 跨会话前缀共享
 
-在已发布的存储目录上用同名会话重复执行 `generate`，新进程从 KVSpace 恢复已提交的键和值，并上传到进程自己的显存。下面的示例把一次完整计算保留为两个独立分支。
+同一模型目录下，两个不同会话只要前 128 个词元一致，就能复用第一页。要为首个输出计算分布，推理会保留最后一个输入词元，所以 129 个输入词元才可能跨会话命中完整第一页。较短的前缀仍可在原会话内复用。
+
+```mermaid
+flowchart TD
+    A["会话 A · 词元编号"] --> H["前一页摘要 + 本页 128 个词元 → SHA-256"]
+    B["会话 B · 词元编号"] --> H
+    H --> P["KVSpace 共享键 /prefixes/摘要/layers/层号"]
+    P --> V["一个值存放 128 行 K 和 V"]
+    V --> GA["进程 A 显存"]
+    V --> GB["进程 B 显存"]
+    TA["会话 A 私有尾页"] --> GA
+    TB["会话 B 私有尾页"] --> GB
+```
+
+首个父摘要是 32 个零字节。每页依次按小端序追加 128 个无符号 32 位词元编号，计算 SHA-256。下一页使用前一页的 32 字节摘要。存储键使用 64 个小写十六进制字符，无须拼入原文。即使本页词元相同，前面的上下文也参与寻址。
+
+- `/prefixes/<hash>/layers/<layer>` 存放只读的分层数据。`/prefixes/<hash>/tokens` 在所有层写入后发布，命中时再核对该页的词元。
+- `/sessions/<name>/prefixes` 按顺序记录共享页摘要，`/prefixes/<hash>/owners/<name>` 登记持有会话。会话释放或改写时撤销引用，最后一个引用离开时回收整页。
+- `/sessions/<name>/cache/pages/<page>/<layer>` 保存计算中的私有页。首次提交时完整页复制到共享区并移除私有副本，已有相同页时直接使用已发布的数据。未满页的尾部保持私有。在共享页中途分歧时，原会话先复制该页到私有区，再从分歧处覆盖。
+- 前缀发布、查找和引用变更受同一把跨进程锁保护。推理计算不持有这把锁。会话锁覆盖恢复、计算和提交。中断后丢弃未提交的私有数据，可以继续匹配其他会话持有的完整页。缺失必需的层页会报错。
 
 ```bash
 binary=target/release/inkstone
 store=target/qwen2-shared
-"$binary" generate "$store" original 12 'The capital of France is'
-"$binary" fork-session "$store" original branch
-"$binary" generate "$store" branch 12 'The capital of Italy is'
-"$binary" release-session "$store" original
-"$binary" generate "$store" branch 12 'The capital of Italy is'
-"$binary" release-session "$store" branch
+prefix=$(python3 -c 'print(" hello" * 130)')
+"$binary" generate "$store" first 12 "$prefix world"
+"$binary" generate "$store" second 12 "$prefix world"
+"$binary" release-session "$store" first
+"$binary" generate "$store" second 12 "$prefix world"
+"$binary" release-session "$store" second
 ```
 
-`fork-session` 按会话名字典序获取两把锁。源会话必须已提交，目标会话不能已有检查点。KVSpace 的 `kvspaceCpdir` 会完整复制 `cache/` 下的词元、键值页、稀疏索引和递归状态，完成后才写入目标的 `checkpoint`。分叉需要额外共享内存，复制成本随缓存大小增长。普通同名恢复省去这次复制。权重只发布一次。
+`fork-session STORE SOURCE DESTINATION` 可显式继承完整检查点。源和目标按名字典序加锁。目标必须没有已提交的检查点。Qwen2 完整页只增加引用，私有尾页和词元历史通过 `kvspaceCpdir` 复制。Qwen4 同时复制递归状态和索引。目标完成后写入 `/sessions/<name>/ready`。
 
-命令行返回的 `cached` 表示跳过前向计算的输入词元数。`key_value_cache` 记录恢复时上传的页数和有效字节数、写入的行数和页分配调用次数，按各注意力层累加。单独的索引与递归状态不计入这些数字。非流式聊天响应在 `usage.prompt_tokens_details` 下提供相同统计。缺失已提交的必要缓存页会报错，未提交的中断会话则从头计算。
+命令行的 `cached` 是跳过前向计算的词元总数，包含从共享区恢复的 `key_value_cache.shared_tokens`。后者也包括同名会话再次读取的共享页。`published_pages` 统计新发布的完整逻辑页数。`restored_pages`、`restored_bytes`、`written_rows` 和 `page_allocation_calls` 分别统计恢复页数、上传字节、写入行数和可写页申请次数，按注意力层累加。非流式聊天响应在 `usage.prompt_tokens_details` 下提供这些统计。
 
 ## 验证与边界
 
@@ -104,7 +123,7 @@ make verify-cache MODEL_DIRECTORY="$HOME/model/deepseek-ai/DeepSeek-R1-Distill-Q
 
 ### Ubuntu 实测
 
-在 Ubuntu 22.04、GeForce RTX 2060 12 GB、CUDA 12.9 上通过十二项 Rust 测试。Qwen2.5-0.5B-Instruct 权重文件的 SHA-256 为 `fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`。对照采用 Transformers 4.48.3，双方均关闭采样和重复惩罚。
+在 Ubuntu 22.04、GeForce RTX 2060 12 GB、CUDA 12.9 上通过十四项 Rust 测试。Qwen2.5-0.5B-Instruct 权重文件的 SHA-256 为 `fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`。对照采用 Transformers 4.48.3，双方均关闭采样和重复惩罚。
 
 按输入词元数递增排列。缓存命中数取相同输入在新进程中的第二次执行。
 
@@ -116,23 +135,23 @@ make verify-cache MODEL_DIRECTORY="$HOME/model/deepseek-ai/DeepSeek-R1-Distill-Q
 
 ### 跨进程缓存复用
 
-`make verify-cache` 用 131 个输入词元生成 12 个词元。每次调用单独启动进程，先用新会话，再用同名会话重复请求。每组做三轮，按两组首词元耗时中位数的比值降序排列。计时从分词开始，到采样得到首个输出为止，包含锁等待、缓存恢复和显存上传，排除进程启动、权重加载和会话分叉。倍数仅反映这组提示词的首词元延迟。
+`make verify-cache` 使用 131 个输入词元生成 12 个词元，每次请求启动独立进程。每轮先冷启动，再用不同会话重复请求，释放第一个会话后重新使用第二个会话。每轮结束释放全部引用。表中耗时为三轮中位数，按冷启动与不同会话的耗时比降序排列。从分词开始计时到采样首词元为止，包含锁等待和显存上传，排除进程启动、权重加载及生成结束后的发布工作。
 
-| 模型 | 首词元加速倍数 ↓ | 无缓存（毫秒） | 命中 130 个词元（毫秒） | 恢复页数 | 上传字节数 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| DeepSeek-R1-Distill-Qwen-1.5B | 92.04 | 3332.90 | 36.21 | 56 | 7,454,720 |
-| Qwen2.5-0.5B-Instruct | 76.33 | 1391.28 | 18.23 | 48 | 3,194,880 |
+| 模型 | 跨会话首词元加速倍数 ↓ | 无缓存（毫秒） | 不同会话命中 128 个词元（毫秒） | 同名会话命中 130 个词元（毫秒） |
+| --- | ---: | ---: | ---: | ---: |
+| DeepSeek-R1-Distill-Qwen-1.5B | 35.13 | 3314.33 | 94.35 | 36.25 |
+| Qwen2.5-0.5B-Instruct | 31.61 | 1391.35 | 44.01 | 17.95 |
 
-两款模型的重复请求均与对应的首次输出逐词元一致。0.5B 的键值写入从 3,408 行降到 288 行，1.5B 从 3,976 行降到 336 行。首次请求分别调用 48 次和 56 次页分配，重复请求都在已有页内完成写入。分叉测试将第 129 个输入词元改掉，确认复用恰好 128 个词元，再对照无缓存结果。Rust 测试另用已知数值验证跨页恢复后的注意力输出，并检查中断、缺页与尾页回收。
+两款模型三种情形的输出逐词元一致。不同会话各命中一整页，1.5B 从 28 层上传 7 MiB，0.5B 从 24 层上传 3 MiB。相同前缀只保留一份主机数据。另有测试核对独立连接读到的值偏移、分叉与改写隔离、最后一次释放、缺页错误和跨页注意力数值。
 
 ### 解码吞吐量
 
-在同一张 GeForce RTX 2060 12 GB 上用 `tests/decode_throughput.py` 测量。每轮新建会话，输入 162 个词元，贪心生成 128 个词元。首个词元采样后开始计时，用后续 127 个词元计算速度。加载、提示词预填充和首个词元的耗时均不计入。按三轮解码速度中位数降序排列。测试机有其他显卡任务间歇运行，0.5B 使用重新测量的完整三轮数据。
+在同一张 GeForce RTX 2060 12 GB 上用 `tests/decode_throughput.py` 测量。每轮新建会话，输入 162 个词元，贪心生成 128 个词元，完成后释放该会话，确保下一轮没有共享前缀。首个词元采样后开始计时，用后续 127 个词元计算速度。加载、提示词预填充和首个词元的耗时均不计入。按三轮解码速度中位数降序排列。
 
 | 模型 | 解码中位数 ↓（词元/秒） | 三轮范围（词元/秒） |
 | --- | ---: | ---: |
-| Qwen2.5-0.5B-Instruct | 56.15 | 56.07–58.05 |
-| DeepSeek-R1-Distill-Qwen-1.5B | 30.01 | 29.99–30.01 |
+| Qwen2.5-0.5B-Instruct | 59.21 | 59.20–59.24 |
+| DeepSeek-R1-Distill-Qwen-1.5B | 29.73 | 29.69–29.97 |
 
 1.5B 的命令行验证使用模型自己的聊天提示词和一组跨页输入。三组分别生成 112、192 和 12 个词元，与先前保存的参考输出逐个一致。聊天服务使用 Qwen 模板。
 
