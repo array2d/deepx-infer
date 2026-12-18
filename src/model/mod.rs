@@ -1,4 +1,5 @@
 pub mod chat;
+pub mod deepseek;
 pub mod qwen2;
 pub mod qwen4;
 

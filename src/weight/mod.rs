@@ -1,3 +1,4 @@
+mod embedding;
 mod encoding;
 pub mod gguf;
 pub mod safe_tensors;

@@ -1,3 +1,4 @@
+use crate::model::deepseek;
 use crate::storage::Store;
 use crate::{
     model::{Architecture, qwen2, qwen4},
@@ -26,11 +27,7 @@ impl Catalog {
         source: Source<'_>,
         tokenizer: &Path,
     ) -> Result<()> {
-        let _guard = store.lock("catalog")?;
-        ensure!(
-            !store.contains("/model/published")?,
-            "store already contains immutable weights"
-        );
+        let _guard = publishing(store)?;
         let tokenizer = std::fs::read(tokenizer)?;
         Tokenizer::from_bytes(&tokenizer).map_err(anyhow::Error::from_boxed)?;
         let catalog = Self {
@@ -52,7 +49,16 @@ impl Catalog {
     }
 }
 
-fn map(path: &Path) -> Result<Mmap> {
+pub fn publishing(store: &mut Store) -> Result<File> {
+    let guard = store.lock("catalog")?;
+    ensure!(
+        !store.contains("/model/published")? && !store.contains(deepseek::CATALOG)?,
+        "store already contains immutable weights"
+    );
+    Ok(guard)
+}
+
+pub fn map(path: &Path) -> Result<Mmap> {
     Ok(unsafe { Mmap::map(&File::open(path)?)? })
 }
 
