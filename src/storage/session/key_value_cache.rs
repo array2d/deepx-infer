@@ -72,6 +72,39 @@ impl Session {
         Ok((DeviceHistory::new(pages, layout.layers, stride)?, activity))
     }
 
+    pub(crate) fn advance_device(&mut self, tokens: &[u32]) {
+        self.device_start.get_or_insert(self.tokens.len());
+        self.tokens.extend_from_slice(tokens);
+    }
+
+    pub(super) fn flush_device_rows(&mut self, store: &mut Store, end: usize) -> Result<()> {
+        let Some(mut start) = self.device_start else {
+            return Ok(());
+        };
+        let layers = self.history.layers;
+        while start < end {
+            let page = start / PAGE_ROWS;
+            let offset = start % PAGE_ROWS;
+            let count = (end - start).min(PAGE_ROWS - offset);
+            let rows = crate::storage::cuda_memory::download_layers(
+                &self.history.pages[page],
+                self.stride,
+                offset,
+                count,
+                layers,
+            )?;
+            for (layer, data) in rows.chunks_exact(self.stride * count).enumerate() {
+                let key = format!("{}/pages/{page}/{layer}", self.lock.cache);
+                let allocated = write_rows(store, &key, start, self.stride, data)?;
+                self.activity.page_allocation_calls += usize::from(allocated);
+            }
+            self.activity.written_rows += count * layers;
+            start += count;
+        }
+        self.device_start = (start < self.position()).then_some(start);
+        Ok(())
+    }
+
     pub fn append(&mut self, store: &mut Store, layer: usize, row: &[f32]) -> Result<()> {
         self.append_at(store, layer, self.position(), row)
     }
@@ -109,7 +142,7 @@ impl Session {
         row: &[f32],
     ) -> Result<()> {
         let key = format!("{}/pages/{}/{layer}", self.lock.cache, position / PAGE_ROWS);
-        let (_, allocated) = write_row(store, &key, position, row)?;
+        let allocated = write_rows(store, &key, position, row.len(), row)?;
         self.activity.written_rows += 1;
         self.activity.page_allocation_calls += usize::from(allocated);
         Ok(())
@@ -123,7 +156,7 @@ impl Session {
         key: &[f32],
     ) -> Result<()> {
         let path = format!("{}/index/{layer}/{}", self.lock.cache, block / PAGE_ROWS);
-        write_row(store, &path, block, key)?;
+        write_rows(store, &path, block, key.len(), key)?;
         Ok(())
     }
 
@@ -181,21 +214,21 @@ fn load_page(store: &mut Store, path: &str, layout: Layout, rows: usize) -> Resu
     Ok(mapping)
 }
 
-fn write_row<'a>(
-    store: &'a mut Store,
+fn write_rows(
+    store: &mut Store,
     key: &str,
     position: usize,
-    row: &[f32],
-) -> Result<(&'a [f32], bool)> {
+    stride: usize,
+    rows: &[f32],
+) -> Result<bool> {
     let offset = position % PAGE_ROWS;
-    let size = std::mem::size_of_val(row);
-    let allocated = offset == 0;
-    let page = if allocated {
+    let size = stride * 4;
+    let page = if offset == 0 {
         store.allocate(key, PAGE_ROWS * size)?
     } else {
         store.existing_mut(key, PAGE_ROWS * size)?
     };
-    let stored = &mut page[offset * size..(offset + 1) * size];
-    stored.copy_from_slice(bytemuck::cast_slice(row));
-    Ok((bytemuck::cast_slice(stored), allocated))
+    let bytes = bytemuck::cast_slice(rows);
+    page[offset * size..offset * size + bytes.len()].copy_from_slice(bytes);
+    Ok(offset == 0)
 }

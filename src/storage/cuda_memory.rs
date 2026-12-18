@@ -17,6 +17,15 @@ unsafe extern "C" {
     ) -> c_int;
     fn cudaMalloc(address: *mut *mut f32, bytes: usize) -> c_int;
     fn cudaFree(address: *mut f32) -> c_int;
+    fn cudaMemcpy2D(
+        destination: *mut f32,
+        pitch: usize,
+        source: *const f32,
+        source_pitch: usize,
+        width: usize,
+        height: usize,
+        direction: c_int,
+    ) -> c_int;
     fn cudaMemcpy(
         destination: *mut f32,
         source: *const f32,
@@ -109,4 +118,29 @@ impl<T> Drop for DeviceBuffer<T> {
             cudaFree(self.address.cast());
         }
     }
+}
+
+pub(crate) fn download_layers(
+    page: &super::DeviceMapping,
+    stride: usize,
+    start: usize,
+    count: usize,
+    layers: usize,
+) -> Result<Vec<f32>> {
+    let pitch = page.elements() / layers;
+    ensure!(start + count <= pitch / stride, "cache page range");
+    let width = count * stride;
+    let mut values = vec![0.0; layers * width];
+    check(unsafe {
+        cudaMemcpy2D(
+            values.as_mut_ptr(),
+            width * 4,
+            page.address().wrapping_add(start * stride),
+            pitch * 4,
+            width * 4,
+            layers,
+            2,
+        )
+    })?;
+    Ok(values)
 }

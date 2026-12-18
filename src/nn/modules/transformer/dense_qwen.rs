@@ -2,11 +2,12 @@ use super::{Plan, TokenBlock, TransformerDecoder, chat::Template};
 use crate::{
     nn::{
         Embedding, Linear, RMSNorm, Workspace,
-        functional::{add, gated, rotate_frequencies},
-        modules::activation::attention_kernel,
+        modules::{activation::attention_kernel, normalization::Residual},
     },
     storage::{
         Store,
+        cuda_graph::{Graph, Stream},
+        cuda_memory::{DeviceBuffer, check},
         session::{Layout, Restoration},
     },
     weight::{Source, Weights},
@@ -141,191 +142,6 @@ fn matrix(matrices: &mut BTreeMap<String, Linear>, name: &str) -> Result<Linear>
         .with_context(|| format!("missing projection {key}"))
 }
 
-enum Transform {
-    Bias(Vec<f32>),
-    Normalize(RMSNorm),
-    Identity,
-}
-
-struct Projection {
-    weight: Linear,
-    transform: Transform,
-}
-
-impl Projection {
-    fn forward(&self, input: &[f32], work: &mut Workspace) -> Result<Vec<f32>> {
-        let mut output = self.weight.forward(input, work)?;
-        match &self.transform {
-            Transform::Bias(bias) => {
-                for row in output.chunks_exact_mut(bias.len()) {
-                    add(row, bias);
-                }
-            }
-            Transform::Normalize(normalization) => {
-                for head in output.chunks_exact_mut(normalization.weight.len()) {
-                    head.copy_from_slice(&normalization.forward(head));
-                }
-            }
-            Transform::Identity => (),
-        }
-        Ok(output)
-    }
-}
-
-struct TransformerDecoderLayer {
-    input_normalization: RMSNorm,
-    query: Projection,
-    key: Projection,
-    value: Projection,
-    output: Linear,
-    feed_forward_normalization: RMSNorm,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
-}
-
-impl TransformerDecoderLayer {
-    fn load(
-        store: &mut Store,
-        weights: &Weights,
-        matrices: &mut BTreeMap<String, Linear>,
-        index: usize,
-        parameters: &Parameters,
-    ) -> Result<Self> {
-        let prefix = format!("model.layers.{index}");
-
-        let mut projection = |name: &str| -> Result<Projection> {
-            let path = format!("{prefix}.self_attn.{name}_proj");
-            Ok(Projection {
-                weight: matrix(matrices, &path)?,
-                transform: match (parameters.attention, name) {
-                    (Attention::Bias, _) => {
-                        Transform::Bias(weights.values(store, &format!("{path}.bias"))?)
-                    }
-                    (Attention::HeadNormalization, "v") => Transform::Identity,
-                    (Attention::HeadNormalization, _) => Transform::Normalize(RMSNorm {
-                        weight: weights
-                            .values(store, &format!("{prefix}.self_attn.{name}_norm.weight"))?,
-                        epsilon: parameters.normalization_epsilon,
-                    }),
-                },
-            })
-        };
-        Ok(Self {
-            query: projection("q")?,
-            key: projection("k")?,
-            value: projection("v")?,
-            input_normalization: RMSNorm {
-                weight: weights.values(store, &format!("{prefix}.input_layernorm.weight"))?,
-                epsilon: parameters.normalization_epsilon,
-            },
-            output: matrix(matrices, &format!("{prefix}.self_attn.o_proj"))?,
-            feed_forward_normalization: RMSNorm {
-                weight: weights
-                    .values(store, &format!("{prefix}.post_attention_layernorm.weight"))?,
-                epsilon: parameters.normalization_epsilon,
-            },
-            gate: matrix(matrices, &format!("{prefix}.mlp.gate_proj"))?,
-            up: matrix(matrices, &format!("{prefix}.mlp.up_proj"))?,
-            down: matrix(matrices, &format!("{prefix}.mlp.down_proj"))?,
-        })
-    }
-
-    fn forward(
-        &self,
-        store: &mut Store,
-        work: &mut Workspace,
-        blocks: &mut [TokenBlock<'_>],
-        index: usize,
-        parameters: &Parameters,
-        hidden: &mut [f32],
-    ) -> Result<()> {
-        let input = self.input_normalization.forward_batch(hidden);
-        let mut queries = self.query.forward(&input, work)?;
-        let keys = self.key.forward(&input, work)?;
-        let values = self.value.forward(&input, work)?;
-        let attention = crate::nn::MultiheadAttention::new(parameters.head_width())?;
-        let mut queries_by_token = queries.chunks_exact_mut(parameters.query_width());
-        let mut keys_by_token = keys.chunks_exact(parameters.cache_width());
-        let mut values_by_token = values.chunks_exact(parameters.cache_width());
-        for block in blocks {
-            for offset in 0..block.tokens.len() {
-                let position = block.session.position() + offset;
-                let query = queries_by_token.next().unwrap();
-                let mut row = keys_by_token.next().unwrap().to_vec();
-                for vector in [&mut *query, &mut row[..]] {
-                    rotate_frequencies(
-                        vector,
-                        parameters.head_width(),
-                        position,
-                        parameters.rotation_frequencies.iter().copied(),
-                        parameters.rotation_scale,
-                    );
-                }
-                row.extend_from_slice(values_by_token.next().unwrap());
-                block.session.append_at(store, index, position, &row)?;
-                let output = attention.forward(
-                    work,
-                    query,
-                    &block.session.history,
-                    index,
-                    position + 1,
-                    parameters.key_value_heads,
-                )?;
-                query.copy_from_slice(&output);
-            }
-        }
-        add(hidden, &self.output.forward(&queries, work)?);
-        let input = self.feed_forward_normalization.forward_batch(hidden);
-        let middle = gated(
-            &self.gate.forward(&input, work)?,
-            &self.up.forward(&input, work)?,
-        );
-        add(hidden, &self.down.forward(&middle, work)?);
-        Ok(())
-    }
-}
-
-pub(super) struct DenseQwen {
-    embedding: Embedding,
-    parameters: Parameters,
-    layers: Vec<TransformerDecoderLayer>,
-    normalization: RMSNorm,
-    output: Linear,
-}
-
-impl DenseQwen {
-    pub(super) fn load(
-        store: &mut Store,
-        weights: &Weights,
-        parameters: Parameters,
-    ) -> Result<Self> {
-        let mut matrices = weights.projection_matrices(store, parameters.tie_word_embeddings)?;
-        let layers = (0..parameters.hidden_layers)
-            .map(|index| {
-                TransformerDecoderLayer::load(store, weights, &mut matrices, index, &parameters)
-            })
-            .collect::<Result<_>>()?;
-        let normalization = RMSNorm {
-            weight: weights.values(store, "model.norm.weight")?,
-            epsilon: parameters.normalization_epsilon,
-        };
-        let name = if parameters.tie_word_embeddings {
-            "model.embed_tokens"
-        } else {
-            "lm_head"
-        };
-        let output = matrix(&mut matrices, name)?;
-        Ok(Self {
-            parameters,
-            embedding: Embedding("model.embed_tokens.weight"),
-            layers,
-            normalization,
-            output,
-        })
-    }
-}
-
 impl TransformerDecoder for DenseQwen {
     fn plan(&self) -> Plan {
         let parameters = &self.parameters;
@@ -355,28 +171,291 @@ impl TransformerDecoder for DenseQwen {
         work: &mut Workspace,
         blocks: &mut [TokenBlock<'_>],
     ) -> Result<Vec<f32>> {
-        let width = self.parameters.hidden_size;
-        let mut hidden = Vec::new();
-        for token in blocks.iter().flat_map(|block| &block.tokens) {
-            hidden.extend(self.embedding.forward(store, weights, *token as usize)?);
+        let parameters = &self.parameters;
+        let batch = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
+        if batch > self.buffers.capacity {
+            self.graphs.clear();
+            self.buffers = Buffers::new(parameters, batch)?;
         }
-        for (index, layer) in self.layers.iter().enumerate() {
-            layer.forward(store, work, blocks, index, &self.parameters, &mut hidden)?;
-        }
-        let mut selected = Vec::new();
-        let mut rows = hidden.chunks_exact(width);
-        for block in blocks {
+        let buffers = &mut self.buffers;
+        buffers.state.batch = batch;
+        let mut embeddings = Vec::with_capacity(batch * parameters.hidden_size);
+        let mut rotations = Vec::with_capacity(batch * parameters.head_width());
+        let mut records = Vec::with_capacity(batch * 3);
+        let mut scores = 0;
+        for block in blocks.iter() {
             for (index, &token) in block.tokens.iter().enumerate() {
-                let row = rows.next().unwrap();
-                block.session.advance(token);
-                if index >= block.score_from {
-                    selected.extend(self.normalization.forward(row));
+                embeddings.extend(self.embedding.forward(store, weights, token as usize)?);
+                let position = block.session.position() + index;
+                let destination = if index >= block.score_from {
+                    scores += 1;
+                    (scores - 1) as u64
+                } else {
+                    u64::MAX
+                };
+                records.extend([block.session.history.table(), position as u64, destination]);
+                for frequency in &parameters.rotation_frequencies {
+                    let (sine, cosine) = (position as f64 * frequency).sin_cos();
+                    rotations.extend([
+                        sine as f32 * parameters.rotation_scale,
+                        cosine as f32 * parameters.rotation_scale,
+                    ]);
                 }
             }
         }
-        if selected.is_empty() {
-            return Ok(selected);
+        buffers.state.hidden.upload(0, &embeddings)?;
+        buffers.state.records.upload(0, &records)?;
+        buffers.rotations.upload(0, &rotations)?;
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.graphs.entry(batch) {
+            entry.insert(Graph::capture(|stream| {
+                for (index, layer) in self.layers.iter().enumerate() {
+                    layer.forward(buffers, parameters, index, stream)?;
+                }
+                self.normalization
+                    .forward(&mut buffers.state, true, true, stream)
+            })?);
         }
-        self.output.forward(&selected, work)
+        self.graphs[&batch].launch()?;
+        for block in blocks {
+            block.session.advance_device(&block.tokens);
+        }
+        if scores == 0 {
+            return Ok(Vec::new());
+        }
+        let length = scores * parameters.vocabulary_size;
+        work.reserve(0, length)?;
+        self.output.forward_device(
+            &buffers.state.normalized,
+            &mut work.output,
+            scores,
+            std::ptr::null_mut(),
+        )?;
+        work.output.download(length)
+    }
+}
+
+unsafe extern "C" {
+    fn prepare_heads(
+        query: *mut f32,
+        key: *const f32,
+        value: *const f32,
+        weight: *const f32,
+        rotations: *const f32,
+        records: *const u64,
+        batch: i32,
+        heads: i32,
+        groups: i32,
+        width: i32,
+        layer: i32,
+        coefficients: i32,
+        epsilon: f32,
+        bias: i32,
+        stream: Stream,
+    ) -> i32;
+    fn silu_multiply(gate: *mut f32, up: *const f32, columns: i32, stream: Stream) -> i32;
+}
+
+struct Buffers {
+    capacity: usize,
+    state: Residual,
+    rotations: DeviceBuffer,
+    query: DeviceBuffer,
+    key: DeviceBuffer,
+    value: DeviceBuffer,
+    attended: DeviceBuffer,
+    gate: DeviceBuffer,
+    up: DeviceBuffer,
+}
+
+impl Buffers {
+    fn new(parameters: &Parameters, capacity: usize) -> Result<Self> {
+        let allocate = |columns| DeviceBuffer::new(columns * capacity);
+        Ok(Self {
+            capacity,
+            state: Residual {
+                hidden: allocate(parameters.hidden_size)?,
+                update: allocate(parameters.hidden_size)?,
+                normalized: allocate(parameters.hidden_size)?,
+                records: DeviceBuffer::new(3 * capacity)?,
+                batch: capacity,
+            },
+            rotations: allocate(parameters.head_width())?,
+            query: allocate(parameters.query_width())?,
+            key: allocate(parameters.cache_width())?,
+            value: allocate(parameters.cache_width())?,
+            attended: allocate(parameters.query_width())?,
+            gate: allocate(parameters.intermediate_size)?,
+            up: allocate(parameters.intermediate_size)?,
+        })
+    }
+}
+
+struct TransformerDecoderLayer {
+    input_normalization: RMSNorm,
+    query: Linear,
+    key: Linear,
+    value: Linear,
+    coefficients: DeviceBuffer,
+    output: Linear,
+    feed_forward_normalization: RMSNorm,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
+}
+
+impl TransformerDecoderLayer {
+    fn load(
+        store: &mut Store,
+        weights: &Weights,
+        matrices: &mut BTreeMap<String, Linear>,
+        index: usize,
+        parameters: &Parameters,
+    ) -> Result<Self> {
+        let prefix = format!("model.layers.{index}");
+        let attention = format!("{prefix}.self_attn");
+        let names: &[&str] = match parameters.attention {
+            Attention::Bias => &["q_proj.bias", "k_proj.bias", "v_proj.bias"],
+            Attention::HeadNormalization => &["q_norm.weight", "k_norm.weight"],
+        };
+        let mut values = Vec::new();
+        for name in names {
+            values.extend(weights.values(store, &format!("{attention}.{name}"))?);
+        }
+        let mut coefficients = DeviceBuffer::new(values.len())?;
+        coefficients.upload(0, &values)?;
+        let mut normalization = |name: &str| {
+            RMSNorm::new(
+                &weights.values(store, &format!("{prefix}.{name}.weight"))?,
+                parameters.normalization_epsilon,
+            )
+        };
+        Ok(Self {
+            input_normalization: normalization("input_layernorm")?,
+            query: matrix(matrices, &format!("{attention}.q_proj"))?,
+            key: matrix(matrices, &format!("{attention}.k_proj"))?,
+            value: matrix(matrices, &format!("{attention}.v_proj"))?,
+            coefficients,
+            output: matrix(matrices, &format!("{attention}.o_proj"))?,
+            feed_forward_normalization: normalization("post_attention_layernorm")?,
+            gate: matrix(matrices, &format!("{prefix}.mlp.gate_proj"))?,
+            up: matrix(matrices, &format!("{prefix}.mlp.up_proj"))?,
+            down: matrix(matrices, &format!("{prefix}.mlp.down_proj"))?,
+        })
+    }
+
+    fn forward(
+        &self,
+        buffers: &mut Buffers,
+        parameters: &Parameters,
+        index: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let state = &mut buffers.state;
+        let batch = state.batch;
+        self.input_normalization
+            .forward(state, index != 0, false, stream)?;
+        self.query
+            .forward_device(&state.normalized, &mut buffers.query, batch, stream)?;
+        self.key
+            .forward_device(&state.normalized, &mut buffers.key, batch, stream)?;
+        self.value
+            .forward_device(&state.normalized, &mut buffers.value, batch, stream)?;
+        let heads = parameters.attention_heads.try_into()?;
+        let groups = parameters.key_value_heads.try_into()?;
+        let width = parameters.head_width();
+        let layer = index.try_into()?;
+        check(unsafe {
+            prepare_heads(
+                buffers.query.address,
+                buffers.key.address,
+                buffers.value.address,
+                self.coefficients.address,
+                buffers.rotations.address,
+                state.records.address,
+                batch.try_into()?,
+                heads,
+                groups,
+                width.try_into()?,
+                layer,
+                self.coefficients.size.try_into()?,
+                parameters.normalization_epsilon,
+                matches!(parameters.attention, Attention::Bias).into(),
+                stream,
+            )
+        })?;
+        check(unsafe {
+            attention_kernel(width)?(
+                buffers.query.address,
+                state.records.address,
+                buffers.attended.address,
+                heads,
+                groups,
+                layer,
+                batch.try_into()?,
+                stream,
+            )
+        })?;
+        self.output
+            .forward_device(&buffers.attended, &mut state.update, batch, stream)?;
+        self.feed_forward_normalization
+            .forward(state, true, false, stream)?;
+        self.gate
+            .forward_device(&state.normalized, &mut buffers.gate, batch, stream)?;
+        self.up
+            .forward_device(&state.normalized, &mut buffers.up, batch, stream)?;
+        check(unsafe {
+            silu_multiply(
+                buffers.gate.address,
+                buffers.up.address,
+                (batch * parameters.intermediate_size).try_into()?,
+                stream,
+            )
+        })?;
+        self.down
+            .forward_device(&buffers.gate, &mut state.update, batch, stream)
+    }
+}
+
+pub(super) struct DenseQwen {
+    graphs: BTreeMap<usize, Graph>,
+    buffers: Buffers,
+    embedding: Embedding,
+    parameters: Parameters,
+    layers: Vec<TransformerDecoderLayer>,
+    normalization: RMSNorm,
+    output: Linear,
+}
+
+impl DenseQwen {
+    pub(super) fn load(
+        store: &mut Store,
+        weights: &Weights,
+        parameters: Parameters,
+    ) -> Result<Self> {
+        let mut matrices = weights.projection_matrices(store, parameters.tie_word_embeddings)?;
+        let layers = (0..parameters.hidden_layers)
+            .map(|index| {
+                TransformerDecoderLayer::load(store, weights, &mut matrices, index, &parameters)
+            })
+            .collect::<Result<_>>()?;
+        let normalization = RMSNorm::new(
+            &weights.values(store, "model.norm.weight")?,
+            parameters.normalization_epsilon,
+        )?;
+        let name = if parameters.tie_word_embeddings {
+            "model.embed_tokens"
+        } else {
+            "lm_head"
+        };
+        let output = matrix(&mut matrices, name)?;
+        Ok(Self {
+            graphs: BTreeMap::new(),
+            buffers: Buffers::new(&parameters, 1)?,
+            parameters,
+            embedding: Embedding("model.embed_tokens.weight"),
+            layers,
+            normalization,
+            output,
+        })
     }
 }

@@ -17,7 +17,7 @@ $(KVSPACE_SOURCE)/build-library/libkvspace.so.2:
 	cmake -S "$(KVSPACE_SOURCE)" -B "$(KVSPACE_SOURCE)/build-library" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 	cmake --build "$(KVSPACE_SOURCE)/build-library" --target kvspace -j
 
-target/libinference.so: tilelang_kernels/projection_attention.py tilelang_kernels/experts.py tilelang_kernels/deepseek_attention.py
+target/libinference.so: tilelang_kernels/projection_attention.py tilelang_kernels/decoder.py tilelang_kernels/experts.py tilelang_kernels/deepseek_attention.py
 	mkdir -p target
 	$(PYTHON) $<
 	root=$$($(PYTHON) -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("tilelang").origin).parent)') && \

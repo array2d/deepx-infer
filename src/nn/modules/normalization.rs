@@ -1,19 +1,69 @@
-use crate::nn::functional::rms_norm;
+use crate::storage::{
+    cuda_graph::Stream,
+    cuda_memory::{DeviceBuffer, check},
+};
+use anyhow::Result;
+
+unsafe extern "C" {
+    fn residual_normalization(
+        hidden: *mut f32,
+        residual: *const f32,
+        weight: *const f32,
+        records: *const u64,
+        output: *mut f32,
+        batch: i32,
+        columns: i32,
+        epsilon: f32,
+        accumulate: i32,
+        select_rows: i32,
+        stream: Stream,
+    ) -> i32;
+}
 
 pub struct RMSNorm {
-    pub weight: Vec<f32>,
-    pub epsilon: f32,
+    weight: DeviceBuffer,
+    epsilon: f32,
 }
 
 impl RMSNorm {
-    pub fn forward_batch(&self, input: &[f32]) -> Vec<f32> {
-        input
-            .chunks_exact(self.weight.len())
-            .flat_map(|row| self.forward(row))
-            .collect()
+    pub(crate) fn new(weight: &[f32], epsilon: f32) -> Result<Self> {
+        let mut buffer = DeviceBuffer::new(weight.len())?;
+        buffer.upload(0, weight)?;
+        Ok(Self {
+            weight: buffer,
+            epsilon,
+        })
     }
 
-    pub fn forward(&self, input: &[f32]) -> Vec<f32> {
-        rms_norm(input, &self.weight, self.epsilon)
+    pub(crate) fn forward(
+        &self,
+        state: &mut Residual,
+        accumulate: bool,
+        select_rows: bool,
+        stream: Stream,
+    ) -> Result<()> {
+        check(unsafe {
+            residual_normalization(
+                state.hidden.address,
+                state.update.address,
+                self.weight.address,
+                state.records.address,
+                state.normalized.address,
+                state.batch.try_into()?,
+                self.weight.size.try_into()?,
+                self.epsilon,
+                accumulate.into(),
+                select_rows.into(),
+                stream,
+            )
+        })
     }
+}
+
+pub(crate) struct Residual {
+    pub hidden: DeviceBuffer,
+    pub update: DeviceBuffer,
+    pub normalized: DeviceBuffer,
+    pub records: DeviceBuffer<u64>,
+    pub batch: usize,
 }

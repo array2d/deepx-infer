@@ -2,6 +2,7 @@ use crate::{
     nn::Workspace,
     storage::{
         DeviceMapping,
+        cuda_graph::Stream,
         cuda_memory::{DeviceBuffer, check},
         session::PAGE_ROWS,
     },
@@ -9,8 +10,16 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::ffi::c_int;
 
-type Attention =
-    unsafe extern "C" fn(*const f32, *const u64, *mut f32, c_int, c_int, c_int) -> c_int;
+type Attention = unsafe extern "C" fn(
+    *const f32,
+    *const u64,
+    *mut f32,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    Stream,
+) -> c_int;
 unsafe extern "C" {
     fn resolve_paged_attention(width: c_int, page_rows: c_int) -> Option<Attention>;
 }
@@ -22,33 +31,32 @@ pub fn attention_kernel(width: usize) -> Result<Attention> {
 
 pub struct DeviceHistory {
     pub pages: Vec<DeviceMapping>,
-    addresses: Vec<DeviceBuffer<u64>>,
+    addresses: DeviceBuffer<u64>,
+    pub(crate) layers: usize,
     stride: usize,
 }
 
 impl DeviceHistory {
     pub fn new(pages: Vec<DeviceMapping>, layers: usize, stride: usize) -> Result<Self> {
-        let mut addresses = Vec::with_capacity(layers);
-        for layer in 0..layers {
-            let pointers: Vec<u64> = pages
-                .iter()
-                .map(|page| page.address().wrapping_add(layer * PAGE_ROWS * stride) as u64)
-                .collect();
-            let mut table = DeviceBuffer::new(pointers.len())?;
-            table.upload(0, &pointers)?;
-            addresses.push(table);
-        }
+        let pointers: Vec<_> = pages.iter().map(|page| page.address() as u64).collect();
+        let mut addresses = DeviceBuffer::new(pointers.len())?;
+        addresses.upload(0, &pointers)?;
         Ok(Self {
             pages,
             addresses,
+            layers,
             stride,
         })
+    }
+
+    pub(crate) fn table(&self) -> u64 {
+        self.addresses.address as u64
     }
 
     pub(crate) fn row_address(&self, layer: usize, position: usize) -> u64 {
         let page = &self.pages[position / PAGE_ROWS];
         let offset = (layer * PAGE_ROWS + position % PAGE_ROWS) * self.stride;
-        assert!(layer < self.addresses.len() && offset + self.stride <= page.elements());
+        assert!(layer < self.layers && offset + self.stride <= page.elements());
         page.address().wrapping_add(offset) as u64
     }
 
@@ -86,20 +94,25 @@ impl MultiheadAttention {
             query.len() == heads * width
                 && heads.is_multiple_of(groups)
                 && query.len() <= work.output.size
+                && layer < history.layers
                 && length > 0
                 && 2 * groups * width == history.stride
                 && length <= history.pages.len() * PAGE_ROWS,
             "attention shape"
         );
         work.input.upload(0, query)?;
+        work.record
+            .upload(0, &[history.table(), (length - 1) as u64, 0])?;
         check(unsafe {
             (self.kernel)(
                 work.input.address,
-                history.addresses[layer].address,
+                work.record.address,
                 work.output.address,
                 heads.try_into()?,
                 groups.try_into()?,
-                length.try_into()?,
+                layer.try_into()?,
+                1,
+                std::ptr::null_mut(),
             )
         })?;
         work.output.download(query.len())

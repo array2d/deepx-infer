@@ -8,6 +8,7 @@ use anyhow::Result;
 pub struct Workspace {
     input: DeviceBuffer,
     output: DeviceBuffer,
+    record: DeviceBuffer<u64>,
 }
 
 impl Workspace {
@@ -25,6 +26,7 @@ impl Workspace {
         Ok(Self {
             input: DeviceBuffer::new(maximum)?,
             output: DeviceBuffer::new(maximum)?,
+            record: DeviceBuffer::new(3)?,
         })
     }
 }

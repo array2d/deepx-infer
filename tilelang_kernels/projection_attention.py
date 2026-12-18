@@ -5,7 +5,8 @@ import tilelang.language as language
 from deepseek_attention import shared_attention, launch_attention
 from experts import expert_functions, expert_launches
 
-page_rows = 128
+from decoder import attention, silu_multiply, page_rows, prepare_heads, residual_normalization
+
 rows = language.dynamic("rows")
 columns = language.dynamic("columns")
 
@@ -54,84 +55,63 @@ def projection(quantized, tile):
     return multiply.with_attr("global_symbol", f"{name}_{tile}")
 
 
-def attention(width):
-    heads = language.dynamic("heads")
-    page_count = language.dynamic("page_count")
-
-    @language.prim_func
-    def attend(
-        query: language.Tensor((heads, width), "float32"),
-        pages: language.Tensor((page_count,), "uint64"),
-        result: language.Tensor((heads, width), "float32"),
-        groups: language.int32,
-        length: language.int32,
-    ):
-        with language.Kernel(heads, threads=32) as head:
-            lane = language.get_thread_binding()
-            group = language.truncdiv(head, language.truncdiv(heads, groups))
-            maximum = language.alloc_local((1,), "float32")
-            score = language.alloc_local((1,), "float32")
-            denominator = language.alloc_local((1,), "float32")
-            output = language.alloc_local((width // 32,), "float32")
-            maximum[0] = -language.infinity("float32")
-            denominator[0] = 0.0
-            for index in language.unroll(width // 32):
-                output[index] = 0.0
-            for position in language.serial(length):
-                history = language.make_tensor_from_addr(
-                    pages[language.truncdiv(position, page_rows)], (page_rows, 2, groups, width), "float32"
-                )
-                row = language.truncmod(position, page_rows)
-                score[0] = 0.0
-                for index in language.unroll(width // 32):
-                    channel = index * 32 + lane
-                    score[0] += query[head, channel] * history[row, 0, group, channel]
-                score[0] = language.warp_reduce_sum(score[0]) * (width ** -0.5)
-                peak = language.max(maximum[0], score[0])
-                previous = language.exp(maximum[0] - peak)
-                current = language.exp(score[0] - peak)
-                denominator[0] = previous * denominator[0] + current
-                for index in language.unroll(width // 32):
-                    output[index] = previous * output[index] + current * history[row, 1, group, index * 32 + lane]
-                maximum[0] = peak
-            for index in language.unroll(width // 32):
-                result[head, index * 32 + lane] = output[index] / denominator[0]
-
-    return attend.with_attr("global_symbol", f"attention{width}")
-
-
 widths = (64, 128, 256)
 projections = [projection(quantized, tile) for quantized in (False, True) for tile in (1, 4)]
 sources = [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
-    for function in [*projections, *map(attention, widths), shared_attention, *expert_functions]
+    for function in [*projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, shared_attention, *expert_functions]
 ]
 sources.extend([expert_launches, launch_attention])
 for suffix, dtype in [("", "float"), ("_signed8", "unsigned char")]:
     sources.append(f"""
-extern "C" int project{suffix}(const {dtype}* weight, const float* vector, float* result, int rows, int columns, int batch) {{
-    if (batch == 1) projection{suffix}_1_kernel<<<rows, 32>>>(result, vector, weight, columns, rows);
-    else projection{suffix}_4_kernel<<<dim3(rows, (batch + 3) / 4), 32>>>(result, vector, weight, batch, columns, rows);
+extern "C" int project{suffix}_stream(const {dtype}* weight, const float* vector, float* result, int rows, int columns, int batch, cudaStream_t stream) {{
+    if (batch == 1) projection{suffix}_1_kernel<<<rows, 32, 0, stream>>>(result, vector, weight, columns, rows);
+    else projection{suffix}_4_kernel<<<dim3(rows, (batch + 3) / 4), 32, 0, stream>>>(result, vector, weight, batch, columns, rows);
     return cudaGetLastError();
 }}
+extern "C" int project{suffix}(const {dtype}* weight, const float* vector, float* result, int rows, int columns, int batch) {{
+    return project{suffix}_stream(weight, vector, result, rows, columns, batch, nullptr);
+}}
 """)
+
 for width in widths:
     sources.append(f"""
-extern "C" int attend{width}(const float* query, const uint64_t* pages, float* result, int heads, int groups, int length) {{
-    attention{width}_kernel<<<heads, 32>>>(pages, query, result, groups, heads, length, (length + {page_rows - 1}) / {page_rows});
+extern "C" int attend{width}(const float* query, const uint64_t* records, float* result, int heads, int groups, int layer, int batch, cudaStream_t stream) {{
+    attention{width}_kernel<<<dim3(heads, batch), 32, 0, stream>>>(query, records, result, batch, groups, heads, layer);
     return cudaGetLastError();
 }}
 """)
 
 cases = "\n".join(f"case {width}: return attend{width};" for width in widths)
+prepare = "\n".join(f"""case {width}:
+    prepare_heads{width}_kernel<<<dim3(heads + groups, batch), 32, 0, stream>>>(key, query, records, rotations, value, weight, batch, bias, coefficients, epsilon, groups, heads, layer);
+    break;""" for width in widths)
 sources.append(f"""
-using Attention = int (*)(const float*, const uint64_t*, float*, int, int, int);
+using Attention = int (*)(const float*, const uint64_t*, float*, int, int, int, int, cudaStream_t);
 extern "C" Attention resolve_paged_attention(int width, int page_rows) {{
     if (page_rows != {page_rows}) return nullptr;
     switch (width) {{
         {cases}
         default: return nullptr;
     }}
+}}
+extern "C" int prepare_heads(float* query, const float* key, const float* value, const float* weight,
+    const float* rotations, const uint64_t* records, int batch, int heads, int groups, int width,
+    int layer, int coefficients, float epsilon, int bias, cudaStream_t stream) {{
+    switch (width) {{
+        {prepare}
+        default: return cudaErrorInvalidValue;
+    }}
+    return cudaGetLastError();
+}}
+extern "C" int residual_normalization(float* hidden, const float* residual, const float* weight, const uint64_t* records,
+    float* output, int batch, int columns, float epsilon, int accumulate, int select_rows, cudaStream_t stream) {{
+    residual_normalization_kernel<<<batch, 32, 0, stream>>>(hidden, output, records, residual, weight, accumulate, batch, columns, epsilon, select_rows);
+    return cudaGetLastError();
+}}
+extern "C" int silu_multiply(float* gate, const float* up, int columns, cudaStream_t stream) {{
+    silu_multiply_kernel<<<(columns + 255) / 256, 256, 0, stream>>>(gate, up, columns);
+    return cudaGetLastError();
 }}
 """)
 

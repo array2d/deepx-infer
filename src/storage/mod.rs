@@ -1,3 +1,4 @@
+pub(crate) mod cuda_graph;
 pub(crate) mod cuda_memory;
 mod device_memory;
 mod kvspace;

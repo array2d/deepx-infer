@@ -1,6 +1,10 @@
 use crate::{
     nn::Workspace,
-    storage::{DeviceMapping, cuda_memory::check},
+    storage::{
+        DeviceMapping,
+        cuda_graph::Stream,
+        cuda_memory::{DeviceBuffer, check},
+    },
 };
 use anyhow::{Result, ensure};
 use std::{ffi::c_int, rc::Rc};
@@ -15,14 +19,24 @@ unsafe extern "C" {
         batch: c_int,
     ) -> c_int;
 
-    fn project_signed8(
+    fn project_stream(
+        weight: *const f32,
+        vector: *const f32,
+        result: *mut f32,
+        rows: i32,
+        columns: i32,
+        batch: i32,
+        stream: Stream,
+    ) -> i32;
+    fn project_signed8_stream(
         weight: *const u8,
         vector: *const f32,
         result: *mut f32,
-        rows: c_int,
-        columns: c_int,
-        batch: c_int,
-    ) -> c_int;
+        rows: i32,
+        columns: i32,
+        batch: i32,
+        stream: Stream,
+    ) -> i32;
 
 }
 
@@ -91,26 +105,47 @@ impl Linear {
         );
         work.reserve(input.len(), batch * rows)?;
         work.input.upload(0, input)?;
+        self.forward_device(&work.input, &mut work.output, batch, std::ptr::null_mut())?;
+        work.output.download(batch * rows)
+    }
+
+    pub(crate) fn forward_device(
+        &self,
+        input: &DeviceBuffer,
+        output: &mut DeviceBuffer,
+        batch: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        ensure!(
+            batch > 0 && batch * self.columns <= input.size && batch * self.rows <= output.size,
+            "projection buffers"
+        );
         let weight = self.data.address().cast::<u8>().wrapping_add(self.offset);
-        let vector = work.input.address;
-        let output = work.output.address;
+        let rows = self.rows as i32;
         let columns = self.columns as i32;
+        let batch = batch.try_into()?;
         check(unsafe {
             match self.format {
-                ProjectionFormat::Float32E8M23 => project(
+                ProjectionFormat::Float32E8M23 => project_stream(
                     weight.cast(),
-                    vector,
-                    output,
-                    rows as i32,
+                    input.address,
+                    output.address,
+                    rows,
                     columns,
-                    batch as i32,
+                    batch,
+                    stream,
                 ),
-                ProjectionFormat::Quantized8 => {
-                    project_signed8(weight, vector, output, rows as i32, columns, batch as i32)
-                }
+                ProjectionFormat::Quantized8 => project_signed8_stream(
+                    weight,
+                    input.address,
+                    output.address,
+                    rows,
+                    columns,
+                    batch,
+                    stream,
+                ),
             }
-        })?;
-        work.output.download(batch * rows)
+        })
     }
 }
 

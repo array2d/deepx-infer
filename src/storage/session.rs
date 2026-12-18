@@ -88,6 +88,7 @@ pub struct Session {
     prior_tokens: Vec<u32>,
     speculative_start: usize,
     pending_rows: Vec<PendingRow>,
+    device_start: Option<usize>,
     pending_state: Vec<PendingState>,
     lock: SessionLock,
     activity: CacheActivity,
@@ -171,6 +172,7 @@ impl Session {
             prior_tokens,
             speculative_start: usize::MAX,
             pending_rows: Vec::new(),
+            device_start: None,
             pending_state: Vec::new(),
             lock,
             activity,
@@ -273,6 +275,7 @@ impl Session {
 
     pub(crate) fn publish_completed(&mut self, store: &mut Store) -> Result<()> {
         ensure!(self.speculative_start == usize::MAX, "unverified session");
+        self.flush_device_rows(store, self.position() / PAGE_ROWS * PAGE_ROWS)?;
         if let Some(pages) = &mut self.shared {
             self.activity.published_pages += self.lock.publish_prefix(
                 store,
@@ -287,6 +290,7 @@ impl Session {
 
     pub fn commit(mut self, store: &mut Store) -> Result<CacheActivity> {
         self.publish_completed(store)?;
+        self.flush_device_rows(store, self.position())?;
         store.write(
             &format!("{}/tokens", self.lock.cache),
             bytemuck::cast_slice(&self.tokens),
@@ -389,6 +393,48 @@ mod tests {
                 .to_string()
                 .contains("missing /sessions/broken/cache/pages/0/0")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn device_cache_persists_only_verified_rows_across_pages() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let layout = Layout {
+            layers: 2,
+            ..LAYOUT
+        };
+        let mut session = Session::start(&mut store, "device", &[1], PAGE_ROWS + 2, layout, true)?;
+        for layer in 0..layout.layers {
+            session
+                .history
+                .upload(layer, 0, &vec![layer as f32; PAGE_ROWS * layout.stride])?;
+            session.history.upload(layer, PAGE_ROWS, &[99.0; 256])?;
+        }
+        session.advance_device(&[1; PAGE_ROWS - 1]);
+        session.begin_verification();
+        session.advance_device(&[1, 2, 3]);
+        session.accept(&mut store, PAGE_ROWS)?;
+        session.publish_completed(&mut store)?;
+        assert_eq!(session.activity.written_rows, PAGE_ROWS * layout.layers);
+        assert!(!store.contains("/sessions/device/cache/pages/1/0")?);
+        for layer in 0..layout.layers {
+            session
+                .history
+                .upload(layer, PAGE_ROWS, &[layer as f32 + 4.0; 128])?;
+        }
+        session.advance_device(&[4]);
+        assert_eq!(
+            session.commit(&mut store)?.written_rows,
+            (PAGE_ROWS + 1) * layout.layers
+        );
+        for layer in 0..layout.layers {
+            let bytes = store.read(&format!("/sessions/device/cache/pages/1/{layer}"))?;
+            assert_eq!(
+                &bytemuck::cast_slice::<_, f32>(bytes)[..128],
+                &[layer as f32 + 4.0; 128]
+            );
+        }
         Ok(())
     }
 
