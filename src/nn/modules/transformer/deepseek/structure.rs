@@ -41,15 +41,16 @@ impl Tensor {
     }
 }
 
-pub fn publish(store: &mut Store, directory: &Path, complete: bool) -> Result<usize> {
+pub fn publish(
+    store: &mut Store,
+    directory: &Path,
+    parameters: &Value,
+    complete: bool,
+) -> Result<usize> {
     let _guard = catalog::publishing(store)?;
     let directory = directory.canonicalize()?;
-    let configuration: Value = serde_json::from_slice(&fs::read(directory.join("config.json"))?)?;
-    let parameters = &configuration["text_config"];
     ensure!(
-        configuration["model_type"] == "deepseek_v41"
-            && configuration["quantization_config"]["expert_dtype"] == "fp4"
-            && parameters["num_hidden_layers"] == experts::LAYERS
+        parameters["num_hidden_layers"] == experts::LAYERS
             && parameters["n_routed_experts"] == experts::COUNT
             && parameters["n_shared_experts"] == 1
             && parameters["num_experts_per_tok"] == experts::ACTIVE

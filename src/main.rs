@@ -1,7 +1,7 @@
 use anyhow::Result;
 use inkstone::inference::{Engine, configuration::InferenceStore};
 use inkstone::storage::{Store, session};
-use inkstone::{model::deepseek, service};
+use inkstone::{nn::modules::transformer::deepseek, service};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::{env, path::Path};

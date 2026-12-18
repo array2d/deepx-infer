@@ -1,6 +1,6 @@
-use super::{PLACEMENT, READY};
+use super::{PLACEMENT, READY, computation::ExpertWorkspace};
 use crate::{
-    computation::{cuda_memory, experts::ExpertWorkspace},
+    storage::cuda_memory,
     storage::{DeviceMapping, Store},
 };
 use anyhow::{Context, Result, ensure};
@@ -188,7 +188,9 @@ impl Experts {
                 let key = partition.key(layer);
                 let mapping = store
                     .open_device_bytes(&key, partition.bytes)?
-                    .with_context(|| format!("start modelloader resident before opening {key}"))?;
+                    .with_context(|| {
+                        format!("start python3 -m model.deepseek_v41 resident before opening {key}")
+                    })?;
                 weights.insert(layer, mapping);
             }
             workers.push(Worker {

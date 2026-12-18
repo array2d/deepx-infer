@@ -1,5 +1,5 @@
 use super::Store;
-use crate::computation::DeviceHistory;
+use crate::nn::modules::activation::DeviceHistory;
 use anyhow::{Result, ensure};
 use std::fs::File;
 
@@ -277,9 +277,15 @@ mod tests {
         let restored = Session::start(&mut store, "branch", &[1; 130], 130, LAYOUT, true)?;
         assert_eq!(restored.activity.restored_pages, 2);
         assert_eq!(restored.activity.restored_bytes, 129 * 128 * 4);
-        let mut workspace = crate::computation::Workspace::new(64, 64)?;
-        let output =
-            workspace.attention(&[0.0; 64], &restored.history, 0, restored.position(), 1)?;
+        let mut workspace = crate::nn::Workspace::new(64)?;
+        let output = crate::nn::MultiheadAttention::new(64)?.forward(
+            &mut workspace,
+            &[0.0; 64],
+            &restored.history,
+            0,
+            restored.position(),
+            1,
+        )?;
         assert!(output.iter().all(|value| (value - 1.0).abs() < 1e-5));
         Ok(())
     }

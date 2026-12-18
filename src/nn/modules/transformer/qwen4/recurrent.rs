@@ -1,5 +1,5 @@
 use super::{EPSILON, Execution, dot};
-use crate::computation::activation::{normalize, sigmoid};
+use crate::nn::functional::{rms_norm, sigmoid, silu};
 use anyhow::Result;
 pub(super) fn convolution(
     input: &[f32],
@@ -14,7 +14,7 @@ pub(super) fn convolution(
         for tap in 0..3 {
             sum += history[tap * dilation * width + channel] * weight[channel * 4 + tap];
         }
-        result.push(sum * sigmoid(sum));
+        result.push(silu(sum));
     }
     history.rotate_left(width);
     history[width * (3 * dilation - 1)..].copy_from_slice(input);
@@ -47,7 +47,7 @@ impl Execution<'_> {
             let result = delta(matrix, query, key, value, factor, sigmoid(rates[head]));
             let gate = &projected[8192 + head * 128..];
             output.extend(
-                normalize(&result, &scale, EPSILON)
+                rms_norm(&result, &scale, EPSILON)
                     .iter()
                     .zip(gate)
                     .map(|(value, &gate)| value * sigmoid(gate)),

@@ -1,16 +1,13 @@
-use crate::model::deepseek;
+use crate::nn::modules::transformer::deepseek;
 use crate::storage::Store;
 use crate::{
-    model::{Architecture, qwen2, qwen4},
-    weight::{self, Source, Weights},
+    nn::modules::transformer::Architecture,
+    weight::{Source, Weights},
 };
 use anyhow::{Result, ensure};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::{self, File},
-    path::Path,
-};
+use std::{fs::File, path::Path};
 
 use tokenizers::Tokenizer;
 
@@ -21,7 +18,7 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    fn publish(
+    pub(crate) fn publish(
         store: &mut Store,
         architecture: Architecture,
         source: Source<'_>,
@@ -63,34 +60,4 @@ pub fn publishing(store: &mut Store) -> Result<File> {
 
 pub fn map(path: &Path) -> Result<Mmap> {
     Ok(unsafe { Mmap::map(&File::open(path)?)? })
-}
-
-pub fn publish_qwen2(store: &mut Store, directory: &Path) -> Result<()> {
-    let parameters: qwen2::Parameters =
-        serde_json::from_slice(&fs::read(directory.join("config.json"))?)?;
-    let mapping = map(&directory.join("model.safetensors"))?;
-    let source = weight::safe_tensors::parse(&mapping)?;
-    parameters.validate(&source)?;
-    Catalog::publish(
-        store,
-        Architecture::Qwen2(parameters),
-        source,
-        &directory.join("tokenizer.json"),
-    )
-}
-
-pub fn publish_qwen4(store: &mut Store, tokenizer: &Path, first: &str, second: &str) -> Result<()> {
-    let shards = [map(Path::new(first))?, map(Path::new(second))?];
-    let mut metadata = Default::default();
-    let mut source = Source::default();
-    for shard in &shards {
-        weight::gguf::parse(shard, &mut source, &mut metadata)?;
-    }
-    let parameters = qwen4::Parameters::parse(&metadata, &source)?;
-    Catalog::publish(
-        store,
-        Architecture::Qwen4(Box::new(parameters)),
-        source,
-        tokenizer,
-    )
 }

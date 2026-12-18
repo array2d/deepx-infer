@@ -1,7 +1,6 @@
 use super::{EXPERT_COUNT, HIDDEN, VOCABULARY};
 use crate::weight::Source;
-use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use anyhow::{Result, ensure};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Parameters {
@@ -13,50 +12,14 @@ pub struct Parameters {
 }
 
 impl Parameters {
-    pub(crate) fn parse(
-        metadata: &BTreeMap<String, Vec<i64>>,
-        source: &Source<'_>,
-    ) -> Result<Self> {
-        let field = |name: &str| {
-            metadata
-                .get(&format!("qwen4exp.{name}"))
-                .map(Vec::as_slice)
-                .with_context(|| format!("missing {name}"))
-        };
-        for (key, value) in [
-            ("embedding_length", 2048),
-            ("expert_count", EXPERT_COUNT as i64),
-            ("attention.head_count", 16),
-            ("attention.head_count_kv", 2),
-            ("attention.key_length", 256),
-            ("hyper_connection.count", 4),
-            ("hyper_connection.low_rank", 256),
-            ("ssm.state_size", 128),
-            ("expert_used_count", 8),
-        ] {
-            ensure!(field(key)? == [value], "expected Qwen4-35B-A3B {key}");
-        }
-
-        let layers = field("attention.recurrent_layers")?
-            .get(..40)
-            .context("expected 40 layers")?;
+    pub(crate) fn validate(&self, source: &Source<'_>) -> Result<()> {
         ensure!(
-            layers.iter().filter(|&&value| value == 0).count() == 10,
-            "expected 10 attention layers"
+            self.recurrent.len() == 40
+                && self.recurrent.iter().filter(|&&value| !value).count() == 10,
+            "expected 10 attention layers in 40 layers"
         );
-        let parameters = Self {
-            recurrent: layers.iter().map(|&value| value != 0).collect(),
-            multipliers: field("ple.layer_multipliers")?.try_into()?,
-            sizes: field("ple.head_vocab_sizes")?.try_into()?,
-            offsets: field("ple.head_offsets")?.try_into()?,
-            end: field("ple.eos_token_id")?
-                .first()
-                .context("missing end token")?
-                .to_owned()
-                .try_into()?,
-        };
         source.require("per_layer_token_embd.weight", 128, 160003584)?;
-        for (&size, &offset) in parameters.sizes.iter().zip(&parameters.offsets) {
+        for (&size, &offset) in self.sizes.iter().zip(&self.offsets) {
             ensure!(
                 size > 0 && offset >= 0 && size <= 160003584 - offset,
                 "invalid token embedding range"
@@ -77,7 +40,7 @@ impl Parameters {
         ] {
             source.require(&format!("{name}.weight"), columns, rows)?;
         }
-        for (layer, &recurrent) in parameters.recurrent.iter().enumerate() {
+        for (layer, &recurrent) in self.recurrent.iter().enumerate() {
             let require = |name: &str, columns, rows| {
                 source.require(&format!("blk.{layer}.{name}.weight"), columns, rows)
             };
@@ -114,6 +77,6 @@ impl Parameters {
                 require("indexer.q_proj", HIDDEN, 512)?;
             }
         }
-        Ok(parameters)
+        Ok(())
     }
 }

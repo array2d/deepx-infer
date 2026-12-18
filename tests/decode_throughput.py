@@ -3,17 +3,19 @@ import json
 from pathlib import Path
 from statistics import median
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 parser = argparse.ArgumentParser()
 parser.add_argument("model", type=Path)
+parser.add_argument("--loader", default="qwen3")
 arguments = parser.parse_args()
 binary = Path("target/release/inkstone")
 prompt = ", ".join(str(number) for number in range(1, 44)) + ","
 rates = []
 
 with TemporaryDirectory(dir="target") as store:
-    subprocess.run([binary.with_name("modelloader"), "qwen2", store, arguments.model], check=True)
+    subprocess.run([sys.executable, "-m", f"model.{arguments.loader}", store, arguments.model], check=True)
     for trial in range(3):
         result = json.loads(subprocess.check_output([
             binary, "generate", store, str(trial), "128", prompt

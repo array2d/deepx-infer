@@ -65,7 +65,7 @@ parameters = SimpleNamespace(**configuration)
 parameters.max_batch_size = 1
 parameters.max_seq_len = 256
 for tokens in [list(range(100, 106)), [42] * 6, [0, 1, 2, 3, 10, 11, 9077, 23842, 119991, 123601]]:
-    positions = json.loads(subprocess.check_output([binary.with_name("modelloader"), "engram-rows", tokenizer, json.dumps(tokens)]))
+    positions = json.loads(subprocess.check_output([sys.executable, "-m", "model.deepseek_v41", "engram-rows", tokenizer, json.dumps(tokens)]))
     for step in [len(tokens), 3, 1]:
         assert positions == reference_rows(parameters, vocabulary, tokens, step)
     if arguments.store:

@@ -3,6 +3,7 @@ import json
 import mmap
 from pathlib import Path
 import subprocess
+import sys
 
 import torch
 
@@ -90,7 +91,7 @@ def verify():
     if not arguments.resident:
         assert len(arguments.layers) == 1
         command.append(str(arguments.layers[0]))
-    owner, ready = start(["target/release/modelloader", "resident", *command[2:]])
+    owner, ready = start([sys.executable, "-m", "model.deepseek_v41", "resident", *command[2:]])
     runtime = reader = None
     try:
         assert sum(item["experts"] for item in ready["devices"]) == 384

@@ -1,4 +1,4 @@
-use crate::{model::Architecture, storage::Store};
+use crate::{nn::modules::transformer::Architecture, storage::Store};
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use std::ptr::NonNull;
@@ -146,8 +146,14 @@ impl Configuration {
         let _guard = store.lock("inference")?;
         let mut configuration = Self::default();
         match architecture {
-            Architecture::Qwen2(parameters) => {
-                configuration.maximum_context_tokens = parameters.maximum_positions
+            Architecture::DenseQwen(parameters) => {
+                configuration.maximum_context_tokens = parameters.maximum_positions;
+                configuration
+                    .system_prompt
+                    .clone_from(&parameters.system_prompt);
+                configuration
+                    .assistant_prefix
+                    .clone_from(&parameters.assistant_prefix);
             }
             Architecture::Qwen4(_) => {
                 configuration.maximum_context_tokens = 1_048_576;

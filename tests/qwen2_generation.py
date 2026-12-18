@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -60,10 +61,10 @@ with tempfile.TemporaryDirectory(dir="target") as store:
         config["vocab_size"] += 1
         (directory / "config.json").write_text(json.dumps(config))
         (directory / "model.safetensors").symlink_to((arguments.model / "model.safetensors").resolve())
-        rejected = subprocess.run([binary.with_name("modelloader"), "qwen2", store, directory], capture_output=True)
+        rejected = subprocess.run([sys.executable, "-m", "model.qwen2", store, directory], capture_output=True)
         assert rejected.returncode and b"invalid shape" in rejected.stderr
-    subprocess.run([binary.with_name("modelloader"), "qwen2", store, arguments.model], check=True)
-    repeated = subprocess.run([binary.with_name("modelloader"), "qwen2", store, arguments.model], capture_output=True)
+    subprocess.run([sys.executable, "-m", "model.qwen2", store, arguments.model], check=True)
+    repeated = subprocess.run([sys.executable, "-m", "model.qwen2", store, arguments.model], capture_output=True)
     assert repeated.returncode and b"immutable" in repeated.stderr
     question = "What is the capital of France? Answer in one word."
     first = chat(question)

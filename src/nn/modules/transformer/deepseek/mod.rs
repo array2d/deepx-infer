@@ -1,3 +1,4 @@
+mod computation;
 pub mod engram;
 pub mod execution;
 pub mod experts;

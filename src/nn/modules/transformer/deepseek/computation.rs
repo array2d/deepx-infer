@@ -1,8 +1,8 @@
-use super::{
-    cuda_memory::{self, DeviceBuffer, check},
-    project,
-};
 use crate::storage::DeviceMapping;
+use crate::{
+    nn::modules::linear::project,
+    storage::cuda_memory::{self, DeviceBuffer, check},
+};
 use anyhow::{Context, Result, ensure};
 use std::ffi::c_int;
 

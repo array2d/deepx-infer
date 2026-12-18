@@ -1,9 +1,9 @@
 mod parameters;
 mod recurrent;
 mod sparse_attention;
-use super::{Decoder, Execution, Plan, chat::Template};
+use super::{Execution, Plan, TransformerDecoder, chat::Template};
 use crate::{
-    computation::activation::{add, gated, normalize, rotate, sigmoid},
+    nn::functional::{add, gated, rms_norm, rotate, sigmoid},
     storage::session::{Layout, Restoration},
 };
 use anyhow::{Result, ensure};
@@ -19,7 +19,7 @@ fn groups(input: &[f32], weight: &[f32], width: usize) -> Vec<f32> {
     input
         .chunks_exact(width)
         .zip(weight.chunks_exact(width).cycle())
-        .flat_map(|(values, scale)| normalize(values, scale, EPSILON))
+        .flat_map(|(values, scale)| rms_norm(values, scale, EPSILON))
         .collect()
 }
 
@@ -27,7 +27,7 @@ fn dot(left: &[f32], right: &[f32]) -> f32 {
     left.iter().zip(right).map(|(a, b)| a * b).sum()
 }
 
-impl Decoder for Parameters {
+impl TransformerDecoder for Parameters {
     fn plan(&self) -> Plan {
         Plan {
             context: 1_048_576,
@@ -79,7 +79,7 @@ impl Execution<'_> {
                 (rows - first).min(self.configuration.projection_rows),
                 self.configuration.retained_blocks,
             )?;
-            output.extend(matrix.apply(input, self.work)?);
+            output.extend(matrix.forward(input, self.work)?);
         }
         Ok(output)
     }
@@ -144,11 +144,10 @@ impl Execution<'_> {
         for head in 0..16 {
             let hash = if head < 8 { pair } else { triple };
             let row = hash.rem_euclid(sizes[head]) + offsets[head];
-            embedding.extend(self.weights.read(
+            embedding.extend(crate::nn::Embedding("per_layer_token_embd.weight").forward(
                 self.store,
-                "per_layer_token_embd.weight",
+                self.weights,
                 row.try_into()?,
-                1,
             )?);
         }
         let key = groups(
@@ -205,9 +204,9 @@ impl Execution<'_> {
         row.extend(self.project(&format!("{prefix}.attn_v"), input)?);
         self.session.append(self.store, layer, &row)?;
         let length = self.index(prefix, input, layer)?;
-        let mut result = self
-            .work
-            .attention(&query, &self.session.history, layer, length, 2)?;
+        let mut result =
+            self.attention
+                .forward(self.work, &query, &self.session.history, layer, length, 2)?;
         for (output, head) in result
             .as_chunks_mut::<256>()
             .0
@@ -257,9 +256,8 @@ impl Execution<'_> {
     }
 
     fn forward(&mut self, parameters: &Parameters, token: u32) -> Result<Vec<f32>> {
-        let mut hidden = self
-            .weights
-            .read(self.store, "token_embd.weight", token as usize, 1)?
+        let mut hidden = crate::nn::Embedding("token_embd.weight")
+            .forward(self.store, self.weights, token as usize)?
             .repeat(4);
         let mut attention_layer = 0;
         for (layer, &recurrent) in parameters.recurrent.iter().enumerate() {

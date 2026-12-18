@@ -29,7 +29,7 @@ test: target/libinference.so $(KVSPACE_LIBRARY)/libkvspace.so.2
 .PHONY: build test
 
 verify: build test
-	$(PYTHON) tests/qwen2_generation.py "$(MODEL_DIRECTORY)"
+	$(PYTHON) tests/qwen3_generation.py "$(MODEL_DIRECTORY)"
 
 verify-device-sharing: build test
 	$(PYTHON) tests/device_sharing.py "$(MODEL_DIRECTORY)"

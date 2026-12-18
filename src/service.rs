@@ -1,4 +1,4 @@
-use crate::{inference::Engine, model::chat::Message};
+use crate::inference::{Engine, chat::Message};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};

@@ -8,16 +8,37 @@ pub struct Message {
     content: String,
 }
 
+#[derive(Clone, Copy, serde::Serialize, Deserialize)]
 pub enum Template {
-    Qwen2,
+    DeepSeekReasoning,
+    DenseQwen,
     Qwen4,
 }
 
 impl Template {
     pub fn render(&self, messages: &[Message], configuration: &Configuration) -> Result<String> {
         ensure!(!messages.is_empty(), "missing messages");
+        if matches!(self, Self::DeepSeekReasoning) {
+            let mut prompt = String::from("<｜begin▁of▁sentence｜>");
+            prompt.push_str(&configuration.system_prompt);
+            for message in messages {
+                ensure!(!message.content.contains("<｜"), "reserved chat delimiter");
+                match message.role.as_str() {
+                    "system" => prompt.push_str(&message.content),
+                    "user" => prompt.push_str(&format!("<｜User｜>{}", message.content)),
+                    "assistant" => prompt.push_str(&format!(
+                        "<｜Assistant｜>{}<｜end▁of▁sentence｜>",
+                        message.content
+                    )),
+                    _ => anyhow::bail!("unsupported role"),
+                }
+            }
+            prompt.push_str("<｜Assistant｜>");
+            prompt.push_str(&configuration.assistant_prefix);
+            return Ok(prompt);
+        }
         let system = match self {
-            Self::Qwen2 if messages[0].role == "system" => "",
+            Self::DenseQwen if messages[0].role == "system" => "",
             _ => &configuration.system_prompt,
         };
         let assistant = &configuration.assistant_prefix;
@@ -58,7 +79,7 @@ mod tests {
         let messages: Vec<Message> = serde_json::from_str(
             r#"[{"role":"system","content":"Answer briefly."},{"role":"assistant","content":"OK"}]"#,
         )?;
-        let dense = Template::Qwen2.render(&messages, &Configuration::default())?;
+        let dense = Template::DenseQwen.render(&messages, &Configuration::default())?;
         assert_eq!(
             dense,
             "<|im_start|>system\nAnswer briefly.<|im_end|>\n<|im_start|>assistant\nOK<|im_end|>\n<|im_start|>assistant\n"

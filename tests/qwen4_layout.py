@@ -2,6 +2,7 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 parser = argparse.ArgumentParser()
@@ -25,7 +26,7 @@ with TemporaryDirectory(dir="target") as folder:
             output.truncate(size)
     store = root / "store"
     subprocess.run([
-        binary.with_name("modelloader"), "qwen4", store, arguments.tokenizer, root / "1", root / "2"
+        sys.executable, "-m", "model.qwen4", store, arguments.tokenizer, root / "1", root / "2"
     ], check=True)
     for session, prompt, cached in [("original", "Hello", 0), ("branch", "Hello world", 1)]:
         if cached:

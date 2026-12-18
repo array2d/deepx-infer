@@ -1,0 +1,192 @@
+use crate::{
+    catalog::{Catalog, map},
+    nn::modules::transformer::{Architecture, deepseek, dense_qwen, qwen4},
+    storage::Store,
+    weight::{Source, gguf, safe_tensors},
+};
+use anyhow::Result;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    ffi::{CStr, CString, c_char},
+    path::PathBuf,
+};
+
+#[derive(Deserialize)]
+#[serde(tag = "format", rename_all = "snake_case", deny_unknown_fields)]
+enum DenseWeights {
+    Safetensors {
+        path: PathBuf,
+    },
+    Quantized8 {
+        path: PathBuf,
+        names: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    DenseQwen {
+        store: PathBuf,
+        parameters: dense_qwen::Parameters,
+        weights: DenseWeights,
+        tokenizer: PathBuf,
+    },
+    GgufMetadata {
+        shards: Vec<PathBuf>,
+    },
+    Qwen4 {
+        parameters: Box<qwen4::Parameters>,
+        store: PathBuf,
+        tokenizer: PathBuf,
+        shards: Vec<PathBuf>,
+    },
+    #[serde(rename = "deepseek_v41")]
+    DeepSeekV41 {
+        store: PathBuf,
+        directory: PathBuf,
+        parameters: Value,
+        complete: bool,
+    },
+    Engram {
+        store: PathBuf,
+        directory: PathBuf,
+    },
+    EngramRows {
+        tokenizer: PathBuf,
+        tokens: Vec<u32>,
+    },
+    Resident {
+        store: PathBuf,
+        layer: Option<usize>,
+    },
+}
+
+impl Request {
+    fn execute(self) -> Result<(Value, Option<Store>)> {
+        match self {
+            Self::DenseQwen {
+                store,
+                parameters,
+                weights,
+                tokenizer,
+            } => {
+                let mapping;
+                let source = match weights {
+                    DenseWeights::Safetensors { path } => {
+                        mapping = map(&path)?;
+                        safe_tensors::parse(&mapping)?
+                    }
+                    DenseWeights::Quantized8 { path, names } => {
+                        mapping = map(&path)?;
+                        let mut source = Source::default();
+                        gguf::parse(&mapping, &mut source, &mut BTreeMap::new())?;
+                        source.rename_quantized(names)?
+                    }
+                };
+                parameters.validate(&source)?;
+                Catalog::publish(
+                    &mut Store::open(&store)?,
+                    Architecture::DenseQwen(parameters),
+                    source,
+                    &tokenizer,
+                )?;
+            }
+            Self::GgufMetadata { shards } => {
+                let mut metadata = BTreeMap::new();
+                for shard in shards {
+                    gguf::parse(&map(&shard)?, &mut Source::default(), &mut metadata)?;
+                }
+                metadata.retain(|key, values| !key.starts_with("tokenizer.") && !values.is_empty());
+                return Ok((serde_json::to_value(metadata)?, None));
+            }
+            Self::Qwen4 {
+                parameters,
+                store,
+                tokenizer,
+                shards,
+            } => {
+                let mappings = shards
+                    .iter()
+                    .map(|path| map(path))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut metadata = BTreeMap::new();
+                let mut source = Source::default();
+                for mapping in &mappings {
+                    gguf::parse(mapping, &mut source, &mut metadata)?;
+                }
+                parameters.validate(&source)?;
+                Catalog::publish(
+                    &mut Store::open(&store)?,
+                    Architecture::Qwen4(parameters),
+                    source,
+                    &tokenizer,
+                )?;
+            }
+            Self::DeepSeekV41 {
+                store,
+                directory,
+                parameters,
+                complete,
+            } => {
+                let count = deepseek::structure::publish(
+                    &mut Store::open(&store)?,
+                    &directory,
+                    &parameters,
+                    complete,
+                )?;
+                return Ok((json!({"tensors":count}), None));
+            }
+            Self::Engram { store, directory } => {
+                deepseek::publish(&mut Store::open(&store)?, &directory)?
+            }
+            Self::EngramRows { tokenizer, tokens } => {
+                let mapping = deepseek::engram::token_map(&tokenizer)?;
+                return Ok((
+                    serde_json::to_value(deepseek::engram::rows(&mapping, &tokens)?)?,
+                    None,
+                ));
+            }
+            Self::Resident { store, layer } => {
+                let mut store = Store::open(&store)?;
+                let report = deepseek::loader::resident(&mut store, layer)?;
+                return Ok((report, Some(store)));
+            }
+        }
+        Ok((json!({"published":true}), None))
+    }
+}
+
+struct Publication {
+    response: CString,
+    _owner: Option<Store>,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn inkstone_model_load(
+    request: *const c_char,
+    response: *mut *const c_char,
+) -> *mut Publication {
+    let result = std::panic::catch_unwind(|| -> Result<_> {
+        let bytes = unsafe { CStr::from_ptr(request) }.to_bytes();
+        serde_json::from_slice::<Request>(bytes)?.execute()
+    });
+    let (body, owner) = match result {
+        Ok(Ok((value, owner))) => (json!({"result":value}), owner),
+        Ok(Err(error)) => (json!({"error":format!("{error:#}")}), None),
+        Err(_) => (json!({"error":"model loader panicked"}), None),
+    };
+    let publication = Box::new(Publication {
+        response: CString::new(body.to_string()).unwrap(),
+        _owner: owner,
+    });
+    unsafe { *response = publication.response.as_ptr() };
+    Box::into_raw(publication)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn inkstone_model_close(publication: *mut Publication) {
+    drop(unsafe { Box::from_raw(publication) });
+}

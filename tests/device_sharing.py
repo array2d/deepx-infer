@@ -4,12 +4,14 @@ import json
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
 
 parser = argparse.ArgumentParser()
 parser.add_argument("model", type=Path)
+parser.add_argument("--loader", default="qwen3")
 arguments = parser.parse_args()
 binary = Path("target/release/inkstone")
 
@@ -65,7 +67,7 @@ def generate(address, session):
 
 
 with tempfile.TemporaryDirectory(dir="target") as store:
-    subprocess.run([binary.with_name("modelloader"), "qwen2", store, arguments.model], check=True)
+    subprocess.run([sys.executable, "-m", f"model.{arguments.loader}", store, arguments.model], check=True)
     before = free_memory()
     with server(store, "published") as (owner, first):
         reference, cold = generate(first, "first")

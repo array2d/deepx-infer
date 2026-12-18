@@ -4,7 +4,7 @@ pub mod gguf;
 pub mod safe_tensors;
 
 use crate::{
-    computation::Matrix,
+    nn::{Linear, modules::linear::ProjectionFormat},
     storage::{DeviceMapping, Store},
 };
 use anyhow::{Context, Result, ensure};
@@ -63,6 +63,27 @@ impl<'a> Source<'a> {
         Ok(())
     }
 
+    pub fn rename_quantized(self, mut names: BTreeMap<String, String>) -> Result<Self> {
+        let mut result = Self::default();
+        for (name, (tensor, bytes)) in self.0 {
+            let expected = if tensor.rows == 1 {
+                Encoding::Float32E8M23
+            } else {
+                Encoding::Quantized8
+            };
+            ensure!(
+                tensor.format == expected,
+                "expected Q8_0 projections and float32 normalization for {name}"
+            );
+            let path = names
+                .remove(&name)
+                .with_context(|| format!("unexpected tensor {name}"))?;
+            result.insert(&path, tensor, bytes)?;
+        }
+        ensure!(names.is_empty(), "missing tensors {:?}", names.keys());
+        Ok(result)
+    }
+
     pub fn require(&self, name: &str, columns: usize, rows: usize) -> Result<()> {
         let (tensor, _) = self
             .0
@@ -97,47 +118,53 @@ impl Weights {
         &self,
         store: &mut Store,
         tied: bool,
-    ) -> Result<BTreeMap<String, Matrix>> {
+    ) -> Result<BTreeMap<String, Linear>> {
         let _guard = store.lock("device-weights")?;
         let directory = "/device/projections/";
-        let mut elements = 0;
+        let mut bytes = 0;
         let mut layout = Vec::new();
         for (name, tensor) in &self.tensors {
             if tensor.rows > 1
                 && name.ends_with(".weight")
                 && (tied || name != "model.embed_tokens.weight")
             {
-                layout.push((name, tensor, elements));
-                elements += tensor.rows * tensor.columns;
+                let format = match tensor.format {
+                    Encoding::Quantized8 => ProjectionFormat::Quantized8,
+                    _ => ProjectionFormat::Float32E8M23,
+                };
+                layout.push((name, tensor, format, bytes));
+                bytes += tensor.rows * format.stride(tensor.columns);
             }
         }
         let mut shared = None;
         for key in store.children(directory)? {
-            shared = store.open_device(&key, elements)?;
+            shared = store.open_device_bytes(&key, bytes)?;
             if shared.is_some() {
                 break;
             }
         }
         let mapping = match shared {
             Some(mapping) => {
-                eprintln!("opened shared projection weights: {} bytes", elements * 4);
+                eprintln!("opened shared projection weights: {bytes} bytes");
                 mapping
             }
             None => {
-                let mut mapping = DeviceMapping::allocate(elements)?;
-                for &(name, tensor, offset) in &layout {
-                    for first in (0..tensor.rows).step_by(tensor.page_rows()) {
-                        let rows = tensor.page_rows().min(tensor.rows - first);
-                        mapping.upload(
-                            offset + first * tensor.columns,
-                            &self.read(store, name, first, rows)?,
-                        )?;
+                let mut mapping = DeviceMapping::allocate_bytes(bytes)?;
+                for &(name, tensor, format, offset) in &layout {
+                    for (page, first) in (0..tensor.rows).step_by(tensor.page_rows()).enumerate() {
+                        let start = offset + first * format.stride(tensor.columns);
+                        match format {
+                            ProjectionFormat::Quantized8 => {
+                                mapping.upload_bytes(start, store.weight_page(name, page)?)?
+                            }
+                            ProjectionFormat::Float32E8M23 => {
+                                let rows = tensor.page_rows().min(tensor.rows - first);
+                                mapping.upload(start / 4, &self.read(store, name, first, rows)?)?;
+                            }
+                        }
                     }
                 }
-                eprintln!(
-                    "published shared projection weights: {} bytes",
-                    elements * 4
-                );
+                eprintln!("published shared projection weights: {bytes} bytes");
                 mapping
             }
         };
@@ -145,8 +172,9 @@ impl Weights {
         let mapping = Rc::new(mapping);
         layout
             .into_iter()
-            .map(|(name, tensor, offset)| {
-                let matrix = Matrix::view(mapping.clone(), offset, tensor.columns, tensor.rows)?;
+            .map(|(name, tensor, format, offset)| {
+                let matrix =
+                    Linear::view(mapping.clone(), offset, format, tensor.columns, tensor.rows)?;
                 Ok((name.clone(), matrix))
             })
             .collect()
@@ -159,7 +187,7 @@ impl Weights {
         first: usize,
         rows: usize,
         retained_blocks: usize,
-    ) -> Result<Matrix> {
+    ) -> Result<Linear> {
         let columns = self.shape(name)?.0;
         let key = format!("/device/blocks/{name}/{first}/{rows}");
         let _guard = store.lock("device-weights")?;
@@ -172,7 +200,13 @@ impl Weights {
                 mapping
             }
         };
-        Matrix::view(Rc::new(mapping), 0, columns, rows)
+        Linear::view(
+            Rc::new(mapping),
+            0,
+            ProjectionFormat::Float32E8M23,
+            columns,
+            rows,
+        )
     }
 
     pub fn shape(&self, name: &str) -> Result<(usize, usize)> {
@@ -244,8 +278,8 @@ mod tests {
             weights.projection_block(&mut first, "matrix", index, 1, 8)?;
         }
         assert!(!second.contains("/device/blocks/matrix/0/1")?);
-        let mut work = crate::computation::Workspace::new(64, 64)?;
-        assert_eq!(imported.apply(&[1.0; 64], &mut work)?, [128.0]);
+        let mut work = crate::nn::Workspace::new(64)?;
+        assert_eq!(imported.forward(&[1.0; 64], &mut work)?, [128.0]);
         Ok(())
     }
 

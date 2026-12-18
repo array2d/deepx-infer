@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     catalog,
-    computation::cuda_memory,
+    storage::cuda_memory,
     storage::{DeviceMapping, Store},
 };
 use anyhow::{Context, Result, ensure};

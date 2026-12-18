@@ -1,5 +1,5 @@
 use super::Store;
-use crate::computation::cuda_memory::{initialize, upload};
+use crate::storage::cuda_memory::{initialize, upload};
 use anyhow::{Result, ensure};
 use std::{
     ffi::{CString, c_char, c_int, c_void},
@@ -52,7 +52,11 @@ impl DeviceMapping {
     }
 
     pub fn elements(&self) -> usize {
-        unsafe { self.0.as_ref().length as usize / 4 }
+        self.bytes() / 4
+    }
+
+    pub fn bytes(&self) -> usize {
+        unsafe { self.0.as_ref().length as usize }
     }
 
     pub fn upload(&mut self, offset: usize, values: &[f32]) -> Result<()> {
@@ -61,7 +65,7 @@ impl DeviceMapping {
 
     pub fn upload_bytes(&mut self, offset: usize, values: &[u8]) -> Result<()> {
         ensure!(
-            offset + values.len() <= unsafe { self.0.as_ref().length } as usize,
+            offset + values.len() <= self.bytes(),
             "device mapping bounds"
         );
         unsafe { upload(self.address().cast::<u8>().wrapping_add(offset), values) }

@@ -5,6 +5,9 @@ edition = "2024"
 default-run = "inkstone"
 license = "MIT"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 anyhow = "1"
 bytemuck = "1"

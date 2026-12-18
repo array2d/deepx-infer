@@ -1,7 +1,7 @@
 pub mod catalog;
-mod computation;
 pub mod inference;
-pub mod model;
+mod modelloader;
+pub mod nn;
 pub mod service;
 pub mod storage;
 mod weight;

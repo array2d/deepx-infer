@@ -1,6 +1,6 @@
 use super::{EPSILON, Execution, groups};
 use crate::{
-    computation::activation::{add, normalize, rotate},
+    nn::functional::{add, rms_norm, rotate},
     storage::{
         Store,
         session::{PAGE_ROWS, Session},
@@ -23,7 +23,7 @@ impl Execution<'_> {
         if length.is_multiple_of(BLOCK_ROWS) {
             let mean: Vec<_> = sum.iter().map(|value| value / BLOCK_ROWS as f32).collect();
             sum.fill(0.0);
-            let mut key = normalize(
+            let mut key = rms_norm(
                 &mean,
                 &self.values(&format!("{prefix}.indexer.k_norm.weight"))?,
                 EPSILON,
@@ -83,7 +83,7 @@ fn select(session: &mut Session, store: &mut Store, layer: usize, query: &[f32])
 mod tests {
     use super::*;
     use crate::{
-        computation::Workspace,
+        nn::Workspace,
         storage::session::{Layout, Restoration},
     };
     const LAYOUT: Layout = Layout {
@@ -119,8 +119,14 @@ mod tests {
         }
         let length = select(&mut session, &mut store, 0, &[1.0; 512])?;
         assert_eq!(length, 2049);
-        let result =
-            Workspace::new(64, 64)?.attention(&[0.0; 64], &session.history, 0, length, 1)?;
+        let result = crate::nn::MultiheadAttention::new(64)?.forward(
+            &mut Workspace::new(64)?,
+            &[0.0; 64],
+            &session.history,
+            0,
+            length,
+            1,
+        )?;
         assert!((result[0] - 2.0).abs() < 1e-5);
         session.advance(42);
         session.commit(&mut store)?;

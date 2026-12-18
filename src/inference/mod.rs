@@ -1,9 +1,13 @@
+pub mod chat;
 pub mod configuration;
 mod sampling;
 use crate::{
     catalog::Catalog,
-    computation::Workspace,
-    model::{Decoder, Execution, Plan, chat::Message},
+    inference::chat::Message,
+    nn::{
+        MultiheadAttention, TransformerDecoder, Workspace,
+        modules::transformer::{Execution, Plan},
+    },
     storage::{
         Store,
         session::{CacheActivity, Session},
@@ -17,12 +21,13 @@ use std::time::Instant;
 use tokenizers::Tokenizer;
 
 pub struct Engine {
-    decoder: Box<dyn Decoder>,
+    decoder: Box<dyn TransformerDecoder>,
     plan: Plan,
     tokenizer: Tokenizer,
     weights: Weights,
     store: InferenceStore,
     work: Workspace,
+    attention: MultiheadAttention,
 }
 
 pub struct Prompt {
@@ -43,11 +48,13 @@ impl Engine {
         ) = Catalog::load(&mut store)?;
         let decoder = architecture.load(&mut store, &weights)?;
         let plan = decoder.plan();
-        let work = Workspace::new(plan.maximum, plan.head_width)?;
+        let work = Workspace::new(plan.maximum)?;
+        let attention = MultiheadAttention::new(plan.head_width)?;
         Ok(Self {
             decoder,
             plan,
             work,
+            attention,
             tokenizer,
             weights,
             store: InferenceStore::open(store)?,
@@ -126,6 +133,7 @@ impl Engine {
             store: self.store.storage(),
             weights: &self.weights,
             work: &mut self.work,
+            attention: &self.attention,
             session: &mut session,
             configuration: &configuration,
         };

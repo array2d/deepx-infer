@@ -25,7 +25,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn cudaGetErrorString(status: c_int) -> *const c_char;
 }
-pub(super) fn check(status: c_int) -> Result<()> {
+pub(crate) fn check(status: c_int) -> Result<()> {
     ensure!(status == 0, "CUDA {:?}", unsafe {
         CStr::from_ptr(cudaGetErrorString(status))
     });
@@ -66,8 +66,8 @@ pub(crate) unsafe fn upload<T>(destination: *mut T, source: &[T]) -> Result<()> 
 }
 
 pub struct DeviceBuffer<T = f32> {
-    pub(super) address: *mut T,
-    pub(super) size: usize,
+    pub(crate) address: *mut T,
+    pub(crate) size: usize,
 }
 
 impl<T> DeviceBuffer<T> {
@@ -95,7 +95,7 @@ impl DeviceBuffer {
         check(unsafe { cudaMemcpyPeer(self.address, device, source.address, peer, self.size * 4) })
     }
 
-    pub(super) fn download(&self, length: usize) -> Result<Vec<f32>> {
+    pub(crate) fn download(&self, length: usize) -> Result<Vec<f32>> {
         ensure!(length <= self.size, "device download exceeds allocation");
         let mut values = vec![0.0; length];
         check(unsafe { cudaMemcpy(values.as_mut_ptr(), self.address, length * 4, 2) })?;

@@ -28,6 +28,27 @@ def projection(
             result[row] = total[0]
 
 
+@language.prim_func
+def projection_signed8(
+    vector: language.Tensor((columns,), "float32"),
+    result: language.Tensor((rows,), "float32"),
+    weight: language.Tensor((rows, columns // 32, 34), "uint8"),
+):
+    with language.Kernel(rows, threads=32) as row:
+        lane = language.get_thread_binding()
+        total = language.alloc_local((1,), "float32")
+        total[0] = 0.0
+        for block in language.serial(columns // 32):
+            low = language.Cast("uint16", weight[row, block, 0])
+            high = language.Cast("uint16", weight[row, block, 1])
+            scale = language.reinterpret("float16", low | (high << 8))
+            code = language.Cast("int8", weight[row, block, 2 + lane])
+            total[0] += language.Cast("float32", scale) * language.Cast("float32", code) * vector[block * 32 + lane]
+        total[0] = language.warp_reduce_sum(total[0])
+        if lane == 0:
+            result[row] = total[0]
+
+
 def attention(width):
     heads = language.dynamic("heads")
     page_count = language.dynamic("page_count")
@@ -77,10 +98,14 @@ def attention(width):
 widths = (64, 128, 256)
 sources = [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
-    for function in [projection, *map(attention, widths), *expert_functions]
+    for function in [projection, projection_signed8, *map(attention, widths), *expert_functions]
 ]
 sources.append(expert_launches)
 sources.append("""
+extern "C" int project_signed8(const unsigned char* weight, const float* vector, float* result, int rows, int columns) {
+    projection_signed8_kernel<<<rows, 32>>>(result, vector, weight, columns, rows);
+    return cudaGetLastError();
+}
 extern "C" int project(const float* weight, const float* vector, float* result, int rows, int columns) {
     projection_kernel<<<rows, 32>>>(result, vector, weight, columns, rows);
     return cudaGetLastError();
