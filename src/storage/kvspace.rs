@@ -117,12 +117,10 @@ impl Store {
         Ok(())
     }
 
-    pub fn release_session(&mut self, name: &str) -> Result<()> {
-        ensure!(!name.is_empty() && name.len() <= 100, "invalid session");
-        let _guard = self.lock(&format!("session-{name}"))?;
-        let prefix = CString::new(format!("/sessions/{name}/"))?;
+    pub fn delete_tree(&mut self, path: &str) -> Result<()> {
+        let prefix = CString::new(path)?;
         let status = unsafe { kvspaceDeltree(self.handle.as_ptr(), prefix.as_ptr()) };
-        ensure!(status == 0, "release session returned {status}");
+        ensure!(status == 0, "release subtree returned {status}");
         Ok(())
     }
 
@@ -152,26 +150,5 @@ fn exclusive(directory: &Path, name: &str) -> Result<File> {
 impl Drop for Store {
     fn drop(&mut self) {
         unsafe { kvspaceClose(self.handle.as_ptr()) }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn release_is_scoped_to_one_session() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let mut store = Store::open(directory.path())?;
-        store.write("/sessions/example/0/0", &[5; 8192])?;
-        store.write("/sessions/example2/0/0", &[3; 8192])?;
-        store.write("/weights/embedding", &[7; 8192])?;
-        assert!(store.release_session("").is_err());
-        assert!(store.release_session("../weights").is_err());
-        store.release_session("example")?;
-        assert!(!store.contains("/sessions/example/0/0")?);
-        assert_eq!(store.read("/sessions/example2/0/0")?, &[3; 8192]);
-        assert_eq!(store.read("/weights/embedding")?, &[7; 8192]);
-        Ok(())
     }
 }

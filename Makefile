@@ -7,7 +7,7 @@ export CUDA_HOME KVSPACE_LIBRARY TILELANG_LIBRARY
 build: target/libinference.so
 	cargo build --release --locked
 
-target/libinference.so: kernels/generate.py
+target/libinference.so: tilelang_kernels/projection_attention.py
 	mkdir -p target
 	$(PYTHON) $<
 	root=$$($(PYTHON) -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("tilelang").origin).parent)') && \
@@ -19,6 +19,6 @@ test: target/libinference.so
 .PHONY: build test
 
 verify: build test
-	$(PYTHON) tests/qwen.py "$(MODEL_DIRECTORY)"
+	$(PYTHON) tests/qwen2_generation.py "$(MODEL_DIRECTORY)"
 
 .PHONY: verify

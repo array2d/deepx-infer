@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+from urllib.error import HTTPError
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
@@ -49,6 +50,14 @@ def request(body):
 
 
 with tempfile.TemporaryDirectory(dir="target") as store:
+    with tempfile.TemporaryDirectory(dir="target") as invalid:
+        directory = Path(invalid)
+        config = json.loads((arguments.model / "config.json").read_text())
+        config["vocab_size"] += 1
+        (directory / "config.json").write_text(json.dumps(config))
+        (directory / "model.safetensors").symlink_to((arguments.model / "model.safetensors").resolve())
+        rejected = subprocess.run([binary, "publish", store, directory], capture_output=True)
+        assert rejected.returncode and b"invalid shape" in rejected.stderr
     subprocess.run([binary, "publish", store, arguments.model], check=True)
     repeated = subprocess.run([binary, "publish", store, arguments.model], capture_output=True)
     assert repeated.returncode and b"immutable" in repeated.stderr
@@ -85,10 +94,19 @@ with tempfile.TemporaryDirectory(dir="target") as store:
         with request(body) as response:
             completion = json.load(response)
             assert completion["choices"][0]["message"]["content"] == isolated["text"]
+        try:
+            request(dict(body, stream=True, temperature=-1))
+            raise AssertionError("accepted negative temperature")
+        except HTTPError as failure:
+            assert failure.code == 400
+        with request(body) as response:
+            usage = json.load(response)["usage"]
+            assert usage["prompt_tokens_details"]["cached_tokens"] == usage["prompt_tokens"] - 1
         with request(dict(body, stream=True)) as response:
             events = [line[6:].strip() for line in response if line.startswith(b"data: ")]
             assert events.pop() == b"[DONE]"
             pieces = [json.loads(event)["choices"][0]["delta"].get("content", "") for event in events]
+            assert pieces[0] == pieces[-1] == "" and all(pieces[1:-1])
             assert "".join(pieces) == isolated["text"]
         sampled = dict(body, temperature=0.8, top_k=20, top_p=0.95, seed=42)
         with request(sampled) as left, request(sampled) as right:

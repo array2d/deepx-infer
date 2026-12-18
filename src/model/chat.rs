@@ -1,0 +1,73 @@
+use anyhow::{Result, ensure};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+pub struct Message {
+    role: String,
+    content: String,
+}
+
+pub enum Template {
+    Qwen2,
+    Qwen4,
+}
+
+impl Template {
+    pub fn render(&self, messages: &[Message]) -> Result<String> {
+        ensure!(!messages.is_empty(), "missing messages");
+        let (system, assistant) = match self {
+            Self::Qwen4 => ("Reasoning effort is set to off.", "<think></think>"),
+            Self::Qwen2 if messages[0].role == "system" => ("", ""),
+            Self::Qwen2 => (
+                "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.",
+                "",
+            ),
+        };
+        let mut prompt = String::new();
+        if !system.is_empty() {
+            prompt.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
+        }
+        for message in messages {
+            ensure!(
+                matches!(message.role.as_str(), "user" | "assistant" | "system"),
+                "unsupported role"
+            );
+            ensure!(
+                !message.content.contains("<|im_start|>")
+                    && !message.content.contains("<|im_end|>"),
+                "reserved chat delimiter"
+            );
+            prompt.push_str(&format!("<|im_start|>{}\n", message.role));
+            if message.role == "assistant" {
+                prompt.push_str(assistant);
+            }
+            prompt.push_str(&message.content);
+            prompt.push_str("<|im_end|>\n");
+        }
+        prompt.push_str("<|im_start|>assistant\n");
+
+        prompt.push_str(assistant);
+        Ok(prompt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_system_and_assistant_delimiters() -> Result<()> {
+        let messages: Vec<Message> = serde_json::from_str(
+            r#"[{"role":"system","content":"Answer briefly."},{"role":"assistant","content":"OK"}]"#,
+        )?;
+        let dense = Template::Qwen2.render(&messages)?;
+        assert_eq!(
+            dense,
+            "<|im_start|>system\nAnswer briefly.<|im_end|>\n<|im_start|>assistant\nOK<|im_end|>\n<|im_start|>assistant\n"
+        );
+        let hybrid = Template::Qwen4.render(&messages)?;
+        assert!(hybrid.starts_with("<|im_start|>system\nReasoning effort is set to off."));
+        assert_eq!(hybrid.matches("<think></think>").count(), 2);
+        Ok(())
+    }
+}

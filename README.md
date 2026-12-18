@@ -2,6 +2,15 @@
 
 Inkstone 是基于 Jade 文本推理流程重写的单请求引擎。Rust 控制模型、采样、会话和本地聊天服务。TileLang 在构建时生成 CUDA 投影和分组查询注意力内核。服务运行时不启动 Python。
 
+## 代码组织
+
+- `src/catalog.rs` 负责发布和加载。先校验模型参数、张量形状和分词器，完成写入后再发布。
+- `src/weight/` 把 SafeTensors 和 GGUF 文件映射成相同的张量目录，按行分页和解码。
+- `src/storage/` 封装 KVSpace 映射、会话锁、缓存页与检查点。
+- `src/model/` 定义前向计算和输出投影。Qwen2 和 Qwen4 各自声明上下文长度、停止词元、缓存策略和聊天模板。Qwen4 的稀疏选块和递归状态计算放在对应模型目录下。
+- `src/computation/` 管理显存与算子调用。`tilelang_kernels/projection_attention.py` 生成投影和注意力内核，支持的头宽由生成器统一声明。
+- `src/inference/` 负责预填充、解码和采样。`src/service.rs` 处理本地聊天协议，命令行入口在 `src/main.rs`。
+
 ## 构建
 
 在目标 NVIDIA 机器上构建。需要 Linux、Rust 1.92、CUDA Toolkit 12.9、Python 3.10 及已编译的 KVSpace 动态库。构建使用 `-arch=native`，切换显卡架构后重新生成内核。Ubuntu 验收使用 KVSpace 的 `workspace/value-release` 工作区和它锁定的两个分配器头文件。不同 KVSpace 布局不要混用同一个存储目录。
@@ -18,19 +27,19 @@ make test
 
 ## Qwen2.5
 
-权重目录应包含 `config.json`、`tokenizer.json` 和单文件 `model.safetensors`，使用 bfloat16 权重、标准分组查询注意力和 SiLU 激活。支持的头宽为 64、128、256。仅对受信任的本地模型和存储目录运行。
+权重目录应包含 `config.json`、`tokenizer.json` 和单文件 `model.safetensors`，使用 float16/e8m7（bfloat16）权重、标准分组查询注意力和 SiLU 激活。支持的头宽为 64、128、256。仅对受信任的本地模型和存储目录运行。
 
 ```bash
 model="$HOME/model/Qwen/Qwen2.5-0.5B-Instruct"
 binary=target/release/inkstone
-store=target/qwen
+store=target/qwen2-shared
 "$binary" publish "$store" "$model"
 "$binary" generate "$store" example 12 'The capital of France is'
 "$binary" release-session "$store" example
 "$binary" serve "$store" 8087
 ```
 
-`publish` 对全新的目录执行一次。之后可在另一进程直接执行 `generate` 或 `serve`。命令行输入原始提示词，输出包含生成的词元编号、文本、命中前缀长度和停止状态。服务只监听本机，按顺序执行请求。
+`publish` 对全新的目录执行一次。之后可在另一进程直接执行 `generate` 或 `serve`。命令行输入原始提示词，输出包含生成的词元编号、文本、命中前缀长度、停止状态和解码速度。生成词元不足两个时，`decode_tokens_per_second` 为 `null`。服务只监听本机，按顺序执行请求。
 
 ```bash
 curl -N http://127.0.0.1:8087/v1/chat/completions \
@@ -44,10 +53,10 @@ curl -N http://127.0.0.1:8087/v1/chat/completions \
 
 ```bash
 binary=target/release/inkstone
-"$binary" publish-jade target/qwen4 /path/to/jade/ref/tokenizer.json \
+"$binary" publish-jade target/qwen4-shared /path/to/jade/ref/tokenizer.json \
   /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
-"$binary" generate target/qwen4 first 8 'Hello'
+"$binary" generate target/qwen4-shared first 8 'Hello'
 ```
 
 该路径按 Jade 的 40 层结构实现。含四路残差、历史词元嵌入、门控 DeltaNet、局部旋转位置编码、每四行合并一次的稀疏索引、八个路由专家和一个共享专家。聊天模板关闭思考。原生保留 GGUF 量化字节，按需在主机解量化，再分批送入显卡投影。此路径优先控制显存占用，主机解量化和传输会限制速度。
@@ -55,7 +64,8 @@ binary=target/release/inkstone
 ## 权重与会话的所有权
 
 - 一个存储目录只发布一个模型。权重在 `/weights/`，配置和分词器在 `/model/`。目录锁串行化发布，最后创建 `/model/published`。发布后禁止原地换权重。
-- Qwen2 权重按张量保存，显存使用每进程独立的 float32 副本。GGUF 张量以完整行为单位分成至多 64 MiB 的值。共享存储使用 KVSpace 的文件映射，稀疏文件的逻辑长度可能远大于实际占用，用 `du -sh` 查看实际用量。
+- 本次重构更改了模型目录和张量键。从旧版切换时请在新目录重新发布，旧会话留在原目录。
+- 两种格式都按完整行分成每页最多 64 MiB 的值，键为 `/weights/<name>/<page>`。Qwen2 在每个进程的显存中保存独立的 float32/e8m23 权重副本。共享存储使用 KVSpace 的文件映射，稀疏文件的逻辑长度可能远大于实际占用，用 `du -sh` 查看实际用量。
 - `/sessions/<name>/<layer>/<page>` 每页 128 行，行内先键后值。会话独占文件锁覆盖恢复、推理和提交。首个写操作前撤销完成标记，所有层写完后发布词元列表和完成标记。中断后从头重算。相同提示词保留最后一个词元用于重新计算输出分布。
 - Qwen2 可复用最长公共前缀。Qwen4 的递归矩阵、卷积历史和索引与缓存同步提交，只在完整检查点匹配时恢复。超过 512 个完整块时，注意力选取分数最高的 512 块，加上末尾未满四行的部分。
 - Rust 对共享内存的借用受一次存储调用限制。显卡读取进程自己的分配，不跨调用保留 KVSpace 值地址。其他程序不得绕开本项目的锁写入这些键。不同会话独立，释放会话保留模型和互斥锁文件。
@@ -67,13 +77,13 @@ python3 -m pip install transformers==4.48.3
 make verify MODEL_DIRECTORY="$HOME/model/Qwen/Qwen2.5-0.5B-Instruct"
 ```
 
-`tests/qwen.py` 使用独立临时存储，比较 Transformers float32 贪心解码和 Rust 输出的逐个词元编号，同时测试跨进程恢复、并发同名会话、会话释放和聊天接口。真实小模型的数值验证与 Qwen4 的结构验证分开记录。
+`tests/qwen2_generation.py` 使用独立临时存储，比较 Transformers float32 贪心解码和 Rust 输出的逐个词元编号，同时测试跨进程恢复、并发同名会话、会话释放和聊天接口。真实小模型的数值验证与 Qwen4 的结构验证分开记录。
 
 尚未验证真实 Qwen4-35B 权重的端到端数值、长上下文质量和吞吐量。当前按词元执行提示词预填充，没有移植 Jade 的并行预填充、推测解码、图像输入、工具调用和完整服务协议。没有沿用原项目的性能数字。
 
 ### Ubuntu 实测
 
-在 Ubuntu 22.04、GeForce RTX 2060 12 GB、CUDA 12.9 上通过八项 Rust 测试。Qwen2.5-0.5B-Instruct 权重文件的 SHA-256 为 `fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`。对照采用 Transformers 4.48.3，双方均关闭采样和重复惩罚。
+在 Ubuntu 22.04、GeForce RTX 2060 12 GB、CUDA 12.9 上通过十项 Rust 测试。Qwen2.5-0.5B-Instruct 权重文件的 SHA-256 为 `fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`。对照采用 Transformers 4.48.3，双方均关闭采样和重复惩罚。
 
 按输入词元数递增排列。缓存命中数取相同输入在新进程中的第二次执行。
 
@@ -86,7 +96,7 @@ make verify MODEL_DIRECTORY="$HOME/model/Qwen/Qwen2.5-0.5B-Instruct"
 Qwen4 的结构测试使用 Jade 所选 UD-Q4_K_XL 两片的原始目录和零填充张量。共 912 个张量，验证了加载、40 层前向和后续进程恢复。测试需要至少 40 GiB 可用临时磁盘空间。参数依次为原分词器、第一片、第二片，分片只读取开头 11,006,560 和 192 字节。
 
 ```bash
-python3 tests/jade_layout.py /path/to/tokenizer.json /path/to/first.gguf /path/to/second.gguf
+python3 tests/qwen4_layout.py /path/to/tokenizer.json /path/to/first.gguf /path/to/second.gguf
 ```
 
 ### 单请求吞吐量
