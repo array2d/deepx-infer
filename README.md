@@ -93,6 +93,24 @@ make verify MODEL_DIRECTORY="$HOME/model/Qwen/Qwen2.5-0.5B-Instruct"
 | 41 | 询问法国首都 | Paris，含停止符共 2 个词元，与对照一致 | 40 |
 | 131 | 重复 hello 后接 world | 12 个词元全部与对照一致 | 130 |
 
+### 解码吞吐量
+
+在同一张 GeForce RTX 2060 12 GB 上用 `tests/decode_throughput.py` 测量。每轮新建会话，输入 162 个词元，贪心生成 128 个词元。首个词元采样后开始计时，用后续 127 个词元计算速度。加载、提示词预填充和首个词元的耗时均不计入。按三轮解码速度中位数降序排列。测试机有其他显卡任务间歇运行，0.5B 使用重新测量的完整三轮数据。
+
+| 模型 | 解码中位数 ↓（词元/秒） | 三轮范围（词元/秒） |
+| --- | ---: | ---: |
+| Qwen2.5-0.5B-Instruct | 56.15 | 56.07–58.05 |
+| DeepSeek-R1-Distill-Qwen-1.5B | 30.01 | 29.99–30.01 |
+
+1.5B 的命令行验证使用模型自己的聊天提示词和一组跨页输入。三组分别生成 112、192 和 12 个词元，与先前保存的参考输出逐个一致。聊天服务使用 Qwen 模板。
+
+```bash
+python3 tests/decode_throughput.py "$HOME/model/Qwen/Qwen2.5-0.5B-Instruct"
+python3 tests/decode_throughput.py "$HOME/model/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
+```
+
+### Qwen4 结构验证
+
 Qwen4 的结构测试使用 Jade 所选 UD-Q4_K_XL 两片的原始目录和零填充张量。共 912 个张量，验证了加载、40 层前向和后续进程恢复。测试需要至少 40 GiB 可用临时磁盘空间。参数依次为原分词器、第一片、第二片，分片只读取开头 11,006,560 和 192 字节。
 
 ```bash
