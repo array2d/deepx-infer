@@ -23,16 +23,16 @@ def projection_quantized(packed):
                     code = (pair >> ((lane % 2) * 4)) & 15
                     magnitude = code & 7
                     value = language.if_then_else(magnitude < 2, language.Cast("float32", magnitude) * 0.5, language.reinterpret("float32", (magnitude + 252) << 22))
-                    signed = language.if_then_else(code < 8, value, -value)
+                    decoded_weight = language.if_then_else(code < 8, value, -value)
                     exponent = language.Cast("int32", scale[row, group])
                 else:
                     code = language.Cast("int32", weight[row, column])
                     magnitude = code & 127
                     value = language.if_then_else(magnitude < 8, language.Cast("float32", magnitude) / 512.0, language.reinterpret("float32", (magnitude + 960) << 20))
-                    signed = language.if_then_else(code < 128, value, -value)
+                    decoded_weight = language.if_then_else(code < 128, value, -value)
                     exponent = language.Cast("int32", scale[row // 32, group])
                 factor = language.reinterpret("float32", language.max(exponent << 23, 4194304))
-                total[0] += signed * factor * vector[column]
+                total[0] += decoded_weight * factor * vector[column]
             total[0] = language.warp_reduce_sum(total[0])
             if lane == 0:
                 result[row] = language.Cast("float32", language.Cast("bfloat16", total[0]))
