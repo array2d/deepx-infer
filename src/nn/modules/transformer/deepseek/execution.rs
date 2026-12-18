@@ -1,4 +1,4 @@
-use super::experts::{Experts, Route};
+use super::experts::{ACTIVE, Experts, Route, WIDTH};
 use crate::storage::Store;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,10 @@ fn execute(
     frame: &str,
     request: Request,
 ) -> Result<serde_json::Value> {
+    ensure!(
+        request.input.len() == WIDTH,
+        "expert frame expects one position"
+    );
     let counter = format!("{frame}/instruction");
     let routes = format!("{frame}/routes");
     let input = format!("{frame}/input");
@@ -60,7 +64,7 @@ fn execute(
                 store.write(&counter, next.as_bytes())?;
             }
             Instruction::Compute => {
-                let selected: Vec<Route> = serde_json::from_slice(store.read(&routes)?)?;
+                let selected: [Route; ACTIVE] = serde_json::from_slice(store.read(&routes)?)?;
                 let output = experts.forward(number, &selected)?;
                 let _guard = store.lock("expert-frames")?;
                 store.write(&format!("{frame}/output"), bytemuck::cast_slice(&output))?;
@@ -87,7 +91,8 @@ pub fn snapshot(store: &mut Store, frame: &str) -> Result<serde_json::Value> {
         state["input_elements"] = (store.read(&format!("{frame}/input"))?.len() / 4).into();
     }
     if matches!(instruction.as_str(), COMPUTE | "return") {
-        let routes: Vec<Route> = serde_json::from_slice(store.read(&format!("{frame}/routes"))?)?;
+        let routes: [Route; ACTIVE] =
+            serde_json::from_slice(store.read(&format!("{frame}/routes"))?)?;
         state["routes"] = serde_json::to_value(routes)?;
     }
     if instruction == "return" {

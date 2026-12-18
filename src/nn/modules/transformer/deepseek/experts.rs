@@ -96,29 +96,24 @@ struct Worker {
     work: ExpertWorkspace,
 }
 
-impl Worker {
-    fn local(&self, routes: &[Route]) -> impl Iterator<Item = (usize, f32)> {
-        let start = self.partition.start;
-        let end = start + self.partition.count;
-        routes
-            .iter()
-            .filter(move |route| (start..end).contains(&route.expert))
-            .map(move |route| (route.expert - start, route.coefficient))
+struct Assignments {
+    records: Vec<[u64; 3]>,
+    indices: Vec<[i32; ACTIVE]>,
+}
+
+impl Assignments {
+    fn new(batch: usize) -> Self {
+        Self {
+            records: Vec::new(),
+            indices: vec![[-1; ACTIVE]; batch],
+        }
     }
 
-    fn evaluate(&mut self, layer: usize, routes: &[Route], mut first: bool) -> Result<()> {
-        let selected: Vec<_> = self.local(routes).collect();
-        for (index, coefficient) in selected {
-            self.work.apply(
-                &self.weights[&layer],
-                index * ROUTED_BYTES,
-                true,
-                coefficient,
-                first,
-            )?;
-            first = false;
-        }
-        Ok(())
+    fn push(&mut self, slot: usize, address: u64, coefficient: f32) {
+        let sample = slot / ACTIVE;
+        self.indices[sample][slot % ACTIVE] = self.records.len() as i32;
+        self.records
+            .push([address, sample as u64, coefficient.to_bits() as u64]);
     }
 }
 
@@ -134,14 +129,14 @@ pub struct Route {
     pub coefficient: f32,
 }
 
-fn route(mut scores: Vec<f32>, bias: &[f32], scale: f32) -> Result<Vec<Route>> {
+fn route(scores: &mut [f32], bias: &[f32], scale: f32) -> Result<Vec<Route>> {
     ensure!(
         scores.len() == COUNT
             && bias.len() == COUNT
             && scores.iter().chain(bias).all(|value| value.is_finite()),
         "invalid router scores"
     );
-    for value in &mut scores {
+    for value in scores.iter_mut() {
         *value = (value.max(0.0) + (-value.abs()).exp().ln_1p()).sqrt();
     }
     let mut indices: Vec<_> = (0..COUNT).collect();
@@ -186,7 +181,7 @@ impl Experts {
             if partition.device != primary {
                 cuda_memory::connect(primary, partition.device)?;
             }
-            let work = ExpertWorkspace::new(partition.device, WIDTH, INTERMEDIATE)?;
+            let work = ExpertWorkspace::new(partition.device, 1)?;
             let mut weights = BTreeMap::new();
             for layer in layers.clone() {
                 let key = partition.key(layer);
@@ -233,41 +228,86 @@ impl Experts {
         serde_json::json!({"devices":devices})
     }
 
-    pub fn select(&mut self, layer: usize, input: &[f32]) -> Result<Vec<Route>> {
+    pub(super) fn select(&mut self, layer: usize, input: &[f32]) -> Result<Vec<Route>> {
         measure!("route");
         let bias = self.biases.get(&layer).context("unloaded layer")?;
+        ensure!(
+            !input.is_empty() && input.len().is_multiple_of(WIDTH),
+            "router shape"
+        );
+        let batch = input.len() / WIDTH;
+        for worker in &mut self.workers {
+            worker.work.reserve(batch)?;
+        }
         let primary = &mut self.workers[0];
         let input: Vec<_> = input
             .iter()
             .map(|&value| Float16E8M7::from_f32(value).to_f32())
             .collect();
-        let scores = primary
-            .work
-            .scores(&primary.weights[&layer], &input, COUNT)?;
-        route(scores, bias, self.scale)
+        let mut scores = primary.work.scores(&primary.weights[&layer], &input)?;
+        let mut routes = Vec::with_capacity(batch * ACTIVE);
+        for row in scores.chunks_exact_mut(COUNT) {
+            routes.extend(route(row, bias, self.scale)?);
+        }
+        Ok(routes)
     }
 
-    pub fn forward(&mut self, layer: usize, routes: &[Route]) -> Result<Vec<f32>> {
+    pub(super) fn forward(&mut self, layer: usize, routes: &[Route]) -> Result<Vec<f32>> {
         measure!("expert_execution");
-        let (primary, peers) = self.workers.split_first_mut().unwrap();
-        primary.work.apply(
-            &primary.weights[&layer],
-            primary.partition.count * ROUTED_BYTES,
-            false,
-            1.0,
-            true,
-        )?;
-        primary.evaluate(layer, routes, false)?;
-        for peer in peers {
-            if peer.local(routes).next().is_none() {
-                continue;
-            }
-            measure!("peer_round_trip");
-            peer.work.receive(&primary.work)?;
-            peer.evaluate(layer, routes, true)?;
-            primary.work.merge(&peer.work)?;
+        ensure!(
+            !routes.is_empty() && routes.len().is_multiple_of(ACTIVE),
+            "invalid routes"
+        );
+        let batch = routes.len() / ACTIVE;
+        let mut plans: Vec<_> = self
+            .workers
+            .iter()
+            .map(|_| Assignments::new(batch))
+            .collect();
+        let count = self.workers[0].partition.count;
+        let mut sorted: Vec<_> = routes.iter().enumerate().collect();
+        sorted.sort_by_key(|(_, route)| route.expert);
+        for (slot, route) in sorted {
+            let rank = route.expert / count;
+            let worker = self.workers.get(rank).context("invalid expert")?;
+            let address = worker.weights[&layer]
+                .address()
+                .cast::<u8>()
+                .wrapping_add((route.expert % count) * ROUTED_BYTES);
+            plans[rank].push(slot, address as u64, route.coefficient);
         }
-        let mut output = primary.work.output()?;
+        let (primary, peers) = self.workers.split_first_mut().unwrap();
+        let (local, remote) = plans.split_first().unwrap();
+        for (peer, plan) in peers
+            .iter_mut()
+            .zip(remote)
+            .filter(|(_, plan)| !plan.records.is_empty())
+        {
+            measure!("peer_dispatch");
+            cuda_memory::select(peer.partition.device)?;
+            peer.work.prepare(&plan.records, &plan.indices)?;
+            peer.work.receive(&primary.work, batch)?;
+            peer.work.routed(batch, plan.records.len(), false)?;
+            peer.work.complete()?;
+        }
+        cuda_memory::select(primary.partition.device)?;
+        if !local.records.is_empty() {
+            primary.work.prepare(&local.records, &local.indices)?;
+        }
+        primary
+            .work
+            .shared(&primary.weights[&layer], count * ROUTED_BYTES, batch)?;
+        if !local.records.is_empty() {
+            primary.work.routed(batch, local.records.len(), true)?;
+        }
+        for (peer, _) in peers
+            .iter()
+            .zip(remote)
+            .filter(|(_, plan)| !plan.records.is_empty())
+        {
+            primary.work.merge(&peer.work, batch)?;
+        }
+        let mut output = primary.work.output(batch)?;
         for value in &mut output {
             *value = Float16E8M7::from_f32(*value).to_f32();
         }
@@ -283,6 +323,83 @@ impl Experts {
 mod tests {
     use super::*;
 
+    fn test_partition(rank: usize) -> Result<Worker> {
+        let work = ExpertWorkspace::new(0, 1)?;
+        let routed = ACTIVE * ROUTED_BYTES;
+        let bytes = routed
+            + if rank == 0 {
+                SHARED_BYTES + COUNT * WIDTH * 4
+            } else {
+                0
+            };
+        let mut mapping = DeviceMapping::allocate_bytes(bytes)?;
+        let mut matrix = vec![114u8; ROUTED_BYTES / 3];
+        for index in 0..ACTIVE {
+            matrix[..MATRIX / 2].fill(0x11 * (1 + index as u8));
+            for part in 0..3 {
+                mapping.upload_bytes(index * ROUTED_BYTES + part * matrix.len(), &matrix)?;
+            }
+        }
+        if rank == 0 {
+            let mut matrix = vec![114u8; SHARED_BYTES / 3];
+            matrix[..MATRIX].fill(56);
+            for part in 0..3 {
+                mapping.upload_bytes(routed + part * matrix.len(), &matrix)?;
+            }
+            let mut router = vec![0f32; WIDTH * COUNT];
+            for index in 0..ACTIVE {
+                router[index * WIDTH] = 1.;
+                router[index * WIDTH + 1] = (index % 2) as f32;
+                router[(ACTIVE + index) * WIDTH + 1] = (index % 2) as f32;
+                router[(ACTIVE + index) * WIDTH] = -1.;
+            }
+            mapping.upload((routed + SHARED_BYTES) / 4, &router)?;
+        }
+        Ok(Worker {
+            partition: Partition {
+                device: 0,
+                identity: String::new(),
+                start: rank * ACTIVE,
+                count: ACTIVE,
+                bytes,
+            },
+            weights: BTreeMap::from([(0, mapping)]),
+            work,
+        })
+    }
+
+    #[test]
+    fn batched_experts_match_individual_positions_across_partitions() -> Result<()> {
+        let mut experts = Experts {
+            workers: vec![test_partition(0)?, test_partition(1)?],
+            biases: BTreeMap::from([(0, vec![0.; COUNT])]),
+            scale: 1.5,
+        };
+        let mut inputs = Vec::new();
+        let mut expected = Vec::new();
+        for value in [1., -2., -0.5, 3., -1., 2., 1.5, -4.] {
+            let mut input = [value; WIDTH];
+            input[1] = if value == 3. { 12. } else { 0. };
+            let routes = experts.select(0, &input)?;
+            if value == 3. {
+                assert_eq!(
+                    routes.iter().map(|route| route.expert).collect::<Vec<_>>(),
+                    [1, 3, 5, 7, 9, 11]
+                );
+            } else {
+                assert_eq!(routes[0].expert, if value > 0. { 0 } else { ACTIVE });
+            }
+            expected.extend(experts.forward(0, &routes)?);
+            inputs.extend(input);
+        }
+        assert!(expected.iter().all(|&value| value != 0.));
+        for batch in [2, 4, 5, 8, 1] {
+            let routes = experts.select(0, &inputs[..batch * WIDTH])?;
+            assert_eq!(experts.forward(0, &routes)?, expected[..batch * WIDTH]);
+        }
+        Ok(())
+    }
+
     #[test]
     fn routing_bias_only_changes_membership() -> Result<()> {
         let mut bias = vec![0.0; COUNT];
@@ -290,7 +407,7 @@ mod tests {
         for (index, expert) in expected.iter().enumerate() {
             bias[*expert] = index as f32 + 1.0;
         }
-        let routes = route(vec![0.0; COUNT], &bias, 1.5)?;
+        let routes = route(&mut [0.0; COUNT], &bias, 1.5)?;
         assert_eq!(
             routes.iter().map(|r| r.expert).collect::<Vec<_>>(),
             expected

@@ -278,12 +278,8 @@ impl TransformerDecoder for Decoder {
                     )?
                 } else {
                     measure!("experts");
-                    let mut results = Vec::with_capacity(inputs.len());
-                    for input in inputs.as_chunks::<WIDTH>().0 {
-                        let routes = self.experts.select(layer, input)?;
-                        results.extend(self.experts.forward(layer, &routes)?);
-                    }
-                    results
+                    let routes = self.experts.select(layer, &inputs)?;
+                    self.experts.forward(layer, &routes)?
                 };
                 for ((stream, output), mix) in hidden
                     .as_chunks_mut::<{ 4 * WIDTH }>()

@@ -1,34 +1,50 @@
-use crate::storage::DeviceMapping;
+use super::{
+    experts::{ACTIVE, COUNT, INTERMEDIATE, WIDTH},
+    projection::project_grouped,
+};
 use crate::{
     nn::modules::linear::project,
-    storage::cuda_memory::{self, DeviceBuffer, check},
+    storage::{
+        DeviceMapping,
+        cuda_memory::{self, Completion, DeviceBuffer, check},
+    },
 };
 use anyhow::{Context, Result, ensure};
-use std::ffi::c_int;
 
 unsafe extern "C" {
-    pub(super) fn quantize_vector(source: *const f32, result: *mut f32, columns: c_int) -> c_int;
-    pub(super) fn project_quantized(
-        weight: *const u8,
-        scale: *const u8,
+    pub(super) fn quantize_vector(source: *const f32, result: *mut f32, columns: i32) -> i32;
+    fn project_routed(
+        records: *const u64,
         input: *const f32,
         output: *mut f32,
-        rows: c_int,
-        columns: c_int,
-        packed: bool,
-    ) -> c_int;
+        part: i32,
+        assignments: i32,
+        batch: i32,
+    ) -> i32;
     fn gate_expert(
         gate: *const f32,
         up: *const f32,
+        records: *const u64,
         result: *mut f32,
-        coefficient: f32,
-        columns: c_int,
-    ) -> c_int;
-    fn add_vector(partial: *const f32, result: *mut f32, columns: c_int) -> c_int;
+        assignments: i32,
+        shared: i32,
+    ) -> i32;
+    fn sum_experts(
+        partial: *const f32,
+        indices: *const i32,
+        result: *mut f32,
+        assignments: i32,
+        batch: i32,
+        shared: i32,
+    ) -> i32;
+    fn add_vector(partial: *const f32, result: *mut f32, columns: i32) -> i32;
 }
 
-pub struct ExpertWorkspace {
+pub(super) struct ExpertWorkspace {
     device: i32,
+    ready: Completion,
+    records: DeviceBuffer<u64>,
+    indices: DeviceBuffer<i32>,
     input: DeviceBuffer,
     gate: DeviceBuffer,
     up: DeviceBuffer,
@@ -39,36 +55,37 @@ pub struct ExpertWorkspace {
 }
 
 impl ExpertWorkspace {
-    pub fn new(device: i32, width: usize, intermediate: usize) -> Result<Self> {
+    pub(super) fn new(device: i32, batch: usize) -> Result<Self> {
         cuda_memory::select(device)?;
-        ensure!(
-            width.is_multiple_of(32) && intermediate.is_multiple_of(32),
-            "expert block width"
-        );
+        let assignments = batch * ACTIVE;
         Ok(Self {
             device,
-            input: DeviceBuffer::new(width)?,
-            gate: DeviceBuffer::new(intermediate)?,
-            up: DeviceBuffer::new(intermediate)?,
-            hidden: DeviceBuffer::new(intermediate)?,
-            activated: DeviceBuffer::new(intermediate)?,
-            partial: DeviceBuffer::new(width)?,
-            sum: DeviceBuffer::new(width)?,
+            ready: Completion::new()?,
+            records: DeviceBuffer::new(assignments * 3)?,
+            indices: DeviceBuffer::new(assignments)?,
+            input: DeviceBuffer::new(batch * WIDTH)?,
+            gate: DeviceBuffer::new(assignments * INTERMEDIATE)?,
+            up: DeviceBuffer::new(assignments * INTERMEDIATE)?,
+            hidden: DeviceBuffer::new(assignments * INTERMEDIATE)?,
+            activated: DeviceBuffer::new(assignments * INTERMEDIATE)?,
+            partial: DeviceBuffer::new(assignments * WIDTH)?,
+            sum: DeviceBuffer::new(batch * WIDTH)?,
         })
     }
 
-    pub fn scores(
-        &mut self,
-        weights: &DeviceMapping,
-        input: &[f32],
-        count: usize,
-    ) -> Result<Vec<f32>> {
+    pub(super) fn reserve(&mut self, batch: usize) -> Result<()> {
+        if batch * WIDTH > self.input.size {
+            *self = Self::new(self.device, batch)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn scores(&mut self, weights: &DeviceMapping, input: &[f32]) -> Result<Vec<f32>> {
         cuda_memory::select(self.device)?;
-        let width = self.input.size;
-        ensure!(input.len() == width && count <= width, "router shape");
+        let batch = input.len() / WIDTH;
         let offset = weights
             .elements()
-            .checked_sub(width * count)
+            .checked_sub(WIDTH * COUNT)
             .context("router weights")?;
         self.partial.upload(0, input)?;
         check(unsafe {
@@ -76,94 +93,163 @@ impl ExpertWorkspace {
                 weights.address().add(offset),
                 self.partial.address,
                 self.sum.address,
-                count as i32,
-                width as i32,
-                1,
+                COUNT as i32,
+                WIDTH as i32,
+                batch.try_into()?,
             )
         })?;
-        check(unsafe { quantize_vector(self.partial.address, self.input.address, width as i32) })?;
-        self.sum.download(count)
+        check(unsafe {
+            quantize_vector(
+                self.partial.address,
+                self.input.address,
+                input.len().try_into()?,
+            )
+        })?;
+        self.sum.download(batch * COUNT)
     }
 
-    pub fn receive(&mut self, primary: &Self) -> Result<()> {
-        cuda_memory::select(self.device)?;
+    pub(super) fn receive(&mut self, primary: &Self, batch: usize) -> Result<()> {
         self.input
-            .copy_from_peer(self.device, &primary.input, primary.device)
+            .copy_from_peer(self.device, &primary.input, primary.device, batch * WIDTH)
     }
 
-    pub fn merge(&mut self, peer: &Self) -> Result<()> {
-        cuda_memory::select(self.device)?;
+    pub(super) fn complete(&self) -> Result<()> {
+        self.ready.record()
+    }
+
+    pub(super) fn merge(&mut self, peer: &Self, batch: usize) -> Result<()> {
+        measure!("peer_merge");
+        peer.ready.wait()?;
         self.partial
-            .copy_from_peer(self.device, &peer.sum, peer.device)?;
-        self.accumulate()
+            .copy_from_peer(self.device, &peer.sum, peer.device, batch * WIDTH)?;
+        check(unsafe {
+            add_vector(
+                self.partial.address,
+                self.sum.address,
+                (batch * WIDTH).try_into()?,
+            )
+        })
     }
 
-    fn accumulate(&mut self) -> Result<()> {
-        check(unsafe { add_vector(self.partial.address, self.sum.address, self.sum.size as i32) })
-    }
-
-    pub fn apply(
-        &mut self,
-        weights: &DeviceMapping,
-        offset: usize,
-        packed: bool,
-        coefficient: f32,
-        first: bool,
-    ) -> Result<()> {
-        measure!("expert_application");
-        let width = self.input.size;
-        let intermediate = self.gate.size;
-        let matrix = width * intermediate;
-        let bytes = if packed { matrix / 2 } else { matrix };
-        let stride = bytes + if packed { matrix / 32 } else { matrix / 1024 };
-        ensure!(
-            offset + 3 * stride <= weights.elements() * 4,
-            "expert weight range"
-        );
-        let projection = |index: usize, input: &DeviceBuffer, output: &DeviceBuffer| {
-            let address = weights
-                .address()
-                .cast::<u8>()
-                .wrapping_add(offset + stride * index);
-            check(unsafe {
-                project_quantized(
-                    address,
-                    address.add(bytes),
-                    input.address,
-                    output.address,
-                    output.size as i32,
-                    input.size as i32,
-                    packed,
-                )
-            })
-        };
-        projection(0, &self.input, &self.gate)?;
-        projection(2, &self.input, &self.up)?;
+    fn activate(&mut self, count: usize, shared: bool) -> Result<()> {
         check(unsafe {
             gate_expert(
                 self.gate.address,
                 self.up.address,
+                self.records.address,
                 self.hidden.address,
-                coefficient,
-                intermediate as i32,
+                count.try_into()?,
+                shared.into(),
             )
         })?;
         check(unsafe {
             quantize_vector(
                 self.hidden.address,
                 self.activated.address,
-                intermediate as i32,
+                (count * INTERMEDIATE).try_into()?,
             )
-        })?;
-        if first {
-            projection(1, &self.activated, &self.sum)
-        } else {
-            projection(1, &self.activated, &self.partial)?;
-            self.accumulate()
-        }
+        })
     }
 
-    pub fn output(&self) -> Result<Vec<f32>> {
-        self.sum.download(self.sum.size)
+    pub(super) fn shared(
+        &mut self,
+        weights: &DeviceMapping,
+        offset: usize,
+        batch: usize,
+    ) -> Result<()> {
+        measure!("shared_expert");
+        let elements = WIDTH * INTERMEDIATE;
+        let stride = elements + elements / 1024;
+        ensure!(
+            offset + 3 * stride <= weights.bytes(),
+            "shared expert range"
+        );
+        let projection = |part: usize,
+                          input: &DeviceBuffer,
+                          output: &DeviceBuffer,
+                          rows: usize,
+                          columns: usize| {
+            let weight = weights
+                .address()
+                .cast::<u8>()
+                .wrapping_add(offset + part * stride);
+            let scale = weight.wrapping_add(elements);
+            check(unsafe {
+                project_grouped(
+                    weight,
+                    scale,
+                    input.address,
+                    output.address,
+                    rows as i32,
+                    columns as i32,
+                    1,
+                    batch as i32,
+                )
+            })
+        };
+        projection(0, &self.input, &self.gate, INTERMEDIATE, WIDTH)?;
+        projection(2, &self.input, &self.up, INTERMEDIATE, WIDTH)?;
+        self.activate(batch, true)?;
+        projection(1, &self.activated, &self.sum, WIDTH, INTERMEDIATE)
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        records: &[[u64; 3]],
+        indices: &[[i32; ACTIVE]],
+    ) -> Result<()> {
+        self.records.upload(0, records.as_flattened())?;
+        self.indices.upload(0, indices.as_flattened())
+    }
+
+    pub(super) fn routed(&mut self, batch: usize, assignments: usize, shared: bool) -> Result<()> {
+        measure!("routed_experts");
+        let count = assignments.try_into()?;
+        let rows = batch.try_into()?;
+        check(unsafe {
+            project_routed(
+                self.records.address,
+                self.input.address,
+                self.gate.address,
+                0,
+                count,
+                rows,
+            )
+        })?;
+        check(unsafe {
+            project_routed(
+                self.records.address,
+                self.input.address,
+                self.up.address,
+                2,
+                count,
+                rows,
+            )
+        })?;
+        self.activate(assignments, false)?;
+        check(unsafe {
+            project_routed(
+                self.records.address,
+                self.activated.address,
+                self.partial.address,
+                1,
+                count,
+                count,
+            )
+        })?;
+        check(unsafe {
+            sum_experts(
+                self.partial.address,
+                self.indices.address,
+                self.sum.address,
+                count,
+                rows,
+                shared.into(),
+            )
+        })
+    }
+
+    pub(super) fn output(&self, batch: usize) -> Result<Vec<f32>> {
+        self.sum.download(batch * WIDTH)
     }
 }

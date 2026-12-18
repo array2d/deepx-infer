@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use std::{
-    ffi::{CStr, c_char, c_int},
+    ffi::{CStr, c_char, c_int, c_void},
     ptr,
 };
 
@@ -8,12 +8,17 @@ unsafe extern "C" {
     fn cudaSetDevice(device: c_int) -> c_int;
     fn cudaDeviceGetPCIBusId(identity: *mut c_char, length: c_int, device: c_int) -> c_int;
     fn cudaDeviceEnablePeerAccess(peer: c_int, flags: u32) -> c_int;
-    fn cudaMemcpyPeer(
+    fn cudaEventCreateWithFlags(event: *mut *mut c_void, flags: u32) -> c_int;
+    fn cudaEventDestroy(event: *mut c_void) -> c_int;
+    fn cudaEventRecord(event: *mut c_void, stream: *mut c_void) -> c_int;
+    fn cudaStreamWaitEvent(stream: *mut c_void, event: *mut c_void, flags: u32) -> c_int;
+    fn cudaMemcpyPeerAsync(
         destination: *mut f32,
         destination_device: c_int,
         source: *const f32,
         source_device: c_int,
         bytes: usize,
+        stream: *mut c_void,
     ) -> c_int;
     fn cudaMalloc(address: *mut *mut f32, bytes: usize) -> c_int;
     fn cudaFree(address: *mut f32) -> c_int;
@@ -137,10 +142,28 @@ impl DeviceBuffer {
         })
     }
 
-    pub fn copy_from_peer(&mut self, device: i32, source: &Self, peer: i32) -> Result<()> {
-        ensure!(self.size == source.size, "peer transfer length mismatch");
-        measure!("peer_copy", self.size * 4);
-        check(unsafe { cudaMemcpyPeer(self.address, device, source.address, peer, self.size * 4) })
+    pub(crate) fn copy_from_peer(
+        &mut self,
+        device: i32,
+        source: &Self,
+        peer: i32,
+        elements: usize,
+    ) -> Result<()> {
+        ensure!(
+            elements <= self.size && elements <= source.size,
+            "peer transfer length"
+        );
+        measure!("peer_copy", elements * 4);
+        check(unsafe {
+            cudaMemcpyPeerAsync(
+                self.address,
+                device,
+                source.address,
+                peer,
+                elements * 4,
+                ptr::null_mut(),
+            )
+        })
     }
 
     pub(crate) fn download(&self, length: usize) -> Result<Vec<f32>> {
@@ -183,4 +206,30 @@ pub(crate) fn download_layers(
         )
     })?;
     Ok(values)
+}
+
+pub(crate) struct Completion(*mut c_void);
+
+impl Completion {
+    pub(crate) fn new() -> Result<Self> {
+        let mut event = ptr::null_mut();
+        check(unsafe { cudaEventCreateWithFlags(&mut event, 2) })?;
+        Ok(Self(event))
+    }
+
+    pub(crate) fn record(&self) -> Result<()> {
+        check(unsafe { cudaEventRecord(self.0, ptr::null_mut()) })
+    }
+
+    pub(crate) fn wait(&self) -> Result<()> {
+        check(unsafe { cudaStreamWaitEvent(ptr::null_mut(), self.0, 0) })
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        unsafe {
+            cudaEventDestroy(self.0);
+        }
+    }
 }

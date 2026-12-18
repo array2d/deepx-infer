@@ -22,19 +22,28 @@ def reference(query, history, sink):
 def verify_projections(library):
     project = library.project_grouped
     project.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 4
+    quantize = library.quantize_vector
+    quantize.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
     for groups in (1, 8):
         rows, columns = groups * 64, 256
         weight = torch.randn(rows, columns, device="cuda").to(torch.float8_e4m3fn)
         scale = torch.randint(123, 130, (rows // 32, columns // 32), device="cuda", dtype=torch.uint8)
         matrix = weight.float() * torch.exp2(scale.float() - 127).repeat_interleave(32, 0).repeat_interleave(32, 1)
-        for batch in (1, 2, 4, 5, 8):
-            inputs = torch.randn(batch, groups, columns, device="cuda").bfloat16().float()
+        for batch in range(1, 10):
+            source = torch.randn(batch, groups, columns, device="cuda")
+            inputs = torch.empty_like(source)
+            assert quantize(source.data_ptr(), inputs.data_ptr(), source.numel()) == 0
             output = torch.empty(batch, rows, device="cuda")
             assert project(weight.data_ptr(), scale.data_ptr(), inputs.data_ptr(), output.data_ptr(),
                            rows, columns, groups, batch) == 0
+            individual = torch.empty_like(output)
+            for row in range(batch):
+                assert project(weight.data_ptr(), scale.data_ptr(), inputs[row].data_ptr(), individual[row].data_ptr(),
+                               rows, columns, groups, 1) == 0
+            torch.testing.assert_close(output, individual, rtol=0, atol=0)
             expected = torch.einsum("bgc,grc->bgr", inputs, matrix.view(groups, -1, columns)).reshape(batch, rows)
             torch.testing.assert_close(output, expected.bfloat16().float(), rtol=0.008, atol=0.001)
-    print("10 grouped projection cases passed")
+    print("18 grouped projection cases passed")
 
 
 def main():

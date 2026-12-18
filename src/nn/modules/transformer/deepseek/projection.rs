@@ -1,5 +1,5 @@
 use super::{
-    computation::{project_quantized, quantize_vector},
+    computation::quantize_vector,
     engram,
     experts::{LAYERS, WIDTH},
     structure::Tensor,
@@ -18,7 +18,7 @@ use safetensors::Dtype;
 use std::collections::BTreeMap;
 
 unsafe extern "C" {
-    fn project_grouped(
+    pub(super) fn project_grouped(
         weight: *const u8,
         scale: *const u8,
         input: *const f32,
@@ -221,29 +221,17 @@ impl Projections {
             let weight = mapping.address().cast::<u8>();
             let scale = weight.wrapping_add(columns * matrix.rows);
             check(unsafe {
-                if batch == 1 && matrix.groups == 1 {
-                    project_quantized(
-                        weight,
-                        scale,
-                        work.input.address,
-                        work.output.address,
-                        rows as i32,
-                        columns as i32,
-                        false,
-                    )
-                } else {
-                    measure!("grouped_projection");
-                    project_grouped(
-                        weight,
-                        scale,
-                        work.input.address,
-                        work.output.address,
-                        matrix.rows as i32,
-                        columns as i32,
-                        matrix.groups as i32,
-                        batch as i32,
-                    )
-                }
+                measure!("grouped_projection");
+                project_grouped(
+                    weight,
+                    scale,
+                    work.input.address,
+                    work.output.address,
+                    matrix.rows as i32,
+                    columns as i32,
+                    matrix.groups as i32,
+                    batch as i32,
+                )
             })?;
         } else {
             check(unsafe {

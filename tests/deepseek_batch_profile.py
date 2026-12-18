@@ -21,6 +21,8 @@ def summarize(steps):
         for name, measurement in step["inclusive"].items():
             times[name] += measurement["nanoseconds"]
             calls[name] += measurement["calls"]
+            if name == "peer_copy":
+                assert measurement["bytes"] == measurement["calls"] * step["positions"] * 5120 * 4
             if measurement["bytes"]:
                 transfers[name] += measurement["bytes"]
     elapsed = sum(step["nanoseconds"] for step in steps)
@@ -40,9 +42,10 @@ def analyze(result, steps):
     assert sum(step["scores"] for step in steps) == len(result["tokens"])
     total = summarize(steps)
     assert total["positions"] == result["prompt_tokens"] + len(result["tokens"]) - 1
-    assert total["calls"]["route"] == total["calls"]["attention_position"] == 40 * total["positions"]
-    assert total["calls"]["expert_application"] == 7 * total["calls"]["route"]
-    assert total["calls"]["peer_copy"] == 2 * total["calls"]["peer_round_trip"]
+    calls = total["calls"]
+    assert calls["attention_position"] == 40 * total["positions"]
+    assert calls["route"] == calls["shared_expert"] == 40 * len(steps)
+    assert calls["peer_copy"] == 2 * calls["peer_dispatch"] == 2 * calls["peer_merge"]
     scored = [step for step in steps if step["scores"]]
     widths = sorted({step["positions"] for step in scored})
     return dict(total=total, first_scored=summarize(scored[:1]),
