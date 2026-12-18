@@ -13,7 +13,7 @@ prompt = ", ".join(str(number) for number in range(1, 44)) + ","
 rates = []
 
 with TemporaryDirectory(dir="target") as store:
-    subprocess.run([binary, "publish", store, arguments.model], check=True)
+    subprocess.run([binary.with_name("modelloader"), "qwen2", store, arguments.model], check=True)
     for trial in range(3):
         result = json.loads(subprocess.check_output([
             binary, "generate", store, str(trial), "128", prompt

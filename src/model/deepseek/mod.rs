@@ -1,38 +1,53 @@
 pub mod engram;
+pub mod execution;
+pub mod experts;
+pub mod loader;
+pub mod structure;
 
 use crate::{
     storage::Store,
     weight::{Source, Weights},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use half::bf16 as Float16E8M7;
-use safetensors::{Dtype, SafeTensors};
-use std::{fs, path::Path};
+use safetensors::Dtype;
+use std::path::Path;
+
+pub const READY: &str = "/model/deepseek/ready";
+pub const PLACEMENT: &str = "/inference/device/expert_placement";
+pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
+    let _guard = store.lock("inference")?;
+    ensure!(path == PLACEMENT, "unknown DeepSeek setting {path}");
+    let devices = experts::placement(value.as_bytes())?;
+    store.write(path, &serde_json::to_vec(&devices)?)
+}
 
 pub const CATALOG: &str = "/model/engram/weights";
 const TOKEN_MAP: &str = "/model/engram/token_map";
 
 pub fn publish(store: &mut Store, directory: &Path) -> Result<()> {
     let _guard = crate::catalog::publishing(store)?;
+    structure::index_tensors(store, directory, false, |name| {
+        name.starts_with("layers.") && name.contains(".engram.")
+    })?;
+    publish_tables(store, directory)
+}
+
+fn publish_tables(store: &mut Store, directory: &Path) -> Result<()> {
     let mapping = engram::token_map(&directory.join("tokenizer.json"))?;
-    let index: serde_json::Value =
-        serde_json::from_slice(&fs::read(directory.join("model.safetensors.index.json"))?)?;
     let mut shards = Vec::new();
     for layer in engram::LAYERS {
-        let name = format!("layers.{layer}.engram.embed.weight");
-        let file = index["weight_map"][&name]
-            .as_str()
-            .context("missing Engram shard")?;
-        ensure!(
-            Path::new(file).file_name() == Some(file.as_ref()),
-            "invalid shard path"
-        );
-        shards.push((file, crate::catalog::map(&directory.join(file))?));
+        let file = structure::Tensor::read(
+            store,
+            &format!("/model/deepseek/layers/{layer}/engram/embed/weight"),
+        )?
+        .shard;
+        let mapping = crate::catalog::map(&directory.join(&file))?;
+        shards.push((file, mapping));
     }
     let mut source = Source::default();
     for ((layer, rows), (file, shard)) in engram::LAYERS.into_iter().zip(engram::ROWS).zip(&shards)
     {
-        let archive = SafeTensors::deserialize(shard)?;
         for (name, path, shape, dtype) in [
             (
                 "embed.weight",
@@ -51,14 +66,13 @@ pub fn publish(store: &mut Store, directory: &Path) -> Result<()> {
             ("q_weight", "gate/query", [4, 5120], Dtype::BF16),
             ("k_weight", "gate/key", [4, 5120], Dtype::BF16),
         ] {
-            let name = format!("layers.{layer}.engram.{name}");
-            ensure!(
-                index["weight_map"][&name].as_str() == Some(*file),
-                "unexpected shard for {name}"
+            let key = format!(
+                "/model/deepseek/layers/{layer}/engram/{}",
+                name.replace('.', "/")
             );
+            let tensor = structure::Tensor::read(store, &key)?;
             source.import_matrix(
-                &archive,
-                &name,
+                tensor.data(file, shard, dtype, &shape)?,
                 &format!("layers/{layer}/engram/{path}"),
                 shape,
                 dtype,

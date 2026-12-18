@@ -1,5 +1,6 @@
 pub mod activation;
 pub(crate) mod cuda_memory;
+pub mod experts;
 use crate::storage::{DeviceMapping, session::PAGE_ROWS};
 use anyhow::{Context, Result, ensure};
 use cuda_memory::DeviceBuffer;

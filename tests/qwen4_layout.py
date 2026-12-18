@@ -25,7 +25,7 @@ with TemporaryDirectory(dir="target") as folder:
             output.truncate(size)
     store = root / "store"
     subprocess.run([
-        binary, "publish-jade", store, arguments.tokenizer, root / "1", root / "2"
+        binary.with_name("modelloader"), "qwen4", store, arguments.tokenizer, root / "1", root / "2"
     ], check=True)
     for session, prompt, cached in [("original", "Hello", 0), ("branch", "Hello world", 1)]:
         if cached:

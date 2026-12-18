@@ -40,7 +40,7 @@ def release(session):
 
 
 with TemporaryDirectory(dir="target") as store:
-    subprocess.run([binary, "publish", store, arguments.model], check=True)
+    subprocess.run([binary.with_name("modelloader"), "qwen2", store, arguments.model], check=True)
     cold, shared, restored = [], [], []
     for trial in range(3):
         original = f"original-{trial}"

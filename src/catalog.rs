@@ -53,7 +53,9 @@ impl Catalog {
 pub fn publishing(store: &mut Store) -> Result<File> {
     let guard = store.lock("catalog")?;
     ensure!(
-        !store.contains("/model/published")? && !store.contains(deepseek::CATALOG)?,
+        !store.contains("/model/published")?
+            && !store.contains(deepseek::CATALOG)?
+            && !store.contains(deepseek::READY)?,
         "store already contains immutable weights"
     );
     Ok(guard)

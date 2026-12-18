@@ -5,6 +5,16 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn cudaSetDevice(device: c_int) -> c_int;
+    fn cudaDeviceGetPCIBusId(identity: *mut c_char, length: c_int, device: c_int) -> c_int;
+    fn cudaDeviceEnablePeerAccess(peer: c_int, flags: u32) -> c_int;
+    fn cudaMemcpyPeer(
+        destination: *mut f32,
+        destination_device: c_int,
+        source: *const f32,
+        source_device: c_int,
+        bytes: usize,
+    ) -> c_int;
     fn cudaMalloc(address: *mut *mut f32, bytes: usize) -> c_int;
     fn cudaFree(address: *mut f32) -> c_int;
     fn cudaMemcpy(
@@ -19,6 +29,24 @@ pub(super) fn check(status: c_int) -> Result<()> {
     ensure!(status == 0, "CUDA {:?}", unsafe {
         CStr::from_ptr(cudaGetErrorString(status))
     });
+    Ok(())
+}
+
+pub fn select(device: i32) -> Result<()> {
+    check(unsafe { cudaSetDevice(device) })
+}
+
+pub fn identity(device: i32) -> Result<String> {
+    let mut bus = [0; 32];
+    check(unsafe { cudaDeviceGetPCIBusId(bus.as_mut_ptr(), bus.len() as i32, device) })?;
+    Ok(unsafe { CStr::from_ptr(bus.as_ptr()) }.to_str()?.into())
+}
+
+pub fn connect(primary: i32, peer: i32) -> Result<()> {
+    for (device, remote) in [(primary, peer), (peer, primary)] {
+        select(device)?;
+        check(unsafe { cudaDeviceEnablePeerAccess(remote, 0) })?;
+    }
     Ok(())
 }
 
@@ -62,6 +90,11 @@ impl<T> DeviceBuffer<T> {
 }
 
 impl DeviceBuffer {
+    pub fn copy_from_peer(&mut self, device: i32, source: &Self, peer: i32) -> Result<()> {
+        ensure!(self.size == source.size, "peer transfer length mismatch");
+        check(unsafe { cudaMemcpyPeer(self.address, device, source.address, peer, self.size * 4) })
+    }
+
     pub(super) fn download(&self, length: usize) -> Result<Vec<f32>> {
         ensure!(length <= self.size, "device download exceeds allocation");
         let mut values = vec![0.0; length];

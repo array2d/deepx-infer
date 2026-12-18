@@ -65,7 +65,7 @@ def generate(address, session):
 
 
 with tempfile.TemporaryDirectory(dir="target") as store:
-    subprocess.run([binary, "publish", store, arguments.model], check=True)
+    subprocess.run([binary.with_name("modelloader"), "qwen2", store, arguments.model], check=True)
     before = free_memory()
     with server(store, "published") as (owner, first):
         reference, cold = generate(first, "first")

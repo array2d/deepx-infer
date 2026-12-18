@@ -1,32 +1,52 @@
-mod catalog;
-mod computation;
-mod inference;
-mod model;
-mod service;
-mod storage;
-mod weight;
-
 use anyhow::Result;
-use inference::{Engine, configuration::InferenceStore};
-use model::deepseek;
+use inkstone::inference::{Engine, configuration::InferenceStore};
+use inkstone::storage::{Store, session};
+use inkstone::{model::deepseek, service};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::{env, path::Path};
-use storage::{Store, session};
 
 fn main() -> Result<()> {
     let arguments: Vec<_> = env::args().skip(1).collect();
     match arguments.as_slice() {
         [command, path] if command == "configuration" => {
-            let configuration = InferenceStore::open(Store::open(Path::new(path))?)?.load()?;
+            let mut store = Store::open(Path::new(path))?;
+            if store.contains(deepseek::READY)? {
+                let _guard = store.lock("inference")?;
+                let devices = deepseek::experts::placement(store.read(deepseek::PLACEMENT)?)?;
+                println!("{}", serde_json::json!({(deepseek::PLACEMENT):devices}));
+                return Ok(());
+            }
+            let configuration = InferenceStore::open(store)?.load()?;
             println!("{}", serde_json::to_string_pretty(&configuration)?);
             Ok(())
         }
         [command, path, key, value] if command == "configure" => {
-            InferenceStore::open(Store::open(Path::new(path))?)?.set(key, value)
+            let mut store = Store::open(Path::new(path))?;
+            if store.contains(deepseek::READY)? {
+                return deepseek::configure(&mut store, key, value);
+            }
+            InferenceStore::open(store)?.set(key, value)
         }
-        [command, path, directory] if command == "publish-engram" => {
-            deepseek::publish(&mut Store::open(Path::new(path))?, Path::new(directory))
+        [command, path, frame] if command == "expert-frame" => {
+            println!(
+                "{}",
+                deepseek::execution::snapshot(&mut Store::open(Path::new(path))?, frame)?
+            );
+            Ok(())
+        }
+        [command, path, key] if command == "model-tree" => {
+            println!(
+                "{}",
+                deepseek::structure::inspect(&mut Store::open(Path::new(path))?, key)?
+            );
+            Ok(())
+        }
+        [command, path, layer @ ..] if command == "deepseek-experts" && layer.len() <= 1 => {
+            deepseek::execution::run(
+                &mut Store::open(Path::new(path))?,
+                layer.first().map(|value| value.parse()).transpose()?,
+            )
         }
         [command, path, tokens] if command == "lookup-engram" => {
             let tokens: Vec<u32> = serde_json::from_str(tokens)?;
@@ -54,15 +74,6 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        [command, tokenizer, tokens] if command == "engram-rows" => {
-            let mapping = deepseek::engram::token_map(Path::new(tokenizer))?;
-            let tokens: Vec<u32> = serde_json::from_str(tokens)?;
-            println!(
-                "{}",
-                serde_json::to_string(&deepseek::engram::rows(&mapping, &tokens)?)?
-            );
-            Ok(())
-        }
         [command, path, source, destination] if command == "fork-session" => {
             session::fork(&mut Store::open(Path::new(path))?, source, destination)
         }
@@ -77,17 +88,6 @@ fn main() -> Result<()> {
             };
             service::serve(engine, port)
         }
-        [command, path, tokenizer, first, second] if command == "publish-jade" => {
-            catalog::publish_qwen4(
-                &mut Store::open(Path::new(path))?,
-                Path::new(tokenizer),
-                first,
-                second,
-            )
-        }
-        [command, path, directory] if command == "publish" => {
-            catalog::publish_qwen2(&mut Store::open(Path::new(path))?, Path::new(directory))
-        }
         [command, path, name, count @ .., prompt] if command == "generate" && count.len() <= 1 => {
             let mut model = Engine::load(Store::open(Path::new(path))?)?;
             let mut configuration = model.configuration()?;
@@ -100,7 +100,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "publish-engram STORE MODEL_DIRECTORY | lookup-engram STORE TOKENS_JSON | engram-rows TOKENIZER_JSON TOKENS_JSON | publish STORE MODEL_DIRECTORY | publish-jade STORE TOKENIZER FIRST SECOND | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] PROMPT | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
+            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] PROMPT | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
         ),
     }
 }

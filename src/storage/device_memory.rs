@@ -33,12 +33,16 @@ pub struct DeviceMapping(NonNull<Mapping>);
 
 impl DeviceMapping {
     pub fn allocate(elements: usize) -> Result<Self> {
+        Self::allocate_bytes(elements * 4)
+    }
+
+    pub fn allocate_bytes(bytes: usize) -> Result<Self> {
         initialize()?;
         let mut mapping = ptr::null_mut();
-        let status = unsafe { kvspaceDeviceAllocate((elements * 4) as u64, &mut mapping) };
+        let status = unsafe { kvspaceDeviceAllocate(bytes as u64, &mut mapping) };
         ensure!(
             status == 0,
-            "allocate {elements} device elements returned {status}"
+            "allocate {bytes} device bytes returned {status}"
         );
         Ok(Self(NonNull::new(mapping).unwrap()))
     }
@@ -52,11 +56,15 @@ impl DeviceMapping {
     }
 
     pub fn upload(&mut self, offset: usize, values: &[f32]) -> Result<()> {
+        self.upload_bytes(offset * 4, bytemuck::cast_slice(values))
+    }
+
+    pub fn upload_bytes(&mut self, offset: usize, values: &[u8]) -> Result<()> {
         ensure!(
-            offset + values.len() <= self.elements(),
+            offset + values.len() <= unsafe { self.0.as_ref().length } as usize,
             "device mapping bounds"
         );
-        unsafe { upload(self.address().wrapping_add(offset), values) }
+        unsafe { upload(self.address().cast::<u8>().wrapping_add(offset), values) }
     }
 
     pub fn publish(&self, store: &Store, key: &str) -> Result<()> {
@@ -89,6 +97,10 @@ impl Drop for DeviceMapping {
 
 impl Store {
     pub fn open_device(&mut self, key: &str, elements: usize) -> Result<Option<DeviceMapping>> {
+        self.open_device_bytes(key, elements * 4)
+    }
+
+    pub fn open_device_bytes(&mut self, key: &str, bytes: usize) -> Result<Option<DeviceMapping>> {
         initialize()?;
         let name = CString::new(key)?;
         let mut mapping = ptr::null_mut();
@@ -98,7 +110,7 @@ impl Store {
             0 => {
                 let mapping = DeviceMapping(NonNull::new(mapping).unwrap());
                 ensure!(
-                    unsafe { mapping.0.as_ref().length } == (elements * 4) as u64,
+                    unsafe { mapping.0.as_ref().length } == bytes as u64,
                     "invalid device length for {key}"
                 );
                 Ok(Some(mapping))

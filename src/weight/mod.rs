@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-const PAGE_BYTES: usize = 64 << 20;
+pub(crate) const PAGE_BYTES: usize = 64 << 20;
 
 #[derive(Serialize, Deserialize)]
 struct Tensor {
