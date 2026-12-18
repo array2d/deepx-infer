@@ -98,7 +98,7 @@ fn complete(mut request: Request, model: &mut Engine) -> Result<()> {
     respond(
         request,
         200,
-        json!({"id":identifier,"object":"chat.completion","created":now.as_secs(),"model":"qwen","choices":[{"index":0,"message":{"role":"assistant","content":generation.text},"finish_reason":finish}],"usage":{"prompt_tokens":generation.prompt_tokens,"completion_tokens":generated,"total_tokens":generated+generation.prompt_tokens,"prompt_tokens_details":{"cached_tokens":generation.cached}}}),
+        json!({"id":identifier,"object":"chat.completion","created":now.as_secs(),"model":"qwen","choices":[{"index":0,"message":{"role":"assistant","content":generation.text},"finish_reason":finish}],"usage":{"prompt_tokens":generation.prompt_tokens,"completion_tokens":generated,"total_tokens":generated+generation.prompt_tokens,"prompt_tokens_details":{"cached_tokens":generation.cached,"key_value_cache":generation.key_value_cache}}}),
     )
 }
 

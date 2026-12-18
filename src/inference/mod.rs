@@ -3,7 +3,10 @@ use crate::{
     catalog::Catalog,
     computation::Workspace,
     model::{Decoder, Execution, Plan, chat::Message},
-    storage::{Store, session::Session},
+    storage::{
+        Store,
+        session::{CacheActivity, Session},
+    },
     weight::Weights,
 };
 use anyhow::{Context, Result, ensure};
@@ -21,6 +24,7 @@ pub struct Engine {
 }
 
 pub struct Prompt {
+    started: Instant,
     session: Session,
     input: Vec<u32>,
     count: usize,
@@ -53,6 +57,7 @@ impl Engine {
     }
 
     pub fn prepare(&mut self, name: &str, prompt: &str, count: usize) -> Result<Prompt> {
+        let started = Instant::now();
         let encoded = self
             .tokenizer
             .encode(prompt, false)
@@ -71,6 +76,7 @@ impl Engine {
 
         let session = Session::start(&mut self.store, name, input, capacity, self.plan.layout)?;
         Ok(Prompt {
+            started,
             session,
             input: input.to_vec(),
             count,
@@ -84,6 +90,7 @@ impl Engine {
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<Generation> {
         let Prompt {
+            started,
             mut session,
             input,
             count,
@@ -121,9 +128,11 @@ impl Engine {
                 text.push_str(&piece);
             }
         }
+        let first_sample = first_sample.unwrap();
+        let first_token_seconds = first_sample.duration_since(started).as_secs_f64();
         let decode_tokens_per_second = (tokens.len() > 1)
-            .then(|| (tokens.len() - 1) as f64 / first_sample.unwrap().elapsed().as_secs_f64());
-        session.commit(&mut self.store)?;
+            .then(|| (tokens.len() - 1) as f64 / first_sample.elapsed().as_secs_f64());
+        let key_value_cache = session.commit(&mut self.store)?;
         Ok(Generation {
             tokens,
             text,
@@ -131,6 +140,8 @@ impl Engine {
             cached,
             stopped,
             decode_tokens_per_second,
+            first_token_seconds,
+            key_value_cache,
         })
     }
 }
@@ -142,6 +153,8 @@ pub struct Generation {
     pub prompt_tokens: usize,
     pub cached: usize,
     pub stopped: bool,
+    pub key_value_cache: CacheActivity,
+    pub first_token_seconds: f64,
     pub decode_tokens_per_second: Option<f64>,
 }
 

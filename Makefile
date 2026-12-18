@@ -21,4 +21,7 @@ test: target/libinference.so
 verify: build test
 	$(PYTHON) tests/qwen2_generation.py "$(MODEL_DIRECTORY)"
 
-.PHONY: verify
+verify-cache: build test
+	$(PYTHON) tests/key_value_cache.py "$(MODEL_DIRECTORY)"
+
+.PHONY: verify verify-cache

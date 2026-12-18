@@ -27,9 +27,13 @@ with TemporaryDirectory(dir="target") as folder:
     subprocess.run([
         binary, "publish-jade", store, arguments.tokenizer, root / "1", root / "2"
     ], check=True)
-    for prompt, cached in [("Hello", 0), ("Hello world", 1)]:
+    for session, prompt, cached in [("original", "Hello", 0), ("branch", "Hello world", 1)]:
+        if cached:
+            subprocess.run([binary, "fork-session", store, "original", session], check=True)
+            subprocess.run([binary, "release-session", store, "original"], check=True)
         result = json.loads(subprocess.check_output([
-            binary, "generate", store, "synthetic", "1", prompt
+            binary, "generate", store, session, "1", prompt
         ]))
         assert result["tokens"] == [0] and result["cached"] == cached
+        assert result["key_value_cache"]["restored_bytes"] == cached * 10 * 1024 * 4
         print("Zero-filled Qwen4 layout", result, flush=True)

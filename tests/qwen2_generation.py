@@ -102,6 +102,7 @@ with tempfile.TemporaryDirectory(dir="target") as store:
         with request(body) as response:
             usage = json.load(response)["usage"]
             assert usage["prompt_tokens_details"]["cached_tokens"] == usage["prompt_tokens"] - 1
+            assert usage["prompt_tokens_details"]["key_value_cache"]["restored_bytes"] > 0
         with request(dict(body, stream=True)) as response:
             events = [line[6:].strip() for line in response if line.startswith(b"data: ")]
             assert events.pop() == b"[DONE]"

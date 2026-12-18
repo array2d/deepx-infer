@@ -64,17 +64,38 @@ binary=target/release/inkstone
 ## 权重与会话的所有权
 
 - 一个存储目录只发布一个模型。权重在 `/weights/`，配置和分词器在 `/model/`。目录锁串行化发布，最后创建 `/model/published`。发布后禁止原地换权重。
-- 本次重构更改了模型目录和张量键。从旧版切换时请在新目录重新发布，旧会话留在原目录。
+- 模型目录沿用提交 `728ba21` 的权重布局。会话的缓存键和提交标记已更改，旧会话首次访问从头计算。升级前停止使用旧程序的写入进程，避免新旧进程交替修改同一会话。
 - 两种格式都按完整行分成每页最多 64 MiB 的值，键为 `/weights/<name>/<page>`。Qwen2 在每个进程的显存中保存独立的 float32/e8m23 权重副本。共享存储使用 KVSpace 的文件映射，稀疏文件的逻辑长度可能远大于实际占用，用 `du -sh` 查看实际用量。
-- `/sessions/<name>/<layer>/<page>` 每页 128 行，行内先键后值。会话独占文件锁覆盖恢复、推理和提交。首个写操作前撤销完成标记，所有层写完后发布词元列表和完成标记。中断后从头重算。相同提示词保留最后一个词元用于重新计算输出分布。
+- `/sessions/<name>/cache/pages/<page>/<layer>` 每页 128 行，行内先键后值。同一页的首行调用 `kvspaceRealloc`，后续各行用 `kvspaceResolveOffset` 重新定位并原地写入。会话缩短时按页号删除不再需要的完整尾页。会话独占文件锁覆盖恢复、推理和提交。首个写操作前撤销完成标记，所有层写完后发布词元列表和完成标记。中断后从头重算。相同提示词保留最后一个词元用于重新计算输出分布。
 - Qwen2 可复用最长公共前缀。Qwen4 的递归矩阵、卷积历史和索引与缓存同步提交，只在完整检查点匹配时恢复。超过 512 个完整块时，注意力选取分数最高的 512 块，加上末尾未满四行的部分。
 - Rust 对共享内存的借用受一次存储调用限制。显卡读取进程自己的分配，不跨调用保留 KVSpace 值地址。其他程序不得绕开本项目的锁写入这些键。不同会话独立，释放会话保留模型和互斥锁文件。
+
+## 用 KVSpace 复用注意力缓存
+
+在已发布的存储目录上用同名会话重复执行 `generate`，新进程从 KVSpace 恢复已提交的键和值，并上传到进程自己的显存。下面的示例把一次完整计算保留为两个独立分支。
+
+```bash
+binary=target/release/inkstone
+store=target/qwen2-shared
+"$binary" generate "$store" original 12 'The capital of France is'
+"$binary" fork-session "$store" original branch
+"$binary" generate "$store" branch 12 'The capital of Italy is'
+"$binary" release-session "$store" original
+"$binary" generate "$store" branch 12 'The capital of Italy is'
+"$binary" release-session "$store" branch
+```
+
+`fork-session` 按会话名字典序获取两把锁。源会话必须已提交，目标会话不能已有检查点。KVSpace 的 `kvspaceCpdir` 会完整复制 `cache/` 下的词元、键值页、稀疏索引和递归状态，完成后才写入目标的 `checkpoint`。分叉需要额外共享内存，复制成本随缓存大小增长。普通同名恢复省去这次复制。权重只发布一次。
+
+命令行返回的 `cached` 表示跳过前向计算的输入词元数。`key_value_cache` 记录恢复时上传的页数和有效字节数、写入的行数和页分配调用次数，按各注意力层累加。单独的索引与递归状态不计入这些数字。非流式聊天响应在 `usage.prompt_tokens_details` 下提供相同统计。缺失已提交的必要缓存页会报错，未提交的中断会话则从头计算。
 
 ## 验证与边界
 
 ```bash
 python3 -m pip install transformers==4.48.3
 make verify MODEL_DIRECTORY="$HOME/model/Qwen/Qwen2.5-0.5B-Instruct"
+make verify-cache MODEL_DIRECTORY="$HOME/model/Qwen/Qwen2.5-0.5B-Instruct"
+make verify-cache MODEL_DIRECTORY="$HOME/model/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
 ```
 
 `tests/qwen2_generation.py` 使用独立临时存储，比较 Transformers float32 贪心解码和 Rust 输出的逐个词元编号，同时测试跨进程恢复、并发同名会话、会话释放和聊天接口。真实小模型的数值验证与 Qwen4 的结构验证分开记录。
@@ -83,7 +104,7 @@ make verify MODEL_DIRECTORY="$HOME/model/Qwen/Qwen2.5-0.5B-Instruct"
 
 ### Ubuntu 实测
 
-在 Ubuntu 22.04、GeForce RTX 2060 12 GB、CUDA 12.9 上通过十项 Rust 测试。Qwen2.5-0.5B-Instruct 权重文件的 SHA-256 为 `fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`。对照采用 Transformers 4.48.3，双方均关闭采样和重复惩罚。
+在 Ubuntu 22.04、GeForce RTX 2060 12 GB、CUDA 12.9 上通过十二项 Rust 测试。Qwen2.5-0.5B-Instruct 权重文件的 SHA-256 为 `fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`。对照采用 Transformers 4.48.3，双方均关闭采样和重复惩罚。
 
 按输入词元数递增排列。缓存命中数取相同输入在新进程中的第二次执行。
 
@@ -92,6 +113,17 @@ make verify MODEL_DIRECTORY="$HOME/model/Qwen/Qwen2.5-0.5B-Instruct"
 | 40 | 询问中国首都 | 北京，含停止符共 2 个词元，与对照一致 | 39 |
 | 41 | 询问法国首都 | Paris，含停止符共 2 个词元，与对照一致 | 40 |
 | 131 | 重复 hello 后接 world | 12 个词元全部与对照一致 | 130 |
+
+### 跨进程缓存复用
+
+`make verify-cache` 用 131 个输入词元生成 12 个词元。每次调用单独启动进程，先用新会话，再用同名会话重复请求。每组做三轮，按两组首词元耗时中位数的比值降序排列。计时从分词开始，到采样得到首个输出为止，包含锁等待、缓存恢复和显存上传，排除进程启动、权重加载和会话分叉。倍数仅反映这组提示词的首词元延迟。
+
+| 模型 | 首词元加速倍数 ↓ | 无缓存（毫秒） | 命中 130 个词元（毫秒） | 恢复页数 | 上传字节数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek-R1-Distill-Qwen-1.5B | 92.04 | 3332.90 | 36.21 | 56 | 7,454,720 |
+| Qwen2.5-0.5B-Instruct | 76.33 | 1391.28 | 18.23 | 48 | 3,194,880 |
+
+两款模型的重复请求均与对应的首次输出逐词元一致。0.5B 的键值写入从 3,408 行降到 288 行，1.5B 从 3,976 行降到 336 行。首次请求分别调用 48 次和 56 次页分配，重复请求都在已有页内完成写入。分叉测试将第 129 个输入词元改掉，确认复用恰好 128 个词元，再对照无缓存结果。Rust 测试另用已知数值验证跨页恢复后的注意力输出，并检查中断、缺页与尾页回收。
 
 ### 解码吞吐量
 

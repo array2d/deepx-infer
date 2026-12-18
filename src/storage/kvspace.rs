@@ -7,6 +7,11 @@ use std::ptr::{self, NonNull};
 unsafe extern "C" {
     fn kvspaceConnect(address: *const c_char) -> *mut c_void;
     fn kvspaceFree(handle: *mut c_void, key: *const c_char) -> c_int;
+    fn kvspaceCpdir(
+        handle: *mut c_void,
+        source: *const c_char,
+        destination: *const c_char,
+    ) -> c_int;
     fn kvspaceDeltree(handle: *mut c_void, key: *const c_char) -> c_int;
     fn kvspaceClose(handle: *mut c_void);
     fn kvspaceXvalueInProcessAddress(handle: *mut c_void) -> *mut u8;
@@ -75,14 +80,25 @@ impl Store {
         Ok(self.resolve(key)?.is_some())
     }
 
-    pub fn read(&mut self, key: &str) -> Result<&[u8]> {
+    fn body(&mut self, key: &str) -> Result<(*mut u8, usize)> {
         let offset = self
             .resolve(key)?
             .with_context(|| format!("missing {key}"))?;
         let header = self.base.as_ptr().wrapping_add(offset);
         let length = unsafe { header.cast::<u64>().read_unaligned() } as usize;
         ensure!(length <= i32::MAX as usize, "invalid length for {key}");
-        Ok(unsafe { std::slice::from_raw_parts(header.add(16), length) })
+        Ok((header.wrapping_add(16), length))
+    }
+
+    pub fn read(&mut self, key: &str) -> Result<&[u8]> {
+        let (body, length) = self.body(key)?;
+        Ok(unsafe { std::slice::from_raw_parts(body, length) })
+    }
+
+    pub(super) fn existing_mut(&mut self, key: &str, expected: usize) -> Result<&mut [u8]> {
+        let (body, length) = self.body(key)?;
+        ensure!(length == expected, "invalid size for {key}");
+        Ok(unsafe { std::slice::from_raw_parts_mut(body, length) })
     }
 
     pub fn allocate(&mut self, key: &str, length: usize) -> Result<&mut [u8]> {
@@ -114,6 +130,15 @@ impl Store {
         let name = CString::new(key)?;
         let status = unsafe { kvspaceFree(self.handle.as_ptr(), name.as_ptr()) };
         ensure!(status == 0, "release {key} returned {status}");
+        Ok(())
+    }
+
+    pub(super) fn copy_tree(&mut self, source: &str, destination: &str) -> Result<()> {
+        let source = CString::new(source)?;
+        let destination = CString::new(destination)?;
+        let status =
+            unsafe { kvspaceCpdir(self.handle.as_ptr(), source.as_ptr(), destination.as_ptr()) };
+        ensure!(status == 0, "copy subtree returned {status}");
         Ok(())
     }
 

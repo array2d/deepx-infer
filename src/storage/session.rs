@@ -3,7 +3,8 @@ use crate::computation::DeviceBuffer;
 use anyhow::{Result, ensure};
 use std::fs::File;
 
-pub const PAGE_ROWS: usize = 128;
+mod key_value_cache;
+pub use key_value_cache::{CacheActivity, PAGE_ROWS};
 
 #[derive(Clone, Copy)]
 pub enum Restoration {
@@ -18,26 +19,60 @@ pub struct Layout {
     pub restoration: Restoration,
 }
 
-fn acquire(store: &Store, name: &str) -> Result<(File, String)> {
-    ensure!(!name.is_empty() && name.len() <= 100, "invalid session");
-    Ok((
-        store.lock(&format!("session-{name}"))?,
-        format!("/sessions/{name}"),
-    ))
+struct SessionLock {
+    _guard: File,
+    cache: String,
+    committed: String,
+}
+
+impl SessionLock {
+    fn acquire(store: &Store, name: &str) -> Result<Self> {
+        ensure!(!name.is_empty() && name.len() <= 100, "invalid session");
+        Ok(Self {
+            _guard: store.lock(&format!("session-{name}"))?,
+            cache: format!("/sessions/{name}/cache"),
+            committed: format!("/sessions/{name}/checkpoint"),
+        })
+    }
 }
 
 pub fn release(store: &mut Store, name: &str) -> Result<()> {
-    let (_guard, prefix) = acquire(store, name)?;
-    store.delete_tree(&format!("{prefix}/"))
+    let _lock = SessionLock::acquire(store, name)?;
+    store.delete_tree(&format!("/sessions/{name}/"))
+}
+
+pub fn fork(store: &mut Store, source: &str, destination: &str) -> Result<()> {
+    ensure!(source != destination, "source and destination must differ");
+    let first = SessionLock::acquire(store, source.min(destination))?;
+    let second = SessionLock::acquire(store, source.max(destination))?;
+    let (source, destination) = if source < destination {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    ensure!(
+        store.contains(&source.committed)?,
+        "source session is not committed"
+    );
+    ensure!(
+        !store.contains(&destination.committed)?,
+        "destination session already exists"
+    );
+    store.copy_tree(
+        &format!("{}/", source.cache),
+        &format!("{}/", destination.cache),
+    )?;
+    store.write(&destination.committed, &[])
 }
 
 pub struct Session {
-    _guard: File,
-    prefix: String,
+    lock: SessionLock,
+    activity: CacheActivity,
     pub history: Vec<DeviceBuffer>,
     stride: usize,
     resident: usize,
     tokens: Vec<u32>,
+    previous_pages: usize,
 }
 
 impl Session {
@@ -53,11 +88,13 @@ impl Session {
             stride,
             restoration,
         } = layout;
-        let (guard, prefix) = acquire(store, name)?;
+        let lock = SessionLock::acquire(store, name)?;
+        let prefix = &lock.cache;
         let key = format!("{prefix}/tokens");
         let mut tokens = Vec::new();
-        let committed = format!("{prefix}/committed");
-        if store.contains(&committed)? {
+        let mut previous_pages = 0;
+        let committed = store.contains(&lock.committed)?;
+        if committed {
             let existing: &[u32] = bytemuck::try_cast_slice(store.read(&key)?)
                 .map_err(|_| anyhow::anyhow!("invalid token history"))?;
 
@@ -72,100 +109,35 @@ impl Session {
                 Restoration::Checkpoint { .. } => 0,
             };
             tokens.extend_from_slice(&existing[..length]);
-            store.invalidate(&committed)?;
+            previous_pages = existing.len().div_ceil(PAGE_ROWS);
         }
         let position = tokens.len();
         let resident = match restoration {
             Restoration::CommonPrefix => capacity,
             Restoration::Checkpoint { resident_rows } => capacity.min(resident_rows),
         };
-        let mut history = Vec::with_capacity(layers);
-        for layer in 0..layers {
-            let mut memory = DeviceBuffer::new(resident * stride)?;
-            for start in (0..position.min(resident)).step_by(PAGE_ROWS) {
-                let bytes = store.read(&format!("{prefix}/{layer}/{}", start / PAGE_ROWS))?;
-                ensure!(bytes.len() == PAGE_ROWS * stride * 4, "invalid cache page");
-                memory.upload(
-                    start * stride,
-                    bytemuck::cast_slice(
-                        &bytes[..(position.min(resident) - start).min(PAGE_ROWS) * stride * 4],
-                    ),
-                )?;
-            }
-            history.push(memory);
+        let (history, activity) =
+            Self::restore_pages(store, prefix, layers, stride, resident, position)?;
+        if committed {
+            store.invalidate(&lock.committed)?;
+        }
+        if position == 0 {
+            store.delete_tree(&format!("{prefix}/"))?;
+            previous_pages = 0;
         }
         Ok(Self {
-            _guard: guard,
-            prefix,
+            lock,
+            activity,
             history,
             stride,
             resident,
             tokens,
+            previous_pages,
         })
-    }
-
-    pub fn append(&mut self, store: &mut Store, layer: usize, row: &[f32]) -> Result<()> {
-        let position = self.position();
-        ensure!(row.len() == self.stride, "cache row shape");
-        let key = format!("{}/{layer}/{}", self.prefix, position / PAGE_ROWS);
-        let page = store.allocate(&key, PAGE_ROWS * self.stride * 4)?;
-        let start = (position % PAGE_ROWS) * self.stride * 4;
-        page[start..start + self.stride * 4].copy_from_slice(bytemuck::cast_slice(row));
-        if position < self.resident {
-            self.history[layer].upload(position * self.stride, row)?;
-        }
-        Ok(())
     }
 
     pub fn position(&self) -> usize {
         self.tokens.len()
-    }
-
-    pub fn write_index(
-        &self,
-        store: &mut Store,
-        layer: usize,
-        block: usize,
-        key: &[f32],
-    ) -> Result<()> {
-        let path = format!("{}/index/{layer}/{}", self.prefix, block / PAGE_ROWS);
-        let size = std::mem::size_of_val(key);
-        let page = store.allocate(&path, PAGE_ROWS * size)?;
-        let start = (block % PAGE_ROWS) * size;
-        page[start..start + size].copy_from_slice(bytemuck::cast_slice(key));
-        Ok(())
-    }
-
-    pub fn index_page<'a>(
-        &self,
-        store: &'a mut Store,
-        layer: usize,
-        page: usize,
-    ) -> Result<&'a [f32]> {
-        Ok(bytemuck::cast_slice(
-            store.read(&format!("{}/index/{layer}/{page}", self.prefix))?,
-        ))
-    }
-
-    pub fn gather(
-        &mut self,
-        store: &mut Store,
-        layer: usize,
-        blocks: impl Iterator<Item = usize>,
-        block_rows: usize,
-    ) -> Result<usize> {
-        assert!(PAGE_ROWS.is_multiple_of(block_rows));
-        let mut selected = Vec::with_capacity(self.resident * self.stride);
-        for block in blocks {
-            let position = block * block_rows;
-            let page = store.read(&format!("{}/{layer}/{}", self.prefix, position / PAGE_ROWS))?;
-            let offset = position % PAGE_ROWS * self.stride;
-            let count = (self.position() + 1 - position).min(block_rows) * self.stride;
-            selected
-                .extend_from_slice(&bytemuck::cast_slice::<_, f32>(page)[offset..offset + count]);
-        }
-        self.history[layer].upload(0, &selected)?;
-        Ok(selected.len() / self.stride)
     }
 
     pub fn previous(&self, distance: usize, end: u32) -> u32 {
@@ -183,10 +155,14 @@ impl Session {
         name: &str,
         size: usize,
     ) -> Result<&'a mut [f32]> {
-        let bytes = store.allocate(&format!("{}/state/{name}", self.prefix), size * 4)?;
-        if self.position() == 0 {
+        let path = format!("{}/state/{name}", self.lock.cache);
+        let bytes = if self.position() == 0 {
+            let bytes = store.allocate(&path, size * 4)?;
             bytes.fill(0);
-        }
+            bytes
+        } else {
+            store.existing_mut(&path, size * 4)?
+        };
         Ok(bytemuck::cast_slice_mut(bytes))
     }
 
@@ -194,12 +170,16 @@ impl Session {
         self.tokens.push(token);
     }
 
-    pub fn commit(self, store: &mut Store) -> Result<()> {
+    pub fn commit(self, store: &mut Store) -> Result<CacheActivity> {
+        for page in self.position().div_ceil(PAGE_ROWS)..self.previous_pages {
+            store.delete_tree(&format!("{}/pages/{page}/", self.lock.cache))?;
+        }
         store.write(
-            &format!("{}/tokens", self.prefix),
+            &format!("{}/tokens", self.lock.cache),
             bytemuck::cast_slice(&self.tokens),
         )?;
-        store.write(&format!("{}/committed", self.prefix), &[])
+        store.write(&self.lock.committed, &[])?;
+        Ok(self.activity)
     }
 }
 
@@ -211,15 +191,85 @@ mod tests {
     fn release_is_scoped_to_one_session() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
-        store.write("/sessions/example/0/0", &[5; 8192])?;
-        store.write("/sessions/example2/0/0", &[3; 8192])?;
+        store.write("/sessions/example/cache/pages/0/0", &[5; 8192])?;
+        store.write("/sessions/example2/cache/pages/0/0", &[3; 8192])?;
         store.write("/weights/embedding", &[7; 8192])?;
         assert!(release(&mut store, "").is_err());
         assert!(release(&mut store, "../weights").is_err());
         release(&mut store, "example")?;
-        assert!(!store.contains("/sessions/example/0/0")?);
-        assert_eq!(store.read("/sessions/example2/0/0")?, &[3; 8192]);
+        assert!(!store.contains("/sessions/example/cache/pages/0/0")?);
+        assert_eq!(
+            store.read("/sessions/example2/cache/pages/0/0")?,
+            &[3; 8192]
+        );
         assert_eq!(store.read("/weights/embedding")?, &[7; 8192]);
+        Ok(())
+    }
+
+    const LAYOUT: Layout = Layout {
+        layers: 1,
+        stride: 128,
+        restoration: Restoration::CommonPrefix,
+    };
+
+    #[test]
+    fn restored_pages_feed_device_attention() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let mut session = Session::start(&mut store, "parent", &[1], 130, LAYOUT)?;
+        for _ in 0..PAGE_ROWS {
+            session.append(&mut store, 0, &[0.0; 128])?;
+            session.advance(1);
+        }
+        let mut last = [0.0; 128];
+        last[64..].fill(129.0);
+        session.append(&mut store, 0, &last)?;
+        session.advance(1);
+        let activity = session.commit(&mut store)?;
+        assert_eq!(
+            (activity.written_rows, activity.page_allocation_calls),
+            (129, 2)
+        );
+        drop(store);
+
+        let mut store = Store::open(directory.path())?;
+        fork(&mut store, "parent", "branch")?;
+        assert!(fork(&mut store, "parent", "parent").is_err());
+        assert!(fork(&mut store, "parent", "branch").is_err());
+        let mut shorter = Session::start(&mut store, "parent", &[1, 2], 2, LAYOUT)?;
+        shorter.append(&mut store, 0, &[0.0; 128])?;
+        shorter.advance(2);
+        shorter.commit(&mut store)?;
+        assert!(!store.contains("/sessions/parent/cache/pages/1/0")?);
+        assert!(store.contains("/sessions/branch/cache/pages/1/0")?);
+        release(&mut store, "parent")?;
+        let restored = Session::start(&mut store, "branch", &[1; 130], 130, LAYOUT)?;
+        assert_eq!(restored.activity.restored_pages, 2);
+        assert_eq!(restored.activity.restored_bytes, 129 * 128 * 4);
+        let mut workspace = crate::computation::Workspace::new(64, 64)?;
+        let output =
+            workspace.attention(&[0.0; 64], &restored.history[0], restored.position(), 1)?;
+        assert!(output.iter().all(|value| (value - 1.0).abs() < 1e-5));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_page_cannot_be_reported_as_hit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let mut session = Session::start(&mut store, "broken", &[7], 2, LAYOUT)?;
+        session.append(&mut store, 0, &[1.0; 128])?;
+        session.advance(7);
+        session.commit(&mut store)?;
+        store.invalidate("/sessions/broken/cache/pages/0/0")?;
+        let error = Session::start(&mut store, "broken", &[7, 8], 2, LAYOUT)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("missing /sessions/broken/cache/pages/0/0")
+        );
         Ok(())
     }
 }

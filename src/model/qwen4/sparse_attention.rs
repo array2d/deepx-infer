@@ -99,6 +99,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
         let mut session = Session::start(&mut store, "one", &[42], 2060, LAYOUT)?;
+        session.state(&mut store, "delta", 1)?[0] = 37.0;
         let mut row = [0.0; 128];
         for position in 0..2053 {
             row[64..].fill(if position < 4 {
@@ -122,13 +123,16 @@ mod tests {
             Workspace::new(64, 64)?.attention(&[0.0; 64], &session.history[0], length, 1)?;
         assert!((result[0] - 2.0).abs() < 1e-5);
         session.advance(42);
-        session.state(&mut store, "delta", 1)?[0] = 37.0;
         session.commit(&mut store)?;
-        let restored = Session::start(&mut store, "one", &[42; 2054], 2060, LAYOUT)?;
+        crate::storage::session::fork(&mut store, "one", "branch")?;
+        crate::storage::session::release(&mut store, "one")?;
+        let restored = Session::start(&mut store, "branch", &[42; 2054], 2060, LAYOUT)?;
         assert_eq!(restored.position(), 2053);
         assert_eq!(restored.state(&mut store, "delta", 1)?[0], 37.0);
+        assert_eq!(restored.index_page(&mut store, 0, 0)?[0], 3.0);
         drop(restored);
-        let interrupted = Session::start(&mut store, "one", &[42; 2054], 2060, LAYOUT)?;
+        assert!(crate::storage::session::fork(&mut store, "branch", "other").is_err());
+        let interrupted = Session::start(&mut store, "branch", &[42; 2054], 2060, LAYOUT)?;
         assert_eq!(interrupted.position(), 0);
         assert_eq!(interrupted.state(&mut store, "delta", 1)?[0], 0.0);
         Ok(())

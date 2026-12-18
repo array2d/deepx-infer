@@ -14,6 +14,9 @@ use storage::{Store, session};
 fn main() -> Result<()> {
     let arguments: Vec<_> = env::args().skip(1).collect();
     match arguments.as_slice() {
+        [command, path, source, destination] if command == "fork-session" => {
+            session::fork(&mut Store::open(Path::new(path))?, source, destination)
+        }
         [command, path, name] if command == "release-session" => {
             session::release(&mut Store::open(Path::new(path))?, name)
         }
@@ -39,7 +42,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "publish STORE MODEL_DIRECTORY | publish-jade STORE TOKENIZER FIRST SECOND | generate STORE SESSION COUNT PROMPT | serve STORE PORT | release-session STORE SESSION"
+            "publish STORE MODEL_DIRECTORY | publish-jade STORE TOKENIZER FIRST SECOND | generate STORE SESSION COUNT PROMPT | serve STORE PORT | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
         ),
     }
 }
