@@ -1,9 +1,10 @@
-use super::super::Execution;
+use super::super::{TokenBlock, Workspace};
 use super::{
-    experts::LAYERS,
-    projection::{Projections, SOURCES, window_row},
+    experts::{LAYERS, WIDTH},
+    projection::{Projections, SOURCES, window_rows},
     text::{normalize, round, vector},
 };
+use crate::storage::session::Session;
 use crate::{
     nn::functional::sigmoid,
     storage::{
@@ -93,36 +94,37 @@ fn pool_pair(state: &mut [f32], position: usize, row: &mut [f32], score: &[f32])
 }
 
 fn compress(
-    execution: &mut Execution<'_>,
-    projections: &Projections,
+    store: &mut Store,
+    session: &mut Session,
     layer: usize,
-    input: &[f32],
-) -> Result<Vec<f32>> {
-    let root = format!("layers/{layer}/attn/compressor");
-    let mut row = projections.forward(execution.work, &format!("{root}/wkv"), input)?;
-    let position = execution.session.position();
+    position: usize,
+    row: &mut [f32],
+    score: Option<&[f32]>,
+    gain: &[f32],
+) -> Result<()> {
     let mut start = position;
-    if layer < 20 {
-        let score = projections.forward(execution.work, &format!("{root}/wgate"), input)?;
-        let state =
-            execution
-                .session
-                .state(execution.store, &format!("compressor/{layer}"), 2 * HEAD)?;
-        if !pool_pair(state, position, &mut row, &score) {
-            return Ok(vec![0.0; HEAD]);
+    if let Some(score) = score {
+        let state = session.state_at(store, &format!("compressor/{layer}"), 2 * HEAD, position)?;
+        if !pool_pair(state, position, row, score) {
+            row.fill(0.0);
+            return Ok(());
         }
         start -= 1;
     }
-    for value in &mut row {
+    for value in &mut *row {
         *value = round(*value);
     }
-    normalize(
-        &mut row,
-        &vector(execution.store, &format!("{root}/norm/weight"), HEAD)?,
-    );
-    rotate(&mut row, start, true, false);
-    quantize_compressed(&mut row);
-    Ok(row)
+    normalize(row, gain);
+    rotate(row, start, true, false);
+    quantize_compressed(row);
+    Ok(())
+}
+
+struct Compressed {
+    source: usize,
+    rows: Vec<f32>,
+    scores: Option<Vec<f32>>,
+    gain: Vec<f32>,
 }
 
 pub(super) struct Attention {
@@ -146,53 +148,91 @@ impl Attention {
 
     pub(super) fn forward(
         &mut self,
-        execution: &mut Execution<'_>,
+        store: &mut Store,
+        work: &mut Workspace,
+        blocks: &mut [TokenBlock<'_>],
         projections: &Projections,
         layer: usize,
         input: &[f32],
     ) -> Result<Vec<f32>> {
         let root = format!("layers/{layer}/attn");
-        let position = execution.session.position();
-        let mut latent = projections.forward(execution.work, &format!("{root}/wq_a"), input)?;
-        normalize(
-            &mut latent,
-            &vector(execution.store, &format!("{root}/q_norm/weight"), 1280)?,
-        );
-        let mut query = projections.forward(execution.work, &format!("{root}/wq_b"), &latent)?;
-        let mut row = projections.forward(execution.work, &format!("{root}/wkv"), input)?;
-        normalize(
-            &mut row,
-            &vector(execution.store, &format!("{root}/kv_norm/weight"), HEAD)?,
-        );
-        rotate(&mut query, position, layer >= 2, false);
-        rotate(&mut row, position, layer >= 2, false);
-        let row = window_row(execution.work, &row)?;
-        execution.session.append(execution.store, layer, &row)?;
-        if let Ok(source) = SOURCES.binary_search(&layer) {
-            let compressed = compress(execution, projections, layer, input)?;
-            execution
-                .session
-                .append(execution.store, LAYERS + source, &compressed)?;
+        let mut latent = projections.forward(work, &format!("{root}/wq_a"), input)?;
+        let gain = vector(store, &format!("{root}/q_norm/weight"), 1280)?;
+        for row in latent.as_chunks_mut::<1280>().0 {
+            normalize(row, &gain);
         }
-        let pointers = visible(layer, position + 1)
-            .map(|(index, row)| execution.session.history.row_address(index, row))
-            .collect::<Vec<_>>();
-        self.addresses.upload(0, &pointers)?;
-        let work = &mut execution.work;
-        work.input.upload(0, &query)?;
-        check(unsafe {
-            attend_shared(
-                work.input.address,
-                self.addresses.address,
-                self.sink.address.add(layer * 64),
-                work.output.address,
-                pointers.len() as i32,
-            )
-        })?;
-        let mut output = work.output.download(query.len())?;
-        rotate(&mut output, position, layer >= 2, true);
-        let groups = projections.forward(work, &format!("{root}/wo_a"), &output)?;
-        projections.forward(work, &format!("{root}/wo_b"), &groups)
+        let mut queries = projections.forward(work, &format!("{root}/wq_b"), &latent)?;
+        let mut keys = projections.forward(work, &format!("{root}/wkv"), input)?;
+        let gain = vector(store, &format!("{root}/kv_norm/weight"), HEAD)?;
+        let mut compressed = if let Ok(source) = SOURCES.binary_search(&layer) {
+            let path = format!("{root}/compressor");
+            Some(Compressed {
+                source: LAYERS + source,
+                rows: projections.forward(work, &format!("{path}/wkv"), input)?,
+                scores: (layer < 20)
+                    .then(|| projections.forward(work, &format!("{path}/wgate"), input))
+                    .transpose()?,
+                gain: vector(store, &format!("{path}/norm/weight"), HEAD)?,
+            })
+        } else {
+            None
+        };
+        let positions = blocks.iter().flat_map(|block| {
+            block.session.position()..block.session.position() + block.tokens.len()
+        });
+        for (row, position) in keys.as_chunks_mut::<HEAD>().0.iter_mut().zip(positions) {
+            normalize(row, &gain);
+            rotate(row, position, layer >= 2, false);
+        }
+        let keys = window_rows(work, &keys)?;
+        let mut index = 0;
+        for block in blocks {
+            for offset in 0..block.tokens.len() {
+                let position = block.session.position() + offset;
+                let range = index * HEAD..(index + 1) * HEAD;
+                block
+                    .session
+                    .append_at(store, layer, position, &keys[range.clone()])?;
+                if let Some(cache) = &mut compressed {
+                    let row = &mut cache.rows[range.clone()];
+                    let score = cache.scores.as_ref().map(|scores| &scores[range]);
+                    compress(
+                        store,
+                        block.session,
+                        layer,
+                        position,
+                        row,
+                        score,
+                        &cache.gain,
+                    )?;
+                    block
+                        .session
+                        .append_at(store, cache.source, position, row)?;
+                }
+                let pointers = visible(layer, position + 1)
+                    .map(|(source, row)| block.session.history.row_address(source, row))
+                    .collect::<Vec<_>>();
+                self.addresses.upload(0, &pointers)?;
+                let query = &mut queries[index * 64 * HEAD..(index + 1) * 64 * HEAD];
+                rotate(query, position, layer >= 2, false);
+                work.input.upload(0, query)?;
+                check(unsafe {
+                    attend_shared(
+                        work.input.address,
+                        self.addresses.address,
+                        self.sink.address.add(layer * 64),
+                        work.output.address,
+                        pointers.len() as i32,
+                    )
+                })?;
+                query.copy_from_slice(&work.output.download(query.len())?);
+                rotate(query, position, layer >= 2, true);
+                index += 1;
+            }
+        }
+        assert_eq!(index * WIDTH, input.len());
+        let output = projections.forward(work, &format!("{root}/wo_a"), &queries)?;
+        projections.forward(work, &format!("{root}/wo_b"), &output)
     }
 }
 

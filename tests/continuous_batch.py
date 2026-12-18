@@ -1,5 +1,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import socket
@@ -54,7 +55,7 @@ def verify_candidates():
 
 
 def request(index, session, count=24, stream=False, speculative=0):
-    body = dict(model="qwen", messages=[dict(role="user", content=questions[index])],
+    body = dict(model=model_name, messages=[dict(role="user", content=questions[index])],
                 session=session, max_tokens=count, stream=stream, speculative_tokens=speculative)
     return urllib.request.urlopen(urllib.request.Request(
         address + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"}
@@ -119,15 +120,21 @@ def verify_service():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("model", type=Path)
+    parser.add_argument("model", type=Path, nargs="?")
+    parser.add_argument("--store", type=Path)
     parser.add_argument("--loader", default="qwen3")
     parser.add_argument("--service-only", action="store_true")
     arguments = parser.parse_args()
-    layers = json.loads((arguments.model / "config.json").read_text())["num_hidden_layers"]
-    with TemporaryDirectory(dir="target") as store:
-        subprocess.run([sys.executable, "-m", "model." + arguments.loader, store, arguments.model], check=True)
-        if not arguments.service_only:
-            verify_candidates()
+    if bool(arguments.store) == bool(arguments.model):
+        parser.error("supply a Qwen3 model or a dedicated initialized test store")
+    with (nullcontext(arguments.store) if arguments.store else TemporaryDirectory(dir="target")) as store:
+        if arguments.model:
+            layers = json.loads((arguments.model / "config.json").read_text())["num_hidden_layers"]
+            subprocess.run([sys.executable, "-m", "model." + arguments.loader, store, arguments.model], check=True)
+            if not arguments.service_only:
+                verify_candidates()
+        original = json.loads(subprocess.check_output([binary, "configuration", store]))
+        model_name = original["/inference/service/model_name"]
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
@@ -148,3 +155,8 @@ if __name__ == "__main__":
         finally:
             process.terminate()
             process.wait(timeout=15)
+            if arguments.store:
+                for name in ("batch/maximum_requests", "cache/reuse_prompt", "decoding/temperature",
+                             "decoding/top_k", "decoding/top_p", "decoding/seed", "decoding/repetition_penalty"):
+                    value = original["/inference/" + name]
+                    configure(name, json.dumps(value))

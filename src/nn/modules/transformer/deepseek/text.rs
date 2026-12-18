@@ -1,6 +1,4 @@
-use super::super::{
-    Execution, Plan, TokenBlock, TransformerDecoder, Weights, Workspace, chat::Template,
-};
+use super::super::{Plan, TokenBlock, TransformerDecoder, Weights, Workspace, chat::Template};
 use super::{
     Engram,
     attention::Attention,
@@ -195,21 +193,116 @@ impl TransformerDecoder for Decoder {
         work: &mut Workspace,
         blocks: &mut [TokenBlock<'_>],
     ) -> Result<Vec<f32>> {
+        let mut hidden = Vec::new();
+        let mut rows = Vec::new();
+        for block in blocks.iter() {
+            let mut history = engram::History::new(&self.memory.mapping);
+            for distance in (1..=3).rev() {
+                history.advance(&self.memory.mapping, block.session.previous(distance, 2))?;
+            }
+            for &token in &block.tokens {
+                let embedding = weights.read(store, "deepseek/embed/weight", token as usize, 1)?;
+                hidden.extend(embedding.repeat(4));
+                rows.push(history.advance(&self.memory.mapping, token)?);
+            }
+        }
+        let mut previous = vec![[1., 0., 0., 0.]; rows.len()];
+        for layer in 0..LAYERS {
+            if let Ok(index) = engram::LAYERS.binary_search(&layer) {
+                let mut embeddings = Vec::with_capacity(rows.len() * 6144);
+                for positions in &rows {
+                    embeddings.extend(
+                        self.memory
+                            .lookup(store, layer, &positions[index])?
+                            .into_iter()
+                            .map(Float16E8M7::to_f32),
+                    );
+                }
+                let projection = self.projections.forward(
+                    work,
+                    &format!("layers/{layer}/engram/wkv"),
+                    &embeddings,
+                )?;
+                for (stream, values) in hidden
+                    .as_chunks_mut::<{ 4 * WIDTH }>()
+                    .0
+                    .iter_mut()
+                    .zip(projection.as_chunks::<{ 5 * WIDTH }>().0)
+                {
+                    inject(stream, values, &self.gates[index]);
+                }
+            }
+            for name in ["attn", "ffn"] {
+                let root = format!("layers/{layer}/hc_{name}");
+                let mut mixes = self
+                    .projections
+                    .forward(work, &format!("{root}_fn"), &hidden)?;
+                let scale: [f32; 3] = bytemuck::pod_read_unaligned(
+                    store.weight_page(&format!("deepseek/{root}_scale"), 0)?,
+                );
+                let base: [f32; 24] = bytemuck::pod_read_unaligned(
+                    store.weight_page(&format!("deepseek/{root}_base"), 0)?,
+                );
+                let gain = vector(store, &format!("layers/{layer}/{name}_norm/weight"), WIDTH)?;
+                let mut inputs = Vec::with_capacity(rows.len() * WIDTH);
+                let mut coefficients = Vec::with_capacity(rows.len());
+                for ((stream, values), before) in hidden
+                    .as_chunks::<{ 4 * WIDTH }>()
+                    .0
+                    .iter()
+                    .zip(mixes.as_chunks_mut::<24>().0)
+                    .zip(&mut previous)
+                {
+                    let normalization = inverse_norm(stream);
+                    for value in &mut *values {
+                        *value *= normalization;
+                    }
+                    let mix = Mix::new(values, &scale, &base);
+                    let mut input = collapse(stream, *before);
+                    normalize(&mut input, &gain);
+                    inputs.extend(input);
+                    *before = mix.next;
+                    coefficients.push(mix);
+                }
+                let outputs = if name == "attn" {
+                    self.attention.forward(
+                        store,
+                        work,
+                        blocks,
+                        &self.projections,
+                        layer,
+                        &inputs,
+                    )?
+                } else {
+                    let mut results = Vec::with_capacity(inputs.len());
+                    for input in inputs.as_chunks::<WIDTH>().0 {
+                        let routes = self.experts.select(layer, input)?;
+                        results.extend(self.experts.forward(layer, &routes)?);
+                    }
+                    results
+                };
+                for ((stream, output), mix) in hidden
+                    .as_chunks_mut::<{ 4 * WIDTH }>()
+                    .0
+                    .iter_mut()
+                    .zip(outputs.as_chunks::<WIDTH>().0)
+                    .zip(coefficients)
+                {
+                    mix.expand(stream, output);
+                }
+            }
+        }
         let mut selected = Vec::new();
+        let gain = vector(store, "norm/weight", WIDTH)?;
+        let mut streams = hidden.as_chunks::<{ 4 * WIDTH }>().0.iter().zip(previous);
         for block in blocks {
-            let mut execution = Execution {
-                store,
-                weights,
-                work,
-                configuration: block.configuration,
-                session: block.session,
-            };
             for (index, &token) in block.tokens.iter().enumerate() {
-                let mut hidden = self.forward_token(&mut execution, token)?;
-                execution.session.advance(token);
+                let (stream, before) = streams.next().unwrap();
+                block.session.advance(token);
                 if index >= block.score_from {
-                    normalize(&mut hidden, &vector(execution.store, "norm/weight", WIDTH)?);
-                    selected.extend(hidden);
+                    let mut output = collapse(stream, before);
+                    normalize(&mut output, &gain);
+                    selected.extend(output);
                 }
             }
         }
@@ -217,80 +310,6 @@ impl TransformerDecoder for Decoder {
             return Ok(selected);
         }
         self.projections.forward(work, "head", &selected)
-    }
-}
-
-impl Decoder {
-    fn forward_token(&mut self, execution: &mut Execution<'_>, token: u32) -> Result<Vec<f32>> {
-        let mut hidden = execution
-            .weights
-            .read(execution.store, "deepseek/embed/weight", token as usize, 1)?
-            .repeat(4);
-        let mut previous = [1.0, 0.0, 0.0, 0.0];
-        let mut history = engram::History::new(&self.memory.mapping);
-        for distance in (1..=3).rev() {
-            history.advance(
-                &self.memory.mapping,
-                execution.session.previous(distance, 2),
-            )?;
-        }
-        let rows = history.advance(&self.memory.mapping, token)?;
-        for layer in 0..LAYERS {
-            if let Ok(index) = engram::LAYERS.binary_search(&layer) {
-                let embedding = self
-                    .memory
-                    .lookup(execution.store, layer, &rows[index])?
-                    .into_iter()
-                    .map(Float16E8M7::to_f32)
-                    .collect::<Vec<_>>();
-                let projection = self.projections.forward(
-                    execution.work,
-                    &format!("layers/{layer}/engram/wkv"),
-                    &embedding,
-                )?;
-                inject(&mut hidden, &projection, &self.gates[index]);
-            }
-            for name in ["attn", "ffn"] {
-                let root = format!("layers/{layer}/hc_{name}");
-                let mut mixes =
-                    self.projections
-                        .forward(execution.work, &format!("{root}_fn"), &hidden)?;
-                let normalization = inverse_norm(&hidden);
-                for value in &mut mixes {
-                    *value *= normalization;
-                }
-                let scale: [f32; 3] = bytemuck::pod_read_unaligned(
-                    execution
-                        .store
-                        .weight_page(&format!("deepseek/{root}_scale"), 0)?,
-                );
-                let base = bytemuck::cast_slice(
-                    execution
-                        .store
-                        .weight_page(&format!("deepseek/{root}_base"), 0)?,
-                );
-                let mix = Mix::new(&mixes, &scale, base);
-                let mut input = collapse(&hidden, previous);
-                normalize(
-                    &mut input,
-                    &vector(
-                        execution.store,
-                        &format!("layers/{layer}/{name}_norm/weight"),
-                        WIDTH,
-                    )?,
-                );
-                let output = if name == "attn" {
-                    self.attention
-                        .forward(execution, &self.projections, layer, &input)?
-                } else {
-                    let routes = self.experts.select(layer, &input)?;
-                    self.experts.forward(layer, &routes)?
-                };
-                mix.expand(&mut hidden, &output);
-                previous = mix.next;
-            }
-        }
-        Ok(collapse(&hidden, previous))
     }
 }
 

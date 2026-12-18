@@ -4,18 +4,23 @@ rows = language.dynamic("rows")
 columns = language.dynamic("columns")
 
 
-def projection_quantized(packed):
+def projection_quantized(packed, tile=1):
+    batch = 1 if tile == 1 else language.dynamic("batch")
+    groups = 1 if tile == 1 else language.dynamic("groups")
+
     @language.prim_func
     def quantized(
-        vector: language.Tensor((columns,), "float32"),
-        result: language.Tensor((rows,), "float32"),
+        vector: language.Tensor((batch, groups, columns), "float32"),
+        result: language.Tensor((batch, rows), "float32"),
         weight: language.Tensor((rows, columns // (2 if packed else 1)), "uint8"),
         scale: language.Tensor((rows if packed else rows // 32, columns // 32), "uint8"),
     ):
-        with language.Kernel(rows, threads=32) as row:
+        with language.Kernel(rows, language.ceildiv(batch, tile), threads=32) as (row, first):
             lane = language.get_thread_binding()
-            total = language.alloc_local((1,), "float32")
-            total[0] = 0.0
+            partition = language.truncdiv(row, language.truncdiv(rows, groups))
+            total = language.alloc_local((tile,), "float32")
+            for index in language.unroll(tile):
+                total[index] = 0.0
             for group in language.serial(columns // 32):
                 column = group * 32 + lane
                 if packed:
@@ -32,12 +37,18 @@ def projection_quantized(packed):
                     decoded_weight = language.if_then_else(code < 128, value, -value)
                     exponent = language.Cast("int32", scale[row // 32, group])
                 factor = language.reinterpret("float32", language.max(exponent << 23, 4194304))
-                total[0] += decoded_weight * factor * vector[column]
-            total[0] = language.warp_reduce_sum(total[0])
-            if lane == 0:
-                result[row] = language.Cast("float32", language.Cast("bfloat16", total[0]))
+                for index in language.unroll(tile):
+                    sample = first * tile + index
+                    if sample < batch:
+                        total[index] += decoded_weight * factor * vector[sample, partition, column]
+            for index in language.unroll(tile):
+                sample = first * tile + index
+                total[index] = language.warp_reduce_sum(total[index])
+                if lane == 0 and sample < batch:
+                    result[sample, row] = language.Cast("float32", language.Cast("bfloat16", total[index]))
 
-    return quantized.with_attr("global_symbol", "project_float4" if packed else "project_float8")
+    name = "project_float4" if packed else "project_float8"
+    return quantized.with_attr("global_symbol", name if tile == 1 else "project_grouped_float8")
 
 
 @language.prim_func
@@ -80,7 +91,7 @@ def accumulate(
         result[index] += partial[index]
 
 
-expert_functions = [projection_quantized(True), projection_quantized(False), quantize_activation, gated_activation, accumulate]
+expert_functions = [projection_quantized(True), projection_quantized(False), projection_quantized(False, 4), quantize_activation, gated_activation, accumulate]
 
 
 expert_launches = """
@@ -91,6 +102,10 @@ extern "C" int quantize_vector(const float* source, float* result, int columns) 
 extern "C" int project_quantized(const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, bool packed) {
     if (packed) project_float4_kernel<<<rows, 32>>>(output, scale, input, weight, columns, rows);
     else project_float8_kernel<<<rows, 32>>>(output, scale, input, weight, columns, rows);
+    return cudaGetLastError();
+}
+extern "C" int project_grouped(const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch) {
+    project_grouped_float8_kernel<<<dim3(rows, (batch + 3) / 4), 32>>>(output, scale, input, weight, batch, columns, groups, rows);
     return cudaGetLastError();
 }
 extern "C" int gate_expert(const float* gate, const float* up, float* result, float coefficient, int columns) {

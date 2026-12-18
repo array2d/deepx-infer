@@ -229,8 +229,17 @@ impl Session {
         name: &str,
         size: usize,
     ) -> Result<&'a mut [f32]> {
+        self.state_at(store, name, size, self.position())
+    }
+
+    pub(crate) fn state_at<'a>(
+        &'a mut self,
+        store: &'a mut Store,
+        name: &str,
+        size: usize,
+        position: usize,
+    ) -> Result<&'a mut [f32]> {
         let path = format!("{}/state/{name}", self.lock.cache);
-        let position = self.position();
         if position >= self.speculative_start {
             let values = match self
                 .pending_state

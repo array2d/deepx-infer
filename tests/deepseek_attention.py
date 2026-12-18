@@ -19,10 +19,29 @@ def reference(query, history, sink):
     return (result / (denominator + (sink - maximum).exp())[:, None]).bfloat16().float()
 
 
+def verify_projections(library):
+    project = library.project_grouped
+    project.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 4
+    for groups in (1, 8):
+        rows, columns = groups * 64, 256
+        weight = torch.randn(rows, columns, device="cuda").to(torch.float8_e4m3fn)
+        scale = torch.randint(123, 130, (rows // 32, columns // 32), device="cuda", dtype=torch.uint8)
+        matrix = weight.float() * torch.exp2(scale.float() - 127).repeat_interleave(32, 0).repeat_interleave(32, 1)
+        for batch in (1, 2, 4, 5, 8):
+            inputs = torch.randn(batch, groups, columns, device="cuda").bfloat16().float()
+            output = torch.empty(batch, rows, device="cuda")
+            assert project(weight.data_ptr(), scale.data_ptr(), inputs.data_ptr(), output.data_ptr(),
+                           rows, columns, groups, batch) == 0
+            expected = torch.einsum("bgc,grc->bgr", inputs, matrix.view(groups, -1, columns)).reshape(batch, rows)
+            torch.testing.assert_close(output, expected.bfloat16().float(), rtol=0.008, atol=0.001)
+    print("10 grouped projection cases passed")
+
+
 def main():
     torch.manual_seed(257)
     torch.backends.cuda.matmul.allow_tf32 = False
-    attention = ctypes.CDLL(str(Path("target/libinference.so").resolve())).attend_shared
+    library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
+    attention = library.attend_shared
     attention.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int]
     query = torch.randn(64, 512, device="cuda").bfloat16().float()
     window, compressed = torch.randn(2, 512, 512, device="cuda").bfloat16().float()
@@ -41,6 +60,7 @@ def main():
             assert error < 0.002, (length, ratio, error)
             maximum_error = max(maximum_error, error)
     print(dict(cases=21, maximum_relative_error=maximum_error))
+    verify_projections(library)
 
 
 if __name__ == "__main__":

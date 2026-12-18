@@ -17,6 +17,19 @@ use half::bf16 as Float16E8M7;
 use safetensors::Dtype;
 use std::collections::BTreeMap;
 
+unsafe extern "C" {
+    fn project_grouped(
+        weight: *const u8,
+        scale: *const u8,
+        input: *const f32,
+        output: *mut f32,
+        rows: i32,
+        columns: i32,
+        groups: i32,
+        batch: i32,
+    ) -> i32;
+}
+
 pub(super) const VOCABULARY: usize = 129280;
 pub(super) const SOURCES: [usize; 4] = [2, 8, 14, 20];
 
@@ -196,31 +209,40 @@ impl Projections {
         let rows = matrix.rows / matrix.groups;
         let batch = input.len() / (matrix.groups * columns);
         ensure!(
-            batch > 0
-                && input.len() == batch * matrix.groups * columns
-                && (batch == 1 || name == "head"),
+            batch > 0 && input.len() == batch * matrix.groups * columns,
             "projection shape {name}"
         );
-        work.reserve(input.len(), matrix.rows * batch)?;
+        let extent = input.len().max(matrix.rows * batch);
+        work.reserve(extent, extent)?;
         work.input.upload(0, input)?;
         if matrix.dtype == Dtype::F8_E4M3 {
             quantize(work, input.len())?;
             let weight = mapping.address().cast::<u8>();
             let scale = weight.wrapping_add(columns * matrix.rows);
-            for group in 0..matrix.groups {
-                let offset = group * rows * columns;
-                check(unsafe {
+            check(unsafe {
+                if batch == 1 && matrix.groups == 1 {
                     project_quantized(
-                        weight.add(offset),
-                        scale.add(offset / 1024),
-                        work.input.address.add(group * columns),
-                        work.output.address.add(group * rows),
+                        weight,
+                        scale,
+                        work.input.address,
+                        work.output.address,
                         rows as i32,
                         columns as i32,
                         false,
                     )
-                })?;
-            }
+                } else {
+                    project_grouped(
+                        weight,
+                        scale,
+                        work.input.address,
+                        work.output.address,
+                        matrix.rows as i32,
+                        columns as i32,
+                        matrix.groups as i32,
+                        batch as i32,
+                    )
+                }
+            })?;
         } else {
             check(unsafe {
                 project(
@@ -247,7 +269,7 @@ fn quantize(work: &mut Workspace, size: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn window_row(work: &mut Workspace, row: &[f32]) -> Result<Vec<f32>> {
+pub(super) fn window_rows(work: &mut Workspace, row: &[f32]) -> Result<Vec<f32>> {
     work.input.upload(0, row)?;
     quantize(work, row.len())?;
     work.input.download(row.len())
@@ -295,6 +317,15 @@ mod tests {
         let output = projections.forward(&mut Workspace::new(64)?, name, &input)?;
         assert_eq!(output[..32], [32.; 32]);
         assert_eq!(output[32..], [-128.; 32]);
+        let batch: Vec<_> = [1., 2., 4., 8., 16.]
+            .into_iter()
+            .flat_map(|factor| input.map(|value| value * factor))
+            .collect();
+        let result = projections.forward(&mut Workspace::new(64)?, name, &batch)?;
+        for (row, factor) in result.as_chunks::<64>().0.iter().zip([1., 2., 4., 8., 16.]) {
+            assert_eq!(row[..32], [32. * factor; 32]);
+            assert_eq!(row[32..], [-128. * factor; 32]);
+        }
         Ok(())
     }
 }
