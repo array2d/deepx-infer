@@ -2,11 +2,15 @@ mod encoding;
 pub mod gguf;
 pub mod safe_tensors;
 
-use crate::storage::Store;
+use crate::{
+    computation::Matrix,
+    storage::{DeviceMapping, Store},
+};
 use anyhow::{Context, Result, ensure};
 use encoding::{Encoding, dequantize};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 const PAGE_BYTES: usize = 64 << 20;
 
@@ -88,6 +92,87 @@ pub struct Weights {
 }
 
 impl Weights {
+    pub fn projection_matrices(
+        &self,
+        store: &mut Store,
+        tied: bool,
+    ) -> Result<BTreeMap<String, Matrix>> {
+        let _guard = store.lock("device-weights")?;
+        let directory = "/device/projections/";
+        let mut elements = 0;
+        let mut layout = Vec::new();
+        for (name, tensor) in &self.tensors {
+            if tensor.rows > 1
+                && name.ends_with(".weight")
+                && (tied || name != "model.embed_tokens.weight")
+            {
+                layout.push((name, tensor, elements));
+                elements += tensor.rows * tensor.columns;
+            }
+        }
+        let mut shared = None;
+        for key in store.children(directory)? {
+            shared = store.open_device(&key, elements)?;
+            if shared.is_some() {
+                break;
+            }
+        }
+        let mapping = match shared {
+            Some(mapping) => {
+                eprintln!("opened shared projection weights: {} bytes", elements * 4);
+                mapping
+            }
+            None => {
+                let mut mapping = DeviceMapping::allocate(elements)?;
+                for &(name, tensor, offset) in &layout {
+                    for first in (0..tensor.rows).step_by(tensor.page_rows()) {
+                        let rows = tensor.page_rows().min(tensor.rows - first);
+                        mapping.upload(
+                            offset + first * tensor.columns,
+                            &self.read(store, name, first, rows)?,
+                        )?;
+                    }
+                }
+                eprintln!(
+                    "published shared projection weights: {} bytes",
+                    elements * 4
+                );
+                mapping
+            }
+        };
+        mapping.publish(store, &format!("{directory}{:016x}", rand::random::<u64>()))?;
+        let mapping = Rc::new(mapping);
+        layout
+            .into_iter()
+            .map(|(name, tensor, offset)| {
+                let matrix = Matrix::view(mapping.clone(), offset, tensor.columns, tensor.rows)?;
+                Ok((name.clone(), matrix))
+            })
+            .collect()
+    }
+
+    pub fn projection_block(
+        &self,
+        store: &mut Store,
+        name: &str,
+        first: usize,
+        rows: usize,
+    ) -> Result<Matrix> {
+        let columns = self.shape(name)?.0;
+        let key = format!("/device/blocks/{name}/{first}/{rows}");
+        let _guard = store.lock("device-weights")?;
+        let mapping = match store.open_device(&key, columns * rows)? {
+            Some(mapping) => mapping,
+            None => {
+                let mut mapping = DeviceMapping::allocate(columns * rows)?;
+                mapping.upload(0, &self.read(store, name, first, rows)?)?;
+                store.publish_block(key, &mapping)?;
+                mapping
+            }
+        };
+        Matrix::view(Rc::new(mapping), 0, columns, rows)
+    }
+
     pub fn shape(&self, name: &str) -> Result<(usize, usize)> {
         let tensor = self
             .tensors
@@ -137,6 +222,30 @@ impl Weights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_block_outlives_its_published_key() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut first = Store::open(directory.path())?;
+        let mut second = Store::open(directory.path())?;
+        let mut source = Source::default();
+        let data = [2.0f32; 9 * 64];
+        source.insert(
+            "matrix",
+            Tensor::new(64, 9, Encoding::Float32E8M23)?,
+            bytemuck::cast_slice(&data),
+        )?;
+        let weights = source.publish(&mut first)?;
+        weights.projection_block(&mut first, "matrix", 0, 1)?;
+        let imported = weights.projection_block(&mut second, "matrix", 0, 1)?;
+        for index in 1..9 {
+            weights.projection_block(&mut first, "matrix", index, 1)?;
+        }
+        assert!(!second.contains("/device/blocks/matrix/0/1")?);
+        let mut work = crate::computation::Workspace::new(64, 64)?;
+        assert_eq!(imported.apply(&[1.0; 64], &mut work)?, [128.0]);
+        Ok(())
+    }
 
     #[test]
     fn reject_incomplete_and_duplicate_tensors() -> Result<()> {

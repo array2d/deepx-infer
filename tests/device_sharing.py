@@ -1,0 +1,92 @@
+import argparse
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+parser = argparse.ArgumentParser()
+parser.add_argument("model", type=Path)
+arguments = parser.parse_args()
+binary = Path("target/release/inkstone")
+
+
+def free_memory():
+    value = subprocess.check_output([
+        "nvidia-smi", "-i", "0", "--query-gpu=memory.free", "--format=csv,noheader,nounits"
+    ])
+    return int(value)
+
+
+@contextmanager
+def server(store, expected):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    address = f"http://127.0.0.1:{port}"
+    with tempfile.TemporaryFile() as log:
+        process = subprocess.Popen([binary, "serve", store, str(port)], stderr=log)
+        try:
+            deadline = time.monotonic() + 120
+            while process.poll() is None and time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(address + "/health", timeout=2) as response:
+                        assert json.load(response)["status"] == "ok"
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                log.seek(0)
+                raise RuntimeError(log.read().decode())
+            log.seek(0)
+            evidence = log.read().decode()
+            assert expected + " shared projection weights" in evidence, evidence
+            print(process.pid, evidence.strip(), flush=True)
+            yield process, address
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=15)
+
+
+def generate(address, session):
+    body = dict(model="qwen", session=session, max_tokens=8, temperature=0.0,
+                messages=[dict(role="user", content=" hello" * 260 + " world")])
+    request = urllib.request.Request(address + "/v1/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        result = json.load(response)
+    cache = result["usage"]["prompt_tokens_details"]["key_value_cache"]
+    print(session, cache, flush=True)
+    return result["choices"][0]["message"]["content"], cache
+
+
+with tempfile.TemporaryDirectory(dir="target") as store:
+    subprocess.run([binary, "publish", store, arguments.model], check=True)
+    before = free_memory()
+    with server(store, "published") as (owner, first):
+        reference, cold = generate(first, "first")
+        assert cold["published_pages"] >= 2 and cold["device_page_hits"] == 0
+        single = free_memory()
+        with server(store, "opened") as (_, second):
+            output, shared = generate(second, "second")
+            assert output == reference and shared["device_page_hits"] >= 2
+            assert shared["shared_tokens"] == shared["device_page_hits"] * 128
+            double = free_memory()
+            owner.kill()
+            owner.wait(timeout=15)
+            output, recovered = generate(second, "recovered")
+            assert output == reference and recovered["device_page_hits"] == 0
+            assert recovered["shared_tokens"] == shared["shared_tokens"]
+            with server(store, "opened") as (_, replacement):
+                output, reopened = generate(replacement, "reopened")
+                assert output == reference and reopened["device_page_hits"] == shared["device_page_hits"]
+            for name in ["first", "second", "recovered", "reopened"]:
+                subprocess.run([binary, "release-session", store, name], check=True)
+            output, released = generate(second, "released")
+            assert output == reference and released["shared_tokens"] == 0
+            subprocess.run([binary, "release-session", store, "released"], check=True)
+    print(dict(free_before=before, free_one=single, free_two=double, free_after=free_memory()))

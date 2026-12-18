@@ -22,33 +22,46 @@ pub(super) fn check(status: c_int) -> Result<()> {
     Ok(())
 }
 
-pub struct DeviceBuffer {
-    pub(super) address: *mut f32,
+pub(crate) fn initialize() -> Result<()> {
+    check(unsafe { cudaFree(ptr::null_mut()) })
+}
+
+pub(crate) unsafe fn upload<T>(destination: *mut T, source: &[T]) -> Result<()> {
+    check(unsafe {
+        cudaMemcpy(
+            destination.cast(),
+            source.as_ptr().cast(),
+            std::mem::size_of_val(source),
+            1,
+        )
+    })
+}
+
+pub struct DeviceBuffer<T = f32> {
+    pub(super) address: *mut T,
     pub(super) size: usize,
 }
 
-impl DeviceBuffer {
+impl<T> DeviceBuffer<T> {
     pub fn new(size: usize) -> Result<Self> {
         let mut address = ptr::null_mut();
-        check(unsafe { cudaMalloc(&mut address, size * 4) })?;
-        Ok(Self { address, size })
+        check(unsafe { cudaMalloc(&mut address, size * size_of::<T>()) })?;
+        Ok(Self {
+            address: address.cast(),
+            size,
+        })
     }
 
-    pub fn upload(&mut self, offset: usize, source: &[f32]) -> Result<()> {
+    pub fn upload(&mut self, offset: usize, source: &[T]) -> Result<()> {
         ensure!(
             offset + source.len() <= self.size,
             "device upload exceeds allocation"
         );
-        check(unsafe {
-            cudaMemcpy(
-                self.address.add(offset),
-                source.as_ptr(),
-                std::mem::size_of_val(source),
-                1,
-            )
-        })
+        unsafe { upload(self.address.wrapping_add(offset), source) }
     }
+}
 
+impl DeviceBuffer {
     pub(super) fn download(&self, length: usize) -> Result<Vec<f32>> {
         ensure!(length <= self.size, "device download exceeds allocation");
         let mut values = vec![0.0; length];
@@ -57,10 +70,10 @@ impl DeviceBuffer {
     }
 }
 
-impl Drop for DeviceBuffer {
+impl<T> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
         unsafe {
-            cudaFree(self.address);
+            cudaFree(self.address.cast());
         }
     }
 }

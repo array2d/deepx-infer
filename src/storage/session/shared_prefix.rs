@@ -1,4 +1,4 @@
-use super::{PAGE_ROWS, SessionLock, Store};
+use super::{DeviceHistory, PAGE_ROWS, Restoration, SessionLock, Store};
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 
@@ -46,7 +46,7 @@ impl SessionLock {
         format!("/sessions/{}/prefixes", self.name)
     }
 
-    fn owned(&self, store: &mut Store) -> Result<Vec<PageHash>> {
+    pub(super) fn owned(&self, store: &mut Store) -> Result<Vec<PageHash>> {
         let key = self.manifest();
         if !store.contains(&key)? {
             return Ok(Vec::new());
@@ -142,6 +142,8 @@ impl SessionLock {
         store: &mut Store,
         tokens: &[u32],
         shared: &[PageHash],
+        history: &DeviceHistory,
+        restoration: Restoration,
     ) -> Result<usize> {
         let start = shared.len();
         if tokens.len() / PAGE_ROWS == start {
@@ -159,11 +161,20 @@ impl SessionLock {
             let path = directory(hash);
             let private = format!("{}/pages/{page}/", self.cache);
             if !published(store, &path, block)? {
-                store.copy_tree(&private, &format!("{path}/layers/"))?;
+                if matches!(restoration, Restoration::CommonPrefix) {
+                    store.copy_tree(&private, &format!("{path}/layers/"))?;
+                }
+                let key = format!("{path}/device");
+                if store.contains(&key)? {
+                    store.invalidate(&key)?;
+                }
+                history.pages[page].publish(store, &key)?;
                 store.write(&format!("{path}/tokens"), bytemuck::cast_slice(block))?;
                 created += 1;
             }
-            store.delete_tree(&private)?;
+            if matches!(restoration, Restoration::CommonPrefix) {
+                store.delete_tree(&private)?;
+            }
         }
 
         Ok(created)
@@ -206,6 +217,7 @@ mod tests {
         let shared = Session::start(&mut second, "other", &[1; 129], 129, LAYOUT)?;
         assert_eq!(shared.position(), 128);
         assert_eq!(shared.activity.shared_tokens, 128);
+        assert_eq!(shared.activity.device_page_hits, 1);
         shared.commit(&mut second)?;
         fork(&mut first, "other", "branch")?;
         for name in ["left", "right", "other", "branch"] {
@@ -214,6 +226,31 @@ mod tests {
             release(&mut first, name)?;
         }
         assert_eq!(second.resolve(path)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_shares_sealed_pages_until_sparse_gather() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let mut first = Store::open(temporary.path())?;
+        let mut second = Store::open(temporary.path())?;
+        let layout = Layout {
+            restoration: Restoration::Checkpoint {
+                resident_rows: PAGE_ROWS * 2,
+            },
+            ..LAYOUT
+        };
+        let tokens = [3; PAGE_ROWS + 1];
+        let original = Session::start(&mut first, "original", &tokens, tokens.len(), layout)?;
+        fill(&mut first, original, &tokens[..PAGE_ROWS])?;
+        fork(&mut first, "original", "branch")?;
+        let restored = Session::start(&mut second, "branch", &tokens, tokens.len(), layout)?;
+        assert_eq!(restored.activity.device_page_hits, 1);
+        restored.commit(&mut second)?;
+        let sparse = Session::start(&mut second, "branch", &tokens, PAGE_ROWS * 3, layout)?;
+        assert_eq!(sparse.activity.device_page_hits, 0);
+        assert_eq!(sparse.position(), PAGE_ROWS);
+        assert!(second.contains("/sessions/branch/cache/pages/0/0")?);
         Ok(())
     }
 

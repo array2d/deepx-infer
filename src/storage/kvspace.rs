@@ -1,4 +1,6 @@
+use super::DeviceMapping;
 use anyhow::{Context, Result, ensure};
+use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -11,6 +13,15 @@ unsafe extern "C" {
         handle: *mut c_void,
         source: *const c_char,
         destination: *const c_char,
+    ) -> c_int;
+    fn kvspaceList(
+        handle: *mut c_void,
+        key: *const c_char,
+        names: *mut c_char,
+        capacity: u32,
+        length: *mut u32,
+        count: *mut u32,
+        generation: *mut u64,
     ) -> c_int;
     fn kvspaceListlen(
         handle: *mut c_void,
@@ -38,9 +49,10 @@ unsafe extern "C" {
 }
 
 pub struct Store {
-    handle: NonNull<c_void>,
+    pub(super) handle: NonNull<c_void>,
     base: NonNull<u8>,
     directory: PathBuf,
+    published_blocks: VecDeque<String>,
 }
 
 impl Store {
@@ -58,7 +70,18 @@ impl Store {
             handle,
             base,
             directory,
+            published_blocks: VecDeque::new(),
         })
+    }
+
+    pub fn publish_block(&mut self, key: String, mapping: &DeviceMapping) -> Result<()> {
+        if self.published_blocks.len() == 8 {
+            let oldest = self.published_blocks.pop_front().unwrap();
+            self.invalidate(&oldest)?;
+        }
+        mapping.publish(self, &key)?;
+        self.published_blocks.push_back(key);
+        Ok(())
     }
 
     pub fn lock(&self, name: &str) -> Result<File> {
@@ -92,6 +115,10 @@ impl Store {
             .resolve(key)?
             .with_context(|| format!("missing {key}"))?;
         let header = self.base.as_ptr().wrapping_add(offset);
+        ensure!(
+            unsafe { *header.add(10) } == 0,
+            "expected host data for {key}"
+        );
         let length = unsafe { header.cast::<u64>().read_unaligned() } as usize;
         ensure!(length <= i32::MAX as usize, "invalid length for {key}");
         Ok((header.wrapping_add(16), length))
@@ -139,6 +166,34 @@ impl Store {
         let status = unsafe { kvspaceFree(self.handle.as_ptr(), name.as_ptr(), ptr::null()) };
         ensure!(status == 0, "release {key} returned {status}");
         Ok(())
+    }
+
+    pub fn children(&self, path: &str) -> Result<Vec<String>> {
+        let key = CString::new(path)?;
+        let list = |buffer: *mut c_char, capacity, length: &mut u32| unsafe {
+            kvspaceList(
+                self.handle.as_ptr(),
+                key.as_ptr(),
+                buffer,
+                capacity,
+                length,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        let mut length = 0;
+        match list(ptr::null_mut(), 0, &mut length) {
+            -2 => return Ok(Vec::new()),
+            0 => (),
+            status => anyhow::bail!("list {path} returned {status}"),
+        }
+        let mut names = vec![0u8; length as usize];
+        let status = list(names.as_mut_ptr().cast(), length, &mut length);
+        ensure!(status == 0, "list {path} returned {status}");
+        Ok(std::str::from_utf8(&names[..length as usize])?
+            .split_terminator('\0')
+            .map(|name| format!("{path}{name}"))
+            .collect())
     }
 
     pub(super) fn has_children(&self, path: &str) -> Result<bool> {

@@ -11,8 +11,9 @@ use crate::{
     },
     weight::{Source, Weights},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Serialize, Deserialize)]
 pub struct Parameters {
@@ -121,9 +122,11 @@ impl Parameters {
     }
 }
 
-fn matrix(store: &mut Store, weights: &Weights, name: &str) -> Result<Matrix> {
+fn matrix(matrices: &mut BTreeMap<String, Matrix>, name: &str) -> Result<Matrix> {
     let key = format!("{name}.weight");
-    Matrix::new(&weights.values(store, &key)?, weights.shape(&key)?.0)
+    matrices
+        .remove(&key)
+        .with_context(|| format!("missing projection {key}"))
 }
 
 struct Projection {
@@ -152,13 +155,18 @@ struct Layer {
 }
 
 impl Layer {
-    fn load(store: &mut Store, weights: &Weights, index: usize) -> Result<Self> {
+    fn load(
+        store: &mut Store,
+        weights: &Weights,
+        matrices: &mut BTreeMap<String, Matrix>,
+        index: usize,
+    ) -> Result<Self> {
         let prefix = format!("model.layers.{index}");
 
         let mut projection = |name: &str| -> Result<Projection> {
             let path = format!("{prefix}.self_attn.{name}_proj");
             Ok(Projection {
-                weight: matrix(store, weights, &path)?,
+                weight: matrix(matrices, &path)?,
                 bias: weights.values(store, &format!("{path}.bias"))?,
             })
         };
@@ -168,12 +176,12 @@ impl Layer {
             value: projection("v")?,
             input_normalization: weights
                 .values(store, &format!("{prefix}.input_layernorm.weight"))?,
-            output: matrix(store, weights, &format!("{prefix}.self_attn.o_proj"))?,
+            output: matrix(matrices, &format!("{prefix}.self_attn.o_proj"))?,
             feed_forward_normalization: weights
                 .values(store, &format!("{prefix}.post_attention_layernorm.weight"))?,
-            gate: matrix(store, weights, &format!("{prefix}.mlp.gate_proj"))?,
-            up: matrix(store, weights, &format!("{prefix}.mlp.up_proj"))?,
-            down: matrix(store, weights, &format!("{prefix}.mlp.down_proj"))?,
+            gate: matrix(matrices, &format!("{prefix}.mlp.gate_proj"))?,
+            up: matrix(matrices, &format!("{prefix}.mlp.up_proj"))?,
+            down: matrix(matrices, &format!("{prefix}.mlp.down_proj"))?,
         })
     }
 }
@@ -191,8 +199,9 @@ impl Qwen2 {
         weights: &Weights,
         parameters: Parameters,
     ) -> Result<Self> {
+        let mut matrices = weights.projection_matrices(store, parameters.tie_word_embeddings)?;
         let layers = (0..parameters.hidden_layers)
-            .map(|index| Layer::load(store, weights, index))
+            .map(|index| Layer::load(store, weights, &mut matrices, index))
             .collect::<Result<_>>()?;
         let normalization = weights.values(store, "model.norm.weight")?;
         let name = if parameters.tie_word_embeddings {
@@ -200,7 +209,7 @@ impl Qwen2 {
         } else {
             "lm_head"
         };
-        let output = matrix(store, weights, name)?;
+        let output = matrix(&mut matrices, name)?;
         Ok(Self {
             parameters,
             layers,
@@ -271,7 +280,8 @@ impl Decoder for Qwen2 {
             session.append(store, index, &row)?;
             let attention = work.attention(
                 &query,
-                &session.history[index],
+                &session.history,
+                index,
                 session.position() + 1,
                 parameters.key_value_heads,
             )?;

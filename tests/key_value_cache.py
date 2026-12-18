@@ -24,6 +24,7 @@ def generate(session, text, cached):
     assert result["cached"] == cached, result
     assert activity == {
         "shared_tokens": cached // 128 * 128,
+        "device_page_hits": 0,
         "published_pages": consumed // 128 - cached // 128,
         "restored_pages": layers * ((cached + 127) // 128),
         "restored_bytes": layers * cached * row_bytes,

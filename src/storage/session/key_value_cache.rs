@@ -1,7 +1,8 @@
 use super::{
-    DeviceBuffer, Layout, Session, Store,
+    DeviceHistory, Layout, Restoration, Session, Store,
     shared_prefix::{PageHash, directory},
 };
+use crate::storage::DeviceMapping;
 use anyhow::{Result, ensure};
 
 pub const PAGE_ROWS: usize = 128;
@@ -9,6 +10,7 @@ pub const PAGE_ROWS: usize = 128;
 #[derive(Default, serde::Serialize)]
 pub struct CacheActivity {
     pub shared_tokens: usize,
+    pub device_page_hits: usize,
     pub published_pages: usize,
     pub restored_pages: usize,
     pub restored_bytes: usize,
@@ -24,32 +26,50 @@ impl Session {
         resident: usize,
         position: usize,
         shared: &[PageHash],
-    ) -> Result<(Vec<DeviceBuffer>, CacheActivity)> {
+    ) -> Result<(DeviceHistory, CacheActivity)> {
         let mut activity = CacheActivity {
             shared_tokens: shared.len() * PAGE_ROWS,
             ..Default::default()
         };
         let stride = layout.stride;
-        let mut history = (0..layout.layers)
-            .map(|_| DeviceBuffer::new(resident * stride))
-            .collect::<Result<Vec<_>>>()?;
-        let restored = position.min(resident);
-        for start in (0..restored).step_by(PAGE_ROWS) {
+        let elements = PAGE_ROWS * stride * layout.layers;
+        let mut pages = Vec::with_capacity(resident.div_ceil(PAGE_ROWS));
+        for start in (0..resident).step_by(PAGE_ROWS) {
             let page = start / PAGE_ROWS;
-            let path = match shared.get(page) {
-                Some(hash) => format!("{}/layers", directory(hash)),
-                None => format!("{prefix}/pages/{page}"),
-            };
-            let length = (restored - start).min(PAGE_ROWS) * stride * 4;
-            for (layer, memory) in history.iter_mut().enumerate() {
-                let bytes = store.read(&format!("{path}/{layer}"))?;
-                ensure!(bytes.len() == PAGE_ROWS * stride * 4, "invalid cache page");
-                memory.upload(start * stride, bytemuck::cast_slice(&bytes[..length]))?;
-                activity.restored_pages += 1;
-                activity.restored_bytes += length;
+            let rows = position.min(resident).saturating_sub(start).min(PAGE_ROWS);
+            if rows == 0 {
+                pages.push(DeviceMapping::allocate(elements)?);
+                continue;
             }
+            activity.restored_pages += layout.layers;
+            activity.restored_bytes += layout.layers * rows * stride * 4;
+            let private = format!("{prefix}/pages/{page}");
+            let memory = match shared.get(page) {
+                Some(hash) => {
+                    let _guard = store.lock("prefixes")?;
+                    let path = directory(hash);
+                    let key = format!("{path}/device");
+                    match store.open_device(&key, elements)? {
+                        Some(mapping) => {
+                            activity.device_page_hits += 1;
+                            mapping
+                        }
+                        None => {
+                            let source = match layout.restoration {
+                                Restoration::CommonPrefix => format!("{path}/layers"),
+                                Restoration::Checkpoint { .. } => private,
+                            };
+                            let mapping = load_page(store, &source, layout, rows)?;
+                            mapping.publish(store, &key)?;
+                            mapping
+                        }
+                    }
+                }
+                None => load_page(store, &private, layout, rows)?,
+            };
+            pages.push(memory);
         }
-        Ok((history, activity))
+        Ok((DeviceHistory::new(pages, layout.layers, stride)?, activity))
     }
 
     pub fn append(&mut self, store: &mut Store, layer: usize, row: &[f32]) -> Result<()> {
@@ -60,7 +80,7 @@ impl Session {
         self.activity.written_rows += 1;
         self.activity.page_allocation_calls += usize::from(allocated);
         if position < self.resident {
-            self.history[layer].upload(position * self.stride, stored)?;
+            self.history.upload(layer, position, stored)?;
         }
         Ok(())
     }
@@ -110,9 +130,25 @@ impl Session {
             selected
                 .extend_from_slice(&bytemuck::cast_slice::<_, f32>(page)[offset..offset + count]);
         }
-        self.history[layer].upload(0, &selected)?;
+        for (page, data) in selected.chunks(PAGE_ROWS * self.stride).enumerate() {
+            self.history.upload(layer, page * PAGE_ROWS, data)?;
+        }
         Ok(selected.len() / self.stride)
     }
+}
+
+fn load_page(store: &mut Store, path: &str, layout: Layout, rows: usize) -> Result<DeviceMapping> {
+    let layer_size = PAGE_ROWS * layout.stride;
+    let mut mapping = DeviceMapping::allocate(layer_size * layout.layers)?;
+    for layer in 0..layout.layers {
+        let bytes = store.read(&format!("{path}/{layer}"))?;
+        ensure!(bytes.len() == layer_size * 4, "invalid cache page");
+        mapping.upload(
+            layer * layer_size,
+            bytemuck::cast_slice(&bytes[..rows * layout.stride * 4]),
+        )?;
+    }
+    Ok(mapping)
 }
 
 fn write_row<'a>(

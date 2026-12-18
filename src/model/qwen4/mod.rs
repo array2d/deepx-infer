@@ -3,10 +3,7 @@ mod recurrent;
 mod sparse_attention;
 use super::{Decoder, Execution, Plan, chat::Template};
 use crate::{
-    computation::{
-        Matrix,
-        activation::{add, gated, normalize, rotate, sigmoid},
-    },
+    computation::activation::{add, gated, normalize, rotate, sigmoid},
     storage::session::{Layout, Restoration},
 };
 use anyhow::{Result, ensure};
@@ -75,10 +72,13 @@ impl Execution<'_> {
         };
         let mut output = Vec::with_capacity(rows);
         for first in (0..rows).step_by(4096) {
-            let data =
-                self.weights
-                    .read(self.store, &name, offset + first, (rows - first).min(4096))?;
-            output.extend(Matrix::new(&data, columns)?.apply(input, self.work)?);
+            let matrix = self.weights.projection_block(
+                self.store,
+                &name,
+                offset + first,
+                (rows - first).min(4096),
+            )?;
+            output.extend(matrix.apply(input, self.work)?);
         }
         Ok(output)
     }
@@ -206,7 +206,7 @@ impl Execution<'_> {
         let length = self.index(prefix, input, layer)?;
         let mut result = self
             .work
-            .attention(&query, &self.session.history[layer], length, 2)?;
+            .attention(&query, &self.session.history, layer, length, 2)?;
         for (output, head) in result
             .as_chunks_mut::<256>()
             .0

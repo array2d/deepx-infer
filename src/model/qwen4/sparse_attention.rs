@@ -120,7 +120,7 @@ mod tests {
         let length = select(&mut session, &mut store, 0, &[1.0; 512])?;
         assert_eq!(length, 2049);
         let result =
-            Workspace::new(64, 64)?.attention(&[0.0; 64], &session.history[0], length, 1)?;
+            Workspace::new(64, 64)?.attention(&[0.0; 64], &session.history, 0, length, 1)?;
         assert!((result[0] - 2.0).abs() < 1e-5);
         session.advance(42);
         session.commit(&mut store)?;

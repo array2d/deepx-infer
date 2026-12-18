@@ -1,5 +1,5 @@
 use super::Store;
-use crate::computation::DeviceBuffer;
+use crate::computation::DeviceHistory;
 use anyhow::{Result, ensure};
 use std::fs::File;
 
@@ -77,11 +77,12 @@ pub fn fork(store: &mut Store, source: &str, destination: &str) -> Result<()> {
 pub struct Session {
     lock: SessionLock,
     activity: CacheActivity,
-    pub history: Vec<DeviceBuffer>,
+    pub history: DeviceHistory,
     stride: usize,
     resident: usize,
     tokens: Vec<u32>,
     shared: Option<Vec<PageHash>>,
+    restoration: Restoration,
 }
 
 impl Session {
@@ -126,7 +127,13 @@ impl Session {
                 if previous == 0 {
                     store.delete_tree(&format!("{}/", lock.cache))?;
                 }
-                (previous, capacity.min(resident_rows), None)
+                if previous == 0 || capacity > resident_rows {
+                    lock.release_prefix(store)?;
+                }
+                let shared = (capacity <= resident_rows)
+                    .then(|| lock.owned(store))
+                    .transpose()?;
+                (previous, capacity.min(resident_rows), shared)
             }
         };
         let (history, activity) = Self::restore_pages(
@@ -145,6 +152,7 @@ impl Session {
             resident,
             tokens: consumed[..position].to_vec(),
             shared,
+            restoration: layout.restoration,
         })
     }
 
@@ -184,8 +192,13 @@ impl Session {
 
     pub fn commit(mut self, store: &mut Store) -> Result<CacheActivity> {
         if let Some(pages) = self.shared {
-            self.activity.published_pages =
-                self.lock.publish_prefix(store, &self.tokens, &pages)?;
+            self.activity.published_pages = self.lock.publish_prefix(
+                store,
+                &self.tokens,
+                &pages,
+                &self.history,
+                self.restoration,
+            )?;
         }
         store.write(
             &format!("{}/tokens", self.lock.cache),
@@ -261,7 +274,7 @@ mod tests {
         assert_eq!(restored.activity.restored_bytes, 129 * 128 * 4);
         let mut workspace = crate::computation::Workspace::new(64, 64)?;
         let output =
-            workspace.attention(&[0.0; 64], &restored.history[0], restored.position(), 1)?;
+            workspace.attention(&[0.0; 64], &restored.history, 0, restored.position(), 1)?;
         assert!(output.iter().all(|value| (value - 1.0).abs() < 1e-5));
         Ok(())
     }

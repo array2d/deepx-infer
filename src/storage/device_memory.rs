@@ -1,0 +1,116 @@
+use super::Store;
+use crate::computation::cuda_memory::{initialize, upload};
+use anyhow::{Result, ensure};
+use std::{
+    ffi::{CString, c_char, c_int, c_void},
+    ptr::{self, NonNull},
+};
+
+#[repr(C)]
+struct Mapping {
+    address: *mut f32,
+    length: u64,
+}
+
+unsafe extern "C" {
+    fn kvspaceDeviceAllocate(length: u64, mapping: *mut *mut Mapping) -> c_int;
+    fn kvspaceDevicePublish(
+        store: *mut c_void,
+        key: *const c_char,
+        mapping: *const Mapping,
+        attributes: *const c_void,
+        attributes_length: u16,
+    ) -> c_int;
+    fn kvspaceDeviceOpen(
+        store: *mut c_void,
+        key: *const c_char,
+        mapping: *mut *mut Mapping,
+    ) -> c_int;
+    fn kvspaceDeviceClose(mapping: *mut Mapping) -> c_int;
+}
+
+pub struct DeviceMapping(NonNull<Mapping>);
+
+impl DeviceMapping {
+    pub fn allocate(elements: usize) -> Result<Self> {
+        initialize()?;
+        let mut mapping = ptr::null_mut();
+        let status = unsafe { kvspaceDeviceAllocate((elements * 4) as u64, &mut mapping) };
+        ensure!(
+            status == 0,
+            "allocate {elements} device elements returned {status}"
+        );
+        Ok(Self(NonNull::new(mapping).unwrap()))
+    }
+
+    pub fn address(&self) -> *mut f32 {
+        unsafe { self.0.as_ref().address }
+    }
+
+    pub fn elements(&self) -> usize {
+        unsafe { self.0.as_ref().length as usize / 4 }
+    }
+
+    pub fn upload(&mut self, offset: usize, values: &[f32]) -> Result<()> {
+        ensure!(
+            offset + values.len() <= self.elements(),
+            "device mapping bounds"
+        );
+        unsafe { upload(self.address().wrapping_add(offset), values) }
+    }
+
+    pub fn publish(&self, store: &Store, key: &str) -> Result<()> {
+        let name = CString::new(key)?;
+        let status = unsafe {
+            kvspaceDevicePublish(
+                store.handle.as_ptr(),
+                name.as_ptr(),
+                self.0.as_ptr(),
+                ptr::null(),
+                0,
+            )
+        };
+        ensure!(
+            status == 0,
+            "publish device mapping {key} returned {status}"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for DeviceMapping {
+    fn drop(&mut self) {
+        let status = unsafe { kvspaceDeviceClose(self.0.as_ptr()) };
+        if status != 0 {
+            eprintln!("close device mapping returned {status}");
+        }
+    }
+}
+
+impl Store {
+    pub fn open_device(&mut self, key: &str, elements: usize) -> Result<Option<DeviceMapping>> {
+        initialize()?;
+        let name = CString::new(key)?;
+        let mut mapping = ptr::null_mut();
+        let status =
+            unsafe { kvspaceDeviceOpen(self.handle.as_ptr(), name.as_ptr(), &mut mapping) };
+        match status {
+            0 => {
+                let mapping = DeviceMapping(NonNull::new(mapping).unwrap());
+                ensure!(
+                    unsafe { mapping.0.as_ref().length } == (elements * 4) as u64,
+                    "invalid device length for {key}"
+                );
+                Ok(Some(mapping))
+            }
+            -2 => Ok(None),
+            -116 => {
+                if self.contains(key)? {
+                    self.invalidate(key)?;
+                }
+                Ok(None)
+            }
+            _ => anyhow::bail!("open device mapping {key} returned {status}"),
+        }
+    }
+}

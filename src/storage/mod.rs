@@ -1,3 +1,5 @@
+mod device_memory;
 mod kvspace;
+pub use device_memory::DeviceMapping;
 pub mod session;
 pub use kvspace::Store;
