@@ -7,7 +7,7 @@ mod storage;
 mod weight;
 
 use anyhow::Result;
-use inference::{Engine, sampling::Sampler};
+use inference::{Engine, configuration::InferenceStore};
 use model::deepseek;
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
@@ -17,6 +17,14 @@ use storage::{Store, session};
 fn main() -> Result<()> {
     let arguments: Vec<_> = env::args().skip(1).collect();
     match arguments.as_slice() {
+        [command, path] if command == "configuration" => {
+            let configuration = InferenceStore::open(Store::open(Path::new(path))?)?.load()?;
+            println!("{}", serde_json::to_string_pretty(&configuration)?);
+            Ok(())
+        }
+        [command, path, key, value] if command == "configure" => {
+            InferenceStore::open(Store::open(Path::new(path))?)?.set(key, value)
+        }
         [command, path, directory] if command == "publish-engram" => {
             deepseek::publish(&mut Store::open(Path::new(path))?, Path::new(directory))
         }
@@ -61,8 +69,13 @@ fn main() -> Result<()> {
         [command, path, name] if command == "release-session" => {
             session::release(&mut Store::open(Path::new(path))?, name)
         }
-        [command, path, port] if command == "serve" => {
-            service::serve(Engine::load(Store::open(Path::new(path))?)?, port.parse()?)
+        [command, path, port @ ..] if command == "serve" && port.len() <= 1 => {
+            let mut engine = Engine::load(Store::open(Path::new(path))?)?;
+            let port = match port.first() {
+                Some(value) => value.parse()?,
+                None => engine.configuration()?.port,
+            };
+            service::serve(engine, port)
         }
         [command, path, tokenizer, first, second] if command == "publish-jade" => {
             catalog::publish_qwen4(
@@ -75,15 +88,19 @@ fn main() -> Result<()> {
         [command, path, directory] if command == "publish" => {
             catalog::publish_qwen2(&mut Store::open(Path::new(path))?, Path::new(directory))
         }
-        [command, path, name, count, prompt] if command == "generate" => {
+        [command, path, name, count @ .., prompt] if command == "generate" && count.len() <= 1 => {
             let mut model = Engine::load(Store::open(Path::new(path))?)?;
-            let prompt = model.prepare(name, prompt, count.parse()?)?;
-            let result = model.generate(prompt, Sampler::new(0.0, 1, 1.0, 0)?, |_| Ok(()))?;
+            let mut configuration = model.configuration()?;
+            if let Some(count) = count.first() {
+                configuration.maximum_new_tokens = count.parse()?;
+            }
+            let prompt = model.prepare(name, prompt, configuration)?;
+            let result = model.generate(prompt, |_| Ok(()))?;
             println!("{}", serde_json::to_string(&result)?);
             Ok(())
         }
         _ => anyhow::bail!(
-            "publish-engram STORE MODEL_DIRECTORY | lookup-engram STORE TOKENS_JSON | engram-rows TOKENIZER_JSON TOKENS_JSON | publish STORE MODEL_DIRECTORY | publish-jade STORE TOKENIZER FIRST SECOND | generate STORE SESSION COUNT PROMPT | serve STORE PORT | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
+            "publish-engram STORE MODEL_DIRECTORY | lookup-engram STORE TOKENS_JSON | engram-rows TOKENIZER_JSON TOKENS_JSON | publish STORE MODEL_DIRECTORY | publish-jade STORE TOKENIZER FIRST SECOND | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] PROMPT | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
         ),
     }
 }

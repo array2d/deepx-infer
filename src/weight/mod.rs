@@ -158,6 +158,7 @@ impl Weights {
         name: &str,
         first: usize,
         rows: usize,
+        retained_blocks: usize,
     ) -> Result<Matrix> {
         let columns = self.shape(name)?.0;
         let key = format!("/device/blocks/{name}/{first}/{rows}");
@@ -167,7 +168,7 @@ impl Weights {
             None => {
                 let mut mapping = DeviceMapping::allocate(columns * rows)?;
                 mapping.upload(0, &self.read(store, name, first, rows)?)?;
-                store.publish_block(key, &mapping)?;
+                store.publish_block(key, &mapping, retained_blocks)?;
                 mapping
             }
         };
@@ -204,7 +205,7 @@ impl Weights {
             let index = row / tensor.page_rows();
             let start = row % tensor.page_rows();
             let rows = (first + count - row).min(tensor.page_rows() - start);
-            let page = store.read(&format!("/weights/{name}/{index}"))?;
+            let page = store.weight_page(name, index)?;
             dequantize(
                 tensor.format,
                 &page[start * stride..(start + rows) * stride],
@@ -237,10 +238,10 @@ mod tests {
             bytemuck::cast_slice(&data),
         )?;
         let weights = source.publish(&mut first)?;
-        weights.projection_block(&mut first, "matrix", 0, 1)?;
-        let imported = weights.projection_block(&mut second, "matrix", 0, 1)?;
+        weights.projection_block(&mut first, "matrix", 0, 1, 8)?;
+        let imported = weights.projection_block(&mut second, "matrix", 0, 1, 8)?;
         for index in 1..9 {
-            weights.projection_block(&mut first, "matrix", index, 1)?;
+            weights.projection_block(&mut first, "matrix", index, 1, 8)?;
         }
         assert!(!second.contains("/device/blocks/matrix/0/1")?);
         let mut work = crate::computation::Workspace::new(64, 64)?;

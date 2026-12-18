@@ -34,7 +34,7 @@ pub struct Parameters {
     rotation_base: f32,
     tie_word_embeddings: bool,
     #[serde(rename = "max_position_embeddings")]
-    maximum_positions: usize,
+    pub(crate) maximum_positions: usize,
     #[serde(rename = "eos_token_id")]
     end_token: u32,
     #[serde(rename = "bos_token_id")]
@@ -255,6 +255,7 @@ impl Decoder for Qwen2 {
             work,
             session,
             weights,
+            ..
         } = execution;
         let parameters = &self.parameters;
         let width = parameters.head_width();

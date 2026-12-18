@@ -1,28 +1,51 @@
 use anyhow::{Result, ensure};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
+use super::configuration::Configuration;
+use std::collections::HashSet;
+
 pub struct Sampler {
     temperature: f32,
     limit: usize,
     mass: f64,
+    repetition_penalty: f32,
+    seen: HashSet<u32>,
     random: StdRng,
 }
 
 impl Sampler {
-    pub fn new(temperature: f32, limit: usize, mass: f64, seed: u64) -> Result<Self> {
-        ensure!(
-            temperature.is_finite() && temperature >= 0.0 && mass > 0.0 && mass <= 1.0 && limit > 0,
-            "invalid sampling parameters"
-        );
-        Ok(Self {
-            temperature,
-            limit,
-            mass,
-            random: StdRng::seed_from_u64(seed),
-        })
+    pub fn new(configuration: &Configuration, input: &[u32]) -> Self {
+        Self {
+            temperature: configuration.temperature,
+            limit: configuration.top_k,
+            mass: configuration.top_p,
+            repetition_penalty: configuration.repetition_penalty,
+            seen: if configuration.repetition_penalty == 1.0 {
+                HashSet::new()
+            } else {
+                input.iter().copied().collect()
+            },
+            random: StdRng::seed_from_u64(configuration.seed),
+        }
     }
 
-    pub fn draw(&mut self, logits: &[f32]) -> Result<u32> {
+    pub fn draw(&mut self, logits: &mut [f32]) -> Result<u32> {
+        for &token in &self.seen {
+            let score = &mut logits[token as usize];
+            *score = if *score < 0.0 {
+                *score * self.repetition_penalty
+            } else {
+                *score / self.repetition_penalty
+            };
+        }
+        let token = self.select(logits)?;
+        if self.repetition_penalty != 1.0 {
+            self.seen.insert(token);
+        }
+        Ok(token)
+    }
+
+    fn select(&mut self, logits: &[f32]) -> Result<u32> {
         ensure!(
             !logits.is_empty() && logits.iter().all(|score| score.is_finite()),
             "invalid logits"
@@ -58,20 +81,45 @@ impl Sampler {
 mod tests {
     use super::*;
     #[test]
+    fn penalty_counts_each_prompt_and_generated_token_once() -> Result<()> {
+        let settings = Configuration {
+            repetition_penalty: 2.0,
+            ..Configuration::default()
+        };
+        let mut sampler = Sampler::new(&settings, &[0, 0, 1]);
+        let mut scores = [4.0, -2.0, 3.0];
+        assert_eq!(sampler.draw(&mut scores)?, 2);
+        assert_eq!(scores, [2.0, -4.0, 3.0]);
+        assert_eq!(sampler.draw(&mut [4.0, -2.0, 3.0])?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn seeded_distribution_and_cutoffs() -> Result<()> {
-        let mut first = Sampler::new(1.0, 2, 1.0, 17)?;
-        let mut second = Sampler::new(1.0, 2, 1.0, 17)?;
-        let mut nucleus = Sampler::new(1.0, 3, 0.5, 17)?;
+        let mut settings = Configuration {
+            temperature: 1.0,
+            top_k: 2,
+            seed: 17,
+            ..Configuration::default()
+        };
+        let mut first = Sampler::new(&settings, &[]);
+        let mut second = Sampler::new(&settings, &[]);
+        settings.top_k = 3;
+        settings.top_p = 0.5;
+        let mut nucleus = Sampler::new(&settings, &[]);
         let logits = [0.0, 1.0, 2.0];
         let mut seen = [false; 3];
         for _ in 0..100 {
-            let token = first.draw(&logits)?;
+            let token = first.select(&logits)?;
             seen[token as usize] = true;
-            assert_eq!(token, second.draw(&logits)?);
-            assert_eq!(nucleus.draw(&logits)?, 2);
+            assert_eq!(token, second.select(&logits)?);
+            assert_eq!(nucleus.select(&logits)?, 2);
         }
         assert_eq!(seen, [false, true, true]);
-        assert_eq!(Sampler::new(0.0, 1, 1.0, 1)?.draw(&[2.0, 2.0])?, 0);
+        assert_eq!(
+            Sampler::new(&Configuration::default(), &[]).draw(&mut [2.0, 2.0])?,
+            0
+        );
         Ok(())
     }
 }

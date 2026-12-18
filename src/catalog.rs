@@ -36,6 +36,7 @@ impl Catalog {
         };
         store.write("/model/tokenizer", &tokenizer)?;
         store.write("/model/config", &serde_json::to_vec(&catalog)?)?;
+        crate::inference::configuration::Configuration::publish(store, &catalog.architecture)?;
         store.write("/model/published", &[])
     }
 

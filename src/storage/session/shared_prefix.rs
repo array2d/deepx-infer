@@ -208,13 +208,13 @@ mod tests {
         let tokens = [1; PAGE_ROWS];
         let path =
             "/prefixes/0763f150206acd84ee1e742794bd3f622e4571579b8132a6c73ac6f2fcf1519b/layers/0";
-        let left = Session::start(&mut first, "left", &tokens, 129, LAYOUT)?;
-        let right = Session::start(&mut second, "right", &tokens, 129, LAYOUT)?;
+        let left = Session::start(&mut first, "left", &tokens, 129, LAYOUT, true)?;
+        let right = Session::start(&mut second, "right", &tokens, 129, LAYOUT, true)?;
         assert_eq!(fill(&mut first, left, &tokens)?, 1);
         let offset = first.resolve(path)?.unwrap();
         assert_eq!(fill(&mut second, right, &tokens)?, 0);
         assert_eq!(second.resolve(path)?, Some(offset));
-        let shared = Session::start(&mut second, "other", &[1; 129], 129, LAYOUT)?;
+        let shared = Session::start(&mut second, "other", &[1; 129], 129, LAYOUT, true)?;
         assert_eq!(shared.position(), 128);
         assert_eq!(shared.activity.shared_tokens, 128);
         assert_eq!(shared.activity.device_page_hits, 1);
@@ -241,13 +241,13 @@ mod tests {
             ..LAYOUT
         };
         let tokens = [3; PAGE_ROWS + 1];
-        let original = Session::start(&mut first, "original", &tokens, tokens.len(), layout)?;
+        let original = Session::start(&mut first, "original", &tokens, tokens.len(), layout, true)?;
         fill(&mut first, original, &tokens[..PAGE_ROWS])?;
         fork(&mut first, "original", "branch")?;
-        let restored = Session::start(&mut second, "branch", &tokens, tokens.len(), layout)?;
+        let restored = Session::start(&mut second, "branch", &tokens, tokens.len(), layout, true)?;
         assert_eq!(restored.activity.device_page_hits, 1);
         restored.commit(&mut second)?;
-        let sparse = Session::start(&mut second, "branch", &tokens, PAGE_ROWS * 3, layout)?;
+        let sparse = Session::start(&mut second, "branch", &tokens, PAGE_ROWS * 3, layout, true)?;
         assert_eq!(sparse.activity.device_page_hits, 0);
         assert_eq!(sparse.position(), PAGE_ROWS);
         assert!(second.contains("/sessions/branch/cache/pages/0/0")?);
@@ -265,12 +265,12 @@ mod tests {
             chain([0; 32], &tokens).nth(1).unwrap().0,
             chain([0; 32], &changed).nth(1).unwrap().0
         );
-        let original = Session::start(&mut store, "original", &tokens, 257, LAYOUT)?;
+        let original = Session::start(&mut store, "original", &tokens, 257, LAYOUT, true)?;
         assert_eq!(fill(&mut store, original, &tokens)?, 2);
-        let shared = Session::start(&mut store, "other", &[1; 257], 257, LAYOUT)?;
+        let shared = Session::start(&mut store, "other", &[1; 257], 257, LAYOUT, true)?;
         assert_eq!(shared.position(), 256);
         shared.commit(&mut store)?;
-        let shorter = Session::start(&mut store, "original", &[1, 1, 9], 3, LAYOUT)?;
+        let shorter = Session::start(&mut store, "original", &[1, 1, 9], 3, LAYOUT, true)?;
         assert_eq!(shorter.position(), 2);
         fill(&mut store, shorter, &[1, 1, 9])?;
         let private = store.read("/sessions/original/cache/pages/0/0")?;
@@ -278,7 +278,7 @@ mod tests {
         let (hash, _) = chain([0; 32], &tokens).next().unwrap();
         let shared = store.read(&format!("{}/layers/0", directory(&hash)))?;
         assert_eq!(bytemuck::cast_slice::<_, f32>(shared)[256], 1.0);
-        let unrelated = Session::start(&mut store, "unrelated", &changed, 257, LAYOUT)?;
+        let unrelated = Session::start(&mut store, "unrelated", &changed, 257, LAYOUT, true)?;
         assert_eq!(unrelated.position(), 0);
         Ok(())
     }

@@ -1,6 +1,6 @@
 use super::DeviceMapping;
 use anyhow::{Context, Result, ensure};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -53,6 +53,7 @@ pub struct Store {
     base: NonNull<u8>,
     directory: PathBuf,
     published_blocks: VecDeque<String>,
+    weight_pages: HashMap<String, NonNull<[u8]>>,
 }
 
 impl Store {
@@ -71,11 +72,17 @@ impl Store {
             base,
             directory,
             published_blocks: VecDeque::new(),
+            weight_pages: HashMap::new(),
         })
     }
 
-    pub fn publish_block(&mut self, key: String, mapping: &DeviceMapping) -> Result<()> {
-        if self.published_blocks.len() == 8 {
+    pub fn publish_block(
+        &mut self,
+        key: String,
+        mapping: &DeviceMapping,
+        retained_blocks: usize,
+    ) -> Result<()> {
+        while self.published_blocks.len() >= retained_blocks {
             let oldest = self.published_blocks.pop_front().unwrap();
             self.invalidate(&oldest)?;
         }
@@ -124,6 +131,27 @@ impl Store {
         Ok((header.wrapping_add(16), length))
     }
 
+    pub(crate) fn bind_body(&mut self, key: &str) -> Result<NonNull<[u8]>> {
+        let (body, length) = self.body(key)?;
+        Ok(NonNull::slice_from_raw_parts(
+            NonNull::new(body).unwrap(),
+            length,
+        ))
+    }
+
+    pub fn weight_page(&mut self, name: &str, page: usize) -> Result<&[u8]> {
+        let path = format!("/weights/{name}/{page}");
+        let address = match self.weight_pages.get(&path) {
+            Some(&address) => address,
+            None => {
+                let address = self.bind_body(&path)?;
+                self.weight_pages.insert(path, address);
+                address
+            }
+        };
+        Ok(unsafe { address.as_ref() })
+    }
+
     pub fn read(&mut self, key: &str) -> Result<&[u8]> {
         let (body, length) = self.body(key)?;
         Ok(unsafe { std::slice::from_raw_parts(body, length) })
@@ -136,6 +164,7 @@ impl Store {
     }
 
     pub fn allocate(&mut self, key: &str, length: usize) -> Result<&mut [u8]> {
+        self.weight_pages.remove(key);
         ensure!(
             length <= i32::MAX as usize - 16,
             "{key} exceeds one KVSpace value"
@@ -162,6 +191,7 @@ impl Store {
     }
 
     pub fn invalidate(&mut self, key: &str) -> Result<()> {
+        self.weight_pages.remove(key);
         let name = CString::new(key)?;
         let status = unsafe { kvspaceFree(self.handle.as_ptr(), name.as_ptr(), ptr::null()) };
         ensure!(status == 0, "release {key} returned {status}");
@@ -215,7 +245,14 @@ impl Store {
         }
     }
 
+    fn forget_weight_pages(&mut self, path: &str) {
+        if path.starts_with("/weights/") || "/weights/".starts_with(path) {
+            self.weight_pages.retain(|key, _| !key.starts_with(path));
+        }
+    }
+
     pub(super) fn copy_tree(&mut self, source: &str, destination: &str) -> Result<()> {
+        self.forget_weight_pages(destination);
         let source = CString::new(source)?;
         let destination = CString::new(destination)?;
         let status =
@@ -225,6 +262,7 @@ impl Store {
     }
 
     pub fn delete_tree(&mut self, path: &str) -> Result<()> {
+        self.forget_weight_pages(path);
         let prefix = CString::new(path)?;
         let status = unsafe { kvspaceDeltree(self.handle.as_ptr(), prefix.as_ptr()) };
         ensure!(status == 0, "release subtree returned {status}");
@@ -257,5 +295,33 @@ fn exclusive(directory: &Path, name: &str) -> Result<File> {
 impl Drop for Store {
     fn drop(&mut self) {
         unsafe { kvspaceClose(self.handle.as_ptr()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weight_page_addresses_expire_with_their_allocations() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let path = "/weights/embedding/0";
+        store.write(path, &[7; 32])?;
+        let address = store.weight_page("embedding", 0)?.as_ptr();
+        store.write("/sessions/sample/cache/tokens", &[4; 128])?;
+        store.delete_tree("/sessions/sample/")?;
+        assert_eq!(store.weight_page("embedding", 0)?.as_ptr(), address);
+        assert_eq!(store.weight_pages.len(), 1);
+        store.write(path, &[8; 8192])?;
+        assert!(store.weight_pages.is_empty());
+        assert_eq!(store.weight_page("embedding", 0)?, &[8; 8192]);
+        store.delete_tree("/weights/embedding/")?;
+        assert!(store.weight_page("embedding", 0).is_err());
+        store.write(path, &[5; 16])?;
+        assert_eq!(store.weight_page("embedding", 0)?, &[5; 16]);
+        store.invalidate(path)?;
+        assert!(store.weight_page("embedding", 0).is_err());
+        Ok(())
     }
 }

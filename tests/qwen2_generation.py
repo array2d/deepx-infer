@@ -28,11 +28,15 @@ def chat(question):
     )
 
 
-def expected(prompt, count):
+def expected(prompt, count, penalty=1.0):
     inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to("cuda")
     settings = GenerationConfig(do_sample=False, max_new_tokens=count, eos_token_id=reference.generation_config.eos_token_id, pad_token_id=tokenizer.pad_token_id)
-    output = reference.generate(**inputs, generation_config=settings)
+    output = reference.generate(**inputs, generation_config=settings, repetition_penalty=penalty)
     return output[0, inputs.input_ids.shape[1]:].tolist()
+
+
+def configure(key, value):
+    subprocess.run([binary, "configure", store, "/inference/" + key, str(value)], check=True)
 
 
 def run(session, prompt, count):
@@ -71,6 +75,16 @@ with tempfile.TemporaryDirectory(dir="target") as store:
         resumed = run("shared", prompt, 12)
         assert resumed["tokens"] == expected_tokens
         assert resumed["cached"] == result["prompt_tokens"] - 1
+    repeated_prompt = " hello" * 130 + " world"
+    configure("decoding/repetition_penalty", 1.1)
+    penalized = run("shared", repeated_prompt, 12)
+    assert penalized["cached"] == 130
+    assert penalized["tokens"] == expected(repeated_prompt, 12, 1.1)
+    configure("cache/reuse_prompt", "false")
+    fresh = run("shared", repeated_prompt, 12)
+    assert fresh["cached"] == 0 and fresh["tokens"] == penalized["tokens"]
+    configure("cache/reuse_prompt", "true")
+    configure("decoding/repetition_penalty", 1.0)
     isolated = run("isolated", first, 12)
     assert isolated["cached"] == 0
     assert isolated["tokens"] == expected(first, 12)
@@ -80,7 +94,8 @@ with tempfile.TemporaryDirectory(dir="target") as store:
     assert sorted(item["cached"] for item in parallel) == [0, isolated["prompt_tokens"] - 1]
     assert all(item["tokens"] == isolated["tokens"] for item in parallel)
     address = f"http://127.0.0.1:{arguments.port}"
-    server = subprocess.Popen([binary, "serve", store, str(arguments.port)])
+    configure("service/port", arguments.port)
+    server = subprocess.Popen([binary, "serve", store])
     try:
         for attempt in range(100):
             assert server.poll() is None
@@ -117,6 +132,15 @@ with tempfile.TemporaryDirectory(dir="target") as store:
         assert independent["choices"] == original["choices"]
         details = independent["usage"]["prompt_tokens_details"]
         assert details["cached_tokens"] == details["key_value_cache"]["shared_tokens"] == 128
+        configure("generation/maximum_new_tokens", 1)
+        configure("service/model_name", "live-test")
+        with urllib.request.urlopen(address + "/v1/models") as response:
+            assert json.load(response)["data"][0]["id"] == "live-test"
+        with request(dict(model="live-test", messages=body["messages"])) as response:
+            assert json.load(response)["usage"]["completion_tokens"] == 1
+        with request(dict(body, model="live-test")) as response:
+            assert json.load(response)["choices"][0]["message"]["content"] == isolated["text"]
+        configure("service/model_name", "qwen")
         sampled = dict(body, temperature=0.8, top_k=20, top_p=0.95, seed=42)
         with request(sampled) as left, request(sampled) as right:
             assert json.load(left)["choices"] == json.load(right)["choices"]

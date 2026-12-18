@@ -92,9 +92,14 @@ impl Session {
         prompt: &[u32],
         capacity: usize,
         layout: Layout,
+        reuse_prompt: bool,
     ) -> Result<Self> {
         let lock = SessionLock::acquire(store, name)?;
-        let consumed = &prompt[..prompt.len() - 1];
+        let consumed = if reuse_prompt {
+            &prompt[..prompt.len() - 1]
+        } else {
+            &[]
+        };
         let committed = store.contains(&lock.committed)?;
         let previous = if committed {
             let bytes = store.read(&format!("{}/tokens", lock.cache))?;
@@ -242,7 +247,7 @@ mod tests {
     fn restored_pages_feed_device_attention() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
-        let mut session = Session::start(&mut store, "parent", &[1], 130, LAYOUT)?;
+        let mut session = Session::start(&mut store, "parent", &[1], 130, LAYOUT, true)?;
         for _ in 0..PAGE_ROWS {
             session.append(&mut store, 0, &[0.0; 128])?;
             session.advance(1);
@@ -262,14 +267,14 @@ mod tests {
         fork(&mut store, "parent", "branch")?;
         assert!(fork(&mut store, "parent", "parent").is_err());
         assert!(fork(&mut store, "parent", "branch").is_err());
-        let mut shorter = Session::start(&mut store, "parent", &[1, 2], 2, LAYOUT)?;
+        let mut shorter = Session::start(&mut store, "parent", &[1, 2], 2, LAYOUT, true)?;
         shorter.append(&mut store, 0, &[0.0; 128])?;
         shorter.advance(2);
         shorter.commit(&mut store)?;
         assert!(!store.contains("/sessions/parent/cache/pages/1/0")?);
         assert!(store.contains("/sessions/branch/cache/pages/1/0")?);
         release(&mut store, "parent")?;
-        let restored = Session::start(&mut store, "branch", &[1; 130], 130, LAYOUT)?;
+        let restored = Session::start(&mut store, "branch", &[1; 130], 130, LAYOUT, true)?;
         assert_eq!(restored.activity.restored_pages, 2);
         assert_eq!(restored.activity.restored_bytes, 129 * 128 * 4);
         let mut workspace = crate::computation::Workspace::new(64, 64)?;
@@ -283,12 +288,12 @@ mod tests {
     fn missing_page_cannot_be_reported_as_hit() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
-        let mut session = Session::start(&mut store, "broken", &[7], 2, LAYOUT)?;
+        let mut session = Session::start(&mut store, "broken", &[7], 2, LAYOUT, true)?;
         session.append(&mut store, 0, &[1.0; 128])?;
         session.advance(7);
         session.commit(&mut store)?;
         store.invalidate("/sessions/broken/cache/pages/0/0")?;
-        let error = Session::start(&mut store, "broken", &[7, 8], 2, LAYOUT)
+        let error = Session::start(&mut store, "broken", &[7, 8], 2, LAYOUT, true)
             .err()
             .unwrap();
         assert!(

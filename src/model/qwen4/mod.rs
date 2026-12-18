@@ -71,12 +71,13 @@ impl Execution<'_> {
             None => (0, total),
         };
         let mut output = Vec::with_capacity(rows);
-        for first in (0..rows).step_by(4096) {
+        for first in (0..rows).step_by(self.configuration.projection_rows) {
             let matrix = self.weights.projection_block(
                 self.store,
                 &name,
                 offset + first,
-                (rows - first).min(4096),
+                (rows - first).min(self.configuration.projection_rows),
+                self.configuration.retained_blocks,
             )?;
             output.extend(matrix.apply(input, self.work)?);
         }

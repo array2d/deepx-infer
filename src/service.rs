@@ -1,7 +1,4 @@
-use crate::{
-    inference::{Engine, sampling::Sampler},
-    model::chat::Message,
-};
+use crate::{inference::Engine, model::chat::Message};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,6 +18,7 @@ struct Completion {
     temperature: Option<f32>,
     top_k: Option<usize>,
     top_p: Option<f64>,
+    repetition_penalty: Option<f32>,
     seed: Option<u64>,
     session: Option<String>,
 }
@@ -43,36 +41,42 @@ fn event(writer: &mut dyn Write, data: &str) -> Result<()> {
 
 fn complete(mut request: Request, model: &mut Engine) -> Result<()> {
     let body = (|| -> Result<_> {
+        let mut settings = model.configuration()?;
         let mut bytes = Vec::new();
         request
             .as_reader()
-            .take(1_048_577)
+            .take(settings.maximum_request_bytes + 1)
             .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 1_048_576, "request too large");
+        ensure!(
+            bytes.len() as u64 <= settings.maximum_request_bytes,
+            "request too large"
+        );
         let completion: Completion = serde_json::from_slice(&bytes)?;
 
-        ensure!(completion.model == "qwen", "use model qwen");
-        let sampler = Sampler::new(
-            completion.temperature.unwrap_or(0.0),
-            completion.top_k.unwrap_or(usize::MAX),
-            completion.top_p.unwrap_or(1.0),
-            completion.seed.unwrap_or(0),
-        )?;
-        let prompt = model.chat(
-            completion.session.as_deref().unwrap_or("default"),
-            &completion.messages,
-            completion.max_tokens.unwrap_or(128),
-        )?;
-        Ok((completion.stream.unwrap_or(false), prompt, sampler))
+        ensure!(completion.model == settings.model_name, "unknown model");
+        settings.temperature = completion.temperature.unwrap_or(settings.temperature);
+        settings.top_k = completion.top_k.unwrap_or(settings.top_k);
+        settings.top_p = completion.top_p.unwrap_or(settings.top_p);
+        settings.repetition_penalty = completion
+            .repetition_penalty
+            .unwrap_or(settings.repetition_penalty);
+        settings.seed = completion.seed.unwrap_or(settings.seed);
+        settings.maximum_new_tokens = completion.max_tokens.unwrap_or(settings.maximum_new_tokens);
+        let stream = completion.stream.unwrap_or(settings.stream);
+        let session = completion
+            .session
+            .unwrap_or_else(|| settings.default_session.clone());
+        let prompt = model.chat(&session, &completion.messages, settings)?;
+        Ok((stream, prompt, completion.model))
     })();
-    let (streaming, prompt, sampler) = match body {
+    let (streaming, prompt, model_name) = match body {
         Ok(data) => data,
         Err(error) => return respond(request, 400, json!({"error":{"message":error.to_string()}})),
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let identifier = format!("chatcmpl-{}", now.as_nanos());
     let chunk = |delta: Value, finish: Option<&str>| {
-        json!({"id":identifier,"object":"chat.completion.chunk","created":now.as_secs(),"model":"qwen","choices":[{"index":0,"delta":delta,"finish_reason":finish}]}).to_string()
+        json!({"id":identifier,"object":"chat.completion.chunk","created":now.as_secs(),"model":model_name,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]}).to_string()
     };
 
     if streaming {
@@ -82,7 +86,7 @@ fn complete(mut request: Request, model: &mut Engine) -> Result<()> {
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n"
         )?;
         event(&mut output, &chunk(json!({"role":"assistant"}), None))?;
-        let generation = model.generate(prompt, sampler, |text| {
+        let generation = model.generate(prompt, |text| {
             event(&mut output, &chunk(json!({"content":text}), None))
         })?;
         let finish = generation.finish_reason();
@@ -92,13 +96,13 @@ fn complete(mut request: Request, model: &mut Engine) -> Result<()> {
         return Ok(());
     }
 
-    let generation = model.generate(prompt, sampler, |_| Ok(()))?;
+    let generation = model.generate(prompt, |_| Ok(()))?;
     let finish = generation.finish_reason();
     let generated = generation.tokens.len();
     respond(
         request,
         200,
-        json!({"id":identifier,"object":"chat.completion","created":now.as_secs(),"model":"qwen","choices":[{"index":0,"message":{"role":"assistant","content":generation.text},"finish_reason":finish}],"usage":{"prompt_tokens":generation.prompt_tokens,"completion_tokens":generated,"total_tokens":generated+generation.prompt_tokens,"prompt_tokens_details":{"cached_tokens":generation.cached,"key_value_cache":generation.key_value_cache}}}),
+        json!({"id":identifier,"object":"chat.completion","created":now.as_secs(),"model":model_name,"choices":[{"index":0,"message":{"role":"assistant","content":generation.text},"finish_reason":finish}],"usage":{"prompt_tokens":generation.prompt_tokens,"completion_tokens":generated,"total_tokens":generated+generation.prompt_tokens,"prompt_tokens_details":{"cached_tokens":generation.cached,"key_value_cache":generation.key_value_cache}}}),
     )
 }
 
@@ -110,7 +114,7 @@ pub fn serve(mut model: Engine, port: u16) -> Result<()> {
             (&Method::Get, "/v1/models") => respond(
                 request,
                 200,
-                json!({"object":"list","data":[{"id":"qwen","object":"model","owned_by":"local","created":0}]}),
+                json!({"object":"list","data":[{"id":model.configuration()?.model_name,"object":"model","owned_by":"local","created":0}]}),
             ),
             (&Method::Post, "/v1/chat/completions") => complete(request, &mut model),
             _ => respond(

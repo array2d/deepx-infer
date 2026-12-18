@@ -34,6 +34,7 @@ pub struct Execution<'a> {
     pub store: &'a mut Store,
     pub work: &'a mut Workspace,
     pub session: &'a mut Session,
+    pub configuration: &'a crate::inference::configuration::Configuration,
 }
 
 pub trait Decoder {

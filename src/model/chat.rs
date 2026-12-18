@@ -1,3 +1,4 @@
+use crate::inference::configuration::Configuration;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
@@ -13,16 +14,13 @@ pub enum Template {
 }
 
 impl Template {
-    pub fn render(&self, messages: &[Message]) -> Result<String> {
+    pub fn render(&self, messages: &[Message], configuration: &Configuration) -> Result<String> {
         ensure!(!messages.is_empty(), "missing messages");
-        let (system, assistant) = match self {
-            Self::Qwen4 => ("Reasoning effort is set to off.", "<think></think>"),
-            Self::Qwen2 if messages[0].role == "system" => ("", ""),
-            Self::Qwen2 => (
-                "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.",
-                "",
-            ),
+        let system = match self {
+            Self::Qwen2 if messages[0].role == "system" => "",
+            _ => &configuration.system_prompt,
         };
+        let assistant = &configuration.assistant_prefix;
         let mut prompt = String::new();
         if !system.is_empty() {
             prompt.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
@@ -60,12 +58,19 @@ mod tests {
         let messages: Vec<Message> = serde_json::from_str(
             r#"[{"role":"system","content":"Answer briefly."},{"role":"assistant","content":"OK"}]"#,
         )?;
-        let dense = Template::Qwen2.render(&messages)?;
+        let dense = Template::Qwen2.render(&messages, &Configuration::default())?;
         assert_eq!(
             dense,
             "<|im_start|>system\nAnswer briefly.<|im_end|>\n<|im_start|>assistant\nOK<|im_end|>\n<|im_start|>assistant\n"
         );
-        let hybrid = Template::Qwen4.render(&messages)?;
+        let hybrid = Template::Qwen4.render(
+            &messages,
+            &Configuration {
+                system_prompt: "Reasoning effort is set to off.".into(),
+                assistant_prefix: "<think></think>".into(),
+                ..Configuration::default()
+            },
+        )?;
         assert!(hybrid.starts_with("<|im_start|>system\nReasoning effort is set to off."));
         assert_eq!(hybrid.matches("<think></think>").count(), 2);
         Ok(())

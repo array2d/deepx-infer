@@ -98,7 +98,7 @@ mod tests {
     fn sparse_selection_and_checkpoint() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
-        let mut session = Session::start(&mut store, "one", &[42], 2060, LAYOUT)?;
+        let mut session = Session::start(&mut store, "one", &[42], 2060, LAYOUT, true)?;
         session.state(&mut store, "delta", 1)?[0] = 37.0;
         let mut row = [0.0; 128];
         for position in 0..2053 {
@@ -126,13 +126,13 @@ mod tests {
         session.commit(&mut store)?;
         crate::storage::session::fork(&mut store, "one", "branch")?;
         crate::storage::session::release(&mut store, "one")?;
-        let restored = Session::start(&mut store, "branch", &[42; 2054], 2060, LAYOUT)?;
+        let restored = Session::start(&mut store, "branch", &[42; 2054], 2060, LAYOUT, true)?;
         assert_eq!(restored.position(), 2053);
         assert_eq!(restored.state(&mut store, "delta", 1)?[0], 37.0);
         assert_eq!(restored.index_page(&mut store, 0, 0)?[0], 3.0);
         drop(restored);
         assert!(crate::storage::session::fork(&mut store, "branch", "other").is_err());
-        let interrupted = Session::start(&mut store, "branch", &[42; 2054], 2060, LAYOUT)?;
+        let interrupted = Session::start(&mut store, "branch", &[42; 2054], 2060, LAYOUT, true)?;
         assert_eq!(interrupted.position(), 0);
         assert_eq!(interrupted.state(&mut store, "delta", 1)?[0], 0.0);
         Ok(())
