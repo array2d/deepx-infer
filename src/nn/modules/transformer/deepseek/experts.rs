@@ -234,6 +234,7 @@ impl Experts {
     }
 
     pub fn select(&mut self, layer: usize, input: &[f32]) -> Result<Vec<Route>> {
+        measure!("route");
         let bias = self.biases.get(&layer).context("unloaded layer")?;
         let primary = &mut self.workers[0];
         let input: Vec<_> = input
@@ -247,6 +248,7 @@ impl Experts {
     }
 
     pub fn forward(&mut self, layer: usize, routes: &[Route]) -> Result<Vec<f32>> {
+        measure!("expert_execution");
         let (primary, peers) = self.workers.split_first_mut().unwrap();
         primary.work.apply(
             &primary.weights[&layer],
@@ -260,6 +262,7 @@ impl Experts {
             if peer.local(routes).next().is_none() {
                 continue;
             }
+            measure!("peer_round_trip");
             peer.work.receive(&primary.work)?;
             peer.evaluate(layer, routes, true)?;
             primary.work.merge(&peer.work)?;

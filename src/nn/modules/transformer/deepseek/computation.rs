@@ -110,6 +110,7 @@ impl ExpertWorkspace {
         coefficient: f32,
         first: bool,
     ) -> Result<()> {
+        measure!("expert_application");
         let width = self.input.size;
         let intermediate = self.gate.size;
         let matrix = width * intermediate;

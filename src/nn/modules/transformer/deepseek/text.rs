@@ -193,6 +193,7 @@ impl TransformerDecoder for Decoder {
         work: &mut Workspace,
         blocks: &mut [TokenBlock<'_>],
     ) -> Result<Vec<f32>> {
+        measure!("forward");
         let mut hidden = Vec::new();
         let mut rows = Vec::new();
         for block in blocks.iter() {
@@ -209,6 +210,7 @@ impl TransformerDecoder for Decoder {
         let mut previous = vec![[1., 0., 0., 0.]; rows.len()];
         for layer in 0..LAYERS {
             if let Ok(index) = engram::LAYERS.binary_search(&layer) {
+                measure!("engram");
                 let mut embeddings = Vec::with_capacity(rows.len() * 6144);
                 for positions in &rows {
                     embeddings.extend(
@@ -253,6 +255,7 @@ impl TransformerDecoder for Decoder {
                     .zip(mixes.as_chunks_mut::<24>().0)
                     .zip(&mut previous)
                 {
+                    measure!("mix_input");
                     let normalization = inverse_norm(stream);
                     for value in &mut *values {
                         *value *= normalization;
@@ -274,6 +277,7 @@ impl TransformerDecoder for Decoder {
                         &inputs,
                     )?
                 } else {
+                    measure!("experts");
                     let mut results = Vec::with_capacity(inputs.len());
                     for input in inputs.as_chunks::<WIDTH>().0 {
                         let routes = self.experts.select(layer, input)?;
@@ -288,6 +292,7 @@ impl TransformerDecoder for Decoder {
                     .zip(outputs.as_chunks::<WIDTH>().0)
                     .zip(coefficients)
                 {
+                    measure!("mix_output");
                     mix.expand(stream, output);
                 }
             }
@@ -309,6 +314,7 @@ impl TransformerDecoder for Decoder {
         if selected.is_empty() {
             return Ok(selected);
         }
+        measure!("head");
         self.projections.forward(work, "head", &selected)
     }
 }

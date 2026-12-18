@@ -204,6 +204,7 @@ impl Projections {
         name: &str,
         input: &[f32],
     ) -> Result<Vec<f32>> {
+        measure!("projection");
         let (matrix, mapping) = &self.0[name];
         let columns = matrix.columns;
         let rows = matrix.rows / matrix.groups;
@@ -231,6 +232,7 @@ impl Projections {
                         false,
                     )
                 } else {
+                    measure!("grouped_projection");
                     project_grouped(
                         weight,
                         scale,

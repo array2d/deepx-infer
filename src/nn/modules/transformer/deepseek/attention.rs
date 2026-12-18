@@ -155,6 +155,7 @@ impl Attention {
         layer: usize,
         input: &[f32],
     ) -> Result<Vec<f32>> {
+        measure!("attention");
         let root = format!("layers/{layer}/attn");
         let mut latent = projections.forward(work, &format!("{root}/wq_a"), input)?;
         let gain = vector(store, &format!("{root}/q_norm/weight"), 1280)?;
@@ -188,6 +189,7 @@ impl Attention {
         let mut index = 0;
         for block in blocks {
             for offset in 0..block.tokens.len() {
+                measure!("attention_position");
                 let position = block.session.position() + offset;
                 let range = index * HEAD..(index + 1) * HEAD;
                 block

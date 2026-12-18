@@ -74,6 +74,7 @@ pub(crate) fn initialize() -> Result<()> {
 }
 
 pub(crate) unsafe fn upload<T>(destination: *mut T, source: &[T]) -> Result<()> {
+    measure!("upload", std::mem::size_of_val(source));
     check(unsafe {
         cudaMemcpy(
             destination.cast(),
@@ -138,12 +139,14 @@ impl DeviceBuffer {
 
     pub fn copy_from_peer(&mut self, device: i32, source: &Self, peer: i32) -> Result<()> {
         ensure!(self.size == source.size, "peer transfer length mismatch");
+        measure!("peer_copy", self.size * 4);
         check(unsafe { cudaMemcpyPeer(self.address, device, source.address, peer, self.size * 4) })
     }
 
     pub(crate) fn download(&self, length: usize) -> Result<Vec<f32>> {
         ensure!(length <= self.size, "device download exceeds allocation");
         let mut values = vec![0.0; length];
+        measure!("download", length * 4);
         check(unsafe { cudaMemcpy(values.as_mut_ptr(), self.address, length * 4, 2) })?;
         Ok(values)
     }

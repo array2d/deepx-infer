@@ -193,6 +193,8 @@ impl Engine {
     }
 
     pub(crate) fn step(&mut self, prompts: &mut [Prompt]) -> Result<()> {
+        #[cfg(feature = "inference-profile")]
+        let start_time = crate::inference_profile::begin();
         let batch = prompts.len();
         let mut blocks = prompts
             .iter_mut()
@@ -208,6 +210,8 @@ impl Engine {
             .into_iter()
             .map(|block| (block.tokens, block.score_from, block.draft_limit))
             .collect::<Vec<_>>();
+        #[cfg(feature = "inference-profile")]
+        let evaluated = positions.iter().map(|(tokens, _, _)| tokens.len()).sum();
         let expected: usize = positions
             .iter()
             .map(|(tokens, start, _)| tokens.len() - start)
@@ -256,6 +260,7 @@ impl Engine {
             }
             rows.for_each(drop);
             if count > 1 {
+                measure!("accept");
                 prompt.session.accept(
                     self.store.storage(),
                     prompt.session.position() - count + consumed,
@@ -263,6 +268,8 @@ impl Engine {
             }
             prompt.session.publish_completed(self.store.storage())?;
         }
+        #[cfg(feature = "inference-profile")]
+        crate::inference_profile::finish(start_time, batch, evaluated, expected);
         Ok(())
     }
 
