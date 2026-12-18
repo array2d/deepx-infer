@@ -58,10 +58,12 @@ impl Prompt {
         self.activity.iterations += 1;
         self.activity.peak_batch_requests = self.activity.peak_batch_requests.max(batch);
         let position = self.session.position();
-        let end = self
-            .history
-            .len()
-            .min(position + self.configuration.prefill_chunk);
+        let end = speculation::prefill_end(
+            position,
+            &self.history,
+            self.session.prior_tokens(),
+            &self.configuration,
+        );
         let mut tokens = self.history[position..end].to_vec();
         let score_from = tokens.len() - usize::from(end == self.history.len());
         if position + 1 == self.history.len() {

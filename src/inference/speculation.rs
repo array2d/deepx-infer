@@ -9,6 +9,20 @@ pub struct DecodingActivity {
     pub session_proposals: usize,
 }
 
+pub(super) fn prefill_end(
+    position: usize,
+    history: &[u32],
+    prior: &[u32],
+    configuration: &super::configuration::Configuration,
+) -> usize {
+    let reserve_anchor = configuration.speculative_tokens > 0
+        && position + configuration.prefill_chunk >= history.len()
+        && position + 1 < history.len()
+        && prior.len() > history.len()
+        && prior.starts_with(history);
+    (position + configuration.prefill_chunk).min(history.len() - usize::from(reserve_anchor))
+}
+
 pub fn propose<'a>(
     history: &'a [u32],
     prior: &'a [u32],
@@ -24,23 +38,49 @@ pub fn propose<'a>(
             true,
         );
     }
-    if history.len() <= matching {
-        return (&[], false);
-    }
-    let suffix = &history[history.len() - matching..];
-    let Some(start) = history[..history.len() - 1]
-        .windows(matching)
-        .rposition(|window| window == suffix)
-    else {
+    let Some(start) = history.len().checked_sub(matching) else {
         return (&[], false);
     };
-    let next = start + matching;
-    (&history[next..history.len().min(next + limit)], false)
+    let suffix = &history[start..];
+    for (tokens, from_session) in [(history, false), (prior, true)] {
+        if let Some(index) = tokens
+            .windows(matching + 1)
+            .rposition(|window| window.starts_with(suffix))
+        {
+            let next = index + matching;
+            return (&tokens[next..tokens.len().min(next + limit)], from_session);
+        }
+    }
+    (&[], false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chunked_prefill_preserves_the_first_verification_position() {
+        let configuration = crate::inference::configuration::Configuration {
+            speculative_tokens: 4,
+            prefill_chunk: 4,
+            ..Default::default()
+        };
+        let prior = [1, 2, 3, 4, 5, 6, 7, 8];
+        let history = &prior[..6];
+        assert_eq!(prefill_end(0, history, &prior, &configuration), 4);
+        assert_eq!(prefill_end(4, history, &prior, &configuration), 5);
+        assert_eq!(prefill_end(5, history, &prior, &configuration), 6);
+        assert_eq!(prefill_end(4, history, &[], &configuration), 6);
+    }
+
+    #[test]
+    fn suffix_can_reuse_a_divergent_session() {
+        assert_eq!(
+            propose(&[1, 2, 3], &[7, 2, 3, 4, 5, 2, 3], 2, 2),
+            (&[4, 5][..], true)
+        );
+        assert_eq!(propose(&[2, 3], &[7, 2, 3], 2, 2), (&[][..], false));
+    }
+
     #[test]
     fn candidates_are_bounded_by_verified_history() {
         assert_eq!(
