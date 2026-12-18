@@ -1,12 +1,19 @@
-use crate::inference::{Engine, chat::Message};
+use crate::inference::{Engine, Generation, Prompt, chat::Message, configuration::Configuration};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
+    sync::{
+        Arc,
+        mpsc::{self, Sender, SyncSender},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tiny_http::{Header, Method, Request, Response, Server};
+
+const CONNECTIONS: usize = crate::inference::configuration::BATCH_LIMIT + 2;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +28,7 @@ struct Completion {
     repetition_penalty: Option<f32>,
     seed: Option<u64>,
     session: Option<String>,
+    speculative_tokens: Option<usize>,
 }
 
 fn respond(request: Request, status: u16, value: Value) -> Result<()> {
@@ -39,9 +47,51 @@ fn event(writer: &mut dyn Write, data: &str) -> Result<()> {
     Ok(())
 }
 
-fn complete(mut request: Request, model: &mut Engine) -> Result<()> {
-    let body = (|| -> Result<_> {
-        let mut settings = model.configuration()?;
+enum Reply {
+    Start,
+    Text(String),
+    Finish(Generation),
+    Error(u16, String),
+}
+
+struct Submission {
+    session: Option<String>,
+    messages: Vec<Message>,
+    configuration: Configuration,
+    reply: SyncSender<Reply>,
+}
+
+enum Command {
+    Configuration(SyncSender<Configuration>),
+    Generate(Box<Submission>),
+}
+
+fn serve_request(mut request: Request, commands: &Sender<Command>) -> Result<()> {
+    let configuration = || -> Result<Configuration> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        commands.send(Command::Configuration(sender))?;
+        Ok(receiver.recv()?)
+    };
+    match (request.method(), request.url()) {
+        (&Method::Get, "/health") => return respond(request, 200, json!({"status":"ok"})),
+        (&Method::Get, "/v1/models") => {
+            return respond(
+                request,
+                200,
+                json!({"object":"list","data":[{"id":configuration()?.model_name,"object":"model","owned_by":"local"}]}),
+            );
+        }
+        (&Method::Post, "/v1/chat/completions") => (),
+        _ => {
+            return respond(
+                request,
+                404,
+                json!({"error":{"message":"unknown endpoint"}}),
+            );
+        }
+    }
+    let mut settings = configuration()?;
+    let parsed = (|| -> Result<Completion> {
         let mut bytes = Vec::new();
         request
             .as_reader()
@@ -51,81 +101,226 @@ fn complete(mut request: Request, model: &mut Engine) -> Result<()> {
             bytes.len() as u64 <= settings.maximum_request_bytes,
             "request too large"
         );
-        let completion: Completion = serde_json::from_slice(&bytes)?;
-
-        ensure!(completion.model == settings.model_name, "unknown model");
-        settings.temperature = completion.temperature.unwrap_or(settings.temperature);
-        settings.top_k = completion.top_k.unwrap_or(settings.top_k);
-        settings.top_p = completion.top_p.unwrap_or(settings.top_p);
-        settings.repetition_penalty = completion
-            .repetition_penalty
-            .unwrap_or(settings.repetition_penalty);
-        settings.seed = completion.seed.unwrap_or(settings.seed);
-        settings.maximum_new_tokens = completion.max_tokens.unwrap_or(settings.maximum_new_tokens);
-        let stream = completion.stream.unwrap_or(settings.stream);
-        let session = completion
-            .session
-            .unwrap_or_else(|| settings.default_session.clone());
-        let prompt = model.chat(&session, &completion.messages, settings)?;
-        Ok((stream, prompt, completion.model))
+        let body: Completion = serde_json::from_slice(&bytes)?;
+        ensure!(body.model == settings.model_name, "unknown model");
+        Ok(body)
     })();
-    let (streaming, prompt, model_name) = match body {
-        Ok(data) => data,
+    let body = match parsed {
+        Ok(body) => body,
         Err(error) => return respond(request, 400, json!({"error":{"message":error.to_string()}})),
     };
+    settings.temperature = body.temperature.unwrap_or(settings.temperature);
+    settings.top_k = body.top_k.unwrap_or(settings.top_k);
+    settings.top_p = body.top_p.unwrap_or(settings.top_p);
+    settings.repetition_penalty = body
+        .repetition_penalty
+        .unwrap_or(settings.repetition_penalty);
+    settings.seed = body.seed.unwrap_or(settings.seed);
+    settings.maximum_new_tokens = body.max_tokens.unwrap_or(settings.maximum_new_tokens);
+    settings.speculative_tokens = body
+        .speculative_tokens
+        .unwrap_or(settings.speculative_tokens);
+    settings.stream = body.stream.unwrap_or(settings.stream);
+    let (reply, events) = mpsc::sync_channel(64);
+    commands.send(Command::Generate(Box::new(Submission {
+        session: body.session,
+        messages: body.messages,
+        configuration: settings,
+        reply,
+    })))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let identifier = format!("chatcmpl-{}", now.as_nanos());
+    let model = body.model;
     let chunk = |delta: Value, finish: Option<&str>| {
-        json!({"id":identifier,"object":"chat.completion.chunk","created":now.as_secs(),"model":model_name,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]}).to_string()
+        json!({"id":identifier,"object":"chat.completion.chunk","created":now.as_secs(),"model":model,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]}).to_string()
     };
-
-    if streaming {
-        let mut output = request.into_writer();
-        write!(
-            output,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n"
-        )?;
-        event(&mut output, &chunk(json!({"role":"assistant"}), None))?;
-        let generation = model.generate(prompt, |text| {
-            event(&mut output, &chunk(json!({"content":text}), None))
-        })?;
-        let finish = generation.finish_reason();
-        event(&mut output, &chunk(json!({}), Some(finish)))?;
-        event(&mut output, "[DONE]")?;
-        output.write_all(b"0\r\n\r\n")?;
-        return Ok(());
-    }
-
-    let generation = model.generate(prompt, |_| Ok(()))?;
-    let finish = generation.finish_reason();
-    let generated = generation.tokens.len();
-    respond(
-        request,
-        200,
-        json!({"id":identifier,"object":"chat.completion","created":now.as_secs(),"model":model_name,"choices":[{"index":0,"message":{"role":"assistant","content":generation.text},"finish_reason":finish}],"usage":{"prompt_tokens":generation.prompt_tokens,"completion_tokens":generated,"total_tokens":generated+generation.prompt_tokens,"prompt_tokens_details":{"cached_tokens":generation.cached,"key_value_cache":generation.key_value_cache}}}),
-    )
-}
-
-pub fn serve(mut model: Engine, port: u16) -> Result<()> {
-    let server = Server::http(("127.0.0.1", port)).map_err(anyhow::Error::from_boxed)?;
-    for request in server.incoming_requests() {
-        let result = match (request.method(), request.url()) {
-            (&Method::Get, "/health") => respond(request, 200, json!({"status":"ok"})),
-            (&Method::Get, "/v1/models") => respond(
+    match events.recv()? {
+        Reply::Error(status, message) => {
+            respond(request, status, json!({"error":{"message":message}}))
+        }
+        Reply::Finish(generation) => {
+            let generated = generation.tokens.len();
+            respond(
                 request,
                 200,
-                json!({"object":"list","data":[{"id":model.configuration()?.model_name,"object":"model","owned_by":"local","created":0}]}),
-            ),
-            (&Method::Post, "/v1/chat/completions") => complete(request, &mut model),
-            _ => respond(
-                request,
-                404,
-                json!({"error":{"message":"unknown endpoint"}}),
-            ),
-        };
-        if let Err(error) = result {
-            eprintln!("{error:#}");
+                json!({"id":identifier,"object":"chat.completion","created":now.as_secs(),"model":model,
+                "choices":[{"index":0,"message":{"role":"assistant","content":generation.text},"finish_reason":generation.finish_reason()}],
+                "usage":{"prompt_tokens":generation.prompt_tokens,"completion_tokens":generated,"total_tokens":generation.prompt_tokens+generated,
+                "decoding":generation.decoding,"prompt_tokens_details":{"cached_tokens":generation.cached,"key_value_cache":generation.key_value_cache}}}),
+            )
+        }
+        Reply::Start => {
+            let mut output = request.into_writer();
+            write!(
+                output,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n"
+            )?;
+            event(&mut output, &chunk(json!({"role":"assistant"}), None))?;
+            loop {
+                match events.recv()? {
+                    Reply::Text(text) => event(&mut output, &chunk(json!({"content":text}), None))?,
+                    Reply::Finish(generation) => {
+                        event(
+                            &mut output,
+                            &chunk(json!({}), Some(generation.finish_reason())),
+                        )?;
+                        event(&mut output, "[DONE]")?;
+                        output.write_all(b"0\r\n\r\n")?;
+                        return Ok(());
+                    }
+                    Reply::Error(_, message) => anyhow::bail!(message),
+                    Reply::Start => unreachable!(),
+                }
+            }
+        }
+        Reply::Text(_) => unreachable!(),
+    }
+}
+
+struct Client {
+    name: String,
+    temporary: bool,
+    streaming: bool,
+    sent: usize,
+    reply: SyncSender<Reply>,
+}
+
+fn admit(
+    engine: &mut Engine,
+    nonce: u64,
+    submission: Submission,
+    clients: &mut Vec<Client>,
+    prompts: &mut Vec<Prompt>,
+) {
+    let Submission {
+        session,
+        messages,
+        configuration,
+        reply,
+    } = submission;
+    let busy = |name: &str| clients.iter().any(|client| client.name == name);
+    let temporary = session.is_none() && busy(&configuration.default_session);
+    let name = if temporary {
+        (0..)
+            .map(|slot| format!("batch-{nonce}-{slot}"))
+            .find(|name| !busy(name))
+            .unwrap()
+    } else {
+        session.unwrap_or_else(|| configuration.default_session.clone())
+    };
+    if busy(&name) {
+        let _ = reply.try_send(Reply::Error(409, "session already active".into()));
+        return;
+    }
+    let streaming = configuration.stream;
+    match engine.chat(&name, &messages, configuration) {
+        Ok(prompt) => {
+            if streaming {
+                let _ = reply.try_send(Reply::Start);
+            }
+            prompts.push(prompt);
+            clients.push(Client {
+                name,
+                temporary,
+                streaming,
+                sent: 0,
+                reply,
+            });
+        }
+        Err(error) => {
+            let status = if error.is::<std::fs::TryLockError>() {
+                409
+            } else {
+                400
+            };
+            let _ = reply.try_send(Reply::Error(status, error.to_string()));
         }
     }
-    Ok(())
+}
+
+pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
+    let server = Arc::new(Server::http(("127.0.0.1", port)).map_err(anyhow::Error::from_boxed)?);
+    let (sender, commands) = mpsc::channel();
+    for _ in 0..CONNECTIONS {
+        let server = server.clone();
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                if let Err(error) = serve_request(request, &sender) {
+                    eprintln!("{error:#}");
+                }
+            }
+        });
+    }
+    drop(sender);
+    let nonce = rand::random();
+    let mut clients: Vec<Client> = Vec::new();
+    let mut prompts = Vec::new();
+    let mut waiting = VecDeque::new();
+    loop {
+        let first = if prompts.is_empty() && waiting.is_empty() {
+            Some(commands.recv()?)
+        } else {
+            None
+        };
+        for command in first
+            .into_iter()
+            .chain(commands.try_iter())
+            .take(CONNECTIONS)
+        {
+            match command {
+                Command::Configuration(reply) => {
+                    let _ = reply.try_send(engine.configuration()?);
+                }
+                Command::Generate(submission) => waiting.push_back(*submission),
+            }
+        }
+        while waiting
+            .front()
+            .is_some_and(|submission| prompts.len() < submission.configuration.maximum_requests)
+        {
+            admit(
+                &mut engine,
+                nonce,
+                waiting.pop_front().unwrap(),
+                &mut clients,
+                &mut prompts,
+            );
+        }
+        if prompts.is_empty() {
+            continue;
+        }
+        let result = engine.step(&mut prompts);
+        for index in (0..prompts.len()).rev() {
+            let client = &mut clients[index];
+            let prompt = &prompts[index];
+            let mut disconnected = false;
+            if result.is_ok() && client.streaming && client.sent < prompt.text.len() {
+                disconnected = client
+                    .reply
+                    .try_send(Reply::Text(prompt.text[client.sent..].into()))
+                    .is_err();
+                client.sent = prompt.text.len();
+            }
+            if result.is_ok() && !disconnected && !prompt.done() {
+                continue;
+            }
+            let client = clients.swap_remove(index);
+            let reply = {
+                let prompt = prompts.swap_remove(index);
+                match &result {
+                    Err(error) => Reply::Error(500, error.to_string()),
+                    Ok(()) if disconnected => Reply::Error(499, "stream closed".into()),
+                    Ok(()) => match engine.finish(prompt) {
+                        Ok(generation) => Reply::Finish(generation),
+                        Err(error) => Reply::Error(500, error.to_string()),
+                    },
+                }
+            };
+            let _ = client.reply.try_send(reply);
+            if client.temporary {
+                engine.release(&client.name)?;
+            }
+        }
+    }
 }

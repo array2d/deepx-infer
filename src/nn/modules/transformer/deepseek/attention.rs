@@ -294,7 +294,7 @@ mod tests {
             session.commit(&mut store)?;
         }
         let mut store = Store::open(directory.path())?;
-        let session = Session::start(&mut store, "pair", &[12, 13], 3, layout, true)?;
+        let mut session = Session::start(&mut store, "pair", &[12, 13], 3, layout, true)?;
         assert_eq!(session.position(), 1);
         let pending = session.state(&mut store, "compressor/2", 2 * HEAD)?;
         let mut row = [6.; HEAD];

@@ -33,7 +33,7 @@ impl SessionLock {
         ensure!(!name.is_empty() && name.len() <= 100, "invalid session");
         Ok(Self {
             name: name.into(),
-            _guard: store.lock(&format!("session-{name}"))?,
+            _guard: store.try_lock(&format!("session-{name}"))?,
             cache: format!("/sessions/{name}/cache"),
             committed: format!("/sessions/{name}/ready"),
         })
@@ -74,7 +74,21 @@ pub fn fork(store: &mut Store, source: &str, destination: &str) -> Result<()> {
     store.write(&destination.committed, &[])
 }
 
+struct PendingRow {
+    position: usize,
+    layer: usize,
+    values: Vec<f32>,
+}
+struct PendingState {
+    position: usize,
+    key: String,
+    values: Vec<f32>,
+}
 pub struct Session {
+    prior_tokens: Vec<u32>,
+    speculative_start: usize,
+    pending_rows: Vec<PendingRow>,
+    pending_state: Vec<PendingState>,
     lock: SessionLock,
     activity: CacheActivity,
     pub history: DeviceHistory,
@@ -101,10 +115,14 @@ impl Session {
             &[]
         };
         let committed = store.contains(&lock.committed)?;
+        let mut prior_tokens = Vec::new();
         let previous = if committed {
             let bytes = store.read(&format!("{}/tokens", lock.cache))?;
             let history: &[u32] = bytemuck::try_cast_slice(bytes)
                 .map_err(|_| anyhow::anyhow!("invalid token history"))?;
+            if reuse_prompt {
+                prior_tokens.extend_from_slice(history);
+            }
             let length = match layout.restoration {
                 Restoration::CommonPrefix => consumed
                     .iter()
@@ -150,6 +168,10 @@ impl Session {
             shared.as_deref().unwrap_or_default(),
         )?;
         Ok(Self {
+            prior_tokens,
+            speculative_start: usize::MAX,
+            pending_rows: Vec::new(),
+            pending_state: Vec::new(),
             lock,
             activity,
             history,
@@ -159,6 +181,33 @@ impl Session {
             shared,
             restoration: layout.restoration,
         })
+    }
+
+    pub(crate) fn prior_tokens(&self) -> &[u32] {
+        &self.prior_tokens
+    }
+
+    pub(crate) fn begin_verification(&mut self) {
+        self.speculative_start = self.position() + 1;
+    }
+
+    pub(crate) fn accept(&mut self, store: &mut Store, position: usize) -> Result<()> {
+        assert!((self.speculative_start..=self.position()).contains(&position));
+        self.tokens.truncate(position);
+        self.speculative_start = usize::MAX;
+        for row in std::mem::take(&mut self.pending_rows) {
+            if row.position < position {
+                self.persist_row(store, row.layer, row.position, &row.values)?;
+            }
+        }
+        for state in self.pending_state.drain(..) {
+            if state.position < position {
+                store
+                    .existing_mut(&state.key, state.values.len() * 4)?
+                    .copy_from_slice(bytemuck::cast_slice(&state.values));
+            }
+        }
+        Ok(())
     }
 
     pub fn position(&self) -> usize {
@@ -175,13 +224,31 @@ impl Session {
     }
 
     pub fn state<'a>(
-        &self,
+        &'a mut self,
         store: &'a mut Store,
         name: &str,
         size: usize,
     ) -> Result<&'a mut [f32]> {
         let path = format!("{}/state/{name}", self.lock.cache);
-        let bytes = if self.position() == 0 {
+        let position = self.position();
+        if position >= self.speculative_start {
+            let values = match self
+                .pending_state
+                .iter()
+                .rev()
+                .find(|entry| entry.key == path)
+            {
+                Some(entry) => entry.values.clone(),
+                None => bytemuck::cast_slice(store.existing_mut(&path, size * 4)?).to_vec(),
+            };
+            self.pending_state.push(PendingState {
+                position,
+                key: path,
+                values,
+            });
+            return Ok(&mut self.pending_state.last_mut().unwrap().values);
+        }
+        let bytes = if position == 0 {
             let bytes = store.allocate(&path, size * 4)?;
             bytes.fill(0);
             bytes
@@ -195,16 +262,22 @@ impl Session {
         self.tokens.push(token);
     }
 
-    pub fn commit(mut self, store: &mut Store) -> Result<CacheActivity> {
-        if let Some(pages) = self.shared {
-            self.activity.published_pages = self.lock.publish_prefix(
+    pub(crate) fn publish_completed(&mut self, store: &mut Store) -> Result<()> {
+        ensure!(self.speculative_start == usize::MAX, "unverified session");
+        if let Some(pages) = &mut self.shared {
+            self.activity.published_pages += self.lock.publish_prefix(
                 store,
                 &self.tokens,
-                &pages,
+                pages,
                 &self.history,
                 self.restoration,
             )?;
         }
+        Ok(())
+    }
+
+    pub fn commit(mut self, store: &mut Store) -> Result<CacheActivity> {
+        self.publish_completed(store)?;
         store.write(
             &format!("{}/tokens", self.lock.cache),
             bytemuck::cast_slice(&self.tokens),
@@ -307,6 +380,31 @@ mod tests {
                 .to_string()
                 .contains("missing /sessions/broken/cache/pages/0/0")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_drafts_do_not_mutate_checkpoint_state() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let layout = Layout {
+            restoration: Restoration::Checkpoint { resident_rows: 512 },
+            ..LAYOUT
+        };
+        let mut request = Session::start(&mut store, "draft", &[3], 5, layout, true)?;
+        request.begin_verification();
+        for value in [3, 4, 5, 6] {
+            let state = request.state(&mut store, "compressor/2", 1)?;
+            state[0] += value as f32;
+            request.append(&mut store, 0, &[value as f32; 128])?;
+            request.advance(value);
+        }
+        request.accept(&mut store, 2)?;
+        assert_eq!(request.commit(&mut store)?.written_rows, 2);
+        let mut next = Session::start(&mut store, "draft", &[3, 4, 9], 5, layout, true)?;
+        assert_eq!(next.position(), 2);
+        assert_eq!(next.state(&mut store, "compressor/2", 1)?, [7.0]);
+        assert_eq!(next.prior_tokens(), [3, 4]);
         Ok(())
     }
 }

@@ -78,6 +78,7 @@ impl ExpertWorkspace {
                 self.sum.address,
                 count as i32,
                 width as i32,
+                1,
             )
         })?;
         check(unsafe { quantize_vector(self.partial.address, self.input.address, width as i32) })?;

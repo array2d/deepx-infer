@@ -91,6 +91,12 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn try_lock(&self, name: &str) -> Result<File> {
+        let file = lock_file(&self.directory, name)?;
+        file.try_lock()?;
+        Ok(file)
+    }
+
     pub fn lock(&self, name: &str) -> Result<File> {
         exclusive(&self.directory, name)
     }
@@ -276,6 +282,12 @@ impl Store {
 }
 
 fn exclusive(directory: &Path, name: &str) -> Result<File> {
+    let file = lock_file(directory, name)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn lock_file(directory: &Path, name: &str) -> Result<File> {
     ensure!(
         !name.is_empty()
             && name
@@ -288,7 +300,6 @@ fn exclusive(directory: &Path, name: &str) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(directory.join(format!("{name}.lock")))?;
-    file.lock()?;
     Ok(file)
 }
 

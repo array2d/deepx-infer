@@ -1,4 +1,6 @@
-use super::super::{Execution, Plan, TransformerDecoder, chat::Template};
+use super::super::{
+    Execution, Plan, TokenBlock, TransformerDecoder, Weights, Workspace, chat::Template,
+};
 use super::{
     Engram,
     attention::Attention,
@@ -173,6 +175,7 @@ impl TransformerDecoder for Decoder {
     fn plan(&self) -> Plan {
         Plan {
             context: 512,
+            speculative: true,
             vocabulary: VOCABULARY,
             stops: vec![1],
             layout: Layout {
@@ -185,7 +188,40 @@ impl TransformerDecoder for Decoder {
         }
     }
 
-    fn forward(&mut self, execution: &mut Execution<'_>, token: u32) -> Result<Vec<f32>> {
+    fn forward(
+        &mut self,
+        store: &mut Store,
+        weights: &Weights,
+        work: &mut Workspace,
+        blocks: &mut [TokenBlock<'_>],
+    ) -> Result<Vec<f32>> {
+        let mut selected = Vec::new();
+        for block in blocks {
+            let mut execution = Execution {
+                store,
+                weights,
+                work,
+                configuration: block.configuration,
+                session: block.session,
+            };
+            for (index, &token) in block.tokens.iter().enumerate() {
+                let mut hidden = self.forward_token(&mut execution, token)?;
+                execution.session.advance(token);
+                if index >= block.score_from {
+                    normalize(&mut hidden, &vector(execution.store, "norm/weight", WIDTH)?);
+                    selected.extend(hidden);
+                }
+            }
+        }
+        if selected.is_empty() {
+            return Ok(selected);
+        }
+        self.projections.forward(work, "head", &selected)
+    }
+}
+
+impl Decoder {
+    fn forward_token(&mut self, execution: &mut Execution<'_>, token: u32) -> Result<Vec<f32>> {
         let mut hidden = execution
             .weights
             .read(execution.store, "deepseek/embed/weight", token as usize, 1)?
@@ -255,16 +291,6 @@ impl TransformerDecoder for Decoder {
             }
         }
         Ok(collapse(&hidden, previous))
-    }
-
-    fn logits(&self, execution: &mut Execution<'_>, hidden: &[f32]) -> Result<Vec<f32>> {
-        let mut normalized = hidden.to_vec();
-        normalize(
-            &mut normalized,
-            &vector(execution.store, "norm/weight", WIDTH)?,
-        );
-        self.projections
-            .forward(execution.work, "head", &normalized)
     }
 }
 

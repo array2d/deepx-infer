@@ -132,13 +132,14 @@ mod tests {
         session.commit(&mut store)?;
         crate::storage::session::fork(&mut store, "one", "branch")?;
         crate::storage::session::release(&mut store, "one")?;
-        let restored = Session::start(&mut store, "branch", &[42; 2054], 2060, LAYOUT, true)?;
+        let mut restored = Session::start(&mut store, "branch", &[42; 2054], 2060, LAYOUT, true)?;
         assert_eq!(restored.position(), 2053);
         assert_eq!(restored.state(&mut store, "delta", 1)?[0], 37.0);
         assert_eq!(restored.index_page(&mut store, 0, 0)?[0], 3.0);
         drop(restored);
         assert!(crate::storage::session::fork(&mut store, "branch", "other").is_err());
-        let interrupted = Session::start(&mut store, "branch", &[42; 2054], 2060, LAYOUT, true)?;
+        let mut interrupted =
+            Session::start(&mut store, "branch", &[42; 2054], 2060, LAYOUT, true)?;
         assert_eq!(interrupted.position(), 0);
         assert_eq!(interrupted.state(&mut store, "delta", 1)?[0], 0.0);
         Ok(())

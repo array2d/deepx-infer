@@ -12,6 +12,7 @@ unsafe extern "C" {
         result: *mut f32,
         rows: c_int,
         columns: c_int,
+        batch: c_int,
     ) -> c_int;
 
     fn project_signed8(
@@ -20,6 +21,7 @@ unsafe extern "C" {
         result: *mut f32,
         rows: c_int,
         columns: c_int,
+        batch: c_int,
     ) -> c_int;
 
 }
@@ -77,10 +79,15 @@ impl Linear {
 
     pub fn forward(&self, input: &[f32], work: &mut Workspace) -> Result<Vec<f32>> {
         let rows = self.rows;
+        let batch = input.len() / self.columns;
         ensure!(
-            input.len() == self.columns && rows <= work.output.size,
+            batch > 0
+                && input.len() == batch * self.columns
+                && batch * rows <= i32::MAX as usize
+                && input.len() <= i32::MAX as usize,
             "projection shape"
         );
+        work.reserve(input.len(), batch * rows)?;
         work.input.upload(0, input)?;
         let weight = self.data.address().cast::<u8>().wrapping_add(self.offset);
         let vector = work.input.address;
@@ -88,15 +95,20 @@ impl Linear {
         let columns = self.columns as i32;
         check(unsafe {
             match self.format {
-                ProjectionFormat::Float32E8M23 => {
-                    project(weight.cast(), vector, output, rows as i32, columns)
-                }
+                ProjectionFormat::Float32E8M23 => project(
+                    weight.cast(),
+                    vector,
+                    output,
+                    rows as i32,
+                    columns,
+                    batch as i32,
+                ),
                 ProjectionFormat::Quantized8 => {
-                    project_signed8(weight, vector, output, rows as i32, columns)
+                    project_signed8(weight, vector, output, rows as i32, columns, batch as i32)
                 }
             }
         })?;
-        work.output.download(rows)
+        work.output.download(batch * rows)
     }
 }
 
@@ -113,6 +125,13 @@ mod tests {
         let matrix = Linear::view(Rc::new(data), 0, ProjectionFormat::Float32E8M23, 65, 2)?;
         let result = matrix.forward(&[1.0; 65], &mut work)?;
         assert_eq!(result, [2080.0, 6305.0]);
+        for count in [2, 3, 4, 5, 8] {
+            let input: Vec<_> = (1..=count).flat_map(|number| [number as f32; 65]).collect();
+            let expected: Vec<_> = (1..=count)
+                .flat_map(|number| [2080.0 * number as f32, 6305.0 * number as f32])
+                .collect();
+            assert_eq!(matrix.forward(&input, &mut work)?, expected);
+        }
         Ok(())
     }
 

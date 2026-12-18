@@ -1,12 +1,13 @@
 pub mod chat;
 pub mod configuration;
 mod sampling;
+mod speculation;
 use crate::{
     catalog::Catalog,
     inference::chat::Message,
     nn::{
         TransformerDecoder, Workspace,
-        modules::transformer::{Execution, Plan},
+        modules::transformer::{Plan, TokenBlock},
     },
     storage::{
         Store,
@@ -17,6 +18,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use configuration::{Configuration, InferenceStore};
 use sampling::Sampler;
+use speculation::DecodingActivity;
 use std::time::Instant;
 use tokenizers::Tokenizer;
 
@@ -31,9 +33,61 @@ pub struct Engine {
 
 pub struct Prompt {
     started: Instant,
-    session: Session,
-    input: Vec<u32>,
+    first_sample: Option<Instant>,
+    pub(crate) session: Session,
+    history: Vec<u32>,
+    prompt_tokens: usize,
+    cached: usize,
     configuration: Configuration,
+    sampler: Sampler,
+    pub(crate) text: String,
+    pending: Vec<u32>,
+    prefix: String,
+    prefix_index: usize,
+    stopped: bool,
+    activity: DecodingActivity,
+}
+
+impl Prompt {
+    pub(crate) fn done(&self) -> bool {
+        self.stopped
+            || self.history.len() - self.prompt_tokens == self.configuration.maximum_new_tokens
+    }
+
+    fn block(&mut self, batch: usize) -> TokenBlock<'_> {
+        self.activity.iterations += 1;
+        self.activity.peak_batch_requests = self.activity.peak_batch_requests.max(batch);
+        let position = self.session.position();
+        let end = self
+            .history
+            .len()
+            .min(position + self.configuration.prefill_chunk);
+        let mut tokens = self.history[position..end].to_vec();
+        let score_from = tokens.len() - usize::from(end == self.history.len());
+        if position + 1 == self.history.len() {
+            let remaining =
+                self.configuration.maximum_new_tokens - (self.history.len() - self.prompt_tokens);
+            let limit = self.configuration.speculative_tokens.min(remaining - 1);
+            let (draft, from_session) = speculation::propose(
+                &self.history,
+                self.session.prior_tokens(),
+                self.configuration.matching_tokens,
+                limit,
+            );
+            if !draft.is_empty() {
+                self.activity.proposed_tokens += draft.len();
+                self.activity.session_proposals += usize::from(from_session) * draft.len();
+                tokens.extend_from_slice(draft);
+                self.session.begin_verification();
+            }
+        }
+        TokenBlock {
+            session: &mut self.session,
+            configuration: &self.configuration,
+            tokens,
+            score_from,
+        }
+    }
 }
 
 impl Engine {
@@ -58,6 +112,10 @@ impl Engine {
         })
     }
 
+    pub(crate) fn release(&mut self, name: &str) -> Result<()> {
+        crate::storage::session::release(self.store.storage(), name)
+    }
+
     pub fn configuration(&mut self) -> Result<Configuration> {
         self.store.load()
     }
@@ -79,6 +137,10 @@ impl Engine {
         configuration: Configuration,
     ) -> Result<Prompt> {
         configuration.validate()?;
+        ensure!(
+            configuration.speculative_tokens == 0 || self.plan.speculative,
+            "speculation requires a decoder with reversible cache state"
+        );
         let count = configuration.maximum_new_tokens;
         let started = Instant::now();
         let encoded = self
@@ -106,79 +168,128 @@ impl Engine {
         )?;
         Ok(Prompt {
             started,
+            first_sample: None,
+            cached: session.position(),
             session,
-            input: input.to_vec(),
+            history: input.to_vec(),
+            prompt_tokens: input.len(),
+            sampler: Sampler::new(&configuration, input),
             configuration,
+            text: String::new(),
+            pending: Vec::new(),
+            prefix: String::new(),
+            prefix_index: 0,
+            stopped: false,
+            activity: DecodingActivity::default(),
+        })
+    }
+
+    pub(crate) fn step(&mut self, prompts: &mut [Prompt]) -> Result<()> {
+        let batch = prompts.len();
+        let mut blocks = prompts
+            .iter_mut()
+            .map(|prompt| prompt.block(batch))
+            .collect::<Vec<_>>();
+        let mut logits = self.decoder.forward(
+            self.store.storage(),
+            &self.weights,
+            &mut self.work,
+            &mut blocks,
+        )?;
+        let positions = blocks
+            .into_iter()
+            .map(|block| (block.tokens, block.score_from))
+            .collect::<Vec<_>>();
+        let expected: usize = positions
+            .iter()
+            .map(|(tokens, start)| tokens.len() - start)
+            .sum();
+        ensure!(
+            logits.len() == self.plan.vocabulary * expected,
+            "unexpected logits"
+        );
+        let mut scores = logits.chunks_exact_mut(self.plan.vocabulary);
+        for (prompt, (tokens, start)) in prompts.iter_mut().zip(positions) {
+            let count = tokens.len() - start;
+            let mut rows = scores.by_ref().take(count);
+            let mut consumed = 0;
+            for (index, row) in rows.by_ref().enumerate() {
+                let token = prompt.sampler.draw(row)?;
+                prompt.first_sample.get_or_insert_with(Instant::now);
+                prompt.history.push(token);
+                consumed += 1;
+                let accepted = tokens.get(start + index + 1) == Some(&token);
+                prompt.activity.accepted_tokens += usize::from(accepted);
+                if self.plan.stops.contains(&token) {
+                    prompt.stopped = true;
+                    break;
+                }
+                if let Some(piece) = tokenizers::tokenizer::step_decode_stream(
+                    &self.tokenizer,
+                    vec![token],
+                    true,
+                    &mut prompt.pending,
+                    &mut prompt.prefix,
+                    &mut prompt.prefix_index,
+                )
+                .map_err(anyhow::Error::from_boxed)?
+                {
+                    prompt.text.push_str(&piece);
+                }
+                if !accepted {
+                    break;
+                }
+            }
+            rows.for_each(drop);
+            if count > 1 {
+                prompt.session.accept(
+                    self.store.storage(),
+                    prompt.session.position() - count + consumed,
+                )?;
+            }
+            prompt.session.publish_completed(self.store.storage())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self, mut prompt: Prompt) -> Result<Generation> {
+        let first = prompt.first_sample.unwrap();
+        let tokens = prompt.history.split_off(prompt.prompt_tokens);
+        let decode_tokens_per_second =
+            (tokens.len() > 1).then(|| (tokens.len() - 1) as f64 / first.elapsed().as_secs_f64());
+        let key_value_cache = prompt.session.commit(self.store.storage())?;
+        Ok(Generation {
+            tokens,
+            text: prompt.text,
+            prompt_tokens: prompt.prompt_tokens,
+            cached: prompt.cached,
+            stopped: prompt.stopped,
+            decode_tokens_per_second,
+            first_token_seconds: first.duration_since(prompt.started).as_secs_f64(),
+            key_value_cache,
+            decoding: prompt.activity,
         })
     }
 
     pub fn generate(
         &mut self,
-        prompt: Prompt,
+        mut prompt: Prompt,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<Generation> {
-        let Prompt {
-            started,
-            mut session,
-            input,
-            configuration,
-        } = prompt;
-        let count = configuration.maximum_new_tokens;
-        let mut sampler = Sampler::new(&configuration, &input);
-        let cached = session.position();
-        let mut execution = Execution {
-            store: self.store.storage(),
-            weights: &self.weights,
-            work: &mut self.work,
-            session: &mut session,
-            configuration: &configuration,
-        };
-        for &token in &input[cached..input.len() - 1] {
-            self.decoder.forward(&mut execution, token)?;
-            execution.session.advance(token);
-        }
-        let mut token = input[input.len() - 1];
-        let mut tokens = Vec::new();
-        let mut stream = self.tokenizer.decode_stream(true);
-        let mut text = String::new();
-        let mut stopped = false;
-        let mut first_sample = None;
-        for _ in 0..count {
-            let hidden = self.decoder.forward(&mut execution, token)?;
-            execution.session.advance(token);
-            let mut logits = self.decoder.logits(&mut execution, &hidden)?;
-            token = sampler.draw(&mut logits)?;
-            first_sample.get_or_insert_with(Instant::now);
-            tokens.push(token);
-            if self.plan.stops.contains(&token) {
-                stopped = true;
-                break;
-            }
-            if let Some(piece) = stream.step(token).map_err(anyhow::Error::from_boxed)? {
-                emit(&piece)?;
-                text.push_str(&piece);
+        while !prompt.done() {
+            let offset = prompt.text.len();
+            self.step(std::slice::from_mut(&mut prompt))?;
+            if prompt.text.len() > offset {
+                emit(&prompt.text[offset..])?;
             }
         }
-        let first_sample = first_sample.unwrap();
-        let first_token_seconds = first_sample.duration_since(started).as_secs_f64();
-        let decode_tokens_per_second = (tokens.len() > 1)
-            .then(|| (tokens.len() - 1) as f64 / first_sample.elapsed().as_secs_f64());
-        let key_value_cache = session.commit(self.store.storage())?;
-        Ok(Generation {
-            tokens,
-            text,
-            prompt_tokens: input.len(),
-            cached,
-            stopped,
-            decode_tokens_per_second,
-            first_token_seconds,
-            key_value_cache,
-        })
+        self.finish(prompt)
     }
 }
 
 #[derive(serde::Serialize)]
 pub struct Generation {
+    pub decoding: DecodingActivity,
     pub tokens: Vec<u32>,
     pub text: String,
     pub prompt_tokens: usize,

@@ -1,7 +1,9 @@
 mod parameters;
 mod recurrent;
 mod sparse_attention;
-use super::{Execution, Plan, TransformerDecoder, chat::Template};
+use super::{
+    Execution, Plan, Store, TokenBlock, TransformerDecoder, Weights, Workspace, chat::Template,
+};
 use crate::{
     nn::functional::{add, gated, rms_norm, rotate, sigmoid},
     storage::session::{Layout, Restoration},
@@ -31,6 +33,7 @@ impl TransformerDecoder for Parameters {
     fn plan(&self) -> Plan {
         Plan {
             context: 1_048_576,
+            speculative: false,
             vocabulary: VOCABULARY,
             stops: vec![248044, 248046],
             layout: Layout {
@@ -45,13 +48,32 @@ impl TransformerDecoder for Parameters {
         }
     }
 
-    fn forward(&mut self, execution: &mut Execution<'_>, token: u32) -> Result<Vec<f32>> {
-        execution.forward(self, token)
-    }
-
-    fn logits(&self, execution: &mut Execution<'_>, hidden: &[f32]) -> Result<Vec<f32>> {
-        let (output, _) = execution.mix("output_hc", hidden, "down")?;
-        execution.project("output", &output)
+    fn forward(
+        &mut self,
+        store: &mut Store,
+        weights: &Weights,
+        work: &mut Workspace,
+        blocks: &mut [TokenBlock<'_>],
+    ) -> Result<Vec<f32>> {
+        let mut logits = Vec::new();
+        for block in blocks {
+            let mut execution = Execution {
+                store,
+                weights,
+                work,
+                configuration: block.configuration,
+                session: block.session,
+            };
+            for (index, &token) in block.tokens.iter().enumerate() {
+                let hidden = execution.forward(self, token)?;
+                execution.session.advance(token);
+                if index >= block.score_from {
+                    let (output, _) = execution.mix("output_hc", &hidden, "down")?;
+                    logits.extend(execution.project("output", &output)?);
+                }
+            }
+        }
+        Ok(logits)
     }
 }
 

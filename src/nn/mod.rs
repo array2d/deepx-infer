@@ -11,6 +11,16 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    fn reserve(&mut self, input: usize, output: usize) -> Result<()> {
+        if input > self.input.size {
+            self.input = DeviceBuffer::new(input)?;
+        }
+        if output > self.output.size {
+            self.output = DeviceBuffer::new(output)?;
+        }
+        Ok(())
+    }
+
     pub fn new(maximum: usize) -> Result<Self> {
         Ok(Self {
             input: DeviceBuffer::new(maximum)?,

@@ -10,44 +10,44 @@ rows = language.dynamic("rows")
 columns = language.dynamic("columns")
 
 
-@language.prim_func
-def projection(
-    weight: language.Tensor((rows, columns), "float32"),
-    vector: language.Tensor((columns,), "float32"),
-    result: language.Tensor((rows,), "float32"),
-):
-    with language.Kernel(rows, threads=32) as row:
-        lane = language.get_thread_binding()
-        total = language.alloc_local((1,), "float32")
-        total[0] = 0.0
-        for group in language.serial(language.ceildiv(columns, 32)):
-            column = group * 32 + lane
-            if column < columns:
-                total[0] += weight[row, column] * vector[column]
-        total[0] = language.warp_reduce_sum(total[0])
-        if lane == 0:
-            result[row] = total[0]
+def projection(quantized, tile):
+    batch = 1 if tile == 1 else language.dynamic("batch")
+    shape = (rows, columns // 32, 34) if quantized else (rows, columns)
 
+    @language.prim_func
+    def multiply(
+        vector: language.Tensor((batch, columns), "float32"),
+        result: language.Tensor((batch, rows), "float32"),
+        weight: language.Tensor(shape, "uint8" if quantized else "float32"),
+    ):
+        with language.Kernel(rows, language.ceildiv(batch, tile), threads=32) as (row, first):
+            lane = language.get_thread_binding()
+            total = language.alloc_local((tile,), "float32")
+            for index in language.unroll(tile):
+                total[index] = 0.0
+            for block in language.serial(columns // 32 if quantized else language.ceildiv(columns, 32)):
+                column = block * 32 + lane
+                if quantized or column < columns:
+                    if quantized:
+                        low = language.Cast("uint16", weight[row, block, 0])
+                        high = language.Cast("uint16", weight[row, block, 1])
+                        scale = language.reinterpret("float16", low | (high << 8))
+                        code = language.Cast("int8", weight[row, block, 2 + lane])
+                        value = language.Cast("float32", scale) * language.Cast("float32", code)
+                    else:
+                        value = weight[row, column]
+                    for index in language.unroll(tile):
+                        sample = first * tile + index
+                        if sample < batch:
+                            total[index] += value * vector[sample, column]
+            for index in language.unroll(tile):
+                sample = first * tile + index
+                total[index] = language.warp_reduce_sum(total[index])
+                if lane == 0 and sample < batch:
+                    result[sample, row] = total[index]
 
-@language.prim_func
-def projection_signed8(
-    vector: language.Tensor((columns,), "float32"),
-    result: language.Tensor((rows,), "float32"),
-    weight: language.Tensor((rows, columns // 32, 34), "uint8"),
-):
-    with language.Kernel(rows, threads=32) as row:
-        lane = language.get_thread_binding()
-        total = language.alloc_local((1,), "float32")
-        total[0] = 0.0
-        for block in language.serial(columns // 32):
-            low = language.Cast("uint16", weight[row, block, 0])
-            high = language.Cast("uint16", weight[row, block, 1])
-            scale = language.reinterpret("float16", low | (high << 8))
-            code = language.Cast("int8", weight[row, block, 2 + lane])
-            total[0] += language.Cast("float32", scale) * language.Cast("float32", code) * vector[block * 32 + lane]
-        total[0] = language.warp_reduce_sum(total[0])
-        if lane == 0:
-            result[row] = total[0]
+    name = "projection_signed8" if quantized else "projection"
+    return multiply.with_attr("global_symbol", f"{name}_{tile}")
 
 
 def attention(width):
@@ -97,20 +97,19 @@ def attention(width):
 
 
 widths = (64, 128, 256)
+projections = [projection(quantized, tile) for quantized in (False, True) for tile in (1, 4)]
 sources = [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
-    for function in [projection, projection_signed8, *map(attention, widths), shared_attention, *expert_functions]
+    for function in [*projections, *map(attention, widths), shared_attention, *expert_functions]
 ]
 sources.extend([expert_launches, launch_attention])
-sources.append("""
-extern "C" int project_signed8(const unsigned char* weight, const float* vector, float* result, int rows, int columns) {
-    projection_signed8_kernel<<<rows, 32>>>(result, vector, weight, columns, rows);
+for suffix, dtype in [("", "float"), ("_signed8", "unsigned char")]:
+    sources.append(f"""
+extern "C" int project{suffix}(const {dtype}* weight, const float* vector, float* result, int rows, int columns, int batch) {{
+    if (batch == 1) projection{suffix}_1_kernel<<<rows, 32>>>(result, vector, weight, columns, rows);
+    else projection{suffix}_4_kernel<<<dim3(rows, (batch + 3) / 4), 32>>>(result, vector, weight, batch, columns, rows);
     return cudaGetLastError();
-}
-extern "C" int project(const float* weight, const float* vector, float* result, int rows, int columns) {
-    projection_kernel<<<rows, 32>>>(result, vector, weight, columns, rows);
-    return cudaGetLastError();
-}
+}}
 """)
 for width in widths:
     sources.append(f"""

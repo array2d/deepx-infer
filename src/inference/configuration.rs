@@ -3,6 +3,8 @@ use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use std::ptr::NonNull;
 
+pub(crate) const BATCH_LIMIT: usize = 32;
+
 trait Parameter: Sized {
     type Binding;
     fn bind(store: &mut Store, path: &'static str) -> Result<Self::Binding>;
@@ -122,6 +124,10 @@ macro_rules! parameters {
 }
 
 parameters! {
+    maximum_requests: usize = 4 => "/inference/batch/maximum_requests",
+    prefill_chunk: usize = 8 => "/inference/batch/prefill_tokens",
+    speculative_tokens: usize = 0 => "/inference/decoding/speculative_tokens",
+    matching_tokens: usize = 3 => "/inference/decoding/matching_tokens",
     temperature: f32 = 0.0 => "/inference/decoding/temperature",
     top_k: usize = usize::MAX => "/inference/decoding/top_k",
     top_p: f64 = 1.0 => "/inference/decoding/top_p",
@@ -148,6 +154,7 @@ impl Configuration {
         match architecture {
             Architecture::DeepSeekV41 => {
                 configuration.maximum_context_tokens = 512;
+                configuration.prefill_chunk = 1;
                 configuration.model_name = "DeepSeek-V4.1-Flash".into();
                 configuration.system_prompt.clear();
                 configuration.assistant_prefix = "</think>".into();
@@ -163,6 +170,7 @@ impl Configuration {
             }
             Architecture::Qwen4(_) => {
                 configuration.maximum_context_tokens = 1_048_576;
+                configuration.prefill_chunk = 1;
                 configuration.system_prompt = "Reasoning effort is set to off.".into();
                 configuration.assistant_prefix = "<think></think>".into();
             }
@@ -171,6 +179,13 @@ impl Configuration {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=BATCH_LIMIT).contains(&self.maximum_requests)
+                && (1..=32).contains(&self.prefill_chunk)
+                && self.speculative_tokens <= 8
+                && self.matching_tokens > 0,
+            "invalid batch or speculation limits"
+        );
         ensure!(
             self.temperature.is_finite()
                 && self.temperature >= 0.0

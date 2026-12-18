@@ -194,10 +194,14 @@ impl Projections {
         let (matrix, mapping) = &self.0[name];
         let columns = matrix.columns;
         let rows = matrix.rows / matrix.groups;
+        let batch = input.len() / (matrix.groups * columns);
         ensure!(
-            input.len() == matrix.groups * columns && matrix.rows <= work.output.size,
+            batch > 0
+                && input.len() == batch * matrix.groups * columns
+                && (batch == 1 || name == "head"),
             "projection shape {name}"
         );
+        work.reserve(input.len(), matrix.rows * batch)?;
         work.input.upload(0, input)?;
         if matrix.dtype == Dtype::F8_E4M3 {
             quantize(work, input.len())?;
@@ -225,10 +229,11 @@ impl Projections {
                     work.output.address,
                     rows as i32,
                     columns as i32,
+                    batch as i32,
                 )
             })?;
         }
-        work.output.download(matrix.rows)
+        work.output.download(matrix.rows * batch)
     }
 }
 

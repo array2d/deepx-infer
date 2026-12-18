@@ -1,4 +1,4 @@
-use super::{Execution, Plan, TransformerDecoder, chat::Template};
+use super::{Plan, TokenBlock, TransformerDecoder, chat::Template};
 use crate::{
     nn::{
         Embedding, Linear, RMSNorm, Workspace,
@@ -156,7 +156,11 @@ impl Projection {
     fn forward(&self, input: &[f32], work: &mut Workspace) -> Result<Vec<f32>> {
         let mut output = self.weight.forward(input, work)?;
         match &self.transform {
-            Transform::Bias(bias) => add(&mut output, bias),
+            Transform::Bias(bias) => {
+                for row in output.chunks_exact_mut(bias.len()) {
+                    add(row, bias);
+                }
+            }
             Transform::Normalize(normalization) => {
                 for head in output.chunks_exact_mut(normalization.weight.len()) {
                     head.copy_from_slice(&normalization.forward(head));
@@ -229,41 +233,50 @@ impl TransformerDecoderLayer {
 
     fn forward(
         &self,
-        execution: &mut Execution<'_>,
+        store: &mut Store,
+        work: &mut Workspace,
+        blocks: &mut [TokenBlock<'_>],
         index: usize,
         parameters: &Parameters,
         hidden: &mut [f32],
     ) -> Result<()> {
-        let Execution {
-            store,
-            work,
-            session,
-            ..
-        } = execution;
-        let input = self.input_normalization.forward(hidden);
-        let mut query = self.query.forward(&input, work)?;
-        let mut row = self.key.forward(&input, work)?;
-        for values in [&mut query, &mut row] {
-            rotate_frequencies(
-                values,
-                parameters.head_width(),
-                session.position(),
-                parameters.rotation_frequencies.iter().copied(),
-                parameters.rotation_scale,
-            );
+        let input = self.input_normalization.forward_batch(hidden);
+        let mut queries = self.query.forward(&input, work)?;
+        let keys = self.key.forward(&input, work)?;
+        let values = self.value.forward(&input, work)?;
+        let attention = crate::nn::MultiheadAttention::new(parameters.head_width())?;
+        let mut queries_by_token = queries.chunks_exact_mut(parameters.query_width());
+        let mut keys_by_token = keys.chunks_exact(parameters.cache_width());
+        let mut values_by_token = values.chunks_exact(parameters.cache_width());
+        for block in blocks {
+            for offset in 0..block.tokens.len() {
+                let position = block.session.position() + offset;
+                let query = queries_by_token.next().unwrap();
+                let mut row = keys_by_token.next().unwrap().to_vec();
+                for vector in [&mut *query, &mut row[..]] {
+                    rotate_frequencies(
+                        vector,
+                        parameters.head_width(),
+                        position,
+                        parameters.rotation_frequencies.iter().copied(),
+                        parameters.rotation_scale,
+                    );
+                }
+                row.extend_from_slice(values_by_token.next().unwrap());
+                block.session.append_at(store, index, position, &row)?;
+                let output = attention.forward(
+                    work,
+                    query,
+                    &block.session.history,
+                    index,
+                    position + 1,
+                    parameters.key_value_heads,
+                )?;
+                query.copy_from_slice(&output);
+            }
         }
-        row.extend(self.value.forward(&input, work)?);
-        session.append(store, index, &row)?;
-        let attention = crate::nn::MultiheadAttention::new(parameters.head_width())?.forward(
-            work,
-            &query,
-            &session.history,
-            index,
-            session.position() + 1,
-            parameters.key_value_heads,
-        )?;
-        add(hidden, &self.output.forward(&attention, work)?);
-        let input = self.feed_forward_normalization.forward(hidden);
+        add(hidden, &self.output.forward(&queries, work)?);
+        let input = self.feed_forward_normalization.forward_batch(hidden);
         let middle = gated(
             &self.gate.forward(&input, work)?,
             &self.up.forward(&input, work)?,
@@ -318,6 +331,7 @@ impl TransformerDecoder for DenseQwen {
         let parameters = &self.parameters;
         Plan {
             context: parameters.maximum_positions,
+            speculative: true,
             vocabulary: parameters.vocabulary_size,
             stops: vec![parameters.end_token, parameters.beginning_token],
             layout: Layout {
@@ -334,18 +348,35 @@ impl TransformerDecoder for DenseQwen {
         }
     }
 
-    fn logits(&self, execution: &mut Execution<'_>, hidden: &[f32]) -> Result<Vec<f32>> {
-        let normalized = self.normalization.forward(hidden);
-        self.output.forward(&normalized, execution.work)
-    }
-
-    fn forward(&mut self, execution: &mut Execution<'_>, token: u32) -> Result<Vec<f32>> {
-        let mut hidden =
-            self.embedding
-                .forward(execution.store, execution.weights, token as usize)?;
-        for (index, layer) in self.layers.iter().enumerate() {
-            layer.forward(execution, index, &self.parameters, &mut hidden)?;
+    fn forward(
+        &mut self,
+        store: &mut Store,
+        weights: &Weights,
+        work: &mut Workspace,
+        blocks: &mut [TokenBlock<'_>],
+    ) -> Result<Vec<f32>> {
+        let width = self.parameters.hidden_size;
+        let mut hidden = Vec::new();
+        for token in blocks.iter().flat_map(|block| &block.tokens) {
+            hidden.extend(self.embedding.forward(store, weights, *token as usize)?);
         }
-        Ok(hidden)
+        for (index, layer) in self.layers.iter().enumerate() {
+            layer.forward(store, work, blocks, index, &self.parameters, &mut hidden)?;
+        }
+        let mut selected = Vec::new();
+        let mut rows = hidden.chunks_exact(width);
+        for block in blocks {
+            for (index, &token) in block.tokens.iter().enumerate() {
+                let row = rows.next().unwrap();
+                block.session.advance(token);
+                if index >= block.score_from {
+                    selected.extend(self.normalization.forward(row));
+                }
+            }
+        }
+        if selected.is_empty() {
+            return Ok(selected);
+        }
+        self.output.forward(&selected, work)
     }
 }

@@ -141,7 +141,7 @@ impl SessionLock {
         &self,
         store: &mut Store,
         tokens: &[u32],
-        shared: &[PageHash],
+        shared: &mut Vec<PageHash>,
         history: &DeviceHistory,
         restoration: Restoration,
     ) -> Result<usize> {
@@ -177,6 +177,7 @@ impl SessionLock {
             }
         }
 
+        *shared = next;
         Ok(created)
     }
 }
@@ -198,6 +199,41 @@ mod tests {
             session.advance(token);
         }
         Ok(session.commit(store)?.published_pages)
+    }
+
+    #[test]
+    fn late_requests_can_read_only_verified_pages() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut writer = Store::open(directory.path())?;
+        let mut reader = Store::open(directory.path())?;
+        let prompt = [7; PAGE_ROWS + 2];
+        let mut active = Session::start(&mut writer, "active", &prompt, 132, LAYOUT, true)?;
+        assert!(Session::start(&mut reader, "active", &prompt, 132, LAYOUT, true).is_err());
+        for _ in 0..PAGE_ROWS - 2 {
+            active.append(&mut writer, 0, &[7.; 128])?;
+            active.advance(7);
+        }
+        active.begin_verification();
+        for token in [7, 9, 9] {
+            active.append(&mut writer, 0, &[token as f32; 128])?;
+            active.advance(token);
+        }
+        assert!(active.publish_completed(&mut writer).is_err());
+        active.accept(&mut writer, PAGE_ROWS - 1)?;
+        active.publish_completed(&mut writer)?;
+        assert!(writer.children("/prefixes/")?.is_empty());
+        active.append(&mut writer, 0, &[7.; 128])?;
+        active.advance(7);
+        active.publish_completed(&mut writer)?;
+        let late = Session::start(&mut reader, "late", &prompt, 132, LAYOUT, true)?;
+        assert_eq!(late.position(), PAGE_ROWS);
+        assert_eq!(late.activity.device_page_hits, 1);
+        assert_eq!(active.commit(&mut writer)?.published_pages, 1);
+        release(&mut writer, "active")?;
+        late.commit(&mut reader)?;
+        release(&mut reader, "late")?;
+        assert!(writer.children("/prefixes/")?.is_empty());
+        Ok(())
     }
 
     #[test]
