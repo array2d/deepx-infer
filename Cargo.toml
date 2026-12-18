@@ -1,0 +1,23 @@
+[package]
+name = "inkstone"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+bytemuck = "1"
+half = "2"
+memmap2 = "0.9"
+rand = "0.9"
+safetensors = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+tiny_http = "0.12"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+overflow-checks = true
