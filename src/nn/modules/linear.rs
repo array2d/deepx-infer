@@ -63,7 +63,9 @@ impl Linear {
                 && columns * rows <= i32::MAX as usize
                 && match format {
                     ProjectionFormat::Float32E8M23 => offset.is_multiple_of(4),
-                    ProjectionFormat::Quantized8 => columns.is_multiple_of(32),
+                    ProjectionFormat::Quantized8 => {
+                        offset.is_multiple_of(2) && columns.is_multiple_of(32)
+                    }
                 }
                 && offset + format.stride(columns) * rows <= data.bytes(),
             "invalid matrix"
@@ -136,18 +138,38 @@ mod tests {
     }
 
     #[test]
-    fn quantized_projection_reads_signed_blocks_at_byte_offset() -> Result<()> {
-        let mut work = Workspace::new(64)?;
+    fn quantized_projection_preserves_partial_block_groups_and_batches() -> Result<()> {
+        let columns = 17 * 32;
+        let mut work = Workspace::new(columns)?;
         let mut bytes = vec![0; 2];
-        for (scale, code) in [(0x3800u16, -3i8), (0x4000, 2), (0xbc00, 4), (0x3400, -8)] {
-            bytes.extend(scale.to_le_bytes());
-            bytes.extend([code as u8; 32]);
+        let mut weights = Vec::new();
+        for block in 0..34 {
+            let scale = [0.5, 2.0, -1.0, 0.25][block % 4];
+            bytes.extend(half::f16::from_f32(scale).to_le_bytes());
+            for lane in 0..32 {
+                let code = (block * 31 + lane) as i8;
+                bytes.push(code as u8);
+                weights.push(scale * code as f32);
+            }
         }
         let mut data = DeviceMapping::allocate_bytes(bytes.len())?;
         data.upload_bytes(0, &bytes)?;
-        let matrix = Linear::view(Rc::new(data), 2, ProjectionFormat::Quantized8, 64, 2)?;
-        let input = std::array::from_fn::<_, 64, _>(|index| index as f32);
-        assert_eq!(matrix.forward(&input, &mut work)?, [5336.0, -5024.0]);
+        let data = Rc::new(data);
+        let format = ProjectionFormat::Quantized8;
+        assert!(Linear::view(data.clone(), 1, format, columns, 2).is_err());
+        let matrix = Linear::view(data, 2, format, columns, 2)?;
+        for batch in [1, 2, 3, 4, 5, 8] {
+            let input: Vec<_> = (0..batch * columns)
+                .map(|index| (index % 13) as f32)
+                .collect();
+            let mut expected = Vec::new();
+            for vector in input.chunks_exact(columns) {
+                for row in weights.chunks_exact(columns) {
+                    expected.push(row.iter().zip(vector).map(|(a, b)| a * b).sum::<f32>());
+                }
+            }
+            assert_eq!(matrix.forward(&input, &mut work)?, expected);
+        }
         Ok(())
     }
 }

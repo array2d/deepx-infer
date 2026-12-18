@@ -14,6 +14,11 @@ def projection(quantized, tile):
     batch = 1 if tile == 1 else language.dynamic("batch")
     shape = (rows, columns // 32, 34) if quantized else (rows, columns)
 
+    def blocks():
+        if quantized:
+            return language.unroll(columns // 32, annotations={"pragma_unroll_factor": 16 if tile == 1 else 8})
+        return language.serial(language.ceildiv(columns, 32))
+
     @language.prim_func
     def multiply(
         vector: language.Tensor((batch, columns), "float32"),
@@ -25,13 +30,12 @@ def projection(quantized, tile):
             total = language.alloc_local((tile,), "float32")
             for index in language.unroll(tile):
                 total[index] = 0.0
-            for block in language.serial(columns // 32 if quantized else language.ceildiv(columns, 32)):
+            for block in blocks():
                 column = block * 32 + lane
                 if quantized or column < columns:
                     if quantized:
-                        low = language.Cast("uint16", weight[row, block, 0])
-                        high = language.Cast("uint16", weight[row, block, 1])
-                        scale = language.reinterpret("float16", low | (high << 8))
+                        weight_scales = language.view(weight, (rows, columns // 32, 17), "float16")
+                        scale = weight_scales[row, block, 0]
                         code = language.Cast("int8", weight[row, block, 2 + lane])
                         value = language.Cast("float32", scale) * language.Cast("float32", code)
                     else:
