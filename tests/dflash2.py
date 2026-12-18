@@ -1,0 +1,75 @@
+import argparse
+import ctypes
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+import torch
+
+
+def kernels():
+    torch.manual_seed(127)
+    library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
+    project = library.project_float16_e8m7
+    project.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3
+    convolution = library.draft_convolution
+    convolution.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int]
+    attention = library.attend_draft
+    attention.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int]
+    source = torch.randn(8, 4096, device="cuda")
+    projection = torch.randn(1024, 4096, device="cuda").bfloat16()
+    delta = torch.empty(8, 2, 2, 256, device="cuda")
+    assert project(projection.data_ptr(), source.data_ptr(), delta.data_ptr(), 1024, 4096, 8) == 0
+    expected = source @ projection.float().T
+    torch.testing.assert_close(delta.view_as(expected), expected, atol=0.0003, rtol=0.0001)
+    kernel = torch.randn(2, 2, 4096, device="cuda")
+    result = torch.empty_like(source)
+    for side in range(2):
+        assert convolution(source.data_ptr(), delta.data_ptr(), kernel.data_ptr(), result.data_ptr(), side) == 0
+        coefficients = kernel[side] + delta[:, side].repeat_interleave(16, -1)
+        expected = source * coefficients[:, 0]
+        expected[1:] += source[:-1] * coefficients[1:, 1]
+        torch.testing.assert_close(result, expected)
+    pages = torch.randn(17, 5, 128, 2, 8, 128, device="cuda")
+    table = torch.tensor([page.data_ptr() for page in pages], device="cuda", dtype=torch.int64)
+    for start, end in [(0, 8), (125, 133), (130, 2186), (4096, 4128)]:
+        records = torch.tensor([[table.data_ptr(), end - 1, start]] * 8, device="cuda", dtype=torch.int64)
+        assert attention(source.data_ptr(), records.data_ptr(), result.data_ptr(), 4) == 0
+        rows = torch.arange(start, end, device="cuda") % 2176
+        keys, values = pages[rows // 128, 4, rows % 128].unbind(1)
+        scores = torch.einsum("sghd,tgd->sght", source.view(8, 8, 4, 128), keys) / 128 ** 0.5
+        expected = torch.einsum("sght,tgd->sghd", scores.softmax(-1), values)
+        torch.testing.assert_close(result.view_as(expected), expected, atol=0.00002, rtol=0.0001)
+    print("DFlash2 projection, convolution and sliding attention passed", flush=True)
+
+
+def verify(store):
+    binary = "target/release/inkstone"
+    prompt = "<|im_start|>user\n用中文简要解释为什么月亮有圆缺。<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    def generate(name, window):
+        subprocess.run([binary, "configure", store, "/inference/decoding/speculative_tokens", str(window)], check=True)
+        result = json.loads(subprocess.check_output([binary, "generate", store, name, "64", prompt]))
+        print(name, result["decoding"], result["decode_tokens_per_second"], flush=True)
+        return result
+
+    baseline = generate("baseline", 0)
+    draft = generate("draft", 7)
+    replay = generate("draft", 7)
+    assert baseline["tokens"] == draft["tokens"] == replay["tokens"]
+    assert baseline["stopped"] == draft["stopped"] == replay["stopped"]
+    assert draft["cached"] == 0 and draft["decoding"]["model_proposals"] > 0
+    assert 0 < draft["decoding"]["model_accepted_tokens"] < draft["decoding"]["model_proposals"]
+    assert replay["decoding"]["session_proposals"] > 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("model", type=Path)
+    parser.add_argument("draft", type=Path)
+    arguments = parser.parse_args()
+    kernels()
+    with TemporaryDirectory(dir="target") as directory:
+        subprocess.run([sys.executable, "-m", "model.dflash2", directory, arguments.model, arguments.draft], check=True)
+        verify(directory)

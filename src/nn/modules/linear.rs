@@ -28,6 +28,15 @@ unsafe extern "C" {
         batch: i32,
         stream: Stream,
     ) -> i32;
+    fn project_float16_e8m7_stream(
+        weight: *const u16,
+        vector: *const f32,
+        result: *mut f32,
+        rows: i32,
+        columns: i32,
+        batch: i32,
+        stream: Stream,
+    ) -> i32;
     fn project_signed8_stream(
         weight: *const u8,
         vector: *const f32,
@@ -44,12 +53,14 @@ unsafe extern "C" {
 pub enum ProjectionFormat {
     Float32E8M23,
     Quantized8,
+    Float16E8M7,
 }
 
 impl ProjectionFormat {
     pub fn stride(self, columns: usize) -> usize {
         match self {
             Self::Float32E8M23 => columns * 4,
+            Self::Float16E8M7 => columns * 2,
             Self::Quantized8 => columns / 32 * 34,
         }
     }
@@ -77,6 +88,7 @@ impl Linear {
                 && columns * rows <= i32::MAX as usize
                 && match format {
                     ProjectionFormat::Float32E8M23 => offset.is_multiple_of(4),
+                    ProjectionFormat::Float16E8M7 => offset.is_multiple_of(2),
                     ProjectionFormat::Quantized8 => {
                         offset.is_multiple_of(2) && columns.is_multiple_of(32)
                     }
@@ -127,6 +139,15 @@ impl Linear {
         check(unsafe {
             match self.format {
                 ProjectionFormat::Float32E8M23 => project_stream(
+                    weight.cast(),
+                    input.address,
+                    output.address,
+                    rows,
+                    columns,
+                    batch,
+                    stream,
+                ),
+                ProjectionFormat::Float16E8M7 => project_float16_e8m7_stream(
                     weight.cast(),
                     input.address,
                     output.address,

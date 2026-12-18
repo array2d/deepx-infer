@@ -1,3 +1,4 @@
+pub(crate) mod dflash2;
 use super::{Plan, TokenBlock, TransformerDecoder, chat::Template};
 use crate::{
     nn::{
@@ -25,6 +26,7 @@ enum Attention {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Parameters {
+    draft: Option<dflash2::Parameters>,
     attention: Attention,
     hidden_size: usize,
     intermediate_size: usize,
@@ -45,6 +47,16 @@ pub struct Parameters {
 }
 
 impl Parameters {
+    fn rotate(&self, position: usize, rotations: &mut Vec<f32>) {
+        for frequency in &self.rotation_frequencies {
+            let (sine, cosine) = (position as f64 * frequency).sin_cos();
+            rotations.extend([
+                sine as f32 * self.rotation_scale,
+                cosine as f32 * self.rotation_scale,
+            ]);
+        }
+    }
+
     fn head_width(&self) -> usize {
         self.rotation_frequencies.len() * 2
     }
@@ -78,58 +90,66 @@ impl Parameters {
             "invalid normalization or rotation parameters"
         );
 
+        if let Some(draft) = &self.draft {
+            draft.validate(source, self)?;
+        }
         attention_kernel(self.head_width())?;
         let hidden = self.hidden_size;
-        let intermediate = self.intermediate_size;
-        let cache = self.cache_width();
         source.require("model.embed_tokens.weight", hidden, self.vocabulary_size)?;
         if !self.tie_word_embeddings {
             source.require("lm_head.weight", hidden, self.vocabulary_size)?;
         }
         source.require("model.norm.weight", hidden, 1)?;
         for index in 0..self.hidden_layers {
-            let prefix = format!("model.layers.{index}");
-            for normalization in ["input_layernorm", "post_attention_layernorm"] {
-                source.require(&format!("{prefix}.{normalization}.weight"), hidden, 1)?;
-            }
-            for (projection, rows) in [("q", self.query_width()), ("k", cache), ("v", cache)] {
-                source.require(
-                    &format!("{prefix}.self_attn.{projection}_proj.weight"),
-                    hidden,
-                    rows,
-                )?;
-                match (self.attention, projection) {
-                    (Attention::Bias, _) => source.require(
-                        &format!("{prefix}.self_attn.{projection}_proj.bias"),
-                        rows,
-                        1,
-                    )?,
-                    (Attention::HeadNormalization, "v") => (),
-                    (Attention::HeadNormalization, _) => source.require(
-                        &format!("{prefix}.self_attn.{projection}_norm.weight"),
-                        self.head_width(),
-                        1,
-                    )?,
-                }
-            }
+            self.validate_layer(source, &format!("model.layers.{index}"))?;
+        }
+        Ok(())
+    }
+
+    fn validate_layer(&self, source: &Source<'_>, prefix: &str) -> Result<()> {
+        let hidden = self.hidden_size;
+        let intermediate = self.intermediate_size;
+        let cache = self.cache_width();
+        for normalization in ["input_layernorm", "post_attention_layernorm"] {
+            source.require(&format!("{prefix}.{normalization}.weight"), hidden, 1)?;
+        }
+        for (projection, rows) in [("q", self.query_width()), ("k", cache), ("v", cache)] {
             source.require(
-                &format!("{prefix}.self_attn.o_proj.weight"),
-                self.query_width(),
+                &format!("{prefix}.self_attn.{projection}_proj.weight"),
                 hidden,
+                rows,
             )?;
-            for projection in ["gate", "up"] {
-                source.require(
-                    &format!("{prefix}.mlp.{projection}_proj.weight"),
-                    hidden,
-                    intermediate,
-                )?;
+            match (self.attention, projection) {
+                (Attention::Bias, _) => source.require(
+                    &format!("{prefix}.self_attn.{projection}_proj.bias"),
+                    rows,
+                    1,
+                )?,
+                (Attention::HeadNormalization, "v") => (),
+                (Attention::HeadNormalization, _) => source.require(
+                    &format!("{prefix}.self_attn.{projection}_norm.weight"),
+                    self.head_width(),
+                    1,
+                )?,
             }
+        }
+        source.require(
+            &format!("{prefix}.self_attn.o_proj.weight"),
+            self.query_width(),
+            hidden,
+        )?;
+        for projection in ["gate", "up"] {
             source.require(
-                &format!("{prefix}.mlp.down_proj.weight"),
-                intermediate,
+                &format!("{prefix}.mlp.{projection}_proj.weight"),
                 hidden,
+                intermediate,
             )?;
         }
+        source.require(
+            &format!("{prefix}.mlp.down_proj.weight"),
+            intermediate,
+            hidden,
+        )?;
 
         Ok(())
     }
@@ -172,6 +192,16 @@ impl TransformerDecoder for DenseQwen {
         blocks: &mut [TokenBlock<'_>],
     ) -> Result<Vec<f32>> {
         let parameters = &self.parameters;
+        if let Some(draft) = &mut self.draft {
+            for block in blocks.iter_mut().filter(|block| block.draft_limit > 0) {
+                if let Some(history) = &*block.draft_history {
+                    let proposal =
+                        draft.propose(store, weights, parameters, &self.output, history, block)?;
+                    block.session.begin_verification();
+                    block.tokens.extend(proposal);
+                }
+            }
+        }
         let batch = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
         if batch > self.buffers.capacity {
             self.graphs.clear();
@@ -194,13 +224,7 @@ impl TransformerDecoder for DenseQwen {
                     u64::MAX
                 };
                 records.extend([block.session.history.table(), position as u64, destination]);
-                for frequency in &parameters.rotation_frequencies {
-                    let (sine, cosine) = (position as f64 * frequency).sin_cos();
-                    rotations.extend([
-                        sine as f32 * parameters.rotation_scale,
-                        cosine as f32 * parameters.rotation_scale,
-                    ]);
-                }
+                parameters.rotate(position, &mut rotations);
             }
         }
         buffers.state.hidden.upload(0, &embeddings)?;
@@ -216,6 +240,13 @@ impl TransformerDecoder for DenseQwen {
             })?);
         }
         self.graphs[&batch].launch()?;
+        if let Some(draft) = &self.draft
+            && blocks
+                .iter()
+                .any(|block| block.configuration.speculative_tokens > 0)
+        {
+            draft.update(buffers, blocks)?;
+        }
         for block in blocks {
             block.session.advance_device(&block.tokens);
         }
@@ -257,6 +288,7 @@ unsafe extern "C" {
 
 struct Buffers {
     capacity: usize,
+    features: Option<DeviceBuffer>,
     state: Residual,
     rotations: DeviceBuffer,
     query: DeviceBuffer,
@@ -272,6 +304,11 @@ impl Buffers {
         let allocate = |columns| DeviceBuffer::new(columns * capacity);
         Ok(Self {
             capacity,
+            features: parameters
+                .draft
+                .as_ref()
+                .map(|draft| allocate(draft.layers.len() * parameters.hidden_size))
+                .transpose()?,
             state: Residual {
                 hidden: allocate(parameters.hidden_size)?,
                 update: allocate(parameters.hidden_size)?,
@@ -308,10 +345,9 @@ impl TransformerDecoderLayer {
         store: &mut Store,
         weights: &Weights,
         matrices: &mut BTreeMap<String, Linear>,
-        index: usize,
+        prefix: &str,
         parameters: &Parameters,
     ) -> Result<Self> {
-        let prefix = format!("model.layers.{index}");
         let attention = format!("{prefix}.self_attn");
         let names: &[&str] = match parameters.attention {
             Attention::Bias => &["q_proj.bias", "k_proj.bias", "v_proj.bias"],
@@ -354,6 +390,18 @@ impl TransformerDecoderLayer {
         let batch = state.batch;
         self.input_normalization
             .forward(state, index != 0, false, stream)?;
+        if let Some(draft) = &parameters.draft
+            && let Some(slot) = draft.layers.iter().position(|&layer| layer == index)
+        {
+            buffers.features.as_mut().unwrap().capture_columns(
+                &state.hidden,
+                parameters.hidden_size,
+                batch,
+                slot,
+                draft.layers.len(),
+                stream,
+            )?;
+        }
         self.query
             .forward_device(&state.normalized, &mut buffers.query, batch, stream)?;
         self.key
@@ -417,6 +465,7 @@ impl TransformerDecoderLayer {
 }
 
 pub(super) struct DenseQwen {
+    draft: Option<dflash2::Draft>,
     graphs: BTreeMap<usize, Graph>,
     buffers: Buffers,
     embedding: Embedding,
@@ -435,7 +484,13 @@ impl DenseQwen {
         let mut matrices = weights.projection_matrices(store, parameters.tie_word_embeddings)?;
         let layers = (0..parameters.hidden_layers)
             .map(|index| {
-                TransformerDecoderLayer::load(store, weights, &mut matrices, index, &parameters)
+                TransformerDecoderLayer::load(
+                    store,
+                    weights,
+                    &mut matrices,
+                    &format!("model.layers.{index}"),
+                    &parameters,
+                )
             })
             .collect::<Result<_>>()?;
         let normalization = RMSNorm::new(
@@ -449,6 +504,11 @@ impl DenseQwen {
         };
         let output = matrix(&mut matrices, name)?;
         Ok(Self {
+            draft: parameters
+                .draft
+                .as_ref()
+                .map(|_| dflash2::Draft::load(store, weights, &mut matrices, &parameters))
+                .transpose()?,
             graphs: BTreeMap::new(),
             buffers: Buffers::new(&parameters, 1)?,
             parameters,

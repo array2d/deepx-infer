@@ -22,6 +22,7 @@ enum DenseWeights {
     Quantized8 {
         path: PathBuf,
         names: BTreeMap<String, String>,
+        draft: Option<PathBuf>,
     },
 }
 
@@ -30,7 +31,7 @@ enum DenseWeights {
 enum Request {
     DenseQwen {
         store: PathBuf,
-        parameters: dense_qwen::Parameters,
+        parameters: Box<dense_qwen::Parameters>,
         weights: DenseWeights,
         tokenizer: PathBuf,
     },
@@ -74,22 +75,28 @@ impl Request {
                 tokenizer,
             } => {
                 let mapping;
+                let draft_mapping;
                 let source = match weights {
                     DenseWeights::Safetensors { path } => {
                         mapping = map(&path)?;
                         safe_tensors::parse(&mapping)?
                     }
-                    DenseWeights::Quantized8 { path, names } => {
+                    DenseWeights::Quantized8 { path, names, draft } => {
                         mapping = map(&path)?;
                         let mut source = Source::default();
                         gguf::parse(&mapping, &mut source, &mut BTreeMap::new())?;
-                        source.rename_quantized(names)?
+                        let mut source = source.rename_quantized(names)?;
+                        if let Some(path) = draft {
+                            draft_mapping = map(&path)?;
+                            source.insert_dense(&draft_mapping, "draft.")?;
+                        }
+                        source
                     }
                 };
                 parameters.validate(&source)?;
                 Catalog::publish(
                     &mut Store::open(&store)?,
-                    Architecture::DenseQwen(parameters),
+                    Architecture::DenseQwen(*parameters),
                     source,
                     &tokenizer,
                 )?;

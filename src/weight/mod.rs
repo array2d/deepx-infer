@@ -130,6 +130,7 @@ impl Weights {
             {
                 let format = match tensor.format {
                     Encoding::Quantized8 => ProjectionFormat::Quantized8,
+                    Encoding::Float16E8M7 => ProjectionFormat::Float16E8M7,
                     _ => ProjectionFormat::Float32E8M23,
                 };
                 layout.push((name, tensor, format, bytes));
@@ -154,7 +155,7 @@ impl Weights {
                     for (page, first) in (0..tensor.rows).step_by(tensor.page_rows()).enumerate() {
                         let start = offset + first * format.stride(tensor.columns);
                         match format {
-                            ProjectionFormat::Quantized8 => {
+                            ProjectionFormat::Quantized8 | ProjectionFormat::Float16E8M7 => {
                                 mapping.upload_bytes(start, store.weight_page(name, page)?)?
                             }
                             ProjectionFormat::Float32E8M23 => {

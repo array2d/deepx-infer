@@ -5,26 +5,30 @@ import tilelang.language as language
 from deepseek_attention import shared_attention, launch_attention
 from experts import expert_functions, expert_launches
 
+from dflash2 import convolution, launch_draft
 from decoder import attention, silu_multiply, page_rows, prepare_heads, residual_normalization
 
 rows = language.dynamic("rows")
 columns = language.dynamic("columns")
 
 
-def projection(quantized, tile):
-    batch = 1 if tile == 1 else language.dynamic("batch")
+def projection(dtype, tile):
+    quantized = dtype == "uint8"
+    batch = tile if tile in (1, 8) else language.dynamic("batch")
     shape = (rows, columns // 32, 34) if quantized else (rows, columns)
 
     def blocks():
         if quantized:
             return language.unroll(columns // 32, annotations={"pragma_unroll_factor": 16 if tile == 1 else 8})
+        if dtype == "uint16":
+            return language.unroll(language.ceildiv(columns, 32), annotations={"pragma_unroll_factor": 8})
         return language.serial(language.ceildiv(columns, 32))
 
     @language.prim_func
     def multiply(
         vector: language.Tensor((batch, columns), "float32"),
         result: language.Tensor((batch, rows), "float32"),
-        weight: language.Tensor(shape, "uint8" if quantized else "float32"),
+        weight: language.Tensor(shape, dtype),
     ):
         with language.Kernel(rows, language.ceildiv(batch, tile), threads=32) as (row, first):
             lane = language.get_thread_binding()
@@ -39,6 +43,9 @@ def projection(quantized, tile):
                         scale = weight_scales[row, block, 0]
                         code = language.Cast("int8", weight[row, block, 2 + lane])
                         value = language.Cast("float32", scale) * language.Cast("float32", code)
+                    elif dtype == "uint16":
+                        bits = language.Cast("uint32", weight[row, column]) << 16
+                        value = language.reinterpret("float32", bits)
                     else:
                         value = weight[row, column]
                     for index in language.unroll(tile):
@@ -51,21 +58,22 @@ def projection(quantized, tile):
                 if lane == 0 and sample < batch:
                     result[sample, row] = total[index]
 
-    name = "projection_signed8" if quantized else "projection"
+    name = {"uint8": "projection_signed8", "uint16": "projection_float16_e8m7", "float32": "projection"}[dtype]
     return multiply.with_attr("global_symbol", f"{name}_{tile}")
 
 
 widths = (64, 128, 256)
-projections = [projection(quantized, tile) for quantized in (False, True) for tile in (1, 4)]
+projections = [projection(dtype, tile) for dtype in ("float32", "uint8", "uint16") for tile in (1, 4, 8)]
 sources = [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
-    for function in [*projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, shared_attention, *expert_functions]
+    for function in [convolution, attention(128, True), *projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, shared_attention, *expert_functions]
 ]
-sources.extend([expert_launches, launch_attention])
-for suffix, dtype in [("", "float"), ("_signed8", "unsigned char")]:
+sources.extend([expert_launches, launch_attention, launch_draft])
+for suffix, dtype in [("", "float"), ("_signed8", "unsigned char"), ("_float16_e8m7", "unsigned short")]:
     sources.append(f"""
 extern "C" int project{suffix}_stream(const {dtype}* weight, const float* vector, float* result, int rows, int columns, int batch, cudaStream_t stream) {{
     if (batch == 1) projection{suffix}_1_kernel<<<rows, 32, 0, stream>>>(result, vector, weight, columns, rows);
+    else if (batch == 8) projection{suffix}_8_kernel<<<rows, 32, 0, stream>>>(result, vector, weight, columns, rows);
     else projection{suffix}_4_kernel<<<dim3(rows, (batch + 3) / 4), 32, 0, stream>>>(result, vector, weight, batch, columns, rows);
     return cudaGetLastError();
 }}

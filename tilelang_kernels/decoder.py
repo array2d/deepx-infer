@@ -117,7 +117,7 @@ def prepare_heads(width):
     return prepare.with_attr("global_symbol", f"prepare_heads{width}")
 
 
-def attention(width):
+def attention(width, draft=False):
 
     @language.prim_func
     def attend(
@@ -141,7 +141,9 @@ def attention(width):
             denominator[0] = 0.0
             for index in language.unroll(width // 32):
                 output[index] = 0.0
-            for position in language.serial(length):
+            start = language.Cast("int32", records[sample, 2]) if draft else 0
+            for absolute in language.serial(start, length):
+                position = absolute % (17 * page_rows) if draft else absolute
                 history = language.make_tensor_from_addr(
                     table[language.truncdiv(position, page_rows)] + offset, (page_rows, 2, groups, width), "float32"
                 )
@@ -161,4 +163,4 @@ def attention(width):
             for index in language.unroll(width // 32):
                 result[sample, head, index * 32 + lane] = output[index] / denominator[0]
 
-    return attend.with_attr("global_symbol", f"attention{width}")
+    return attend.with_attr("global_symbol", "draft_attention" if draft else f"attention{width}")

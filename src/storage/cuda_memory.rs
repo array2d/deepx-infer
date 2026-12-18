@@ -17,6 +17,16 @@ unsafe extern "C" {
     ) -> c_int;
     fn cudaMalloc(address: *mut *mut f32, bytes: usize) -> c_int;
     fn cudaFree(address: *mut f32) -> c_int;
+    fn cudaMemcpy2DAsync(
+        destination: *mut f32,
+        pitch: usize,
+        source: *const f32,
+        source_pitch: usize,
+        width: usize,
+        height: usize,
+        direction: c_int,
+        stream: super::cuda_graph::Stream,
+    ) -> c_int;
     fn cudaMemcpy2D(
         destination: *mut f32,
         pitch: usize,
@@ -99,6 +109,33 @@ impl<T> DeviceBuffer<T> {
 }
 
 impl DeviceBuffer {
+    pub(crate) fn capture_columns(
+        &mut self,
+        input: &Self,
+        width: usize,
+        batch: usize,
+        index: usize,
+        count: usize,
+        stream: super::cuda_graph::Stream,
+    ) -> Result<()> {
+        ensure!(
+            index < count && batch * width <= input.size && batch * width * count <= self.size,
+            "hidden state capture dimensions"
+        );
+        check(unsafe {
+            cudaMemcpy2DAsync(
+                self.address.wrapping_add(width * index),
+                width * count * 4,
+                input.address,
+                width * 4,
+                width * 4,
+                batch,
+                3,
+                stream,
+            )
+        })
+    }
+
     pub fn copy_from_peer(&mut self, device: i32, source: &Self, peer: i32) -> Result<()> {
         ensure!(self.size == source.size, "peer transfer length mismatch");
         check(unsafe { cudaMemcpyPeer(self.address, device, source.address, peer, self.size * 4) })

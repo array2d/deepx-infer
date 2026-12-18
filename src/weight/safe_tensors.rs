@@ -3,28 +3,34 @@ use anyhow::{Result, bail, ensure};
 use safetensors::{Dtype, SafeTensors};
 
 pub fn parse(mapping: &[u8]) -> Result<Source<'_>> {
-    let archive = SafeTensors::deserialize(mapping)?;
     let mut source = Source::default();
-    for (name, tensor) in archive.tensors() {
-        ensure!(
-            tensor.dtype() == Dtype::BF16,
-            "expected float16/e8m7 for {name}"
-        );
-        let (rows, columns) = match *tensor.shape() {
-            [length] => (1, length),
-            [rows, columns] => (rows, columns),
-            _ => bail!("unsupported rank for {name}"),
-        };
-        source.insert(
-            &name,
-            Tensor::new(columns, rows, Encoding::Float16E8M7)?,
-            tensor.data(),
-        )?;
-    }
+    source.insert_dense(mapping, "")?;
     Ok(source)
 }
 
 impl<'a> Source<'a> {
+    pub(crate) fn insert_dense(&mut self, mapping: &'a [u8], prefix: &str) -> Result<()> {
+        let archive = SafeTensors::deserialize(mapping)?;
+        for (name, tensor) in archive.tensors() {
+            ensure!(
+                tensor.dtype() == Dtype::BF16,
+                "expected float16/e8m7 for {name}"
+            );
+            let (rows, columns) = match *tensor.shape() {
+                [length] => (1, length),
+                [rows, columns] => (rows, columns),
+                [2, 2, 4096] if prefix == "draft." && name.ends_with(".base_kernel") => (4, 4096),
+                _ => bail!("unsupported tensor {name}"),
+            };
+            self.insert(
+                &format!("{prefix}{name}"),
+                Tensor::new(columns, rows, Encoding::Float16E8M7)?,
+                tensor.data(),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn import_matrix(
         &mut self,
         data: &'a [u8],

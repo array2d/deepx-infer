@@ -7,6 +7,8 @@ pub struct DecodingActivity {
     pub proposed_tokens: usize,
     pub accepted_tokens: usize,
     pub session_proposals: usize,
+    pub model_proposals: usize,
+    pub model_accepted_tokens: usize,
 }
 
 pub(super) fn prefill_end(

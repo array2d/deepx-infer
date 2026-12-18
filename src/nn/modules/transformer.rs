@@ -43,6 +43,8 @@ pub struct TokenBlock<'a> {
     pub configuration: &'a crate::inference::configuration::Configuration,
     pub tokens: Vec<u32>,
     pub score_from: usize,
+    pub(crate) draft_limit: usize,
+    pub(crate) draft_history: &'a mut Option<dense_qwen::dflash2::History>,
 }
 
 pub trait TransformerDecoder {

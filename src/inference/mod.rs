@@ -46,6 +46,7 @@ pub struct Prompt {
     prefix_index: usize,
     stopped: bool,
     activity: DecodingActivity,
+    draft_history: Option<crate::nn::modules::transformer::dense_qwen::dflash2::History>,
 }
 
 impl Prompt {
@@ -66,6 +67,7 @@ impl Prompt {
         );
         let mut tokens = self.history[position..end].to_vec();
         let score_from = tokens.len() - usize::from(end == self.history.len());
+        let mut draft_limit = 0;
         if position + 1 == self.history.len() {
             let remaining =
                 self.configuration.maximum_new_tokens - (self.history.len() - self.prompt_tokens);
@@ -76,8 +78,9 @@ impl Prompt {
                 self.configuration.matching_tokens,
                 limit,
             );
-            if !draft.is_empty() {
-                self.activity.proposed_tokens += draft.len();
+            if draft.is_empty() {
+                draft_limit = limit;
+            } else {
                 self.activity.session_proposals += usize::from(from_session) * draft.len();
                 tokens.extend_from_slice(draft);
                 self.session.begin_verification();
@@ -88,6 +91,8 @@ impl Prompt {
             configuration: &self.configuration,
             tokens,
             score_from,
+            draft_limit,
+            draft_history: &mut self.draft_history,
         }
     }
 }
@@ -183,6 +188,7 @@ impl Engine {
             prefix_index: 0,
             stopped: false,
             activity: DecodingActivity::default(),
+            draft_history: None,
         })
     }
 
@@ -200,19 +206,24 @@ impl Engine {
         )?;
         let positions = blocks
             .into_iter()
-            .map(|block| (block.tokens, block.score_from))
+            .map(|block| (block.tokens, block.score_from, block.draft_limit))
             .collect::<Vec<_>>();
         let expected: usize = positions
             .iter()
-            .map(|(tokens, start)| tokens.len() - start)
+            .map(|(tokens, start, _)| tokens.len() - start)
             .sum();
         ensure!(
             logits.len() == self.plan.vocabulary * expected,
             "unexpected logits"
         );
         let mut scores = logits.chunks_exact_mut(self.plan.vocabulary);
-        for (prompt, (tokens, start)) in prompts.iter_mut().zip(positions) {
+        for (prompt, (tokens, start, draft_limit)) in prompts.iter_mut().zip(positions) {
             let count = tokens.len() - start;
+            let proposed = count.saturating_sub(1);
+            prompt.activity.proposed_tokens += proposed;
+            if draft_limit != 0 {
+                prompt.activity.model_proposals += proposed;
+            }
             let mut rows = scores.by_ref().take(count);
             let mut consumed = 0;
             for (index, row) in rows.by_ref().enumerate() {
@@ -222,6 +233,7 @@ impl Engine {
                 consumed += 1;
                 let accepted = tokens.get(start + index + 1) == Some(&token);
                 prompt.activity.accepted_tokens += usize::from(accepted);
+                prompt.activity.model_accepted_tokens += usize::from(accepted && draft_limit != 0);
                 if self.plan.stops.contains(&token) {
                     prompt.stopped = true;
                     break;
