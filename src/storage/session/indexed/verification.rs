@@ -7,7 +7,7 @@ use crate::{
     },
     storage::{
         cuda_memory::check,
-        session::{Session, release},
+        session::{Session, fork, release},
     },
 };
 use half::bf16 as Float16E8M7;
@@ -15,6 +15,7 @@ use std::{env, path::Path, process::Command};
 
 const CONTEXT: usize = SEGMENT_ROWS * SEGMENTS;
 const HEADS: usize = 64;
+const REQUESTS: usize = 8;
 const DIRECTORY: &str = "INKSTONE_LONG_CONTEXT_TEST_DIRECTORY";
 
 unsafe extern "C" {
@@ -85,30 +86,34 @@ fn fill(session: &mut Session, start: usize, end: usize) -> Result<()> {
     Ok(())
 }
 
-fn window_value(position: usize) -> f32 {
-    (position % WINDOW / 32 + 1) as f32
+fn window_value(request: usize, position: usize) -> f32 {
+    (position % WINDOW / 32 + 1 + request) as f32
 }
 
-fn verify(session: &mut Session) -> Result<()> {
-    let table = session.attention_table(CONTEXT, &[])?;
-    fill(session, CONTEXT - 1, CONTEXT)?;
-    let mut records = DeviceBuffer::new(2)?;
-    let mut query = DeviceBuffer::new(32 * 128)?;
-    let mut weights = DeviceBuffer::new(32)?;
-    let scores = DeviceBuffer::new(CONTEXT / 8)?;
-    let candidates = DeviceBuffer::new(2048)?;
-    let selected = DeviceBuffer::new(SELECTED_ROWS)?;
-    let mut zero = DeviceBuffer::new(HEADS * WIDTH)?;
-    zero.upload(0, &vec![0.; zero.size])?;
-    let mut keys = DeviceBuffer::new(WIDTH)?;
-    let history = DeviceBuffer::new(1 + PAGE_ROWS + SELECTED_ROWS)?;
-    let result = DeviceBuffer::new(HEADS * WIDTH)?;
-    for (page, mapping) in session.history.pages.iter_mut().enumerate() {
-        let values: Vec<_> = (0..LAYERS * PAGE_ROWS)
-            .flat_map(|row| [window_value(page * PAGE_ROWS + row % PAGE_ROWS); WIDTH])
-            .collect();
-        mapping.upload(0, &values)?;
+fn verify(sessions: &mut [Session]) -> Result<()> {
+    let batch = sessions.len();
+    let mut addresses = Vec::with_capacity(batch);
+    for (request, session) in sessions.iter_mut().enumerate() {
+        addresses.push([session.attention_table(CONTEXT, &[])?, 0]);
+        fill(session, CONTEXT - 1, CONTEXT)?;
+        for (page, mapping) in session.history.pages.iter_mut().enumerate() {
+            let values: Vec<_> = (0..LAYERS * PAGE_ROWS)
+                .flat_map(|row| [window_value(request, page * PAGE_ROWS + row % PAGE_ROWS); WIDTH])
+                .collect();
+            mapping.upload(0, &values)?;
+        }
     }
+    let mut records = DeviceBuffer::new(batch * 2)?;
+    let mut query = DeviceBuffer::new(batch * 32 * 128)?;
+    let mut weights = DeviceBuffer::new(batch * 32)?;
+    let scores = DeviceBuffer::new(batch * CONTEXT / 8)?;
+    let candidates = DeviceBuffer::new(batch * 2048)?;
+    let selected = DeviceBuffer::new(batch * SELECTED_ROWS)?;
+    let mut zero = DeviceBuffer::new(batch * HEADS * WIDTH)?;
+    zero.upload(0, &vec![0.; zero.size])?;
+    let mut keys = DeviceBuffer::new(batch * WIDTH)?;
+    let history = DeviceBuffer::new(batch * (1 + PAGE_ROWS + SELECTED_ROWS))?;
+    let result = DeviceBuffer::new(batch * HEADS * WIDTH)?;
     for length in [
         511,
         512,
@@ -134,16 +139,21 @@ fn verify(session: &mut Session) -> Result<()> {
         CONTEXT - 1,
         CONTEXT,
     ] {
-        records.upload(0, &[table, (length - 1) as u64])?;
-        keys.upload(0, &[window_value(length - 1); WIDTH])?;
+        let mut values = Vec::with_capacity(batch * WIDTH);
+        for (request, address) in addresses.iter_mut().enumerate() {
+            address[1] = (length - 1) as u64;
+            values.extend([window_value(request, length - 1); WIDTH]);
+        }
+        records.upload(0, addresses.as_flattened())?;
+        keys.upload(0, &values)?;
         for (source, base) in SOURCES.into_iter().enumerate() {
             let visible = length / ratio(source);
             let mut eligible: Vec<_> = (0..visible).collect();
             for layer in (base..=if base == 20 { 36 } else { base }).step_by(4) {
                 let heads: [_; 32] = std::array::from_fn(|head| features(layer + 1, head));
                 let gains: [_; 32] = std::array::from_fn(|head| (head % 7) as f32 - 2.);
-                query.upload(0, heads.map(expand).as_flattened())?;
-                weights.upload(0, &gains)?;
+                query.upload(0, &heads.map(expand).as_flattened().repeat(batch))?;
+                weights.upload(0, &gains.repeat(batch))?;
                 unsafe {
                     check(select_index_history(
                         records.address,
@@ -152,7 +162,7 @@ fn verify(session: &mut Session) -> Result<()> {
                         scores.address,
                         candidates.address,
                         selected.address,
-                        1,
+                        batch as i32,
                         ratio(source) as i32,
                         source as i32,
                         (base == layer).into(),
@@ -164,7 +174,7 @@ fn verify(session: &mut Session) -> Result<()> {
                         zero.address,
                         history.address,
                         selected.address,
-                        1,
+                        batch as i32,
                         layer as i32,
                         ratio(source) as i32,
                         (LAYERS + source) as i32,
@@ -175,7 +185,7 @@ fn verify(session: &mut Session) -> Result<()> {
                         history.address,
                         zero.address,
                         result.address,
-                        1,
+                        batch as i32,
                     ))?;
                 }
                 let reference: Vec<_> = eligible
@@ -197,24 +207,34 @@ fn verify(session: &mut Session) -> Result<()> {
                 if visible > SELECTED_ROWS {
                     assert!(
                         selected
-                            .download(SELECTED_ROWS)?
-                            .into_iter()
-                            .map(|v| v as usize)
-                            .eq(rows.iter().copied()),
+                            .download(selected.size)?
+                            .as_chunks::<SELECTED_ROWS>()
+                            .0
+                            .iter()
+                            .all(|choices| choices
+                                .iter()
+                                .map(|&row| row as usize)
+                                .eq(rows.iter().copied())),
                         "selection at layer {layer} length {length}"
                     );
                 }
-                let window: f32 = (length - PAGE_ROWS..length).map(window_value).sum();
-                let total = window + rows.iter().map(|&row| signal(base, row)).sum::<f32>();
-                let expected =
-                    Float16E8M7::from_f32(total / (PAGE_ROWS + rows.len() + 1) as f32).to_f32();
-                assert!(
-                    result
-                        .download(result.size)?
-                        .iter()
-                        .all(|&value| value == expected),
-                    "attention at layer {layer} length {length}"
-                );
+                let compressed = rows.iter().map(|&row| signal(base, row)).sum::<f32>();
+                let output = result.download(result.size)?;
+                for (request, values) in
+                    output.as_chunks::<{ HEADS * WIDTH }>().0.iter().enumerate()
+                {
+                    let window: f32 = (length - PAGE_ROWS..length)
+                        .map(|row| window_value(request, row))
+                        .sum();
+                    let expected = Float16E8M7::from_f32(
+                        (window + compressed) / (PAGE_ROWS + rows.len() + 1) as f32,
+                    )
+                    .to_f32();
+                    assert!(
+                        values.iter().all(|&value| value == expected),
+                        "attention at layer {layer} length {length} request {request}"
+                    );
+                }
                 if layer == 20 && visible > 16384 {
                     let last = (visible - 1) / 8;
                     let mut blocks = rank(
@@ -233,27 +253,45 @@ fn verify(session: &mut Session) -> Result<()> {
                 }
             }
         }
-        println!("indexed attention length={length} layers=8 matched");
+        println!("indexed attention length={length} layers=8 matched batch={batch}");
     }
     Ok(())
 }
 
 #[test]
-#[ignore = "requires six GiB each of free device memory and KVSpace storage"]
+#[ignore = "requires nine GiB each of free device memory and KVSpace storage"]
 fn million_token_page_addresses_across_processes() -> Result<()> {
     let tokens = vec![3; CONTEXT];
     if let Some(directory) = env::var_os(DIRECTORY) {
         let mut store = Store::open(Path::new(&directory))?;
-        let mut reader = Session::start(
-            &mut store,
-            "million",
-            &tokens,
-            CONTEXT,
-            Layout::DEEPSEEK_INDEXED,
-            true,
-        )?;
-        assert_eq!(reader.position(), CONTEXT - 1);
-        assert_eq!(reader.activity.device_page_hits, 152);
+        let mut readers = Vec::with_capacity(REQUESTS);
+        let mut names = vec!["million".to_string()];
+        for index in 1..REQUESTS {
+            let name = format!("branch-{index}");
+            fork(&mut store, "million", &name)?;
+            names.push(name);
+        }
+        for name in &names {
+            let reader = Session::start(
+                &mut store,
+                name,
+                &tokens,
+                CONTEXT,
+                Layout::DEEPSEEK_INDEXED,
+                true,
+            )?;
+            assert_eq!(reader.position(), CONTEXT - 1);
+            assert_eq!(reader.activity.device_page_hits, 152);
+            readers.push(reader);
+        }
+        assert_eq!(store.prefix_mappings.len(), 152);
+        assert!(
+            store
+                .prefix_mappings
+                .values()
+                .all(|mapping| mapping.strong_count() == REQUESTS)
+        );
+        let reader = &readers[0];
         let mut paired = [0.; PAIRED_WIDTH];
         reader
             .paired
@@ -277,9 +315,20 @@ fn million_token_page_addresses_across_processes() -> Result<()> {
             reader.position(),
             reader.activity.device_page_hits
         );
-        verify(&mut reader)?;
+        verify(&mut readers)?;
+        let mut reader = readers.remove(0);
         reader.advance_device(&[3]);
         assert_eq!(reader.commit(&mut store)?.published_pages, 1);
+        drop(readers);
+        for name in &names[1..] {
+            release(&mut store, name)?;
+        }
+        assert!(
+            store
+                .prefix_mappings
+                .values()
+                .all(|mapping| mapping.strong_count() == 0)
+        );
         return Ok(());
     }
     let directory = tempfile::tempdir()?;
