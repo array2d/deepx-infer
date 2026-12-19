@@ -241,6 +241,7 @@ impl Engine {
     pub(crate) fn step(&mut self, prompts: &mut [Prompt]) -> Result<()> {
         #[cfg(feature = "inference-profile")]
         let start_time = crate::inference_profile::begin();
+        #[cfg(feature = "inference-profile")]
         let batch = prompts.len();
         #[cfg(feature = "inference-profile")]
         let decoding = prompts
@@ -249,24 +250,10 @@ impl Engine {
             .count();
         let mut blocks = {
             measure!("schedule");
-            let mut limits = [0; configuration::BATCH_LIMIT];
-            let allowances = &mut limits[..batch];
-            let mut budget = usize::MAX;
-            for (prompt, limit) in prompts.iter().zip(allowances.iter_mut()) {
-                *limit = prompt.demand();
-                budget = budget.min(prompt.configuration.maximum_batch_tokens);
-            }
-            distribute(allowances, budget);
-            prompts
-                .iter_mut()
-                .zip(allowances.iter().copied())
-                .map(|(prompt, allowance)| {
-                    prompt.block(batch, allowance, |request| {
-                        self.decoder
-                            .propose(self.store.storage(), &self.weights, request)
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?
+            speculation::schedule(prompts, |request| {
+                self.decoder
+                    .propose(self.store.storage(), &self.weights, request)
+            })?
         };
         let mut logits = {
             measure!("forward");

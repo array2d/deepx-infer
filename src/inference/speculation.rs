@@ -78,12 +78,13 @@ impl Prompt {
         }
     }
 
-    pub(super) fn block(
+    fn prepare(
         &mut self,
         batch: usize,
         allowance: usize,
+        conditional: &mut [f32; PROPOSAL_LIMIT],
         propose_model: impl FnOnce(DraftRequest<'_>) -> Result<usize>,
-    ) -> Result<TokenBlock<'_>> {
+    ) -> Result<()> {
         self.activity.iterations += 1;
         self.activity.peak_batch_requests = self.activity.peak_batch_requests.max(batch);
         let position = self.session.position();
@@ -116,29 +117,108 @@ impl Prompt {
                     anchor: known[0],
                     position,
                     candidates,
+                    conditional_acceptance: &mut conditional[..limit],
                 })?;
-                ensure!(
-                    (1..=limit).contains(&count),
-                    "invalid model proposal length"
-                );
+                ensure!(count <= limit, "invalid model proposal length");
                 verification.source = Source::Model;
                 verification.scores += count;
             }
         }
+        Ok(())
+    }
+
+    fn block(&mut self, rows: usize) -> TokenBlock<'_> {
+        let position = self.session.position();
+        let verification = &mut self.verification;
+        verification.scores = verification.scores.min(rows);
         let tokens = if verification.scores > 1 {
             self.session.begin_verification();
             &verification.input[..verification.scores]
         } else {
-            known
+            &self.history[position..position + rows]
         };
-        Ok(TokenBlock {
+        TokenBlock {
             session: &mut self.session,
             configuration: &self.configuration,
             tokens,
             score_from: tokens.len() - verification.scores,
             draft_history: &mut self.draft_history,
-        })
+        }
     }
+}
+
+#[derive(Default)]
+struct Budget {
+    ranked: Vec<(f32, usize, usize)>,
+}
+
+impl Budget {
+    fn offer(&mut self, request: usize, conditional: &[f32]) -> Result<()> {
+        let mut survival = 1.0;
+        for (position, &probability) in conditional.iter().enumerate() {
+            ensure!(
+                (0.0..=1.0).contains(&probability),
+                "invalid conditional acceptance"
+            );
+            survival *= probability;
+            if survival > 0.0 {
+                self.ranked.push((survival, position, request));
+            }
+        }
+        Ok(())
+    }
+
+    fn assign(mut self, rows: &mut [usize], available: usize) {
+        self.ranked.sort_unstable_by(|left, right| {
+            right
+                .0
+                .total_cmp(&left.0)
+                .then(left.1.cmp(&right.1))
+                .then(left.2.cmp(&right.2))
+        });
+        for (_, _, request) in self.ranked.into_iter().take(available) {
+            rows[request] += 1;
+        }
+    }
+}
+
+pub(super) fn schedule<'a>(
+    prompts: &'a mut [Prompt],
+    mut propose: impl FnMut(DraftRequest<'_>) -> Result<usize>,
+) -> Result<Vec<TokenBlock<'a>>> {
+    let batch = prompts.len();
+    let mut limits = [0; super::configuration::BATCH_LIMIT];
+    let rows = &mut limits[..batch];
+    let mut budget = usize::MAX;
+    for (prompt, limit) in prompts.iter().zip(rows.iter_mut()) {
+        *limit = prompt.demand();
+        budget = budget.min(prompt.configuration.maximum_batch_tokens);
+    }
+    super::distribute(rows, budget);
+    for (prompt, count) in prompts.iter().zip(rows.iter_mut()) {
+        *count = (*count).min(prompt.history.len() - prompt.session.position());
+    }
+    let available = budget - rows.iter().sum::<usize>();
+    let mut candidates = Budget::default();
+    for (index, (prompt, &count)) in prompts.iter_mut().zip(rows.iter()).enumerate() {
+        let mut conditional = [1.0; PROPOSAL_LIMIT];
+        let allowance = if prompt.session.position() + 1 == prompt.history.len() {
+            prompt.demand().min(1 + available)
+        } else {
+            count
+        };
+        prompt.prepare(batch, allowance, &mut conditional, &mut propose)?;
+        candidates.offer(
+            index,
+            &conditional[..prompt.verification.scores.saturating_sub(1)],
+        )?;
+    }
+    candidates.assign(rows, available);
+    Ok(prompts
+        .iter_mut()
+        .zip(rows.iter())
+        .map(|(prompt, &count)| prompt.block(count))
+        .collect())
 }
 
 #[derive(Default, Serialize)]
@@ -200,6 +280,25 @@ fn propose<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_budget_ranks_prefix_survival_and_preserves_mandatory_rows() -> Result<()> {
+        let mut budget = Budget::default();
+        budget.offer(0, &[0.75, 0.8, 0.9])?;
+        budget.offer(1, &[0.7, 0.8, 1.0])?;
+        budget.offer(2, &[0.0, 1.0])?;
+        let mut rows = [1, 1, 1, 7];
+        budget.assign(&mut rows, 3);
+        assert_eq!(rows, [3, 2, 1, 7]);
+        let mut ties = Budget::default();
+        for index in 0..2 {
+            ties.offer(index, &[1., 1.])?;
+        }
+        ties.assign(&mut rows, 2);
+        assert_eq!(rows, [4, 3, 1, 7]);
+        assert!(Budget::default().offer(0, &[f32::NAN]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn every_source_stops_on_the_first_disagreement_or_end_token() -> Result<()> {
         for source in [Source::Prompt, Source::Session, Source::Model] {

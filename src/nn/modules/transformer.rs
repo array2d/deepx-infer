@@ -48,6 +48,7 @@ pub struct DraftRequest<'a> {
     pub anchor: u32,
     pub position: usize,
     pub candidates: &'a mut [u32],
+    pub conditional_acceptance: &'a mut [f32],
 }
 
 pub struct TokenBlock<'a> {

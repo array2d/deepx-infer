@@ -354,6 +354,7 @@ impl Draft {
             anchor,
             position,
             candidates: proposal,
+            ..
         } = request;
         let anchor = anchor as usize;
         let mut embeddings = weights.read(store, "model.embed_tokens.weight", anchor, 1)?;
