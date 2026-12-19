@@ -190,7 +190,12 @@ impl TransformerDecoder for Decoder {
                 let stage = layer * 2 + branch;
                 {
                     measure!("mix_input");
-                    self.streams.collapse(&mut work.input, stage)?;
+                    let input = if branch == 0 {
+                        &mut work.input
+                    } else {
+                        &mut self.experts.input
+                    };
+                    self.streams.collapse(input, stage)?;
                     self.streams.mix(
                         &self.projections,
                         stage,
@@ -203,8 +208,8 @@ impl TransformerDecoder for Decoder {
                     &work.input
                 } else {
                     measure!("experts");
-                    self.experts.select_device(layer, &work.input, batch)?;
-                    self.experts.forward_device(layer, &work.input, batch)?
+                    self.experts.select_device(layer, batch)?;
+                    self.experts.forward_device(layer, batch)?
                 };
                 self.streams.expand(output)?;
             }

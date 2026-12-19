@@ -110,8 +110,26 @@ pub struct Route {
 }
 
 unsafe extern "C" {
+    fn distribute_channels(
+        graph: Handle,
+        dispatch: Handle,
+        inputs: *const f32,
+        endpoints: *const u64,
+        batch: i32,
+        partitions: i32,
+        rank: i32,
+    ) -> i32;
+    fn combine_channels(
+        graph: Handle,
+        endpoints: *const u64,
+        result: *mut f32,
+        batch: i32,
+        partitions: i32,
+        rank: i32,
+    ) -> i32;
     fn expert_schedule(
         graph: Handle,
+        dispatch: *mut Handle,
         logits: *const f32,
         bias: *const f32,
         routes: *mut f32,
@@ -156,6 +174,8 @@ fn read_routes(output: &DeviceBuffer, batch: usize) -> Result<Vec<Route>> {
 
 pub struct Experts {
     schedules: BTreeMap<(usize, usize), Graph>,
+    combinations: BTreeMap<usize, Graph>,
+    pub(super) input: DeviceBuffer,
     workers: Vec<Worker>,
     biases: BTreeMap<usize, DeviceBuffer>,
     routes: DeviceBuffer,
@@ -177,10 +197,13 @@ impl Experts {
         )?;
         let _guard = store.lock("device-weights")?;
         let mut workers = Vec::new();
+        cuda_memory::connect(
+            &devices
+                .iter()
+                .map(|partition| partition.device)
+                .collect::<Vec<_>>(),
+        )?;
         for partition in devices {
-            if partition.device != primary {
-                cuda_memory::connect(primary, partition.device)?;
-            }
             let work = ExpertWorkspace::new(partition.device, 1)?;
             let mut weights = BTreeMap::new();
             for layer in layers.clone() {
@@ -219,9 +242,11 @@ impl Experts {
         let partitions = workers.len();
         let mut experts = Self {
             schedules: BTreeMap::new(),
+            combinations: BTreeMap::new(),
+            input: DeviceBuffer::new(WIDTH)?,
             workers,
             biases,
-            addresses: DeviceBuffer::mapped(partitions * (LAYERS + 2))?,
+            addresses: DeviceBuffer::mapped(partitions * (LAYERS + 5))?,
             statistics: DeviceBuffer::mapped(LAYERS * partitions * 2)?,
             routes: DeviceBuffer::new(ACTIVE * 2)?,
             scale,
@@ -235,8 +260,9 @@ impl Experts {
         cuda_memory::select(primary)?;
         let table = self.addresses.host_mut(self.addresses.size)?;
         self.schedules.clear();
+        self.combinations.clear();
         for (row, worker) in table
-            .as_chunks_mut::<{ LAYERS + 2 }>()
+            .as_chunks_mut::<{ LAYERS + 5 }>()
             .0
             .iter_mut()
             .zip(&mut self.workers)
@@ -245,7 +271,7 @@ impl Experts {
             for (&layer, mapping) in &worker.weights {
                 row[layer] = mapping.address() as u64;
             }
-            [row[LAYERS], row[LAYERS + 1]] = worker.work.destinations();
+            row[LAYERS..].copy_from_slice(&worker.work.destinations());
         }
         cuda_memory::select(primary)
     }
@@ -270,51 +296,50 @@ impl Experts {
     pub(super) fn reserve(&mut self, batch: usize) -> Result<()> {
         if self.routes.size < batch * ACTIVE * 2 {
             self.bind(batch)?;
+            self.input = DeviceBuffer::new(batch * WIDTH)?;
             self.routes = DeviceBuffer::new(batch * ACTIVE * 2)?;
         }
         Ok(())
     }
 
-    pub(super) fn upload_input(&mut self, input: &[f32]) -> Result<DeviceBuffer> {
+    pub(super) fn upload_input(&mut self, input: &[f32]) -> Result<()> {
         ensure!(
             !input.is_empty() && input.len().is_multiple_of(WIDTH),
             "router input shape"
         );
         cuda_memory::select(self.primary())?;
         self.reserve(input.len() / WIDTH)?;
-        let mut values = DeviceBuffer::new(input.len())?;
-        values.upload(
+        self.input.upload(
             0,
             &input
                 .iter()
                 .copied()
                 .map(super::text::round)
                 .collect::<Vec<_>>(),
-        )?;
-        Ok(values)
+        )
     }
 
-    pub(super) fn select_device(
-        &mut self,
-        layer: usize,
-        input: &DeviceBuffer,
-        batch: usize,
-    ) -> Result<()> {
+    pub(super) fn select_device(&mut self, layer: usize, batch: usize) -> Result<()> {
         measure!("route");
         let bias = self.biases.get(&layer).context("unloaded layer")?;
         let partitions = self.workers.len();
         let primary = &mut self.workers[0];
         let scores = primary
             .work
-            .scores(&primary.weights[&layer], input, batch)?;
+            .scores(&primary.weights[&layer], &self.input, batch)?
+            .address;
+        let count = primary.partition.count;
+        let device = primary.partition.device;
         let key = (layer, batch);
         measure!("expert_schedule", partitions * 2 * size_of::<i32>());
         if let std::collections::btree_map::Entry::Vacant(entry) = self.schedules.entry(key) {
             entry.insert(Graph::define(|graph| {
+                let mut dispatch = std::ptr::null_mut();
                 cuda_memory::check(unsafe {
                     expert_schedule(
                         graph,
-                        scores.address,
+                        &mut dispatch,
+                        scores,
                         bias.address,
                         self.routes.address,
                         self.addresses.address,
@@ -322,34 +347,61 @@ impl Experts {
                         batch.try_into()?,
                         partitions.try_into()?,
                         layer.try_into()?,
-                        primary.partition.count.try_into()?,
+                        count.try_into()?,
                         ROUTED_BYTES.try_into()?,
                         self.scale,
                     )
-                })
+                })?;
+                for (rank, worker) in self.workers.iter().enumerate() {
+                    cuda_memory::select(worker.partition.device)?;
+                    cuda_memory::check(unsafe {
+                        distribute_channels(
+                            graph,
+                            dispatch,
+                            self.input.address,
+                            worker.work.endpoints.address,
+                            batch.try_into()?,
+                            partitions.try_into()?,
+                            rank.try_into()?,
+                        )
+                    })?;
+                }
+                cuda_memory::select(device)
+            })?);
+        }
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.combinations.entry(batch) {
+            entry.insert(Graph::define(|graph| {
+                for (rank, worker) in self.workers.iter().enumerate() {
+                    cuda_memory::select(worker.partition.device)?;
+                    cuda_memory::check(unsafe {
+                        combine_channels(
+                            graph,
+                            worker.work.endpoints.address,
+                            self.input.address,
+                            batch.try_into()?,
+                            partitions.try_into()?,
+                            rank.try_into()?,
+                        )
+                    })?;
+                }
+                cuda_memory::select(device)
             })?);
         }
         self.schedules[&key].launch()?;
-        primary.work.complete()
+        self.workers[0].work.complete()
     }
 
-    pub(super) fn forward_device(
-        &mut self,
-        layer: usize,
-        input: &DeviceBuffer,
-        batch: usize,
-    ) -> Result<&DeviceBuffer> {
+    pub(super) fn forward_device(&mut self, layer: usize, batch: usize) -> Result<&DeviceBuffer> {
         measure!("expert_execution");
         let (primary, peers) = self.workers.split_first_mut().unwrap();
         for peer in peers.iter_mut() {
             measure!("peer_dispatch");
             cuda_memory::select(peer.partition.device)?;
-            peer.work.receive(&primary.work, input, batch)?;
+            primary.work.wait()?;
             peer.work.routed(batch, false)?;
             peer.work.complete()?;
         }
         cuda_memory::select(primary.partition.device)?;
-        primary.work.quantize(input, batch)?;
         primary.work.shared(
             &primary.weights[&layer],
             primary.partition.count * ROUTED_BYTES,
@@ -357,15 +409,12 @@ impl Experts {
         )?;
         primary.work.routed(batch, true)?;
         for peer in peers.iter() {
-            let first = peer.partition.start;
-            primary.work.merge(
-                &peer.work,
-                &self.routes,
-                batch,
-                first..first + peer.partition.count,
-            )?;
+            measure!("peer_merge");
+            peer.work.wait()?;
         }
-        Ok(&primary.work.sum)
+        measure!("combine_channels");
+        self.combinations[&batch].launch()?;
+        Ok(&self.input)
     }
 
     pub(super) fn verify_schedule(
@@ -389,26 +438,34 @@ impl Experts {
                 "invalid expert assignments at layer {layer}"
             );
             #[cfg(feature = "inference-profile")]
-            for &[_, samples] in &row[1..] {
-                measure!(
-                    "peer_input_read",
-                    samples as usize * WIDTH * size_of::<f32>()
-                );
-                measure!("peer_sum_read", samples as usize * WIDTH * size_of::<f32>());
+            {
+                let stripe = WIDTH * size_of::<f32>() / partitions;
+                let remote = &row[1..];
+                let sources = stripe * batch * remote.len();
+                let targets = remote
+                    .iter()
+                    .map(|&[_, samples]| samples as usize)
+                    .sum::<usize>();
+                let metadata = remote
+                    .iter()
+                    .map(|&[count, _]| {
+                        batch * (partitions * 2 * size_of::<u64>() + ACTIVE * size_of::<i32>())
+                            + (1 + count as usize * 3) * size_of::<u64>()
+                    })
+                    .sum::<usize>();
+                measure!("dispatch_metadata_write", metadata);
+                measure!("source_stripe_read", sources);
+                measure!("shared_stripe_read", sources);
+                measure!("result_stripe_write", sources);
+                measure!("dispatch_stripe_write", targets * stripe * remote.len() / 2);
+                measure!("combine_stripe_read", targets * stripe * remote.len());
             }
         }
         Ok(())
     }
 
-    pub(super) fn forward(
-        &mut self,
-        layer: usize,
-        input: &DeviceBuffer,
-        batch: usize,
-    ) -> Result<Vec<f32>> {
-        let mut output = self
-            .forward_device(layer, input, batch)?
-            .download(batch * WIDTH)?;
+    pub(super) fn forward(&mut self, layer: usize, batch: usize) -> Result<Vec<f32>> {
+        let mut output = self.forward_device(layer, batch)?.download(batch * WIDTH)?;
         self.verify_schedule(layer..layer + 1, batch)?;
         for value in &mut output {
             *value = Float16E8M7::from_f32(*value).to_f32();
@@ -484,8 +541,8 @@ mod tests {
         for value in [1., -2., -0.5, 3., -1., 2., 1.5, -4.] {
             let mut input = [value; WIDTH];
             input[1] = if value == 3. { 12. } else { 0. };
-            let values = experts.upload_input(&input)?;
-            experts.select_device(0, &values, 1)?;
+            experts.upload_input(&input)?;
+            experts.select_device(0, 1)?;
             let routes = experts.selected(1)?;
             if value == 3. {
                 assert_eq!(
@@ -495,18 +552,15 @@ mod tests {
             } else {
                 assert_eq!(routes[0].expert, if value > 0. { 0 } else { ACTIVE });
             }
-            expected.extend(experts.forward(0, &values, 1)?);
+            expected.extend(experts.forward(0, 1)?);
             inputs.extend(input);
         }
         assert_eq!(experts.schedules.len(), 1);
         assert!(expected.iter().all(|&value| value != 0.));
         for batch in [2, 4, 5, 8, 1] {
-            let values = experts.upload_input(&inputs[..batch * WIDTH])?;
-            experts.select_device(0, &values, batch)?;
-            assert_eq!(
-                experts.forward(0, &values, batch)?,
-                expected[..batch * WIDTH]
-            );
+            experts.upload_input(&inputs[..batch * WIDTH])?;
+            experts.select_device(0, batch)?;
+            assert_eq!(experts.forward(0, batch)?, expected[..batch * WIDTH]);
         }
         assert_eq!(experts.schedules.len(), 2);
         Ok(expected)
@@ -522,9 +576,91 @@ mod tests {
     #[ignore = "requires two CUDA devices with bidirectional peer access"]
     fn peer_reads_match_local_experts() -> Result<()> {
         let local = expert_outputs(0)?;
-        cuda_memory::connect(0, 1)?;
+        cuda_memory::connect(&[0, 1])?;
         assert_eq!(expert_outputs(1)?, local);
         Ok(())
+    }
+
+    fn exchange(devices: &[i32; 8]) -> Result<()> {
+        let mut workers = devices
+            .iter()
+            .enumerate()
+            .map(|(rank, &device)| test_partition(rank, device))
+            .collect::<Result<Vec<_>>>()?;
+        cuda_memory::select(devices[0])?;
+        let mut router = vec![0.; COUNT * WIDTH];
+        for rank in 0..8 {
+            router[rank * ACTIVE * WIDTH + rank] = 1.;
+        }
+        for expert in 0..ACTIVE {
+            router[expert * WIDTH + 8] = 1.;
+        }
+        workers[0]
+            .weights
+            .get_mut(&0)
+            .unwrap()
+            .upload((ACTIVE * ROUTED_BYTES + SHARED_BYTES) / 4, &router)?;
+        let mut bias = DeviceBuffer::new(COUNT)?;
+        bias.upload(0, &[0.; COUNT])?;
+        let mut experts = Experts::new(workers, BTreeMap::from([(0, bias)]), 1.)?;
+        let mut routes_seen = [false; 8];
+        for batch in [8, 1, 5, 9, 8] {
+            let mut inputs = vec![0.; batch * WIDTH];
+            for (sample, row) in inputs.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+                for (column, value) in row.iter_mut().enumerate() {
+                    *value = ((column * 3 + sample + column / 640) % 13 + 1) as f32 * 0.125;
+                }
+                for (rank, value) in row[..8].iter_mut().enumerate() {
+                    *value = ((rank + sample) % 8 + 1) as f32;
+                }
+                row[8] = if sample == 8 || batch == 1 { 16. } else { 0. };
+            }
+            experts.upload_input(&inputs)?;
+            experts.select_device(0, batch)?;
+            let output = experts.forward_device(0, batch)?.download(inputs.len())?;
+            experts.verify_schedule(0..1, batch)?;
+            let routes = experts.selected(batch)?;
+            let mut expected = vec![0.; inputs.len()];
+            for (rank, worker) in experts.workers.iter().enumerate() {
+                cuda_memory::select(worker.partition.device)?;
+                let distributed: Vec<_> = worker
+                    .work
+                    .input
+                    .download(inputs.len())?
+                    .into_iter()
+                    .map(|bits| Float16E8M7::from_bits(bits).to_f32())
+                    .collect();
+                let sums = worker.work.sum.download(inputs.len())?;
+                for (sample, selected) in routes.as_chunks::<ACTIVE>().0.iter().enumerate() {
+                    let active = selected.iter().any(|route| route.expert / ACTIVE == rank);
+                    routes_seen[rank] |= active;
+                    let range = sample * WIDTH..(sample + 1) * WIDTH;
+                    if rank == 0 || active {
+                        assert_eq!(distributed[range.clone()], inputs[range.clone()]);
+                        for index in range {
+                            expected[index] += sums[index];
+                        }
+                    }
+                }
+            }
+            cuda_memory::select(devices[0])?;
+            assert_eq!(output, expected);
+        }
+        assert!(routes_seen.into_iter().all(|active| active));
+        Ok(())
+    }
+
+    #[test]
+    fn eight_partitions_exchange_every_channel() -> Result<()> {
+        exchange(&[0; 8])
+    }
+
+    #[test]
+    #[ignore = "requires eight CUDA devices with all-to-all peer access"]
+    fn eight_devices_exchange_every_channel() -> Result<()> {
+        let devices = [0, 1, 2, 3, 4, 5, 6, 7];
+        cuda_memory::connect(&devices)?;
+        exchange(&devices)
     }
 
     #[test]

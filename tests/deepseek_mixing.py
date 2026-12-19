@@ -39,12 +39,23 @@ def dispatch(library, routes):
         statistics = torch.full((partitions, 2), -1, dtype=torch.int32, device="cuda")
         records = torch.full((partitions, batch * 6 + 1, 3), -1, dtype=torch.int64, device="cuda")
         indices = torch.full((partitions, batch * 6), -2, dtype=torch.int32, device="cuda")
-        addresses = torch.zeros((partitions, 42), dtype=torch.int64, device="cuda")
+        endpoints = torch.full((partitions, batch, partitions, 2), -1, dtype=torch.int64, device="cuda")
+        addresses = torch.zeros((partitions, 45), dtype=torch.int64, device="cuda")
         for rank in range(partitions):
             addresses[rank, 39] = (rank + 1) << 36
             addresses[rank, 40] = records[rank].data_ptr()
             addresses[rank, 41] = indices[rank].data_ptr()
+            addresses[rank, 42] = endpoints[rank].data_ptr()
+            addresses[rank, 43] = (rank + 1) << 32
+            addresses[rank, 44] = (rank + 1) << 40
         assert schedule(routes.data_ptr(), addresses.data_ptr(), statistics.data_ptr(), batch, partitions, 39, experts, stride) == 0
+        targets = routes[:, :, 0].long() // experts
+        enabled = torch.zeros((batch, partitions), dtype=torch.bool, device="cuda")
+        enabled.scatter_(1, targets, True)
+        enabled[:, 0] = True
+        offset = torch.arange(batch, device="cuda")[:, None, None] * 5120 * torch.tensor([2, 4], device="cuda")
+        expected = torch.where(enabled[:, :, None], addresses[None, :, 43:] + offset, 0)
+        assert torch.equal(endpoints, expected.expand_as(endpoints))
         slots = routes.reshape(-1, 2)
         for rank in range(partitions):
             selected = (slots[:, 0].int() // experts == rank).nonzero().flatten()

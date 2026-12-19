@@ -7,6 +7,7 @@ use std::{
 unsafe extern "C" {
     fn cudaSetDevice(device: c_int) -> c_int;
     fn cudaDeviceGetPCIBusId(identity: *mut c_char, length: c_int, device: c_int) -> c_int;
+    fn cudaDeviceCanAccessPeer(available: *mut c_int, device: c_int, peer: c_int) -> c_int;
     fn cudaDeviceEnablePeerAccess(peer: c_int, flags: u32) -> c_int;
     fn cudaEventCreateWithFlags(event: *mut *mut c_void, flags: u32) -> c_int;
     fn cudaEventDestroy(event: *mut c_void) -> c_int;
@@ -38,8 +39,8 @@ unsafe extern "C" {
         direction: c_int,
     ) -> c_int;
     fn cudaMemcpy(
-        destination: *mut f32,
-        source: *const f32,
+        destination: *mut c_void,
+        source: *const c_void,
         bytes: usize,
         direction: c_int,
     ) -> c_int;
@@ -62,10 +63,22 @@ pub fn identity(device: i32) -> Result<String> {
     Ok(unsafe { CStr::from_ptr(bus.as_ptr()) }.to_str()?.into())
 }
 
-pub fn connect(primary: i32, peer: i32) -> Result<()> {
-    for (device, remote) in [(primary, peer), (peer, primary)] {
+pub fn connect(devices: &[i32]) -> Result<()> {
+    for &device in devices {
+        for &peer in devices.iter().filter(|&&peer| peer != device) {
+            let mut available = 0;
+            check(unsafe { cudaDeviceCanAccessPeer(&mut available, device, peer) })?;
+            ensure!(
+                available == 1,
+                "direct access required from GPU {device} to GPU {peer}"
+            );
+        }
+    }
+    for &device in devices {
         select(device)?;
-        check(unsafe { cudaDeviceEnablePeerAccess(remote, 0) })?;
+        for &peer in devices.iter().filter(|&&peer| peer != device) {
+            check(unsafe { cudaDeviceEnablePeerAccess(peer, 0) })?;
+        }
     }
     Ok(())
 }
@@ -113,6 +126,30 @@ impl<T> DeviceBuffer<T> {
 }
 
 impl<T: bytemuck::Pod> DeviceBuffer<T> {
+    pub(crate) fn download(&self, length: usize) -> Result<Vec<T>> {
+        ensure!(length <= self.size, "device download exceeds allocation");
+        let mut values = vec![T::zeroed(); length];
+        self.download_into(0, &mut values)?;
+        Ok(values)
+    }
+
+    pub(crate) fn download_into(&self, offset: usize, values: &mut [T]) -> Result<()> {
+        ensure!(
+            offset + values.len() <= self.size,
+            "device download exceeds allocation"
+        );
+        let bytes = std::mem::size_of_val(values);
+        measure!("download", bytes);
+        check(unsafe {
+            cudaMemcpy(
+                values.as_mut_ptr().cast(),
+                self.address.add(offset).cast(),
+                bytes,
+                2,
+            )
+        })
+    }
+
     pub(crate) fn mapped(size: usize) -> Result<Self> {
         let mut host = ptr::null_mut();
         check(unsafe { cudaHostAlloc(&mut host, size * size_of::<T>(), 2) })?;
@@ -162,23 +199,6 @@ impl DeviceBuffer {
                 stream,
             )
         })
-    }
-
-    pub(crate) fn download(&self, length: usize) -> Result<Vec<f32>> {
-        ensure!(length <= self.size, "device download exceeds allocation");
-        let mut values = vec![0.0; length];
-        self.download_into(0, &mut values)?;
-        Ok(values)
-    }
-
-    pub(crate) fn download_into(&self, offset: usize, values: &mut [f32]) -> Result<()> {
-        ensure!(
-            offset + values.len() <= self.size,
-            "device download exceeds allocation"
-        );
-        let bytes = std::mem::size_of_val(values);
-        measure!("download", bytes);
-        check(unsafe { cudaMemcpy(values.as_mut_ptr(), self.address.add(offset), bytes, 2) })
     }
 }
 

@@ -66,22 +66,6 @@ assignments = language.dynamic("assignments")
 batch = language.dynamic("batch")
 
 
-@language.prim_func
-def quantize_peer(
-    source: language.Tensor((batch, 5120), "float32"),
-    indices: language.Tensor((batch, 6), "int32"),
-    result: language.Tensor((batch, 5120), "float32"),
-):
-    with language.Kernel(160, batch, threads=32) as (group, sample):
-        active = language.alloc_local((1,), "int32")
-        active[0] = -1
-        for pick in language.unroll(6):
-            active[0] = language.max(active[0], indices[sample, pick])
-        if active[0] >= 0:
-            channel = group * 32 + language.get_thread_binding()
-            result[sample, channel] = quantized_lane(source[sample, channel])
-
-
 def routed_projection(down):
     inputs, outputs = (2304, 5120) if down else (5120, 2304)
     stride = inputs * outputs * 17 // 32
@@ -89,7 +73,7 @@ def routed_projection(down):
     @language.prim_func
     def routed(
         records: language.Tensor((assignments + 1, 3), "uint64"),
-        vector: language.Tensor((batch, inputs), "float32"),
+        vector: language.Tensor((batch, inputs), "float32" if down else "bfloat16"),
         result: language.Tensor((assignments, outputs), "float32"),
         part: language.int32,
     ):
@@ -105,7 +89,7 @@ def routed_projection(down):
                 for group in language.unroll(inputs // 32, annotations={"pragma_unroll_factor": 8}):
                     column = group * 32 + lane
                     value = decode_float4_e2m1(weight[row, column // 2], lane, scale[row, group])
-                    total[0] += value * vector[sample, column]
+                    total[0] += value * language.Cast("float32", vector[sample, column])
                 total[0] = language.warp_reduce_sum(total[0])
                 if lane == 0:
                     result[item, row] = language.Cast("float32", language.Cast("bfloat16", total[0]))
@@ -147,26 +131,6 @@ def reduce_experts(
             if item >= 0:
                 total[0] += partial[item, column]
         result[sample, column] = total[0]
-
-
-@language.prim_func
-def accumulate(
-    partial: language.Tensor((batch, 5120), "float32"),
-    result: language.Tensor((batch, 5120), "float32"),
-    routes: language.Tensor((batch, 6, 2), "float32"),
-    first: language.int32,
-    limit: language.int32,
-):
-    with language.Kernel(20, batch, threads=256) as (group, sample):
-        active = language.alloc_local((1,), "int32")
-        active[0] = 0
-        for pick in language.unroll(6):
-            expert = language.Cast("int32", routes[sample, pick, 0])
-            if expert >= first and expert < limit:
-                active[0] = 1
-        if active[0] != 0:
-            column = group * 256 + language.get_thread_binding()
-            result[sample, column] += partial[sample, column]
 
 
 @language.prim_func
@@ -233,9 +197,51 @@ partitions = language.dynamic("partitions")
 
 
 @language.prim_func
+def distribute_experts(
+    inputs: language.Tensor((batch, 5120), "float32"),
+    endpoints: language.Tensor((batch, partitions, 2), "uint64"),
+    rank: language.int32,
+):
+    with language.Kernel(160, batch, threads=32) as (group, sample):
+        width = 160 // partitions
+        channel = (rank * width + group) * 32 + language.get_thread_binding()
+        value = quantized_lane(inputs[sample, channel])
+        if rank == 0:
+            shared = language.make_tensor_from_addr(endpoints[sample, 0, 1], (5120,), "float32")
+            local = language.make_tensor_from_addr(endpoints[sample, 0, 0], (5120,), "bfloat16")
+            local[channel] = language.Cast("bfloat16", value)
+            shared[channel] = value
+        if group < width:
+            for target in language.serial(1, partitions):
+                address = endpoints[sample, target, 0]
+                if address != 0:
+                    destination = language.make_tensor_from_addr(address, (5120,), "bfloat16")
+                    destination[channel] = language.Cast("bfloat16", value)
+
+
+@language.prim_func
+def combine_experts(
+    result: language.Tensor((batch, 5120), "float32"),
+    endpoints: language.Tensor((batch, partitions, 2), "uint64"),
+    rank: language.int32,
+):
+    with language.Kernel(160 // partitions, batch, threads=32) as (group, sample):
+        channel = (rank * (160 // partitions) + group) * 32 + language.get_thread_binding()
+        shared = language.make_tensor_from_addr(endpoints[sample, 0, 1], (5120,), "float32")
+        total = language.alloc_local((1,), "float32")
+        total[0] = shared[channel]
+        for source in language.serial(1, partitions):
+            address = endpoints[sample, source, 1]
+            if address != 0:
+                contribution = language.make_tensor_from_addr(address, (5120,), "float32")
+                total[0] += contribution[channel]
+        result[sample, channel] = total[0]
+
+
+@language.prim_func
 def dispatch_experts(
     routes: language.Tensor((batch, 6, 2), "float32"),
-    addresses: language.Tensor((partitions, 42), "uint64"),
+    addresses: language.Tensor((partitions, 45), "uint64"),
     statistics: language.Tensor((partitions, 2), "int32"),
     layer: language.int32,
     experts: language.int32,
@@ -245,6 +251,20 @@ def dispatch_experts(
         lane = language.get_thread_binding()
         records = language.make_tensor_from_addr(addresses[rank, 40], (batch * 6 + 1, 3), "uint64")
         indices = language.make_tensor_from_addr(addresses[rank, 41], (batch * 6,), "int32")
+        endpoints = language.make_tensor_from_addr(addresses[rank, 42], (batch, partitions, 2), "uint64")
+        for block in language.serial(language.ceildiv(batch * partitions, 32)):
+            index = block * 32 + lane
+            if index < batch * partitions:
+                sample = index // partitions
+                target = index % partitions
+                enabled = language.alloc_local((1,), "int32")
+                enabled[0] = language.Cast("int32", target == 0)
+                for pick in language.unroll(6):
+                    if language.Cast("int32", routes[sample, pick, 0]) // experts == target:
+                        enabled[0] = 1
+                for side in language.unroll(2):
+                    address = addresses[target, 43 + side] + language.Cast("uint64", sample) * (10240 * (side + 1))
+                    endpoints[sample, target, side] = language.if_then_else(enabled[0] != 0, address, language.uint64(0))
         total = language.alloc_local((1,), "int32")
         invalid = language.alloc_local((1,), "int32")
         samples = language.alloc_local((1,), "int32")
@@ -279,14 +299,14 @@ def dispatch_experts(
             statistics[rank, 1] = samples[0]
 
 
-expert_functions = [*[projection_float8(tile) for tile in (1, 2, 4)], routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, quantize_peer, gated_activation, accumulate, route_experts, dispatch_experts]
+expert_functions = [*[projection_float8(tile) for tile in (1, 2, 4)], routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, gated_activation, route_experts, dispatch_experts, distribute_experts, combine_experts]
 
 
 expert_launches = """
-extern "C" int expert_schedule(cudaGraph_t graph, const float* logits, const float* bias, float* routes,
+extern "C" int expert_schedule(cudaGraph_t graph, cudaGraphNode_t* dispatch, const float* logits, const float* bias, float* routes,
                               const uint64_t* addresses, int* statistics, int batch, int partitions,
                               int layer, int experts, int stride, float scale) {
-    cudaGraphNode_t selection, dispatch;
+    cudaGraphNode_t selection;
     void* inputs[] = {&bias, &logits, &routes, &batch, &scale};
     cudaKernelNodeParams parameters{};
     parameters.func = reinterpret_cast<void*>(route_experts_kernel);
@@ -299,7 +319,7 @@ extern "C" int expert_schedule(cudaGraph_t graph, const float* logits, const flo
     parameters.func = reinterpret_cast<void*>(dispatch_experts_kernel);
     parameters.gridDim = dim3(partitions);
     parameters.kernelParams = destinations;
-    return cudaGraphAddKernelNode(&dispatch, graph, &selection, 1, &parameters);
+    return cudaGraphAddKernelNode(dispatch, graph, &selection, 1, &parameters);
 }
 extern "C" int dispatch_experts(const float* routes, const uint64_t* addresses, int* statistics,
                                  int batch, int partitions, int layer, int experts, int stride) {
@@ -321,9 +341,9 @@ extern "C" int project_grouped(const unsigned char* weight, const unsigned char*
     if (batch & 1) project_grouped_float8_1_kernel<<<rows, 32>>>(output + (batch - 1) * rows, scale, input + (batch - 1) * columns * groups, weight, 1, columns, groups, rows);
     return cudaGetLastError();
 }
-extern "C" int project_routed(const uint64_t* records, const float* input, float* output, int part, int assignments, int batch) {
-    if (part == 1) routed_down_kernel<<<5120, 32>>>(records, output, input, assignments, batch, part);
-    else routed_input_kernel<<<2304, 32>>>(records, output, input, assignments, batch, part);
+extern "C" int project_routed(const uint64_t* records, const void* input, float* output, int part, int assignments, int batch) {
+    if (part == 1) routed_down_kernel<<<5120, 32>>>(records, output, static_cast<const float*>(input), assignments, batch, part);
+    else routed_input_kernel<<<2304, 32>>>(records, output, static_cast<const bfloat16_t*>(input), assignments, batch, part);
     return cudaGetLastError();
 }
 extern "C" int gate_expert(const float* gate, const float* up, const uint64_t* records, float* result, int assignments, int shared) {
@@ -334,12 +354,25 @@ extern "C" int sum_experts(const float* partial, const int* indices, float* resu
     reduce_experts_kernel<<<dim3(20, batch), 256>>>(indices, partial, result, assignments, batch, shared);
     return cudaGetLastError();
 }
-extern "C" int quantize_peer_input(const float* source, const int* indices, float* result, int batch) {
-    quantize_peer_kernel<<<dim3(160, batch), 32>>>(indices, result, source, batch);
-    return cudaGetLastError();
+extern "C" int distribute_channels(cudaGraph_t graph, cudaGraphNode_t dispatch, const float* inputs,
+                                   const uint64_t* endpoints, int batch, int partitions, int rank) {
+    cudaGraphNode_t node;
+    void* arguments[] = {&endpoints, &inputs, &batch, &partitions, &rank};
+    cudaKernelNodeParams parameters{};
+    parameters.func = reinterpret_cast<void*>(distribute_experts_kernel);
+    parameters.gridDim = dim3(rank == 0 ? 160 : 160 / partitions, batch);
+    parameters.blockDim = dim3(32);
+    parameters.kernelParams = arguments;
+    return cudaGraphAddKernelNode(&node, graph, &dispatch, 1, &parameters);
 }
-extern "C" int add_vector(const float* partial, float* result, const float* routes, int batch, int first, int limit) {
-    accumulate_kernel<<<dim3(20, batch), 256>>>(partial, result, routes, batch, first, limit);
-    return cudaGetLastError();
+extern "C" int combine_channels(cudaGraph_t graph, const uint64_t* endpoints, float* result, int batch, int partitions, int rank) {
+    cudaGraphNode_t node;
+    void* arguments[] = {&endpoints, &result, &batch, &partitions, &rank};
+    cudaKernelNodeParams parameters{};
+    parameters.func = reinterpret_cast<void*>(combine_experts_kernel);
+    parameters.gridDim = dim3(160 / partitions, batch);
+    parameters.blockDim = dim3(32);
+    parameters.kernelParams = arguments;
+    return cudaGraphAddKernelNode(&node, graph, nullptr, 0, &parameters);
 }
 """

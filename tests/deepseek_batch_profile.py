@@ -21,7 +21,7 @@ def summarize(steps):
         for name, measurement in step["inclusive"].items():
             times[name] += measurement["nanoseconds"]
             calls[name] += measurement["calls"]
-            if measurement["bytes"] and not name.endswith("_capacity"):
+            if measurement["bytes"]:
                 transfers[name] += measurement["bytes"]
     elapsed = sum(step["nanoseconds"] for step in steps)
     stages = {name: times[name] for name in ("experts", "attention", "engram", "head", "mix_input", "mix_output")}
@@ -41,7 +41,8 @@ def verify_transfers(step):
     calls = Counter({name: record["calls"] for name, record in measurements.items()})
     assert measurements.keys().isdisjoint({"peer_copy", "upload", "download"})
     assert calls["expert_schedule"] == calls["route"] == 40
-    assert calls["peer_input_read"] == calls["peer_dispatch"] == calls["peer_merge"] == calls["peer_sum_read"]
+    assert calls["peer_dispatch"] == calls["peer_merge"]
+    assert calls["combine_channels"] == 40
     assert calls["routed_experts"] == calls["peer_dispatch"] + 40
     assert measurements["expert_schedule"]["bytes"] == calls["routed_experts"] * 2 * 4
     assert measurements["position_records"]["bytes"] == positions * 3 * 8
@@ -49,12 +50,29 @@ def verify_transfers(step):
     assert measurements["engram_input"]["bytes"] == positions * 2 * 6144 * 4
     assert measurements["score_indices"]["bytes"] == scored * 4
     assert measurements.get("logits_output", {}).get("bytes", 0) == scored * 129280 * 4
-    if calls["peer_dispatch"]:
-        moved = measurements["peer_input_read"]["bytes"]
-        assert moved == measurements["peer_sum_read"]["bytes"]
-        assert moved % (5120 * 4) == 0
-        for name in ("peer_input_capacity", "peer_sum_capacity"):
-            assert moved <= measurements[name]["bytes"] == calls["peer_dispatch"] * positions * 5120 * 4
+    partitions = calls["routed_experts"] // 40
+    assert partitions in (1, 2, 4, 8)
+    stripe = 5120 * 4 // partitions
+    for name in ("source_stripe_read", "shared_stripe_read", "result_stripe_write"):
+        assert measurements[name]["bytes"] == stripe * positions * calls["peer_dispatch"]
+    routed = measurements["combine_stripe_read"]["bytes"]
+    assert routed == 2 * measurements["dispatch_stripe_write"]["bytes"]
+    assert routed <= stripe * positions * calls["peer_dispatch"] * min(6, partitions - 1)
+    if partitions > 1:
+        assert routed % ((partitions - 1) * stripe) == 0
+        assert measurements["dispatch_metadata_write"]["bytes"] > 0
+
+
+def communication(steps):
+    transfers = summarize(steps)["transfer_bytes"]
+    partitions = steps[0]["inclusive"]["routed_experts"]["calls"] // 40
+    stripes = sum(transfers[key] for key in ("source_stripe_read", "shared_stripe_read", "result_stripe_write"))
+    mesh = transfers["dispatch_stripe_write"] + transfers["combine_stripe_read"]
+    per_owner = transfers["combine_stripe_read"] // (partitions - 1) if partitions > 1 else 0
+    primary = stripes + per_owner + per_owner // 2
+    return dict(primary_tensor_bytes=primary, other_peer_tensor_bytes=stripes + mesh - primary,
+                all_tensor_bytes=stripes + mesh, previous_primary_tensor_bytes=2 * per_owner * partitions,
+                primary_metadata_bytes=transfers["dispatch_metadata_write"])
 
 
 def analyze(result, steps):
@@ -73,7 +91,7 @@ def analyze(result, steps):
     assert calls["route"] == calls["shared_expert"] == 40 * len(steps)
     scored = [step for step in steps if step["scores"]]
     widths = sorted({step["positions"] for step in scored})
-    return dict(total=total, first_scored=summarize(scored[:1]),
+    return dict(total=total, communication=communication(steps), first_scored=summarize(scored[:1]),
                 scored_by_width={width: summarize([step for step in scored if step["positions"] == width])
                                  for width in widths})
 
