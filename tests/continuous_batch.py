@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import json
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -60,19 +61,19 @@ def verify_candidates():
     configure("decoding/speculative_tokens", 0)
 
 
-def request(index, session, count=24, stream=False, speculative=0):
+def request(index, session, count=24, stream=False, speculative=0, **sampling):
     if session:
         session = experiment + session
         sessions.add(session)
     body = dict(model=model_name, messages=[dict(role="user", content=questions[index])],
-                session=session, max_tokens=count, stream=stream, speculative_tokens=speculative)
+                session=session, max_tokens=count, stream=stream, speculative_tokens=speculative, **sampling)
     return urllib.request.urlopen(urllib.request.Request(
         address + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"}
     ), timeout=180)
 
 
-def complete(index, session, count=24, speculative=0):
-    with request(index, session, count, speculative=speculative) as response:
+def complete(index, session, count=24, speculative=0, **sampling):
+    with request(index, session, count, speculative=speculative, **sampling) as response:
         result = json.load(response)
     return result["choices"][0]["message"]["content"], result["usage"]
 
@@ -131,6 +132,46 @@ def verify_mixed(profile):
                milliseconds=sum(step["nanoseconds"] for step in steps) / 1e6), flush=True)
 
 
+def verify_sampling():
+    pattern = "(?:北京|上海)[0-9]{4}"
+    configure("decoding/min_p", 0.05)
+    configure("decoding/presence_penalty", 0.25)
+    configure("decoding/frequency_penalty", 0.5)
+    configure("decoding/grammar", pattern)
+    first, _ = complete(1, "grammar", 10)
+    assert re.fullmatch(pattern, first), first
+    second, usage = complete(1, "grammar", 10, 4)
+    assert first == second and usage["decoding"]["accepted_tokens"] > 0
+    for settings in (dict(min_p=1.1), dict(frequency_penalty=-2.1), dict(presence_penalty=3),
+                     dict(grammar="["), dict(grammar="[0-9]{64}")):
+        try:
+            complete(1, "grammar", 1, **settings)
+            raise AssertionError(settings)
+        except urllib.error.HTTPError as error:
+            assert error.code == 400
+    replay, after = complete(1, "grammar", 10, 4)
+    assert replay == first and after["decoding"]["accepted_tokens"] > 0
+    with request(1, "unicode", 12, stream=True, grammar="中🪐�") as response:
+        events = [line[6:].strip() for line in response if line.startswith(b"data: ")]
+        assert events[-1] == b"[DONE]"
+        assert "".join(json.loads(item)["choices"][0]["delta"].get("content", "") for item in events[:-1]) == "中🪐�"
+    choices = [
+        {},
+        dict(grammar="A|B", temperature=0, presence_penalty=0, frequency_penalty=0, repetition_penalty=1),
+        dict(grammar="[0-9]{6}", min_p=0.25, top_k=5, seed=7, frequency_penalty=-0.5),
+        dict(grammar="", temperature=0, presence_penalty=0, frequency_penalty=0, repetition_penalty=1),
+    ]
+    serial = [complete(1, f"sampling-{index}", 10, **options)[0] for index, options in enumerate(choices)]
+    assert serial[0] == first and serial[1] in ("A", "B") and re.fullmatch("[0-9]{6}", serial[2])
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(complete, 1, f"concurrent-{index}", 10, **options)
+                for index, options in enumerate(choices)]
+        results = [job.result() for job in jobs]
+    assert [text for text, _ in results] == serial
+    assert max(activity["decoding"]["peak_batch_requests"] for _, activity in results) > 1
+    print("constrained replay and mixed sampling", serial, usage["decoding"], flush=True)
+
+
 def verify_service():
     configure("cache/reuse_prompt", "false")
     complete(0, "warm", 1)
@@ -164,6 +205,7 @@ def verify_service():
     second = complete(2, "sample", speculative=4)
     assert second[0] == first[0] and second[1]["decoding"]["accepted_tokens"] > 0
     print("sampled replay", second[1]["decoding"], flush=True)
+    verify_sampling()
     print("streaming, late arrival, duplicate exclusion, anonymous sessions and replay passed", flush=True)
 
 
@@ -216,8 +258,9 @@ if __name__ == "__main__":
                 configure("batch/maximum_requests", 1)
                 for name in ("batch/maximum_tokens", "batch/maximum_requests", "batch/prefill_tokens",
                              "cache/reuse_prompt", "decoding/temperature",
-                             "decoding/top_k", "decoding/top_p", "decoding/seed", "decoding/repetition_penalty"):
+                             "decoding/top_k", "decoding/top_p", "decoding/seed", "decoding/repetition_penalty",
+                             "decoding/min_p", "decoding/presence_penalty", "decoding/frequency_penalty", "decoding/grammar"):
                     value = original["/inference/" + name]
-                    configure(name, json.dumps(value))
+                    configure(name, value if isinstance(value, str) else json.dumps(value))
                 for session in sessions:
                     subprocess.run([binary, "release-session", store, session], check=True)

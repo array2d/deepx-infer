@@ -2,6 +2,7 @@ pub mod chat;
 #[cfg(test)]
 mod chunked_prefill;
 pub mod configuration;
+mod grammar;
 mod sampling;
 mod speculation;
 use crate::{
@@ -28,6 +29,7 @@ pub struct Engine {
     decoder: Box<dyn TransformerDecoder>,
     plan: Plan,
     tokenizer: Tokenizer,
+    vocabulary: grammar::Vocabulary,
     weights: Weights,
     store: InferenceStore,
     work: Workspace,
@@ -155,6 +157,7 @@ impl Engine {
             plan,
             work,
             tokenizer,
+            vocabulary: grammar::Vocabulary::default(),
             weights,
             store,
         })
@@ -215,6 +218,9 @@ impl Engine {
             "invalid prompt or context length"
         );
 
+        let grammar = self
+            .vocabulary
+            .grammar(&configuration, &self.tokenizer, &self.plan)?;
         let session = Session::start(
             self.store.storage(),
             name,
@@ -230,7 +236,7 @@ impl Engine {
             session,
             history: input.to_vec(),
             prompt_tokens: input.len(),
-            sampler: Sampler::new(&configuration, input),
+            sampler: Sampler::new(&configuration, input, grammar),
             configuration,
             text: String::new(),
             pending: Vec::new(),
@@ -328,7 +334,9 @@ impl Engine {
                     prompt.stopped = true;
                     break;
                 }
-                if let Some(piece) = tokenizers::tokenizer::step_decode_stream(
+                if let Some(grammar) = &mut prompt.sampler.grammar {
+                    grammar.append(&self.vocabulary, token, &mut prompt.text);
+                } else if let Some(piece) = tokenizers::tokenizer::step_decode_stream(
                     &self.tokenizer,
                     vec![token],
                     true,
@@ -455,10 +463,7 @@ mod tests {
             configuration.maximum_new_tokens = 16;
             configuration.speculative_tokens = 0;
             configuration.reuse_prompt = false;
-            ensure!(
-                configuration.temperature == 0.0 && configuration.repetition_penalty == 1.0,
-                "greedy benchmark required"
-            );
+            ensure!(configuration.greedy(), "greedy benchmark required");
             let message = serde_json::from_value(serde_json::json!({
                 "role":"user",
                 "content":format!("从 {} 开始连续列出一百个整数，用逗号分隔。",11 + index)

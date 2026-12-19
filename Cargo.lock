@@ -373,6 +373,8 @@ dependencies = [
  "half",
  "memmap2",
  "rand",
+ "regex-automata",
+ "regex-syntax",
  "safetensors",
  "serde",
  "serde_json",

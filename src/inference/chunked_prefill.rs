@@ -11,10 +11,7 @@ fn prepare(engine: &mut Engine, name: &str, length: usize, chunk: usize) -> Resu
     configuration.maximum_context_tokens = engine.plan.context;
     configuration.speculative_tokens = 0;
     configuration.reuse_prompt = false;
-    ensure!(
-        configuration.temperature == 0.0 && configuration.repetition_penalty == 1.0,
-        "greedy benchmark required"
-    );
+    ensure!(configuration.greedy(), "greedy benchmark required");
     let render = |padding: usize| {
         let message = Message::user(format!(
             "hello{}\n从 11 开始连续列出一百个整数，用逗号分隔。",
@@ -237,10 +234,7 @@ fn retrieval(engine: &mut Engine, context: usize) -> Result<(String, Configurati
     configuration.prefill_chunk = 32;
     configuration.speculative_tokens = 0;
     configuration.reuse_prompt = false;
-    ensure!(
-        configuration.temperature == 0.0 && configuration.repetition_penalty == 1.0,
-        "greedy retrieval required"
-    );
+    ensure!(configuration.greedy(), "greedy retrieval required");
     let target = context - configuration.maximum_new_tokens;
     let archive: String = (0..256)
         .map(|i| {

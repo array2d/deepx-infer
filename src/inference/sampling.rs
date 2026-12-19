@@ -2,30 +2,48 @@ use crate::nn::modules::transformer::Logits;
 use anyhow::{Result, ensure};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
-use super::configuration::Configuration;
-use std::collections::HashSet;
+use super::{configuration::Configuration, grammar::Grammar};
+use std::collections::HashMap;
 
-pub struct Sampler {
+pub(super) struct Sampler {
     temperature: f32,
     limit: usize,
     mass: f64,
     repetition_penalty: f32,
-    seen: HashSet<u32>,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+    minimum: f64,
+    counts: HashMap<u32, usize>,
+    pub(super) grammar: Option<Grammar>,
+    candidates: Vec<usize>,
+    cumulative: Vec<f64>,
     random: StdRng,
 }
 
 impl Sampler {
-    pub fn new(configuration: &Configuration, input: &[u32]) -> Self {
+    pub(super) fn new(
+        configuration: &Configuration,
+        input: &[u32],
+        grammar: Option<Grammar>,
+    ) -> Self {
+        let mut counts = HashMap::new();
+        if configuration.repetition_penalty != 1.0 {
+            for &token in input {
+                counts.insert(token, 0);
+            }
+        }
         Self {
             temperature: configuration.temperature,
             limit: configuration.top_k,
             mass: configuration.top_p,
             repetition_penalty: configuration.repetition_penalty,
-            seen: if configuration.repetition_penalty == 1.0 {
-                HashSet::new()
-            } else {
-                input.iter().copied().collect()
-            },
+            presence_penalty: configuration.presence_penalty,
+            frequency_penalty: configuration.frequency_penalty,
+            minimum: configuration.min_p,
+            grammar,
+            candidates: Vec::new(),
+            cumulative: Vec::new(),
+            counts,
             random: StdRng::seed_from_u64(configuration.seed),
         }
     }
@@ -49,17 +67,26 @@ impl Sampler {
     }
 
     fn draw(&mut self, logits: &mut [f32]) -> Result<u32> {
-        for &token in &self.seen {
+        for (&token, &count) in &self.counts {
             let score = &mut logits[token as usize];
             *score = if *score < 0.0 {
                 *score * self.repetition_penalty
             } else {
                 *score / self.repetition_penalty
             };
+            if count != 0 {
+                *score -= self.presence_penalty + self.frequency_penalty * count as f32;
+            }
         }
         let token = self.select(logits)?;
-        if self.repetition_penalty != 1.0 {
-            self.seen.insert(token);
+        if self.repetition_penalty != 1.0
+            || self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+        {
+            *self.counts.entry(token).or_default() += 1;
+        }
+        if let Some(grammar) = &mut self.grammar {
+            grammar.advance(token);
         }
         Ok(token)
     }
@@ -74,20 +101,35 @@ impl Sampler {
                 .total_cmp(&logits[left])
                 .then(left.cmp(&right))
         };
-        if self.temperature == 0.0 {
+        if self.temperature == 0.0 && self.grammar.is_none() {
             return Ok((0..logits.len()).min_by(order).unwrap() as u32);
         }
-        let mut candidates: Vec<_> = (0..logits.len()).collect();
+        let candidates = &mut self.candidates;
+        candidates.clear();
+        match &self.grammar {
+            Some(grammar) => grammar.candidates(candidates),
+            None => candidates.extend(0..logits.len()),
+        }
+        if self.temperature == 0.0 {
+            return Ok(candidates.iter().copied().min_by(order).unwrap() as u32);
+        }
         if self.limit < candidates.len() {
             candidates.select_nth_unstable_by(self.limit, order);
             candidates.truncate(self.limit);
         }
+        if self.minimum > 0.0 {
+            let peak = logits[candidates.iter().copied().min_by(order).unwrap()] as f64;
+            let cutoff = self.minimum.ln() * f64::from(self.temperature);
+            candidates.retain(|&index| f64::from(logits[index]) - peak >= cutoff);
+        }
         candidates.sort_unstable_by(order);
         let peak = logits[candidates[0]];
-        let mut cumulative = Vec::with_capacity(candidates.len());
+        let cumulative = &mut self.cumulative;
+        cumulative.clear();
         let mut total = 0.0;
-        for &index in &candidates {
-            total += (((logits[index] - peak) / self.temperature) as f64).exp();
+        for &index in candidates.iter() {
+            let weight = (((logits[index] - peak) / self.temperature) as f64).exp();
+            total += weight;
             cumulative.push(total);
         }
         let cutoff = cumulative.partition_point(|&weight| weight < self.mass * total);
@@ -101,7 +143,7 @@ mod tests {
     use super::*;
     #[test]
     fn selected_tokens_are_checked_only_when_consumed() -> Result<()> {
-        let mut sampler = Sampler::new(&Configuration::default(), &[]);
+        let mut sampler = Sampler::new(&Configuration::default(), &[], None);
         let mut tokens = Logits::Greedy(&[3, 4, 1]);
         assert_eq!(sampler.draw_at(&mut tokens, 0, 4)?, 3);
         assert!(sampler.draw_at(&mut tokens, 1, 4).is_err());
@@ -122,11 +164,46 @@ mod tests {
             repetition_penalty: 2.0,
             ..Configuration::default()
         };
-        let mut sampler = Sampler::new(&settings, &[0, 0, 1]);
+        let mut sampler = Sampler::new(&settings, &[0, 0, 1], None);
         let mut scores = [4.0, -2.0, 3.0];
         assert_eq!(sampler.draw(&mut scores)?, 2);
         assert_eq!(scores, [2.0, -4.0, 3.0]);
         assert_eq!(sampler.draw(&mut [4.0, -2.0, 3.0])?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn generated_counts_change_only_consumed_rows() -> Result<()> {
+        let settings = Configuration {
+            presence_penalty: 0.5,
+            frequency_penalty: 0.75,
+            ..Configuration::default()
+        };
+        assert!(!settings.greedy());
+        let mut sampler = Sampler::new(&settings, &[0, 0], None);
+        let mut scores = [2., 1., 3., 0., 2., 1., 2., 1.];
+        let mut rows = Logits::Mapped(&mut scores);
+        assert_eq!(sampler.draw_at(&mut rows, 0, 2)?, 0);
+        assert_eq!(sampler.draw_at(&mut rows, 1, 2)?, 0);
+        assert_eq!(sampler.draw_at(&mut rows, 3, 2)?, 1);
+        assert_eq!(scores, [2., 1., 1.75, 0., 2., 1., 0., 1.]);
+        Ok(())
+    }
+
+    #[test]
+    fn minimum_probability_is_relative_to_the_peak_after_temperature() -> Result<()> {
+        let mut settings = Configuration {
+            temperature: 2.,
+            min_p: 0.5,
+            ..Configuration::default()
+        };
+        let mut sampler = Sampler::new(&settings, &[], None);
+        sampler.select(&[2., 1., 0.])?;
+        assert_eq!(sampler.cumulative.len(), 2);
+        settings.temperature = 1.;
+        let mut sampler = Sampler::new(&settings, &[], None);
+        assert_eq!(sampler.select(&[2., 1., 0.])?, 0);
+        assert_eq!(sampler.cumulative.len(), 1);
         Ok(())
     }
 
@@ -138,11 +215,11 @@ mod tests {
             seed: 17,
             ..Configuration::default()
         };
-        let mut first = Sampler::new(&settings, &[]);
-        let mut second = Sampler::new(&settings, &[]);
+        let mut first = Sampler::new(&settings, &[], None);
+        let mut second = Sampler::new(&settings, &[], None);
         settings.top_k = 3;
         settings.top_p = 0.5;
-        let mut nucleus = Sampler::new(&settings, &[]);
+        let mut nucleus = Sampler::new(&settings, &[], None);
         let logits = [0.0, 1.0, 2.0];
         let mut seen = [false; 3];
         for _ in 0..100 {
@@ -153,7 +230,7 @@ mod tests {
         }
         assert_eq!(seen, [false, true, true]);
         assert_eq!(
-            Sampler::new(&Configuration::default(), &[]).draw(&mut [2.0, 2.0])?,
+            Sampler::new(&Configuration::default(), &[], None).draw(&mut [2.0, 2.0])?,
             0
         );
         Ok(())

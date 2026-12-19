@@ -88,6 +88,16 @@ macro_rules! parameters {
         }
 
         impl Configuration {
+            pub fn initialize_decoding(store: &mut Store) -> Result<()> {
+                let _guard = store.lock("inference")?;
+                ensure!(store.contains("/model/published")?, "model has not been published");
+                let defaults = Self::default();
+                $(if $path.starts_with("/inference/decoding/") && !store.contains($path)? {
+                    defaults.$field.publish(store, $path)?;
+                })+
+                Ok(())
+            }
+
             fn write(&self, store: &mut Store) -> Result<()> {
                 $(self.$field.publish(store,$path)?;)+
                 Ok(())
@@ -123,6 +133,9 @@ macro_rules! parameters {
             pub fn set(&mut self, path: &str, input: &str) -> Result<()> {
                 let _guard = self.store.lock("inference")?;
                 let mut next = self.snapshot()?;
+                if path == "/inference/decoding/grammar" {
+                    super::grammar::validate(input)?;
+                }
                 match path {
                     $($path => {
                         next.$field = input.parse::<$kind>()?;
@@ -145,6 +158,10 @@ parameters! {
     temperature: f32 = 0.0 => "/inference/decoding/temperature",
     top_k: usize = usize::MAX => "/inference/decoding/top_k",
     top_p: f64 = 1.0 => "/inference/decoding/top_p",
+    min_p: f64 = 0.0 => "/inference/decoding/min_p",
+    presence_penalty: f32 = 0.0 => "/inference/decoding/presence_penalty",
+    frequency_penalty: f32 = 0.0 => "/inference/decoding/frequency_penalty",
+    grammar: String = String::new() => "/inference/decoding/grammar",
     repetition_penalty: f32 = 1.0 => "/inference/decoding/repetition_penalty",
     seed: u64 = 0 => "/inference/decoding/seed",
     maximum_new_tokens: usize = 128 => "/inference/generation/maximum_new_tokens",
@@ -192,6 +209,14 @@ impl Configuration {
         configuration.write(store)
     }
 
+    pub(crate) fn greedy(&self) -> bool {
+        self.temperature == 0.0
+            && self.repetition_penalty == 1.0
+            && self.presence_penalty == 0.0
+            && self.frequency_penalty == 0.0
+            && self.grammar.is_empty()
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             (1..=BATCH_LIMIT).contains(&self.maximum_requests)
@@ -207,6 +232,9 @@ impl Configuration {
                 && self.top_k > 0
                 && self.top_p > 0.0
                 && self.top_p <= 1.0
+                && (0.0..=1.0).contains(&self.min_p)
+                && (-2.0..=2.0).contains(&self.presence_penalty)
+                && (-2.0..=2.0).contains(&self.frequency_penalty)
                 && self.repetition_penalty.is_finite()
                 && self.repetition_penalty > 0.0,
             "invalid decoding parameters"
@@ -242,6 +270,41 @@ impl Configuration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoding_parameters_are_typed_and_initialized_once() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        Configuration::default().write(&mut store)?;
+        assert!(Configuration::initialize_decoding(&mut store).is_err());
+        store.write("/model/published", &[1])?;
+        store.invalidate("/inference/decoding/min_p")?;
+        0.75f32.publish(&mut store, "/inference/decoding/temperature")?;
+        Configuration::initialize_decoding(&mut store)?;
+        let mut writer = InferenceStore::open(store)?;
+        assert_eq!(writer.load()?.temperature, 0.75);
+        for (key, value) in [
+            ("min_p", "1.1"),
+            ("presence_penalty", "-2.1"),
+            ("frequency_penalty", "NaN"),
+            ("grammar", "["),
+        ] {
+            assert!(
+                writer
+                    .set(&format!("/inference/decoding/{key}"), value)
+                    .is_err()
+            );
+        }
+        writer.set("/inference/decoding/min_p", "0.25")?;
+        writer.set("/inference/decoding/grammar", "北京|上海")?;
+        Configuration::initialize_decoding(writer.storage())?;
+        assert_eq!(
+            writer.storage().read("/inference/decoding/min_p")?,
+            0.25f64.to_ne_bytes()
+        );
+        assert_eq!(writer.load()?.grammar, "北京|上海");
+        Ok(())
+    }
 
     #[test]
     fn readers_keep_their_snapshot_until_the_next_request() -> Result<()> {

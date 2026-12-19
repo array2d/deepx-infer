@@ -25,6 +25,10 @@ struct Completion {
     temperature: Option<f32>,
     top_k: Option<usize>,
     top_p: Option<f64>,
+    min_p: Option<f64>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    grammar: Option<String>,
     repetition_penalty: Option<f32>,
     seed: Option<u64>,
     session: Option<String>,
@@ -112,6 +116,10 @@ fn serve_request(mut request: Request, commands: &Sender<Command>) -> Result<()>
     settings.temperature = body.temperature.unwrap_or(settings.temperature);
     settings.top_k = body.top_k.unwrap_or(settings.top_k);
     settings.top_p = body.top_p.unwrap_or(settings.top_p);
+    settings.min_p = body.min_p.unwrap_or(settings.min_p);
+    settings.presence_penalty = body.presence_penalty.unwrap_or(settings.presence_penalty);
+    settings.frequency_penalty = body.frequency_penalty.unwrap_or(settings.frequency_penalty);
+    settings.grammar = body.grammar.unwrap_or(settings.grammar);
     settings.repetition_penalty = body
         .repetition_penalty
         .unwrap_or(settings.repetition_penalty);

@@ -1,5 +1,8 @@
 use anyhow::Result;
-use inkstone::inference::{Engine, configuration::InferenceStore};
+use inkstone::inference::{
+    Engine,
+    configuration::{Configuration, InferenceStore},
+};
 use inkstone::nn::linear::float8;
 use inkstone::storage::{Store, session};
 use inkstone::{nn::modules::transformer::deepseek, service};
@@ -23,6 +26,9 @@ fn main() -> Result<()> {
             }
             println!("{}", serde_json::to_string_pretty(&plan)?);
             Ok(())
+        }
+        [command, path] if command == "initialize-decoding" => {
+            Configuration::initialize_decoding(&mut Store::open(Path::new(path))?)
         }
         [command, path] if command == "configuration" => {
             let mut store = Store::open(Path::new(path))?;
@@ -145,7 +151,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | record-projection-benchmark STORE | kernel-plan STORE | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] (PROMPT | --stdin) | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
+            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | record-projection-benchmark STORE | kernel-plan STORE | initialize-decoding STORE | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] (PROMPT | --stdin) | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
         ),
     }
 }

@@ -268,10 +268,7 @@ impl TransformerDecoder for Decoder {
             && blocks
                 .iter()
                 .filter(|block| block.score_from < block.tokens.len())
-                .all(|block| {
-                    block.configuration.temperature == 0.0
-                        && block.configuration.repetition_penalty == 1.0
-                });
+                .all(|block| block.configuration.greedy());
         let extent = batch * 5 * WIDTH;
         if greedy {
             if scored > self.tokens.size {
