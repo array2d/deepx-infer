@@ -13,7 +13,8 @@ def decode(encoded: language.uint8, scale: language.uint8) -> language.float32:
     return value * language.reinterpret("float32", language.max(exponent << 23, 4194304))
 
 
-def projection_float8(tile):
+def projection_float8(tile, warps=4):
+    stripes = 32 // warps
     blocks = language.dynamic("blocks")
     groups = language.dynamic("groups")
     column_blocks = language.dynamic("column_blocks")
@@ -27,11 +28,11 @@ def projection_float8(tile):
         weight: language.Tensor((groups, row_blocks, 32, column_blocks, 32), "uint8"),
         scale: language.Tensor((groups, row_blocks, column_blocks), "uint8"),
     ):
-        with language.Kernel(row_blocks * 8, blocks, groups, threads=128) as (stripe, block, group):
+        with language.Kernel(row_blocks * stripes, blocks, groups, threads=warps * 32) as (stripe, block, group):
             thread = language.get_thread_binding()
             lane = thread % 32
-            row = stripe // 8
-            offset = stripe % 8 * 4 + thread // 32
+            row = stripe // stripes
+            offset = stripe % stripes * warps + thread // 32
             total = language.alloc_local((tile,), "float32")
             for index in language.unroll(tile):
                 total[index] = 0.0
