@@ -8,34 +8,39 @@ columns = language.dynamic("columns")
 def projection_float8(tile):
     blocks = language.dynamic("blocks")
     groups = language.dynamic("groups")
+    column_blocks = language.dynamic("column_blocks")
+    row_blocks = language.dynamic("row_blocks")
 
     @language.prim_func
     def quantized(
-        vector: language.Tensor((blocks, tile, groups, columns), "float32"),
-        result: language.Tensor((blocks, tile, rows), "float32"),
-        weight: language.Tensor((rows, columns), "uint8"),
-        scale: language.Tensor((rows // 32, columns // 32), "uint8"),
+        vector: language.Tensor((blocks, tile, groups, column_blocks, 32), "float32"),
+        result: language.Tensor((blocks, tile, groups, row_blocks, 32), "float32"),
+        weight: language.Tensor((groups, row_blocks, 32, column_blocks, 32), "uint8"),
+        scale: language.Tensor((groups, row_blocks, column_blocks), "uint8"),
     ):
-        with language.Kernel(rows, blocks, threads=32) as (row, block):
-            lane = language.get_thread_binding()
-            partition = language.truncdiv(row, language.truncdiv(rows, groups))
+        with language.Kernel(row_blocks * 8, blocks, groups, threads=128) as (stripe, block, group):
+            thread = language.get_thread_binding()
+            lane = thread % 32
+            row = stripe // 8
+            offset = stripe % 8 * 4 + thread // 32
             total = language.alloc_local((tile,), "float32")
             for index in language.unroll(tile):
                 total[index] = 0.0
-            for group in language.unroll(columns // 32, annotations={"pragma_unroll_factor": 8}):
-                column = group * 32 + lane
-                code = language.Cast("int32", weight[row, column])
+            for column in language.unroll(column_blocks, annotations={"pragma_unroll_factor": 8}):
+                code = language.Cast("int32", weight[group, row, offset, column, lane])
                 magnitude = code & 127
-                value = language.if_then_else(magnitude < 8, language.Cast("float32", magnitude) / 512.0, language.reinterpret("float32", (magnitude + 960) << 20))
-                decoded_weight = language.if_then_else(code < 128, value, -value)
-                exponent = language.Cast("int32", scale[row // 32, group])
-                factor = language.reinterpret("float32", language.max(exponent << 23, 4194304))
+                bits = language.Select(magnitude < 8,
+                                       language.reinterpret("int32", language.Cast("float32", magnitude) * (1.0 / 512.0)),
+                                       (magnitude + 960) << 20)
+                value = language.reinterpret("float32", bits | ((code & 128) << 24))
+                exponent = language.Cast("int32", scale[group, row, column])
+                decoded = value * language.reinterpret("float32", language.max(exponent << 23, 4194304))
                 for index in language.unroll(tile):
-                    total[index] += decoded_weight * factor * vector[block, index, partition, column]
+                    total[index] += decoded * vector[block, index, group, column, lane]
             for index in language.unroll(tile):
                 total[index] = language.warp_reduce_sum(total[index])
                 if lane == 0:
-                    result[block, index, row] = language.Cast("float32", language.Cast("bfloat16", total[index]))
+                    result[block, index, group, row, offset] = language.Cast("float32", language.Cast("bfloat16", total[index]))
 
     return quantized.with_attr("global_symbol", f"project_grouped_float8_{tile}")
 
@@ -299,7 +304,7 @@ def dispatch_experts(
             statistics[rank, 1] = samples[0]
 
 
-expert_functions = [*[projection_float8(tile) for tile in (1, 2, 4)], routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, gated_activation, route_experts, dispatch_experts, distribute_experts, combine_experts]
+expert_functions = [*[projection_float8(tile) for tile in range(1, 9)], routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, gated_activation, route_experts, dispatch_experts, distribute_experts, combine_experts]
 
 
 expert_launches = """
@@ -335,11 +340,21 @@ extern "C" int quantize_vector(const float* source, float* result, int columns) 
     return cudaGetLastError();
 }
 extern "C" int project_grouped(const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch) {
-    if (batch >= 4) project_grouped_float8_4_kernel<<<dim3(rows, batch / 4), 32>>>(output, scale, input, weight, batch / 4, columns, groups, rows);
-    int first = batch / 4 * 4;
-    if (batch & 2) project_grouped_float8_2_kernel<<<rows, 32>>>(output + first * rows, scale, input + first * columns * groups, weight, 1, columns, groups, rows);
-    if (batch & 1) project_grouped_float8_1_kernel<<<rows, 32>>>(output + (batch - 1) * rows, scale, input + (batch - 1) * columns * groups, weight, 1, columns, groups, rows);
-    return cudaGetLastError();
+    const int stripes = rows / groups / 4;
+    int row_blocks = stripes / 8;
+    int column_blocks = columns / 32;
+    const void* kernels[] = {""" + ", ".join(f"reinterpret_cast<const void*>(project_grouped_float8_{tile}_kernel)" for tile in range(1, 9)) + """};
+    while (batch) {
+        int tile = batch < 8 ? batch : 8;
+        int blocks = batch / tile;
+        void* arguments[] = {&output, &scale, &input, &weight, &blocks, &column_blocks, &groups, &row_blocks};
+        auto status = cudaLaunchKernel(kernels[tile - 1], dim3(stripes, blocks, groups), dim3(128), arguments, 0, nullptr);
+        if (status != cudaSuccess) return status;
+        output += blocks * tile * rows;
+        input += blocks * tile * columns * groups;
+        batch -= blocks * tile;
+    }
+    return cudaSuccess;
 }
 extern "C" int project_routed(const uint64_t* records, const void* input, float* output, int part, int assignments, int batch) {
     if (part == 1) routed_down_kernel<<<5120, 32>>>(records, output, static_cast<const float*>(input), assignments, batch, part);
