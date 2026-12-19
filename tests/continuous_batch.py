@@ -34,7 +34,10 @@ def verify_candidates():
     configure("batch/prefill_tokens", 1)
     baseline = generate("baseline", prompt, 24)
     configure("batch/prefill_tokens", 8)
-    initial = generate("history", prompt, 24)
+    initial = json.loads(subprocess.check_output(
+        [binary, "generate", store, "history", "24", "--stdin"], input=prompt.encode()
+    ))
+    assert initial["prompt_tokens"] == baseline["prompt_tokens"]
     assert initial["tokens"] == baseline["tokens"]
     configure("decoding/speculative_tokens", 4)
     replay = generate("history", prompt, 24)

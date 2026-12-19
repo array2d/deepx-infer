@@ -103,13 +103,21 @@ fn main() -> Result<()> {
             if let Some(count) = count.first() {
                 configuration.maximum_new_tokens = count.parse()?;
             }
+            let input;
+            let prompt = match prompt.as_str() {
+                "--stdin" => {
+                    input = std::io::read_to_string(std::io::stdin())?;
+                    &input
+                }
+                value => value,
+            };
             let prompt = model.prepare(name, prompt, configuration)?;
             let result = model.generate(prompt, |_| Ok(()))?;
             println!("{}", serde_json::to_string(&result)?);
             Ok(())
         }
         _ => anyhow::bail!(
-            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] PROMPT | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
+            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] (PROMPT | --stdin) | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
         ),
     }
 }
