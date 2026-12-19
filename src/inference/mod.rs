@@ -136,12 +136,14 @@ impl Engine {
             },
             tokenizer,
         ) = Catalog::load(&mut store)?;
-        let decoder = architecture.load(&mut store, &weights)?;
+        let mut store = InferenceStore::open(store)?;
+        let context = store.load()?.maximum_context_tokens;
+        let decoder = architecture.load(store.storage(), &weights, context)?;
         Self::from_decoder(store, weights, tokenizer, decoder)
     }
 
     fn from_decoder(
-        store: Store,
+        store: InferenceStore,
         weights: Weights,
         tokenizer: Tokenizer,
         decoder: Box<dyn TransformerDecoder>,
@@ -154,7 +156,7 @@ impl Engine {
             work,
             tokenizer,
             weights,
-            store: InferenceStore::open(store)?,
+            store,
         })
     }
 

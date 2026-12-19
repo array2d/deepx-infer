@@ -85,14 +85,6 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn load(store: &mut Store) -> Result<Self> {
-        let context: usize = {
-            let _guard = store.lock("inference")?;
-            serde_json::from_slice(store.read("/inference/generation/maximum_context_tokens")?)?
-        };
-        Self::with_context(store, context)
-    }
-
     pub(crate) fn with_context(store: &mut Store, context: usize) -> Result<Self> {
         ensure!(
             context <= super::indexer::CONTEXT,

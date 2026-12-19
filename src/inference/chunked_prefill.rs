@@ -196,7 +196,12 @@ fn indexed_context() -> Result<()> {
     let mut store = Store::open(std::path::Path::new(&path))?;
     let (catalog, tokenizer) = Catalog::load(&mut store)?;
     let decoder = deepseek::Decoder::with_context(&mut store, 4096)?;
-    let mut engine = Engine::from_decoder(store, catalog.weights, tokenizer, Box::new(decoder))?;
+    let mut engine = Engine::from_decoder(
+        InferenceStore::open(store)?,
+        catalog.weights,
+        tokenizer,
+        Box::new(decoder),
+    )?;
     let name = format!("index-{}", rand::random::<u64>());
     let mut generate = |length, chunk, reopen| {
         let result = indexed_generation(&mut engine, &name, length, chunk, reopen);
