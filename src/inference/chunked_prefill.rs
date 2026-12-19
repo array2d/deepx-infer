@@ -1,5 +1,7 @@
 use super::*;
 
+mod batch;
+
 fn prepare(engine: &mut Engine, name: &str, length: usize, chunk: usize) -> Result<Prompt> {
     let mut configuration = engine.configuration()?;
     configuration.maximum_requests = 2;
@@ -351,7 +353,11 @@ fn run_segmented(
     Ok((result, fork))
 }
 
-fn segmented_generation(engine: &mut Engine, context: usize) -> Result<Generation> {
+fn segmented_generation(
+    engine: &mut Engine,
+    context: usize,
+    measure_batches: bool,
+) -> Result<Generation> {
     let name = format!("segments-{}", rand::random::<u64>());
     let branch = format!("{name}-continuous");
     let (text, mut configuration) = retrieval(engine, context)?;
@@ -360,6 +366,9 @@ fn segmented_generation(engine: &mut Engine, context: usize) -> Result<Generatio
     engine.release(&name)?;
     let compared = generation.and_then(|(result, fork)| {
         configuration.reuse_prompt = true;
+        if measure_batches {
+            batch::measure(engine, &branch, fork, &text, configuration.clone(), &result)?;
+        }
         let continuous = engine.prepare(&branch, &text, configuration)?;
         ensure!(
             continuous.cached == fork,
@@ -385,7 +394,7 @@ fn segmented_generation(engine: &mut Engine, context: usize) -> Result<Generatio
 fn replay_context() -> Result<()> {
     let path = std::env::var("INKSTONE_BENCHMARK_STORE")?;
     let mut engine = Engine::load(Store::open(std::path::Path::new(&path))?)?;
-    let result = segmented_generation(&mut engine, 4096)?;
+    let result = segmented_generation(&mut engine, 4096, true)?;
     ensure!(!result.tokens.is_empty(), "empty comparison");
     Ok(())
 }
@@ -409,11 +418,21 @@ fn verify_retrieval(result: Generation) -> Result<()> {
 #[test]
 #[ignore = "requires published DeepSeek, indexer and explicit context length"]
 fn segmented_context() -> Result<()> {
+    verify_context(false)
+}
+
+#[test]
+#[ignore = "requires published DeepSeek, indexer and explicit context length"]
+fn segmented_batch() -> Result<()> {
+    verify_context(true)
+}
+
+fn verify_context(measure_batches: bool) -> Result<()> {
     let context = std::env::var("INKSTONE_CONTEXT_TOKENS")?.parse()?;
     ensure!(
         (4096..=1048576).contains(&context),
         "benchmark context outside 4K..1M"
     );
     let mut engine = indexed_engine(context)?;
-    verify_retrieval(segmented_generation(&mut engine, context)?)
+    verify_retrieval(segmented_generation(&mut engine, context, measure_batches)?)
 }

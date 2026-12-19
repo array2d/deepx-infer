@@ -96,21 +96,24 @@ impl Segment {
         let [compressed, index] = objects(rows);
         let mut load = |(kind, bytes, langtype): (&str, usize, String)| -> Result<DeviceMapping> {
             let key = format!("{root}/{kind}/{source}/{number}");
+            let mut restore = |store: &mut Store| -> Result<DeviceMapping> {
+                let contents = store.read(&key)?;
+                ensure!(contents.len() == bytes, "invalid segment {key}");
+                let mut mapping = DeviceMapping::allocate_bytes(bytes / rows * capacity)?;
+                mapping.upload_bytes(0, contents)?;
+                activity.restored_bytes += bytes;
+                Ok(mapping)
+            };
+            if rows < SEGMENT_ROWS {
+                return restore(store);
+            }
             let device = format!("{key}/device");
-            if rows == SEGMENT_ROWS
-                && let Some(mapping) = store.open_device_bytes(&device, bytes)?
-            {
-                activity.device_page_hits += 1;
-                return Ok(mapping);
-            }
-            let contents = store.read(&key)?;
-            ensure!(contents.len() == bytes, "invalid segment {key}");
-            let mut mapping = DeviceMapping::allocate_bytes(bytes / rows * capacity)?;
-            mapping.upload_bytes(0, contents)?;
-            if rows == SEGMENT_ROWS {
+            let (mapping, hit) = store.prefix_device(&device, bytes, |store| {
+                let mapping = restore(store)?;
                 mapping.publish_typed(store, &device, &langtype)?;
-            }
-            activity.restored_bytes += bytes;
+                Ok(mapping)
+            })?;
+            activity.device_page_hits += usize::from(hit);
             Ok(mapping)
         };
         Ok(Self {
@@ -490,7 +493,33 @@ mod tests {
         session.advance_device(&[3]);
         assert_eq!(session.commit(&mut store)?.published_pages, 2);
         fork(&mut store, "writer", "copy")?;
+        fork(&mut store, "writer", "sibling")?;
+        let writer = Session::start(&mut store, "writer", &tokens, length + 2, LAYOUT, true)?;
+        let sibling = Session::start(&mut store, "sibling", &tokens, length + 2, LAYOUT, true)?;
+        assert_ne!(
+            writer.history.pages[0].address(),
+            sibling.history.pages[0].address()
+        );
+        let first = &writer.indexed.as_ref().unwrap().sources;
+        let second = &sibling.indexed.as_ref().unwrap().sources;
+        for (left, right) in first.iter().flatten().zip(second.iter().flatten()) {
+            assert_eq!(left.index.address(), right.index.address());
+            assert_eq!(left.compressed.address(), right.compressed.address());
+        }
+        assert_eq!(store.prefix_mappings.len(), 10);
+        drop(writer);
         release(&mut store, "writer")?;
+        let mut value = [0; KEY_BYTES];
+        download_bytes(&second[0][0].index, &mut value)?;
+        assert_eq!(value, [1; KEY_BYTES]);
+        drop(sibling);
+        release(&mut store, "sibling")?;
+        assert!(
+            store
+                .prefix_mappings
+                .values()
+                .all(|mapping| mapping.strong_count() == 0)
+        );
         let child = |live: bool| -> Result<()> {
             let mut command = std::process::Command::new(std::env::current_exe()?);
             command

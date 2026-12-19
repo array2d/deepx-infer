@@ -2,8 +2,10 @@ use super::Store;
 use crate::storage::cuda_memory::{current_device, initialize, select, synchronize, upload};
 use anyhow::{Result, ensure};
 use std::{
+    cell::OnceCell,
     ffi::{CString, c_char, c_int, c_void},
     ptr::{self, NonNull},
+    rc::{Rc, Weak},
 };
 
 #[repr(C)]
@@ -35,9 +37,23 @@ unsafe extern "C" {
     fn kvspaceDeviceClose(mapping: *mut Mapping) -> c_int;
 }
 
-pub struct DeviceMapping(NonNull<Mapping>, i32);
+pub(super) struct DeviceAllocation {
+    handle: NonNull<Mapping>,
+    device: i32,
+    readers: OnceCell<Vec<i32>>,
+}
+
+pub struct DeviceMapping(Rc<DeviceAllocation>);
 
 impl DeviceMapping {
+    fn new(mapping: *mut Mapping, device: i32) -> Self {
+        Self(Rc::new(DeviceAllocation {
+            handle: NonNull::new(mapping).unwrap(),
+            device,
+            readers: OnceCell::new(),
+        }))
+    }
+
     pub fn allocate(elements: usize) -> Result<Self> {
         Self::allocate_bytes(elements * 4)
     }
@@ -50,11 +66,11 @@ impl DeviceMapping {
             status == 0,
             "allocate {bytes} device bytes returned {status}"
         );
-        Ok(Self(NonNull::new(mapping).unwrap(), device))
+        Ok(Self::new(mapping, device))
     }
 
     pub fn address(&self) -> *mut f32 {
-        unsafe { self.0.as_ref().address }
+        unsafe { self.0.handle.as_ref().address }
     }
 
     pub fn elements(&self) -> usize {
@@ -62,11 +78,15 @@ impl DeviceMapping {
     }
 
     pub fn bytes(&self) -> usize {
-        unsafe { self.0.as_ref().length as usize }
+        unsafe { self.0.handle.as_ref().length as usize }
     }
 
     pub(crate) fn share(&self, peers: &[i32]) -> Result<()> {
         if peers.is_empty() {
+            return Ok(());
+        }
+        if let Some(readers) = self.0.readers.get() {
+            assert_eq!(readers, peers);
             return Ok(());
         }
         assert!(peers.len() <= 8);
@@ -83,6 +103,7 @@ impl DeviceMapping {
             status == 0,
             "map device memory on {peers:?} returned {status}"
         );
+        self.0.readers.set(peers.to_vec()).unwrap();
         Ok(())
     }
 
@@ -95,6 +116,7 @@ impl DeviceMapping {
             offset + values.len() <= self.bytes(),
             "device mapping bounds"
         );
+        Rc::get_mut(&mut self.0).expect("sealed prefix is immutable");
         unsafe { upload(self.address().cast::<u8>().wrapping_add(offset), values) }
     }
 
@@ -112,7 +134,7 @@ impl DeviceMapping {
             kvspaceDevicePublish(
                 store.handle.as_ptr(),
                 name.as_ptr(),
-                self.0.as_ptr(),
+                self.0.handle.as_ptr(),
                 attributes.as_ptr().cast(),
                 attributes.len().try_into()?,
             )
@@ -125,11 +147,11 @@ impl DeviceMapping {
     }
 }
 
-impl Drop for DeviceMapping {
+impl Drop for DeviceAllocation {
     fn drop(&mut self) {
         let previous = current_device().expect("current CUDA device");
-        select(self.1).expect("select mapping device");
-        let status = unsafe { kvspaceDeviceClose(self.0.as_ptr()) };
+        select(self.device).expect("select mapping device");
+        let status = unsafe { kvspaceDeviceClose(self.handle.as_ptr()) };
         select(previous).expect("restore CUDA device");
         if status != 0 {
             eprintln!("close device mapping returned {status}");
@@ -138,6 +160,27 @@ impl Drop for DeviceMapping {
 }
 
 impl Store {
+    pub(super) fn prefix_device(
+        &mut self,
+        key: &str,
+        bytes: usize,
+        restore: impl FnOnce(&mut Self) -> Result<DeviceMapping>,
+    ) -> Result<(DeviceMapping, bool)> {
+        let identity = (current_device()?, key.to_owned());
+        if let Some(allocation) = self.prefix_mappings.get(&identity).and_then(Weak::upgrade) {
+            let mapping = DeviceMapping(allocation);
+            ensure!(mapping.bytes() == bytes, "invalid device length for {key}");
+            return Ok((mapping, true));
+        }
+        let (mapping, hit) = match self.open_device_bytes(key, bytes)? {
+            Some(mapping) => (mapping, true),
+            None => (restore(self)?, false),
+        };
+        self.prefix_mappings
+            .insert(identity, Rc::downgrade(&mapping.0));
+        Ok((mapping, hit))
+    }
+
     pub fn open_device(&mut self, key: &str, elements: usize) -> Result<Option<DeviceMapping>> {
         self.open_device_bytes(key, elements * 4)
     }
@@ -150,11 +193,8 @@ impl Store {
             unsafe { kvspaceDeviceOpen(self.handle.as_ptr(), name.as_ptr(), &mut mapping) };
         match status {
             0 => {
-                let mapping = DeviceMapping(NonNull::new(mapping).unwrap(), device);
-                ensure!(
-                    unsafe { mapping.0.as_ref().length } == bytes as u64,
-                    "invalid device length for {key}"
-                );
+                let mapping = DeviceMapping::new(mapping, device);
+                ensure!(mapping.bytes() == bytes, "invalid device length for {key}");
                 Ok(Some(mapping))
             }
             -2 => Ok(None),

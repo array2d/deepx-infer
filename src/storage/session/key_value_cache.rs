@@ -49,12 +49,8 @@ impl Session {
                     let _guard = store.lock("prefixes")?;
                     let path = directory(hash);
                     let key = format!("{path}/device");
-                    match store.open_device(&key, elements)? {
-                        Some(mapping) => {
-                            activity.device_page_hits += 1;
-                            mapping
-                        }
-                        None => {
+                    let (mapping, hit) =
+                        store.prefix_device(&key, elements * size_of::<f32>(), |store| {
                             let source = match layout.restoration {
                                 Restoration::CommonPrefix => format!("{path}/layers"),
                                 Restoration::Checkpoint { .. } => private,
@@ -62,9 +58,10 @@ impl Session {
                             };
                             let mapping = load_page(store, &source, layout, rows)?;
                             mapping.publish(store, &key)?;
-                            mapping
-                        }
-                    }
+                            Ok(mapping)
+                        })?;
+                    activity.device_page_hits += usize::from(hit);
+                    mapping
                 }
                 None => load_page(store, &private, layout, rows)?,
             };

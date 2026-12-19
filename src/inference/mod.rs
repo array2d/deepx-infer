@@ -184,18 +184,27 @@ impl Engine {
         prompt: &str,
         configuration: Configuration,
     ) -> Result<Prompt> {
+        let started = Instant::now();
+        let encoded = self
+            .tokenizer
+            .encode(prompt, false)
+            .map_err(anyhow::Error::from_boxed)?;
+        self.prepare_tokens(name, encoded.get_ids(), configuration, started)
+    }
+
+    fn prepare_tokens(
+        &mut self,
+        name: &str,
+        input: &[u32],
+        configuration: Configuration,
+        started: Instant,
+    ) -> Result<Prompt> {
         configuration.validate()?;
         ensure!(
             configuration.speculative_tokens == 0 || self.plan.speculative,
             "speculation requires a decoder with reversible cache state"
         );
         let count = configuration.maximum_new_tokens;
-        let started = Instant::now();
-        let encoded = self
-            .tokenizer
-            .encode(prompt, false)
-            .map_err(anyhow::Error::from_boxed)?;
-        let input = encoded.get_ids();
         let capacity = input.len().checked_add(count).context("context overflow")?;
         ensure!(
             !input.is_empty()

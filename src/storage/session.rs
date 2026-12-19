@@ -107,6 +107,9 @@ impl Session {
         reuse_prompt: bool,
     ) -> Result<Self> {
         let lock = SessionLock::acquire(store, name)?;
+        store
+            .prefix_mappings
+            .retain(|_, mapping| mapping.strong_count() > 0);
         let consumed = if reuse_prompt {
             &prompt[..prompt.len() - 1]
         } else {
@@ -261,6 +264,11 @@ impl Session {
         self.speculative_start = usize::MAX;
     }
 
+    #[cfg(test)]
+    pub(crate) fn device_page_hits(&self) -> usize {
+        self.activity.device_page_hits
+    }
+
     pub fn position(&self) -> usize {
         self.tokens.len()
     }
@@ -408,7 +416,19 @@ mod tests {
         assert!(!store.contains("/sessions/parent/cache/pages/1/0")?);
         assert!(store.contains("/sessions/branch/cache/pages/1/0")?);
         release(&mut store, "parent")?;
+        fork(&mut store, "branch", "sibling")?;
+        let sibling = Session::start(&mut store, "sibling", &[1; 130], 130, LAYOUT, true)?;
         let restored = Session::start(&mut store, "branch", &[1; 130], 130, LAYOUT, true)?;
+        assert_eq!(
+            restored.history.pages[0].address(),
+            sibling.history.pages[0].address()
+        );
+        assert_ne!(
+            restored.history.pages[1].address(),
+            sibling.history.pages[1].address()
+        );
+        drop(sibling);
+        release(&mut store, "sibling")?;
         assert_eq!(restored.activity.restored_pages, 2);
         assert_eq!(restored.activity.restored_bytes, 129 * 128 * 4);
         let mut workspace = crate::nn::Workspace::new(64)?;

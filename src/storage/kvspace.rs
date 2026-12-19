@@ -1,10 +1,11 @@
-use super::DeviceMapping;
+use super::{DeviceMapping, device_memory::DeviceAllocation};
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
+use std::rc::Weak;
 
 unsafe extern "C" {
     fn kvspaceConnect(address: *const c_char) -> *mut c_void;
@@ -59,6 +60,7 @@ pub struct Store {
     directory: PathBuf,
     published_blocks: VecDeque<String>,
     weight_pages: HashMap<String, NonNull<[u8]>>,
+    pub(super) prefix_mappings: HashMap<(i32, String), Weak<DeviceAllocation>>,
 }
 
 impl Store {
@@ -78,6 +80,7 @@ impl Store {
             directory,
             published_blocks: VecDeque::new(),
             weight_pages: HashMap::new(),
+            prefix_mappings: HashMap::new(),
         })
     }
 
