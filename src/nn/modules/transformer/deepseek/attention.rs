@@ -3,6 +3,7 @@ use super::super::{TokenBlock, Workspace};
 use super::text::{normalize, round};
 use super::{
     experts::{LAYERS, WIDTH},
+    index, indexer,
     parallel::{Inputs, ParallelAttention},
     projection::{Projections, SOURCES, quantize},
     text::vector,
@@ -41,6 +42,7 @@ unsafe extern "C" {
         keys: *const f32,
         compressed: *const f32,
         history: *mut u64,
+        selected: *const i32,
         batch: i32,
         layer: i32,
         ratio: i32,
@@ -64,7 +66,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-fn rotations(position: usize, compressed: bool) -> [f32; 64] {
+pub(super) fn rotations(position: usize, compressed: bool) -> [f32; 64] {
     let base: f32 = if compressed { 160000.0 } else { 10000.0 };
     let correction =
         |rotations: f32| 32.0 * (65536.0 / (rotations * std::f32::consts::TAU)).ln() / base.ln();
@@ -85,8 +87,9 @@ fn rotations(position: usize, compressed: bool) -> [f32; 64] {
 }
 
 #[cfg(test)]
-fn rotate(row: &mut [f32], pairs: &[f32; 64]) {
-    for (values, &[sine, cosine]) in row[HEAD - 64..]
+pub(super) fn rotate(row: &mut [f32], pairs: &[f32; 64]) {
+    let start = row.len() - 64;
+    for (values, &[sine, cosine]) in row[start..]
         .as_chunks_mut::<2>()
         .0
         .iter_mut()
@@ -101,6 +104,8 @@ fn rotate(row: &mut [f32], pairs: &[f32; 64]) {
 }
 
 pub(super) struct Attention {
+    pub(super) indexer: Option<indexer::Indexer>,
+    pub(super) context: usize,
     parallel: ParallelAttention,
     sink: DeviceBuffer,
     records: DeviceBuffer<u64>,
@@ -115,7 +120,7 @@ pub(super) struct Attention {
 }
 
 impl Attention {
-    pub(super) fn new(store: &mut Store, devices: Vec<i32>) -> Result<Self> {
+    pub(super) fn new(store: &mut Store, devices: Vec<i32>, indexed: bool) -> Result<Self> {
         let mut sink = DeviceBuffer::new(LAYERS * 64)?;
         let mut query_gain = DeviceBuffer::new(LAYERS * LATENT)?;
         let mut key_gain = DeviceBuffer::new(LAYERS * HEAD)?;
@@ -138,15 +143,18 @@ impl Attention {
             let path = format!("layers/{layer}/attn/compressor/norm/weight");
             compressor_gain.upload(index * HEAD, &vector(store, &path, HEAD)?)?;
         }
+        let context = if indexed { indexer::CONTEXT } else { CONTEXT };
         let angles: Vec<_> = [false, true]
             .into_iter()
             .flat_map(|compressed| {
-                (0..CONTEXT).map(move |position| rotations(position, compressed))
+                (0..context).map(move |position| rotations(position, compressed))
             })
             .collect();
-        let mut rotations = DeviceBuffer::new(CONTEXT * 128)?;
+        let mut rotations = DeviceBuffer::new(context * 128)?;
         rotations.upload(0, angles.as_flattened())?;
         Ok(Self {
+            context,
+            indexer: indexed.then(|| indexer::Indexer::new(1)).transpose()?,
             parallel: ParallelAttention::load(store, devices, LAYERS)?,
             sink,
             records: DeviceBuffer::mapped(2)?,
@@ -166,6 +174,9 @@ impl Attention {
         self.parallel.reserve(batch)?;
         if batch * HISTORY > self.addresses.size {
             self.addresses = DeviceBuffer::new(batch * HISTORY)?;
+            if let Some(indexer) = &mut self.indexer {
+                *indexer = indexer::Indexer::new(batch)?;
+            }
             self.records = DeviceBuffer::mapped(batch * 2)?;
             self.keys = DeviceBuffer::new(batch * HEAD)?;
             self.compressed = DeviceBuffer::new(batch * HEAD)?;
@@ -175,13 +186,25 @@ impl Attention {
             "remote_history_read",
             self.parallel.remote_history_bytes(batch, blocks)
         );
-        measure!("position_records", batch * 3 * size_of::<u64>());
+        measure!(
+            "position_records",
+            batch * (3 + usize::from(self.indexer.is_some())) * size_of::<u64>()
+        );
+        if let Some(indexer) = &mut self.indexer {
+            let mut tables = indexer.tables.host_mut(batch)?.iter_mut();
+            for block in blocks {
+                let address = block.session.index_address();
+                for _ in block.positions() {
+                    *tables.next().unwrap() = address;
+                }
+            }
+        }
         let mut pairs = self.pairs.host_mut(batch)?.iter_mut();
         let records = self.records.host_mut(batch * 2)?;
         let mut rows = records.as_chunks_mut::<2>().0.iter_mut();
         for block in blocks {
             anyhow::ensure!(
-                block.positions().end <= CONTEXT,
+                block.positions().end <= self.context,
                 "attention position outside rotation table"
             );
             block.session.history.share(&self.parallel.devices[1..])?;
@@ -209,7 +232,7 @@ impl Attention {
         let rotations = self
             .rotations
             .address
-            .wrapping_add(usize::from(layer >= 2) * CONTEXT * 64);
+            .wrapping_add(usize::from(layer >= 2) * self.context * 64);
         let sources = SOURCES.partition_point(|&first| first <= layer);
         let source = if sources == 0 {
             0
@@ -218,6 +241,15 @@ impl Attention {
         };
         let write_compressed = SOURCES.contains(&layer);
         let ratio = if layer < 20 { 2 } else { 1 };
+        let inputs = indexer::Inputs {
+            projections,
+            layer,
+            batch,
+            rotations,
+            records: self.records.address,
+            ratio,
+            source: sources as i32 - 1,
+        };
         if write_compressed {
             let path = format!("{root}/compressor");
             let index = sources - 1;
@@ -258,6 +290,9 @@ impl Attention {
                     HEAD as i32,
                 )
             })?;
+            if let Some(indexer) = &mut self.indexer {
+                indexer.key(&inputs, &self.compressed)?;
+            }
             check(unsafe {
                 rotate_heads(
                     self.compressed.address,
@@ -302,22 +337,6 @@ impl Attention {
                 0,
             )
         })?;
-        {
-            measure!("cache_batch");
-            check(unsafe {
-                cache_shared(
-                    self.records.address,
-                    self.keys.address,
-                    self.compressed.address,
-                    self.addresses.address,
-                    count,
-                    layer as i32,
-                    ratio,
-                    source as i32,
-                    write_compressed.into(),
-                )
-            })?;
-        }
         check(unsafe {
             normalize_projection(
                 self.parallel.latent.address,
@@ -326,6 +345,30 @@ impl Attention {
                 LATENT as i32,
             )
         })?;
+        if let Some(indexer) = &mut self.indexer
+            && index::LAYERS.contains(&layer)
+        {
+            indexer.query(&inputs, &work.output, &self.parallel.latent)?;
+        }
+        {
+            measure!("cache_batch");
+            check(unsafe {
+                cache_shared(
+                    self.records.address,
+                    self.keys.address,
+                    self.compressed.address,
+                    self.addresses.address,
+                    self.indexer
+                        .as_ref()
+                        .map_or(std::ptr::null(), |indexer| indexer.selected.address),
+                    count,
+                    layer as i32,
+                    ratio,
+                    source as i32,
+                    write_compressed.into(),
+                )
+            })?;
+        }
         self.parallel.forward(
             recording,
             Inputs {
@@ -452,6 +495,7 @@ mod tests {
             restoration: Restoration::Checkpoint {
                 resident_rows: CONTEXT,
                 paired_width: PAIRED_WIDTH,
+                index_bytes_per_row: 0,
             },
         };
         let mut store = Store::open(directory.path())?;

@@ -6,6 +6,7 @@ fn prepare(engine: &mut Engine, name: &str, length: usize, chunk: usize) -> Resu
     configuration.maximum_batch_tokens = 32;
     configuration.prefill_chunk = chunk;
     configuration.maximum_new_tokens = 16;
+    configuration.maximum_context_tokens = engine.plan.context;
     configuration.speculative_tokens = 0;
     configuration.reuse_prompt = false;
     ensure!(
@@ -145,5 +146,74 @@ fn throughput() -> Result<()> {
         mismatches == 0,
         "{mismatches} chunked prefill token mismatches"
     );
+    Ok(())
+}
+
+fn indexed_generation(
+    engine: &mut Engine,
+    name: &str,
+    length: usize,
+    chunk: usize,
+    reopen: bool,
+) -> Result<Vec<u32>> {
+    let mut prompt = prepare(engine, name, length, chunk)?;
+    if reopen {
+        prompt.configuration.prefill_chunk = 1;
+        engine.step(std::slice::from_mut(&mut prompt))?;
+        prompt.configuration.prefill_chunk = chunk;
+        while prompt.session.position() < 1025 {
+            engine.step(std::slice::from_mut(&mut prompt))?;
+        }
+        ensure!(
+            prompt.session.position() == 1025,
+            "missed half-pair checkpoint"
+        );
+        prompt.session.commit(engine.store.storage())?;
+        prompt.session = Session::start(
+            engine.store.storage(),
+            name,
+            &prompt.history,
+            length + 16,
+            engine.plan.layout,
+            true,
+        )?;
+        ensure!(prompt.session.position() == 1025, "index checkpoint lost");
+    }
+    let generation = engine.generate(prompt, |_| Ok(()))?;
+    ensure!(generation.tokens.len() == 16, "early stop at {length}");
+    println!(
+        "indexed-generation {}",
+        serde_json::json!({"prompt_tokens":length,"chunk":chunk,"reopened":reopen,"tokens":generation.tokens,"first_token_seconds":generation.first_token_seconds,"decode_tokens_per_second":generation.decode_tokens_per_second})
+    );
+    Ok(generation.tokens)
+}
+
+#[test]
+#[ignore = "requires the complete DeepSeek model and separate indexer publication"]
+fn indexed_context() -> Result<()> {
+    use crate::nn::modules::transformer::deepseek;
+    let path = std::env::var("INKSTONE_BENCHMARK_STORE")?;
+    let mut store = Store::open(std::path::Path::new(&path))?;
+    let (catalog, tokenizer) = Catalog::load(&mut store)?;
+    let decoder = deepseek::Decoder::with_context(&mut store, 4096)?;
+    let mut engine = Engine::from_decoder(store, catalog.weights, tokenizer, Box::new(decoder))?;
+    let name = format!("index-{}", rand::random::<u64>());
+    let mut generate = |length, chunk, reopen| {
+        let result = indexed_generation(&mut engine, &name, length, chunk, reopen);
+        engine.release(&name)?;
+        result
+    };
+    generate(496, 32, false)?;
+    let reference = generate(1032, 32, false)?;
+    ensure!(
+        generate(1032, 1, false)? == reference,
+        "single token differs from chunk 32"
+    );
+    ensure!(
+        generate(1032, 32, true)? == reference,
+        "checkpoint differs from continuous execution"
+    );
+    let full = generate(4080, 32, false)?;
+    ensure!(generate(4080, 16, false)? == full, "4K chunk mismatch");
     Ok(())
 }

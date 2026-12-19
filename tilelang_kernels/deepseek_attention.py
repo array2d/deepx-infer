@@ -11,6 +11,106 @@ width = language.dynamic("width")
 segments = language.dynamic("segments")
 
 
+@language.macro
+def index_score(packed, row, query, weights, sample, lane):
+    key = language.alloc_local((4,), "float32")
+    for part in language.unroll(4):
+        key[part] = decode_float4_e2m1(packed[row, part * 16 + lane // 2],
+                                        lane, packed[row, 64 + part])
+    score = language.alloc_local((1,), "float32")
+    score[0] = 0.0
+    for head in language.serial(32):
+        product = language.alloc_local((1,), "float32")
+        product[0] = 0.0
+        for part in language.unroll(4):
+            product[0] += query[sample, head, part * 32 + lane] * key[part]
+        score[0] += weights[sample, head] * language.max(0.0, language.warp_reduce_sum(product[0]))
+    return language.Cast("float32", language.Cast("bfloat16", score[0]))
+
+
+@language.prim_func
+def score_index_history(
+    records: language.Tensor((batch, 2), "uint64"),
+    tables: language.Tensor((batch,), "uint64"),
+    queries: language.Tensor((batch, 32, 128), "float32"),
+    weights: language.Tensor((batch, 32), "float32"),
+    scores: language.Tensor((batch, 4096), "float32"),
+    ratio: language.int32,
+    source: language.int32,
+):
+    with language.Kernel(512, batch, threads=256) as (block, sample):
+        thread = language.get_thread_binding()
+        slot = block * 8 + thread // 32
+        length = language.Cast("int32", records[sample, 1]) + 1
+        visible = length // ratio
+        if visible > 512 and slot < visible:
+            table = language.make_tensor_from_addr(tables[sample], (length * 4, 68), "uint8")
+            row = (slot + 1) * ratio - 1
+            value = index_score(table, row * 4 + source, queries, weights, sample, thread % 32)
+            if thread % 32 == 0:
+                scores[sample, slot] = value
+
+
+@language.prim_func
+def select_index_rows(
+    records: language.Tensor((batch, 2), "uint64"),
+    scores: language.Tensor((batch, 4096), "float32"),
+    selected: language.Tensor((batch, 512), "int32"),
+    ratio: language.int32,
+):
+    with language.Kernel(batch, threads=256) as sample:
+        thread = language.get_thread_binding()
+        visible = (language.Cast("int32", records[sample, 1]) + 1) // ratio
+        if visible > 512:
+            priorities = language.alloc_local((16,), "int32")
+            counts = language.alloc_shared((128,), "int32")
+            threshold = language.alloc_local((1,), "int32")
+            threshold[0] = 0
+            for part in language.unroll(16):
+                slot = part * 256 + thread
+                priorities[part] = 0
+                if slot < visible:
+                    value = scores[sample, slot]
+                    bits = language.if_then_else(value == 0.0, 0, language.reinterpret("int32", value) >> 16)
+                    order = (bits ^ ((bits >> 31) & 32767)) + 32768
+                    priorities[part] = (order << 12) | (4095 - slot)
+            for bit in language.serial(28):
+                pivot = threshold[0] | (1 << (27 - bit))
+                above = language.alloc_local((1,), "int32")
+                above[0] = 0
+                for part in language.unroll(16):
+                    above[0] += language.Cast("int32", priorities[part] >= pivot)
+                subtotal = language.warp_reduce_sum(above[0])
+                if thread % 32 == 0:
+                    counts[thread // 32] = subtotal
+                language.sync_threads()
+                total = language.alloc_local((1,), "int32")
+                total[0] = 0
+                for group in language.unroll(8):
+                    total[0] += counts[group]
+                language.sync_threads()
+                if total[0] >= 512:
+                    threshold[0] = pivot
+            masks = language.alloc_local((16,), "uint32")
+            for part in language.unroll(16):
+                masks[part] = language.Cast("uint32", language.ballot_sync(priorities[part] >= threshold[0]))
+                if thread % 32 == 0:
+                    counts[part * 8 + thread // 32] = language.call_extern("int32", "__popc", masks[part])
+            language.sync_threads()
+            if thread == 0:
+                offset = language.alloc_local((1,), "int32")
+                offset[0] = 0
+                for group in language.serial(128):
+                    offset[0] += counts[group]
+                    counts[group] = offset[0] - counts[group]
+            language.sync_threads()
+            lower = (language.uint32(1) << (thread % 32)) - language.uint32(1)
+            for part in language.unroll(16):
+                if priorities[part] >= threshold[0]:
+                    rank = counts[part * 8 + thread // 32] + language.call_extern("int32", "__popc", masks[part] & lower)
+                    selected[sample, rank] = part * 256 + thread
+
+
 @language.prim_func
 def index_scores(
     table: language.Tensor((segments,), "uint64"),
@@ -30,20 +130,8 @@ def index_scores(
         if slot < rows:
             row = language.if_then_else(restricted != 0, blocks[block] * 8 + thread // 32, slot)
             segment = language.make_tensor_from_addr(table[row // 32768], (32768, 68), "uint8")
-            key = language.alloc_local((4,), "float32")
-            for part in language.unroll(4):
-                key[part] = decode_float4_e2m1(segment[row % 32768, part * 16 + lane // 2],
-                                                lane, segment[row % 32768, 64 + part])
-            score = language.alloc_local((1,), "float32")
-            score[0] = 0.0
-            for head in language.serial(32):
-                product = language.alloc_local((1,), "float32")
-                product[0] = 0.0
-                for part in language.unroll(4):
-                    product[0] += query[head, part * 32 + lane] * key[part]
-                score[0] += weights[head] * language.max(0.0, language.warp_reduce_sum(product[0]))
+            value = index_score(segment, row % 32768, language.view(query, (1, 32, 128)), language.view(weights, (1, 32)), 0, lane)
             if lane == 0:
-                value = language.Cast("float32", language.Cast("bfloat16", score[0]))
                 if reduce_blocks != 0:
                     values[thread // 32] = language.if_then_else(
                         language.isnan(value) or language.isinf(value), language.infinity("float32"), value)
@@ -77,30 +165,97 @@ def normalize_projection(
             values[sample, column] = language.Cast("float32", language.Cast("bfloat16", normalized))
 
 
+def rotation(channels):
+    @language.prim_func
+    def rotate_heads(
+        queries: language.Tensor((batch, heads, channels), "float32"),
+        rotations: language.Tensor((4096, 32, 2), "float32"),
+        records: language.Tensor((batch, 2), "uint64"),
+        direction: language.float32,
+        offset: language.int32,
+    ):
+        with language.Kernel(heads, batch, threads=32) as (head, sample):
+            lane = language.get_thread_binding()
+            channel = channels - 64 + lane * 2
+            position = language.max(0, language.Cast("int32", records[sample, 1]) - offset)
+            sine = rotations[position, lane, 0] * direction
+            cosine = rotations[position, lane, 1]
+            left = language.alloc_local((1,), "float32")
+            right = language.alloc_local((1,), "float32")
+            left[0] = queries[sample, head, channel]
+            right[0] = queries[sample, head, channel + 1]
+            first = (language.call_extern("float32", "__fmul_rn", left[0], cosine)
+                     - language.call_extern("float32", "__fmul_rn", right[0], sine))
+            second = (language.call_extern("float32", "__fmul_rn", left[0], sine)
+                      + language.call_extern("float32", "__fmul_rn", right[0], cosine))
+            queries[sample, head, channel] = language.Cast("float32", language.Cast("bfloat16", first))
+            queries[sample, head, channel + 1] = language.Cast("float32", language.Cast("bfloat16", second))
+    return rotate_heads.with_attr("global_symbol", "rotate_heads" if channels == 512 else "rotate_index_heads")
+
+
 @language.prim_func
-def rotate_heads(
-    queries: language.Tensor((batch, heads, 512), "float32"),
-    rotations: language.Tensor((512, 32, 2), "float32"),
-    records: language.Tensor((batch, 2), "uint64"),
-    direction: language.float32,
-    offset: language.int32,
+def normalize_index_keys(
+    keys: language.Tensor((batch, 128), "float32"),
+    gain: language.Tensor((128,), "float32"),
+    ordered: language.int32,
 ):
-    with language.Kernel(heads, batch, threads=32) as (head, sample):
+    with language.Kernel(batch, threads=128) as sample:
         lane = language.get_thread_binding()
-        channel = 448 + lane * 2
-        position = language.max(0, language.Cast("int32", records[sample, 1]) - offset)
-        sine = rotations[position, lane, 0] * direction
-        cosine = rotations[position, lane, 1]
-        left = language.alloc_local((1,), "float32")
-        right = language.alloc_local((1,), "float32")
-        left[0] = queries[sample, head, channel]
-        right[0] = queries[sample, head, channel + 1]
-        first = (language.call_extern("float32", "__fmul_rn", left[0], cosine)
-                 - language.call_extern("float32", "__fmul_rn", right[0], sine))
-        second = (language.call_extern("float32", "__fmul_rn", left[0], sine)
-                  + language.call_extern("float32", "__fmul_rn", right[0], cosine))
-        queries[sample, head, channel] = language.Cast("float32", language.Cast("bfloat16", first))
-        queries[sample, head, channel + 1] = language.Cast("float32", language.Cast("bfloat16", second))
+        keys[sample, lane] = language.Cast("float32", language.Cast("bfloat16", keys[sample, lane]))
+        language.sync_threads()
+        total = squared_norm(keys, sample, 128, ordered != 0)
+        root = language.call_extern("float32", "__fsqrt_rn", total * (1.0 / 128.0) + 1.0e-20)
+        factor = language.call_extern("float32", "__fdiv_rn", language.float32(1.0), root)
+        value = keys[sample, lane] * factor * gain[lane]
+        keys[sample, lane] = language.Cast("float32", language.Cast("bfloat16", value))
+
+
+@language.macro
+def index_code(value, code, exponent):
+    maximum = language.warp_reduce_max(language.abs(value))
+    scale = language.call_extern("float32", "__fdiv_rn", maximum, language.float32(6.0))
+    exponent[0] = language.max(1, (language.reinterpret("int32", scale) + 8388607) >> 23)
+    magnitude = language.call_extern("float32", "__fdiv_rn", language.abs(value),
+                                     language.reinterpret("float32", exponent[0] << 23))
+    level = language.min(2.0 * magnitude, language.min(magnitude + 2.0, 0.5 * magnitude + 4.0))
+    code[0] = language.Cast("int32", language.round(level)) | ((language.reinterpret("int32", value) >> 28) & 8)
+
+
+@language.prim_func
+def encode_index_keys(
+    keys: language.Tensor((batch, 128), "float32"),
+    records: language.Tensor((batch, 2), "uint64"),
+    tables: language.Tensor((batch,), "uint64"),
+    source: language.int32,
+):
+    with language.Kernel(batch, threads=128) as sample:
+        thread = language.get_thread_binding()
+        code = language.alloc_local((1,), "int32")
+        exponent = language.alloc_local((1,), "int32")
+        position = language.Cast("int32", records[sample, 1])
+        packed = language.make_tensor_from_addr(tables[sample], (position + 1, 4, 68), "uint8")
+        index_code(keys[sample, thread], code, exponent)
+        high = language.shfl_xor(code[0], 1, 32)
+        if thread % 2 == 0:
+            packed[position, source, thread // 2] = language.Cast("uint8", code[0] | (high << 4))
+        if thread % 32 == 0:
+            packed[position, source, 64 + thread // 32] = language.Cast("uint8", exponent[0])
+
+
+@language.prim_func
+def encode_index_queries(
+    queries: language.Tensor((batch, 32, 128), "float32"),
+    weights: language.Tensor((batch, 32), "float32"),
+):
+    with language.Kernel(32, batch, threads=128) as (head, sample):
+        thread = language.get_thread_binding()
+        code = language.alloc_local((1,), "int32")
+        exponent = language.alloc_local((1,), "int32")
+        index_code(queries[sample, head, thread], code, exponent)
+        queries[sample, head, thread] = decode_float4_e2m1(
+            language.Cast("uint8", code[0]), 0, language.Cast("uint8", exponent[0]))
+        if thread == 0:
+            weights[sample, head] = language.Cast("float32", language.Cast("bfloat16", weights[sample, head])) / 64.0
 
 
 @language.prim_func
@@ -175,6 +330,7 @@ def cache_shared(
     keys: language.Tensor((batch, 512), "float32"),
     compressed: language.Tensor((batch, 512), "float32"),
     history: language.Tensor((batch, 641), "uint64"),
+    selected: language.Tensor((batch, 512), "int32"),
     layer: language.int32,
     ratio: language.int32,
     source: language.int32,
@@ -192,13 +348,15 @@ def cache_shared(
             if write_compressed != 0:
                 page[source, position % page_rows, channel] = compressed_lane(compressed[sample, channel])
         window = language.min(length, 128)
-        count = window + language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
+        visible = language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
+        count = window + language.min(visible, 512)
         if lane == 0:
             history[sample, 0] = language.Cast("uint64", count)
         for part in language.unroll(3):
             index = part * 256 + lane
             if index < count:
-                row = language.if_then_else(index < window, length - window + index, (index - window + 1) * ratio - 1)
+                slot = language.if_then_else(index >= window and visible > 512, selected[sample, index - window], index - window)
+                row = language.if_then_else(index < window, length - window + index, (slot + 1) * ratio - 1)
                 level = language.if_then_else(index < window, layer, source)
                 offset = (level * page_rows + row % page_rows) * 512 * 4
                 history[sample, index + 1] = table[row // page_rows] + language.Cast("uint64", offset)
@@ -333,6 +491,23 @@ extern "C" int normalize_projection(float* values, const float* gain, int batch,
 extern "C" int rotate_heads(float* queries, const float* rotations, const uint64_t* records, int batch, int heads, float direction, int offset) {
     return submit(rotate_heads_kernel, dim3(heads, batch), 32, 0, queries, records, rotations, batch, direction, heads, offset);
 }
+extern "C" int prepare_index_keys(float* keys, const float* gain, const float* rotations, const uint64_t* records, const uint64_t* tables, int batch, int offset, int source) {
+    int status = submit(normalize_index_keys_kernel, batch, 128, reduction_storage(), gain, keys, batch, ordered_reduction);
+    if (status) return status;
+    status = submit(rotate_index_heads_kernel, dim3(1, batch), 32, 0, keys, records, rotations, batch, 1.0f, 1, offset);
+    if (status) return status;
+    return submit(encode_index_keys_kernel, batch, 128, 0, keys, records, tables, batch, source);
+}
+extern "C" int prepare_index_queries(float* queries, float* weights, const float* rotations, const uint64_t* records, int batch) {
+    int status = submit(rotate_index_heads_kernel, dim3(32, batch), 32, 0, queries, records, rotations, batch, 1.0f, 32, 0);
+    if (status) return status;
+    return submit(encode_index_queries_kernel, dim3(32, batch), 128, 0, queries, weights, batch);
+}
+extern "C" int select_index_history(const uint64_t* records, const uint64_t* tables, const float* queries, const float* weights, float* scores, int* selected, int batch, int ratio, int source) {
+    int status = submit(score_index_history_kernel, dim3(512, batch), 256, 0, queries, records, scores, tables, weights, batch, ratio, source);
+    if (status) return status;
+    return submit(select_index_rows_kernel, batch, 256, 128 * sizeof(int), records, scores, selected, batch, ratio);
+}
 extern "C" int index_scores(const uint64_t* table, const float* query, const float* weights, const int* blocks, float* scores, int rows, int segments, int restricted, int reduce_blocks) {
     const int groups = (rows + 7) / 8;
     return submit(index_scores_kernel, groups, 256, 8 * sizeof(float), blocks, query, scores, table, weights, reduce_blocks ? groups : rows, reduce_blocks, restricted, rows, segments);
@@ -344,8 +519,8 @@ extern "C" int project_pair(const float* inputs, const float* weights, const flo
 extern "C" int pool_projection(const uint64_t* pairs, const uint64_t* records, float* result, int batch, int source) {
     return submit(pool_projection_kernel, dim3(2, batch), 256, 0, pairs, records, result, batch, source);
 }
-extern "C" int cache_shared(const uint64_t* records, const float* keys, const float* compressed, uint64_t* history, int batch, int layer, int ratio, int source, int write_compressed) {
-    return submit(cache_shared_kernel, batch, 256, 0, compressed, history, keys, records, batch, layer, ratio, source, write_compressed);
+extern "C" int cache_shared(const uint64_t* records, const float* keys, const float* compressed, uint64_t* history, const int* selected, int batch, int layer, int ratio, int source, int write_compressed) {
+    return submit(cache_shared_kernel, batch, 256, 0, compressed, history, keys, records, selected, batch, layer, ratio, source, write_compressed);
 }
 extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int batch) {
     return submit(shared_attention_kernel, dim3(8, batch), 256, 8 * 512 * sizeof(float), history, query, result, sink, batch, 64);

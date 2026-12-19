@@ -137,6 +137,15 @@ impl Engine {
             tokenizer,
         ) = Catalog::load(&mut store)?;
         let decoder = architecture.load(&mut store, &weights)?;
+        Self::from_decoder(store, weights, tokenizer, decoder)
+    }
+
+    fn from_decoder(
+        store: Store,
+        weights: Weights,
+        tokenizer: Tokenizer,
+        decoder: Box<dyn TransformerDecoder>,
+    ) -> Result<Self> {
         let plan = decoder.plan();
         let work = Workspace::new(plan.maximum)?;
         Ok(Self {

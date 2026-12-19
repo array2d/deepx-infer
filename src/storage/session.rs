@@ -14,6 +14,7 @@ pub enum Restoration {
     Checkpoint {
         resident_rows: usize,
         paired_width: usize,
+        index_bytes_per_row: usize,
     },
 }
 
@@ -82,6 +83,7 @@ pub struct Session {
     speculative_start: usize,
     device_start: Option<usize>,
     paired: Option<(DeviceBuffer, usize)>,
+    index_rows: Option<(DeviceBuffer<u8>, usize)>,
     lock: SessionLock,
     activity: CacheActivity,
     pub history: DeviceHistory,
@@ -125,6 +127,18 @@ impl Session {
                 Restoration::Checkpoint { .. } if consumed.starts_with(history) => history.len(),
                 Restoration::Checkpoint { .. } => 0,
             };
+            if length > 0
+                && let Restoration::Checkpoint {
+                    index_bytes_per_row,
+                    ..
+                } = layout.restoration
+            {
+                ensure!(
+                    store.contains(&format!("{}/state/index", lock.cache))?
+                        == (index_bytes_per_row != 0),
+                    "session index layout changed, start a new session"
+                );
+            }
             store.invalidate(&lock.committed)?;
             length
         } else {
@@ -178,8 +192,24 @@ impl Session {
             }
             _ => None,
         };
+        let index_rows = match layout.restoration {
+            Restoration::Checkpoint {
+                index_bytes_per_row: width,
+                ..
+            } if width > 0 => {
+                let mut rows = DeviceBuffer::new(resident * width)?;
+                if position > 0 {
+                    let bytes = store.read(&format!("{}/state/index", lock.cache))?;
+                    ensure!(bytes.len() == position * width, "index checkpoint size");
+                    rows.upload(0, bytes)?;
+                }
+                Some((rows, width))
+            }
+            _ => None,
+        };
         Ok(Self {
             paired,
+            index_rows,
             prior_tokens,
             speculative_start: usize::MAX,
             device_start: None,
@@ -192,6 +222,10 @@ impl Session {
             shared,
             restoration: layout.restoration,
         })
+    }
+
+    pub(crate) fn index_address(&self) -> u64 {
+        self.index_rows.as_ref().unwrap().0.address as u64
     }
 
     pub(crate) fn pair_address(&self, position: usize) -> u64 {
@@ -267,6 +301,13 @@ impl Session {
     pub fn commit(mut self, store: &mut Store) -> Result<CacheActivity> {
         self.publish_completed(store)?;
         self.flush_device_rows(store, self.position())?;
+        if let Some((rows, width)) = &self.index_rows {
+            let bytes = store.allocate(
+                &format!("{}/state/index", self.lock.cache),
+                self.position() * width,
+            )?;
+            rows.download_into(0, bytes)?;
+        }
         if let Some((rows, width)) = &self.paired
             && self.position() % 2 == 1
         {
@@ -434,12 +475,19 @@ mod tests {
             restoration: Restoration::Checkpoint {
                 resident_rows: 512,
                 paired_width: 1,
+                index_bytes_per_row: 2,
             },
             ..LAYOUT
         };
         let mut request = Session::start(&mut store, "draft", &[3], 5, layout, true)?;
         request.begin_verification();
         let draft = [3, 4, 5, 6, 7];
+        request
+            .index_rows
+            .as_mut()
+            .unwrap()
+            .0
+            .upload(0, &[3, 3, 4, 4, 5, 5, 6, 6, 7, 7])?;
         request
             .paired
             .as_mut()
@@ -452,10 +500,18 @@ mod tests {
         request.advance_device(&draft);
         request.accept(3);
         assert_eq!(request.commit(&mut store)?.written_rows, 3);
+        assert_eq!(
+            store.read("/sessions/draft/cache/state/index")?,
+            [3, 3, 4, 4, 5, 5]
+        );
         let next = Session::start(&mut store, "draft", &[3, 4, 5, 9], 5, layout, true)?;
         let mut row = [0.; 1];
         next.paired.as_ref().unwrap().0.download_into(2, &mut row)?;
         assert_eq!(row, [5.]);
+        assert_eq!(
+            next.index_rows.as_ref().unwrap().0.download(6)?,
+            [3, 3, 4, 4, 5, 5]
+        );
         assert_eq!(next.prior_tokens(), [3, 4, 5]);
         Ok(())
     }

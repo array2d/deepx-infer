@@ -2,7 +2,7 @@ use super::{
     computation::quantize_vector,
     engram,
     experts::{LAYERS, WIDTH},
-    parallel,
+    index, parallel,
     structure::Tensor,
 };
 use crate::{
@@ -105,6 +105,35 @@ fn layout() -> BTreeMap<String, Matrix> {
     matrices
 }
 
+fn indexer_layout() -> BTreeMap<String, Matrix> {
+    let mut matrices = BTreeMap::new();
+    for layer in index::LAYERS {
+        let mut insert = |name: &str, rows, columns, dtype| {
+            matrices.insert(
+                format!("layers/{layer}/attn/indexer/{name}"),
+                Matrix {
+                    rows,
+                    columns,
+                    groups: 1,
+                    dtype,
+                },
+            );
+        };
+        insert(
+            "wq_b",
+            index::HEADS * index::WIDTH,
+            super::attention::LATENT,
+            Dtype::F8_E4M3,
+        );
+        insert("weights_proj", index::HEADS, WIDTH, Dtype::BF16);
+        if SOURCES.contains(&layer) {
+            insert("wk", index::WIDTH, super::attention::HEAD, Dtype::BF16);
+            insert("k_norm", index::WIDTH, 1, Dtype::BF16);
+        }
+    }
+    matrices
+}
+
 pub(super) fn decode(data: &[u8]) -> Vec<f32> {
     data.as_chunks::<2>()
         .0
@@ -125,7 +154,7 @@ impl Matrix {
 
     fn upload(&self, store: &mut Store, name: &str, device: &mut DeviceMapping) -> Result<()> {
         let mut offset = 0;
-        let mut copy = |path: &str, dtype: Dtype, shape: [usize; 2]| -> Result<()> {
+        let mut copy = |path: &str, dtype: Dtype, shape: &[usize]| -> Result<()> {
             let tensor = Tensor::read(store, &format!("/model/deepseek/{path}"))?;
             ensure!(
                 tensor.dtype == dtype && tensor.shape == shape,
@@ -153,12 +182,17 @@ impl Matrix {
         } else {
             format!("{name}/weight")
         };
-        copy(&weight, self.dtype, [self.rows, self.columns])?;
+        let shape = [self.rows, self.columns];
+        copy(
+            &weight,
+            self.dtype,
+            &shape[..if self.columns == 1 { 1 } else { 2 }],
+        )?;
         if self.dtype == Dtype::F8_E4M3 {
             copy(
                 &format!("{name}/scale"),
                 Dtype::F8_E8M0,
-                [self.rows / 32, self.columns / 32],
+                &[self.rows / 32, self.columns / 32],
             )?;
         }
         ensure!(offset == self.bytes(), "wrong data length for {name}");
@@ -166,6 +200,7 @@ impl Matrix {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Projections {
     matrices: BTreeMap<String, (Matrix, DeviceMapping)>,
     pub(super) plan: Plan,
@@ -173,11 +208,27 @@ pub(super) struct Projections {
 
 impl Projections {
     pub(super) fn resident(store: &mut Store, device: i32) -> Result<usize> {
+        Self::publish(store, device, layout())
+    }
+
+    pub(super) fn publish_indexer(store: &mut Store, device: i32) -> Result<usize> {
+        Self::publish(store, device, indexer_layout())
+    }
+
+    fn publish(
+        store: &mut Store,
+        device: i32,
+        matrices: BTreeMap<String, Matrix>,
+    ) -> Result<usize> {
         cuda_memory::select(device)?;
         let identity = cuda_memory::identity(device)?;
         let mut total = 0;
-        for (name, matrix) in layout() {
+        for (name, matrix) in matrices {
             let key = format!("/device/deepseek/{identity}/{name}");
+            ensure!(
+                store.open_device_bytes(&key, matrix.bytes())?.is_none(),
+                "already resident: {key}"
+            );
             let mut mapping = DeviceMapping::allocate_bytes(matrix.bytes())?;
             matrix.upload(store, &name, &mut mapping)?;
             mapping.publish(store, &key)?;
@@ -190,18 +241,41 @@ impl Projections {
         cuda_memory::select(device)?;
         let identity = cuda_memory::identity(device)?;
         let _guard = store.lock("device-weights")?;
-        let mut projections = BTreeMap::new();
-        for (name, matrix) in layout() {
+        let mut projections = Self {
+            matrices: BTreeMap::new(),
+            plan,
+        };
+        projections.open(store, &identity, layout())?;
+        Ok(projections)
+    }
+
+    fn open(
+        &mut self,
+        store: &mut Store,
+        identity: &str,
+        layout: BTreeMap<String, Matrix>,
+    ) -> Result<()> {
+        for (name, matrix) in layout {
             let key = format!("/device/deepseek/{identity}/{name}");
             let mapping = store
                 .open_device_bytes(&key, matrix.bytes())?
                 .with_context(|| format!("missing {key}"))?;
-            projections.insert(name, (matrix, mapping));
+            self.matrices.insert(name, (matrix, mapping));
         }
-        Ok(Self {
-            matrices: projections,
-            plan,
-        })
+        Ok(())
+    }
+
+    pub(super) fn open_indexer(&mut self, store: &mut Store, device: i32) -> Result<()> {
+        cuda_memory::select(device)?;
+        let identity = cuda_memory::identity(device)?;
+        let _guard = store.lock("device-weights")?;
+        self.open(store, &identity, indexer_layout())
+    }
+
+    pub(super) fn index_gain(&self, layer: usize) -> *const f32 {
+        self.matrices[&format!("layers/{layer}/attn/indexer/k_norm")]
+            .1
+            .address()
     }
 
     #[cfg(test)]

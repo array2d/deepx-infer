@@ -86,9 +86,25 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn load(store: &mut Store) -> Result<Self> {
+        let context: usize = {
+            let _guard = store.lock("inference")?;
+            serde_json::from_slice(store.read("/inference/generation/maximum_context_tokens")?)?
+        };
+        Self::with_context(store, context)
+    }
+
+    pub(crate) fn with_context(store: &mut Store, context: usize) -> Result<Self> {
+        ensure!(
+            context <= super::indexer::CONTEXT,
+            "DeepSeek context exceeds the indexed attention limit"
+        );
+        let indexed = context > CONTEXT;
         let memory = Engram::load(store)?;
         let experts = Experts::load(store, None)?;
-        let projections = Projections::load(store, experts.primary(), experts.plan.clone())?;
+        let mut projections = Projections::load(store, experts.primary(), experts.plan.clone())?;
+        if indexed {
+            projections.open_indexer(store, experts.primary())?;
+        }
         let mut gates = Vec::new();
         for layer in engram::LAYERS {
             let root = format!("layers/{layer}/engram/gate");
@@ -123,7 +139,7 @@ impl Decoder {
             graphs: std::collections::BTreeMap::new(),
             workspace: [0; 2],
             projections,
-            attention: Attention::new(store, experts.devices())?,
+            attention: Attention::new(store, experts.devices(), indexed)?,
             streams: Streams::load(store)?,
             memory,
             inputs: DeviceBuffer::mapped(6144 * engram::LAYERS.len())?,
@@ -220,7 +236,7 @@ impl Decoder {
 impl TransformerDecoder for Decoder {
     fn plan(&self) -> Plan {
         Plan {
-            context: CONTEXT,
+            context: self.attention.context,
             speculative: true,
             vocabulary: VOCABULARY,
             stops: vec![1],
@@ -228,8 +244,10 @@ impl TransformerDecoder for Decoder {
                 layers: LAYERS + SOURCES.len(),
                 stride: 512,
                 restoration: Restoration::Checkpoint {
-                    resident_rows: CONTEXT,
+                    resident_rows: self.attention.context,
                     paired_width: super::attention::PAIRED_WIDTH,
+                    index_bytes_per_row: usize::from(self.attention.indexer.is_some())
+                        * super::indexer::ROW_BYTES,
                 },
             },
             template: Template::DeepSeekV41,

@@ -406,7 +406,9 @@ impl ParallelAttention {
             .flat_map(|block| block.positions())
             .map(|position| {
                 let length = position + 1;
-                40 * length.min(128) + 18 * (length / 2) + 20 * length
+                40 * length.min(128)
+                    + 18 * (length / 2).min(super::index::SELECTED_ROWS)
+                    + 20 * length.min(super::index::SELECTED_ROWS)
             })
             .sum::<usize>();
         rows * groups * 2 * HEAD * size_of::<f32>()

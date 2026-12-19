@@ -4,12 +4,15 @@ pub mod engram;
 pub mod execution;
 pub mod experts;
 pub mod index;
+mod indexer;
 pub mod loader;
 mod mixing;
 mod parallel;
 mod projection;
 pub mod structure;
 pub(super) mod text;
+#[cfg(test)]
+pub(crate) use text::Decoder;
 
 use crate::{
     storage::Store,

@@ -161,3 +161,10 @@ pub fn attention(store: &mut Store) -> Result<serde_json::Value> {
     let bytes = parallel::publish(store, &devices, layers.len())?;
     Ok(serde_json::json!({"devices":devices,"attention_bytes":bytes}))
 }
+
+pub fn indexer(store: &mut Store) -> Result<serde_json::Value> {
+    let device = partitions(store, None)?.0[0].device;
+    let _guard = store.lock("device-weights")?;
+    let bytes = super::projection::Projections::publish_indexer(store, device)?;
+    Ok(serde_json::json!({"device":device,"indexer_bytes":bytes}))
+}

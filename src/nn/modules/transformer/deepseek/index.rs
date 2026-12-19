@@ -10,7 +10,8 @@ pub const KEY_BYTES: usize = WIDTH / 2 + WIDTH / 32;
 pub const SELECTED_ROWS: usize = 512;
 const BLOCK_ROWS: usize = 8;
 const BLOCKS: usize = 2048;
-const HEADS: usize = 32;
+pub(super) const HEADS: usize = 32;
+pub(super) const LAYERS: [usize; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
 
 unsafe extern "C" {
     fn index_scores(
@@ -58,8 +59,8 @@ pub fn encode_key(row: &[f32; WIDTH]) -> [u8; KEY_BYTES] {
 }
 
 pub struct Query {
-    heads: [[f32; WIDTH]; HEADS],
-    weights: [f32; HEADS],
+    pub(super) heads: [[f32; WIDTH]; HEADS],
+    pub(super) weights: [f32; HEADS],
 }
 
 impl Query {
@@ -108,7 +109,7 @@ pub struct Candidates<'a> {
     rows: usize,
 }
 
-fn strongest(scores: &[f32], count: usize) -> Vec<usize> {
+pub(super) fn strongest(scores: &[f32], count: usize) -> Vec<usize> {
     let mut positions: Vec<_> = (0..scores.len()).collect();
     if scores.len() > count {
         positions.select_nth_unstable_by(count, |&left, &right| {

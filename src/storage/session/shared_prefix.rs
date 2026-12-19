@@ -275,6 +275,7 @@ mod tests {
         let layout = Layout {
             restoration: Restoration::Checkpoint {
                 paired_width: 0,
+                index_bytes_per_row: 0,
                 resident_rows: PAGE_ROWS * 2,
             },
             ..LAYOUT

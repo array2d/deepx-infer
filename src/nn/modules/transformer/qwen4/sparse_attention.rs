@@ -91,6 +91,7 @@ mod tests {
         stride: 128,
         restoration: Restoration::Checkpoint {
             paired_width: 0,
+            index_bytes_per_row: 0,
             resident_rows: WINDOW,
         },
     };

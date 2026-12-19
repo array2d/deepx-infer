@@ -1,5 +1,7 @@
 mod embedding;
 mod encoding;
+#[cfg(test)]
+pub(crate) use encoding::float8_e4_m3;
 pub mod gguf;
 pub mod safe_tensors;
 

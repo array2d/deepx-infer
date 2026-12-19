@@ -13,7 +13,9 @@ def load(store, directory, complete=True):
     expected = dict(vocab_size=129280, num_attention_heads=64, num_key_value_heads=1, head_dim=512,
                     qk_rope_head_dim=64, q_lora_rank=1280, o_lora_rank=1024, o_groups=8,
                     sliding_window=128, compress_ratios=[0] * 2 + [2] * 18 + [1] * 20,
-                    kv_source_layer_ids=[2, 8, 14, 20], index_topk=512, candidate_block_size=8,
+                    kv_source_layer_ids=[2, 8, 14, 20], index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
+                    candidate_source_layer_id=20, index_n_heads=32, index_head_dim=128,
+                    index_topk=512, candidate_block_size=8,
                     candidate_topk_blocks=2048, hc_mult=4, hc_sinkhorn_iters=20, hc_eps=1e-6,
                     engram_layer_ids=[1, 14], engram_pad_token_id=2, rms_norm_eps=1e-20,
                     rope_theta=10000, compress_rope_theta=160000,
@@ -40,13 +42,14 @@ def main():
     rows = commands.add_parser("engram-rows")
     rows.add_argument("tokenizer", type=Path)
     rows.add_argument("tokens", type=json.loads)
-    commands.add_parser("attention").add_argument("store", type=Path)
+    for name in ("attention", "indexer"):
+        commands.add_parser(name).add_argument("store", type=Path)
     resident = commands.add_parser("resident")
     resident.add_argument("store", type=Path)
     resident.add_argument("layer", type=int, nargs="?")
     arguments = parser.parse_args()
     match arguments.command:
-        case "resident" | "attention":
+        case "resident" | "attention" | "indexer":
             shutdown = {signal.SIGINT, signal.SIGTERM}
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
             signal.pthread_sigmask(signal.SIG_BLOCK, shutdown)

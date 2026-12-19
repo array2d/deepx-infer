@@ -62,6 +62,9 @@ enum Request {
     Attention {
         store: PathBuf,
     },
+    Indexer {
+        store: PathBuf,
+    },
     Resident {
         store: PathBuf,
         layer: Option<usize>,
@@ -162,6 +165,11 @@ impl Request {
             Self::Attention { store } => {
                 let mut store = Store::open(&store)?;
                 let report = deepseek::loader::attention(&mut store)?;
+                return Ok((report, Some(store)));
+            }
+            Self::Indexer { store } => {
+                let mut store = Store::open(&store)?;
+                let report = deepseek::loader::indexer(&mut store)?;
                 return Ok((report, Some(store)));
             }
             Self::Resident { store, layer } => {

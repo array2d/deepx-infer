@@ -105,7 +105,7 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
     cache = library.cache_shared
-    cache.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5
+    cache.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5
     append = library.append_attention
     append.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3
     chain = (ctypes.c_void_p * 2)()
@@ -134,7 +134,7 @@ def main():
         expected_keys = quantized_keys(keys)
         expected_compressed = quantized_compression(compressed)
         previous = pages[:, :, source].clone()
-        assert cache(records.data_ptr(), keys.data_ptr(), compressed.data_ptr(), history.data_ptr(),
+        assert cache(records.data_ptr(), keys.data_ptr(), compressed.data_ptr(), history.data_ptr(), None,
                      batch, layer, ratio, source, write) == 0
         assert attention(query.data_ptr(), history.data_ptr(), sink.data_ptr(), result.data_ptr(), batch) == 0
         for grouped in (0, 1):
