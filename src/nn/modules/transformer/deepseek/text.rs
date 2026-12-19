@@ -166,23 +166,24 @@ impl Decoder {
             }
             for (branch, name) in ["attn", "ffn"].into_iter().enumerate() {
                 let stage = layer * 2 + branch;
-                {
+                let collapsed = {
                     measure!("mix_input");
                     let input = if branch == 0 {
                         &mut work.input
                     } else {
                         &mut self.experts.input
                     };
-                    self.streams.collapse(input, stage)?;
-                }
-                let fork = recording.last();
+                    self.streams.collapse(recording, input, stage)?
+                };
+                let normalized = recording.last();
+                recording.resume(collapsed);
                 self.streams.mix(
                     &self.projections,
                     stage,
                     &format!("layers/{layer}/hc_{name}_fn"),
                 )?;
                 let coefficients = recording.last();
-                recording.resume(fork);
+                recording.resume(normalized);
                 let output = if branch == 0 {
                     self.attention
                         .forward(recording, work, &self.projections, layer, batch)?
@@ -196,7 +197,8 @@ impl Decoder {
         }
         if scored > 0 {
             measure!("head");
-            self.streams.collapse(&mut work.input, 2 * LAYERS)?;
+            self.streams
+                .collapse(recording, &mut work.input, 2 * LAYERS)?;
             let output = if greedy {
                 &mut work.output
             } else {

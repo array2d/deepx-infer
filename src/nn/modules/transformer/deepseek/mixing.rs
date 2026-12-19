@@ -6,6 +6,7 @@ use super::{
 };
 use crate::storage::{
     Store,
+    cuda_graph::{Handle, Recording},
     cuda_memory::{DeviceBuffer, check},
 };
 use anyhow::Result;
@@ -133,7 +134,12 @@ impl Streams {
         })
     }
 
-    pub(super) fn collapse(&mut self, output: &mut DeviceBuffer, stage: usize) -> Result<()> {
+    pub(super) fn collapse(
+        &mut self,
+        recording: &Recording,
+        output: &mut DeviceBuffer,
+        stage: usize,
+    ) -> Result<Handle> {
         let final_stage = stage == LAYERS * 2;
         let rows = if final_stage { self.scored } else { self.batch };
         check(unsafe {
@@ -149,6 +155,7 @@ impl Streams {
                 final_stage.into(),
             )
         })?;
+        let collapsed = recording.last();
         check(unsafe {
             normalize_projection(
                 output.address,
@@ -156,7 +163,8 @@ impl Streams {
                 rows.try_into()?,
                 WIDTH as i32,
             )
-        })
+        })?;
+        Ok(collapsed)
     }
 
     pub(super) fn mix(
@@ -200,7 +208,10 @@ mod tests {
     use crate::{
         inference::configuration::Configuration,
         nn::modules::{linear::project, transformer::TokenBlock},
-        storage::session::{Layout, Restoration, Session},
+        storage::{
+            cuda_graph::Graph,
+            session::{Layout, Restoration, Session},
+        },
         weight::Source,
     };
 
@@ -236,11 +247,11 @@ mod tests {
             batch: 0,
             scored: 0,
         };
-        let mut matrix = DeviceBuffer::new(WIDTH)?;
-        matrix.upload(0, &[1.; WIDTH])?;
-        streams.gains.upload(0, &[1.; WIDTH])?;
+        let mut matrix = DeviceBuffer::new(4 * WIDTH)?;
+        matrix.upload(0, &[1.; 4 * WIDTH])?;
+        streams.gains.upload(0, &[2.; WIDTH])?;
         let mut collapsed = DeviceBuffer::new(3 * WIDTH)?;
-        let mut logits = DeviceBuffer::mapped(3)?;
+        let mut logits = DeviceBuffer::mapped(6)?;
         let output = logits.address;
         let mut blocks = [TokenBlock {
             session: &mut session,
@@ -250,32 +261,49 @@ mod tests {
             draft_limit: 0,
             draft_history: &mut history,
         }];
-        for iteration in 0..2 {
-            streams.begin(&mut store, &weights, &blocks)?;
-            streams.collapse(&mut collapsed, 0)?;
+        streams.begin(&mut store, &weights, &blocks)?;
+        let graph = Graph::define(|recording| {
+            let fork = streams.collapse(recording, &mut collapsed, 0)?;
+            let normalized = recording.last();
+            recording.resume(fork);
+            check(unsafe {
+                project(
+                    matrix.address,
+                    streams.hidden.address,
+                    output,
+                    1,
+                    (4 * WIDTH) as i32,
+                    3,
+                )
+            })?;
+            let hidden = recording.last();
+            recording.resume(normalized);
             check(unsafe {
                 project(
                     matrix.address,
                     collapsed.address,
-                    logits.address,
+                    output.add(3),
                     1,
                     WIDTH as i32,
                     3,
                 )
             })?;
+            recording.join(&[hidden, recording.last()])
+        })?;
+        let mut verify = |streams: &mut Streams, sign: f32| -> Result<()> {
+            graph.launch()?;
             assert_eq!(logits.address, output);
             assert_eq!(streams.indices.host_mut(2)?, &[1, 2]);
-            let sign = if iteration == 0 { -1. } else { 1. };
+            let value = sign * WIDTH as f32;
             assert_eq!(
-                logits.host_mut(3)?,
-                &[
-                    sign * WIDTH as f32,
-                    -sign * WIDTH as f32,
-                    sign * WIDTH as f32
-                ]
+                logits.host_mut(6)?,
+                &[4., -4., 4., 2., -2., 2.].map(|factor| value * factor)
             );
-            blocks[0].tokens = vec![0, 1, 0];
-        }
-        Ok(())
+            Ok(())
+        };
+        verify(&mut streams, -1.)?;
+        blocks[0].tokens = vec![0, 1, 0];
+        streams.begin(&mut store, &weights, &blocks)?;
+        verify(&mut streams, 1.)
     }
 }
