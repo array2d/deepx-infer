@@ -249,7 +249,7 @@ impl Projections {
     }
 }
 
-fn quantize(work: &mut Workspace, size: usize) -> Result<()> {
+pub(super) fn quantize(work: &mut Workspace, size: usize) -> Result<()> {
     ensure!(
         size.is_multiple_of(32) && size <= work.output.size,
         "quantization layout"
@@ -257,12 +257,6 @@ fn quantize(work: &mut Workspace, size: usize) -> Result<()> {
     check(unsafe { quantize_vector(work.input.address, work.output.address, size as i32) })?;
     std::mem::swap(&mut work.input, &mut work.output);
     Ok(())
-}
-
-pub(super) fn window_rows(work: &mut Workspace, row: &[f32]) -> Result<Vec<f32>> {
-    work.input.upload(0, row)?;
-    quantize(work, row.len())?;
-    work.input.download(row.len())
 }
 
 #[cfg(test)]

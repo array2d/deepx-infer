@@ -215,15 +215,17 @@ mod tests {
         }
         active.begin_verification();
         for token in [7, 9, 9] {
-            active.append(&mut writer, 0, &[token as f32; 128])?;
-            active.advance(token);
+            active
+                .history
+                .upload(0, active.position(), &[token as f32; 128])?;
+            active.advance_device(&[token]);
         }
         assert!(active.publish_completed(&mut writer).is_err());
         active.accept(&mut writer, PAGE_ROWS - 1)?;
         active.publish_completed(&mut writer)?;
         assert!(writer.children("/prefixes/")?.is_empty());
-        active.append(&mut writer, 0, &[7.; 128])?;
-        active.advance(7);
+        active.history.upload(0, active.position(), &[7.; 128])?;
+        active.advance_device(&[7]);
         active.publish_completed(&mut writer)?;
         let late = Session::start(&mut reader, "late", &prompt, 132, LAYOUT, true)?;
         assert_eq!(late.position(), PAGE_ROWS);

@@ -194,6 +194,7 @@ pub(crate) fn download_layers(
     ensure!(start + count <= pitch / stride, "cache page range");
     let width = count * stride;
     let mut values = vec![0.0; layers * width];
+    measure!("download", layers * width * 4);
     check(unsafe {
         cudaMemcpy2D(
             values.as_mut_ptr(),

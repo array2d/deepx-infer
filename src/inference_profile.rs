@@ -45,13 +45,23 @@ pub(crate) fn begin() -> Instant {
     Instant::now()
 }
 
-pub(crate) fn finish(start: Instant, requests: usize, positions: usize, scores: usize) {
+pub(crate) fn finish(
+    start: Instant,
+    requests: usize,
+    positions: usize,
+    scores: usize,
+    decoding: usize,
+    verification: usize,
+) {
     let nanoseconds = start.elapsed().as_nanos();
     TOTALS.with_borrow(|totals| {
         let record = serde_json::json!({
             "requests": requests,
             "positions": positions,
             "scores": scores,
+            "prefill_positions": positions - decoding - verification,
+            "decode_positions": decoding,
+            "verification_positions": verification,
             "nanoseconds": nanoseconds,
             "inclusive": totals
         });

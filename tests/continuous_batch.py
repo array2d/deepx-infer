@@ -82,6 +82,47 @@ def trial(workers):
     return [text for text, _ in results]
 
 
+def verify_mixed(profile):
+    configure("cache/reuse_prompt", "false")
+    configure("batch/maximum_requests", 4)
+    configure("batch/maximum_tokens", 8)
+    configure("batch/prefill_tokens", 8)
+    counts = [24, 5, 11, 17]
+    serial = [complete(index, f"reference-{index}", count) for index, count in enumerate(counts)]
+    start = profile.stat().st_size
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(complete, index, f"mixed-{index}", count) for index, count in enumerate(counts)]
+        results = [job.result() for job in jobs]
+    with profile.open("rb") as stream:
+        stream.seek(start)
+        steps = [json.loads(line[len(b"inference-profile "):]) for line in stream if line.startswith(b"inference-profile ")]
+    for (text, usage), (reference, expected) in zip(results, serial):
+        assert text == reference
+        for key in ("prompt_tokens", "completion_tokens"):
+            assert usage[key] == expected[key]
+        details = usage["prompt_tokens_details"]
+        assert details["cached_tokens"] == 0
+        assert details["key_value_cache"]["written_rows"] == expected["prompt_tokens_details"]["key_value_cache"]["written_rows"]
+    assert max(step["requests"] for step in steps) == 4
+    assert max(step["positions"] for step in steps) == 8
+    assert sum(step["prefill_positions"] for step in steps) == sum(usage["prompt_tokens"] for _, usage in results)
+    assert sum(step["decode_positions"] for step in steps) == sum(usage["completion_tokens"] - 1 for _, usage in results)
+    assert sum(step["scores"] for step in steps) == sum(usage["completion_tokens"] for _, usage in results)
+    mixed = 0
+    for step in steps:
+        assert step["verification_positions"] == 0
+        assert step["positions"] == step["prefill_positions"] + step["decode_positions"]
+        assert step["requests"] <= step["positions"] <= 8
+        assert step["inclusive"]["schedule"]["calls"] == step["inclusive"]["forward"]["calls"] == 1
+        if model_name == "DeepSeek-V4.1-Flash":
+            for name in ("attention_batch", "cache_batch", "route", "shared_expert"):
+                assert step["inclusive"][name]["calls"] == 40
+        mixed += int(step["prefill_positions"] > 0 and step["decode_positions"] > 0)
+    assert mixed > 0
+    print(dict(steps=len(steps), mixed=mixed, tokens=sum(step["scores"] for step in steps),
+               milliseconds=sum(step["nanoseconds"] for step in steps) / 1e6), flush=True)
+
+
 def verify_service():
     configure("cache/reuse_prompt", "false")
     complete(0, "warm", 1)
@@ -124,6 +165,7 @@ if __name__ == "__main__":
     parser.add_argument("--store", type=Path)
     parser.add_argument("--loader", default="qwen3")
     parser.add_argument("--service-only", action="store_true")
+    parser.add_argument("--mixed-profile", type=Path)
     arguments = parser.parse_args()
     if bool(arguments.store) == bool(arguments.model):
         parser.error("supply a Qwen3 model or a dedicated initialized test store")
@@ -131,7 +173,7 @@ if __name__ == "__main__":
         if arguments.model:
             layers = json.loads((arguments.model / "config.json").read_text())["num_hidden_layers"]
             subprocess.run([sys.executable, "-m", "model." + arguments.loader, store, arguments.model], check=True)
-            if not arguments.service_only:
+            if not arguments.service_only and not arguments.mixed_profile:
                 verify_candidates()
         original = json.loads(subprocess.check_output([binary, "configuration", store]))
         model_name = original["/inference/service/model_name"]
@@ -139,7 +181,9 @@ if __name__ == "__main__":
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
         address = f"http://127.0.0.1:{port}"
-        process = subprocess.Popen([binary, "serve", store, str(port)])
+        server = Path("target/profiled") if arguments.mixed_profile else binary
+        with (arguments.mixed_profile.open("xb") if arguments.mixed_profile else nullcontext()) as diagnostics:
+            process = subprocess.Popen([server, "serve", store, str(port)], stderr=diagnostics)
         try:
             deadline = monotonic() + 90
             while process.poll() is None and monotonic() < deadline:
@@ -151,12 +195,17 @@ if __name__ == "__main__":
                     sleep(0.1)
             else:
                 raise RuntimeError("service unavailable")
-            verify_service()
+            if arguments.mixed_profile:
+                verify_mixed(arguments.mixed_profile)
+            else:
+                verify_service()
         finally:
             process.terminate()
             process.wait(timeout=15)
             if arguments.store:
-                for name in ("batch/maximum_requests", "cache/reuse_prompt", "decoding/temperature",
+                configure("batch/maximum_requests", 1)
+                for name in ("batch/maximum_tokens", "batch/maximum_requests", "batch/prefill_tokens",
+                             "cache/reuse_prompt", "decoding/temperature",
                              "decoding/top_k", "decoding/top_p", "decoding/seed", "decoding/repetition_penalty"):
                     value = original["/inference/" + name]
                     configure(name, json.dumps(value))

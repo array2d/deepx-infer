@@ -1,15 +1,53 @@
 import tilelang.language as language
+from decoder import page_rows
+
+batch = language.dynamic("batch")
+
+
+@language.prim_func
+def cache_shared(
+    records: language.Tensor((batch, 2), "uint64"),
+    keys: language.Tensor((batch, 512), "float32"),
+    compressed: language.Tensor((batch, 512), "float32"),
+    history: language.Tensor((batch, 641), "uint64"),
+    layer: language.int32,
+    ratio: language.int32,
+    source: language.int32,
+    write_compressed: language.int32,
+):
+    with language.Kernel(batch, threads=256) as sample:
+        lane = language.get_thread_binding()
+        position = language.Cast("int32", records[sample, 1])
+        length = position + 1
+        table = language.make_tensor_from_addr(records[sample, 0], (language.ceildiv(length, page_rows),), "uint64")
+        page = language.make_tensor_from_addr(table[position // page_rows], (44, page_rows, 512), "float32")
+        for side in language.unroll(2):
+            channel = side * 256 + lane
+            page[layer, position % page_rows, channel] = keys[sample, channel]
+            if write_compressed != 0:
+                page[source, position % page_rows, channel] = compressed[sample, channel]
+        window = language.min(length, 128)
+        count = window + language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
+        if lane == 0:
+            history[sample, 0] = language.Cast("uint64", count)
+        for part in language.unroll(3):
+            index = part * 256 + lane
+            if index < count:
+                row = language.if_then_else(index < window, length - window + index, (index - window + 1) * ratio - 1)
+                level = language.if_then_else(index < window, layer, source)
+                offset = (level * page_rows + row % page_rows) * 512 * 4
+                history[sample, index + 1] = table[row // page_rows] + language.Cast("uint64", offset)
 
 
 @language.prim_func
 def shared_attention(
-    query: language.Tensor((64, 512), "float32"),
-    history: language.Tensor((640,), "uint64"),
+    query: language.Tensor((batch, 64, 512), "float32"),
+    history: language.Tensor((batch, 641), "uint64"),
     sink: language.Tensor((64,), "float32"),
-    result: language.Tensor((64, 512), "float32"),
-    length: language.int32,
+    result: language.Tensor((batch, 64, 512), "float32"),
 ):
-    with language.Kernel(64, threads=32) as head:
+    with language.Kernel(64, batch, threads=32) as (head, sample):
+        length = language.Cast("int32", history[sample, 0])
         lane = language.get_thread_binding()
         maximum = language.alloc_local((1,), "float32")
         denominator = language.alloc_local((1,), "float32")
@@ -24,12 +62,12 @@ def shared_attention(
             previous[0] = maximum[0]
             count = language.min(length - block * 64, 64)
             for row in language.serial(count):
-                values = language.make_tensor_from_addr(history[block * 64 + row], (512,), "float32")
+                values = language.make_tensor_from_addr(history[sample, block * 64 + row + 1], (512,), "float32")
                 total = language.alloc_local((1,), "float32")
                 total[0] = 0.0
                 for index in language.unroll(16):
                     channel = index * 32 + lane
-                    total[0] += query[head, channel] * values[channel]
+                    total[0] += query[sample, head, channel] * values[channel]
                 scores[row] = language.warp_reduce_sum(total[0]) * (512 ** -0.5)
                 maximum[0] = language.max(maximum[0], scores[row])
             factor = language.exp(previous[0] - maximum[0])
@@ -37,7 +75,7 @@ def shared_attention(
             for index in language.unroll(16):
                 output[index] *= factor
             for row in language.serial(count):
-                values = language.make_tensor_from_addr(history[block * 64 + row], (512,), "float32")
+                values = language.make_tensor_from_addr(history[sample, block * 64 + row + 1], (512,), "float32")
                 probability = language.exp(scores[row] - maximum[0])
                 denominator[0] += probability
                 coefficient = language.Cast("float32", language.Cast("bfloat16", probability))
@@ -45,12 +83,16 @@ def shared_attention(
                     output[index] += coefficient * values[index * 32 + lane]
         denominator[0] += language.exp(sink[head] - maximum[0])
         for index in language.unroll(16):
-            result[head, index * 32 + lane] = language.Cast("float32", language.Cast("bfloat16", output[index] / denominator[0]))
+            result[sample, head, index * 32 + lane] = language.Cast("float32", language.Cast("bfloat16", output[index] / denominator[0]))
 
 
 launch_attention = """
-extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int length) {
-    shared_attention_kernel<<<64, 32>>>(history, query, result, sink, length);
+extern "C" int cache_shared(const uint64_t* records, const float* keys, const float* compressed, uint64_t* history, int batch, int layer, int ratio, int source, int write_compressed) {
+    cache_shared_kernel<<<batch, 256>>>(compressed, history, keys, records, batch, layer, ratio, source, write_compressed);
+    return cudaGetLastError();
+}
+extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int batch) {
+    shared_attention_kernel<<<dim3(64, batch), 32>>>(history, query, result, sink, batch);
     return cudaGetLastError();
 }
 """

@@ -246,7 +246,7 @@ impl Experts {
             .collect();
         let mut scores = primary.work.scores(&primary.weights[&layer], &input)?;
         let mut routes = Vec::with_capacity(batch * ACTIVE);
-        for row in scores.chunks_exact_mut(COUNT) {
+        for row in scores.as_chunks_mut::<COUNT>().0 {
             routes.extend(route(row, bias, self.scale)?);
         }
         Ok(routes)

@@ -74,11 +74,6 @@ pub fn fork(store: &mut Store, source: &str, destination: &str) -> Result<()> {
     store.write(&destination.committed, &[])
 }
 
-struct PendingRow {
-    position: usize,
-    layer: usize,
-    values: Vec<f32>,
-}
 struct PendingState {
     position: usize,
     key: String,
@@ -87,7 +82,6 @@ struct PendingState {
 pub struct Session {
     prior_tokens: Vec<u32>,
     speculative_start: usize,
-    pending_rows: Vec<PendingRow>,
     device_start: Option<usize>,
     pending_state: Vec<PendingState>,
     lock: SessionLock,
@@ -171,7 +165,6 @@ impl Session {
         Ok(Self {
             prior_tokens,
             speculative_start: usize::MAX,
-            pending_rows: Vec::new(),
             device_start: None,
             pending_state: Vec::new(),
             lock,
@@ -197,11 +190,6 @@ impl Session {
         assert!((self.speculative_start..=self.position()).contains(&position));
         self.tokens.truncate(position);
         self.speculative_start = usize::MAX;
-        for row in std::mem::take(&mut self.pending_rows) {
-            if row.position < position {
-                self.persist_row(store, row.layer, row.position, &row.values)?;
-            }
-        }
         for state in self.pending_state.drain(..) {
             if state.position < position {
                 store
@@ -448,12 +436,13 @@ mod tests {
         };
         let mut request = Session::start(&mut store, "draft", &[3], 5, layout, true)?;
         request.begin_verification();
-        for value in [3, 4, 5, 6] {
-            let state = request.state(&mut store, "compressor/2", 1)?;
+        let draft = [3, 4, 5, 6];
+        for (position, &value) in draft.iter().enumerate() {
+            let state = request.state_at(&mut store, "compressor/2", 1, position)?;
             state[0] += value as f32;
-            request.append(&mut store, 0, &[value as f32; 128])?;
-            request.advance(value);
+            request.history.upload(0, position, &[value as f32; 128])?;
         }
+        request.advance_device(&draft);
         request.accept(&mut store, 2)?;
         assert_eq!(request.commit(&mut store)?.written_rows, 2);
         let mut next = Session::start(&mut store, "draft", &[3, 4, 9], 5, layout, true)?;

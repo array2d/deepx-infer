@@ -50,25 +50,51 @@ def main():
     torch.manual_seed(257)
     torch.backends.cuda.matmul.allow_tf32 = False
     library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
+    cache = library.cache_shared
+    cache.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5
     attention = library.attend_shared
     attention.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int]
-    query = torch.randn(64, 512, device="cuda").bfloat16().float()
-    window, compressed = torch.randn(2, 512, 512, device="cuda").bfloat16().float()
+    samples = [(0, 0), (0, 1), (1, 126), (1, 127), (1, 128), (0, 510), (0, 511), (1, 1)]
+    batch = len(samples)
+    pages = torch.randn(2, 4, 44, 128, 512, device="cuda").bfloat16().float()
+    tables = torch.tensor([[page.data_ptr() for page in session] for session in pages], device="cuda", dtype=torch.int64)
+    records = torch.tensor([[tables[session].data_ptr(), position] for session, position in samples],
+                           device="cuda", dtype=torch.int64)
+    query = torch.randn(batch, 64, 512, device="cuda").bfloat16().float()
     sink = torch.linspace(-12, 12, 64, device="cuda")
     result = torch.empty_like(query)
+    history = torch.empty(batch, 641, device="cuda", dtype=torch.int64)
     maximum_error = 0.0
-    for length in (1, 2, 127, 128, 129, 511, 512):
-        for ratio in (0, 1, 2):
-            rows = list(window[max(0, length - 128):length])
-            if ratio:
-                rows.extend(compressed[ratio - 1:length:ratio])
-            addresses = torch.tensor([row.data_ptr() for row in rows], device="cuda", dtype=torch.int64)
-            assert attention(query.data_ptr(), addresses.data_ptr(), sink.data_ptr(), result.data_ptr(), len(rows)) == 0
-            expected = reference(query, torch.stack(rows), sink)
-            error = ((result - expected).norm() / expected.norm()).item()
-            assert error < 0.002, (length, ratio, error)
+    layers = [(0, 0), (1, 0), (2, 40), (7, 40), (8, 41), (14, 42), (19, 42), (20, 43), (39, 43)]
+    for layer, source in layers:
+        ratio = 2 if layer < 20 else 1
+        write = layer in (2, 8, 14, 20)
+        keys, compressed = torch.randn(2, batch, 512, device="cuda").bfloat16().float()
+        previous = pages[:, :, source].clone()
+        assert cache(records.data_ptr(), keys.data_ptr(), compressed.data_ptr(), history.data_ptr(),
+                     batch, layer, ratio, source, write) == 0
+        assert attention(query.data_ptr(), history.data_ptr(), sink.data_ptr(), result.data_ptr(), batch) == 0
+        if source and not write:
+            assert torch.equal(pages[:, :, source], previous)
+        for sample, (session, position) in enumerate(samples):
+            def row(level, index):
+                return pages[session, index // 128, level, index % 128]
+
+            assert torch.equal(row(layer, position), keys[sample])
+            if write:
+                assert torch.equal(row(source, position), compressed[sample])
+            rows = [row(layer, index) for index in range(max(0, position - 127), position + 1)]
+            if source:
+                rows.extend(row(source, index) for index in range(ratio - 1, position + 1, ratio))
+            assert history[sample, :len(rows) + 1].tolist() == [len(rows), *(value.data_ptr() for value in rows)]
+            expected = reference(query[sample], torch.stack(rows), sink)
+            error = ((result[sample] - expected).norm() / expected.norm()).item()
+            assert error < 0.002, (layer, session, position, error)
             maximum_error = max(maximum_error, error)
-    print(dict(cases=21, maximum_relative_error=maximum_error))
+            single = torch.empty_like(expected)
+            assert attention(query[sample].data_ptr(), history[sample].data_ptr(), sink.data_ptr(), single.data_ptr(), 1) == 0
+            assert torch.equal(result[sample], single)
+    print(dict(cases=batch * len(layers), maximum_relative_error=maximum_error))
     verify_projections(library)
 
 

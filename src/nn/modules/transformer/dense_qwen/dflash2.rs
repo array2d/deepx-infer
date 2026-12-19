@@ -410,8 +410,10 @@ impl Draft {
         let mut proposal = Vec::with_capacity(limit);
         let mut candidates: Vec<_> = (0..VOCABULARY).collect();
         for (scores, projection) in logits
-            .chunks_exact(VOCABULARY)
-            .zip(projected.chunks_exact(RANK))
+            .as_chunks::<VOCABULARY>()
+            .0
+            .iter()
+            .zip(projected.as_chunks::<RANK>().0)
             .skip(1)
         {
             candidates.select_nth_unstable_by(16, |&left, &right| {

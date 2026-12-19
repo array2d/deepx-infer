@@ -193,7 +193,6 @@ impl TransformerDecoder for Decoder {
         work: &mut Workspace,
         blocks: &mut [TokenBlock<'_>],
     ) -> Result<Vec<f32>> {
-        measure!("forward");
         let mut hidden = Vec::new();
         let mut rows = Vec::new();
         for block in blocks.iter() {
@@ -207,6 +206,7 @@ impl TransformerDecoder for Decoder {
                 rows.push(history.advance(&self.memory.mapping, token)?);
             }
         }
+        self.attention.prepare(blocks)?;
         let mut previous = vec![[1., 0., 0., 0.]; rows.len()];
         for layer in 0..LAYERS {
             if let Ok(index) = engram::LAYERS.binary_search(&layer) {
@@ -297,9 +297,9 @@ impl TransformerDecoder for Decoder {
         let gain = vector(store, "norm/weight", WIDTH)?;
         let mut streams = hidden.as_chunks::<{ 4 * WIDTH }>().0.iter().zip(previous);
         for block in blocks {
-            for (index, &token) in block.tokens.iter().enumerate() {
+            block.session.advance_device(&block.tokens);
+            for index in 0..block.tokens.len() {
                 let (stream, before) = streams.next().unwrap();
-                block.session.advance(token);
                 if index >= block.score_from {
                     let mut output = collapse(stream, before);
                     normalize(&mut output, &gain);

@@ -106,41 +106,14 @@ impl Session {
     }
 
     pub fn append(&mut self, store: &mut Store, layer: usize, row: &[f32]) -> Result<()> {
-        self.append_at(store, layer, self.position(), row)
-    }
-
-    pub(crate) fn append_at(
-        &mut self,
-        store: &mut Store,
-        layer: usize,
-        position: usize,
-        row: &[f32],
-    ) -> Result<()> {
         ensure!(
-            row.len() == self.stride && position >= self.position(),
-            "cache row shape or position"
+            row.len() == self.stride && self.speculative_start == usize::MAX,
+            "expected committed cache row"
         );
+        let position = self.position();
         if position < self.resident {
             self.history.upload(layer, position, row)?;
         }
-        if position >= self.speculative_start {
-            self.pending_rows.push(super::PendingRow {
-                position,
-                layer,
-                values: row.to_vec(),
-            });
-            return Ok(());
-        }
-        self.persist_row(store, layer, position, row)
-    }
-
-    pub(super) fn persist_row(
-        &mut self,
-        store: &mut Store,
-        layer: usize,
-        position: usize,
-        row: &[f32],
-    ) -> Result<()> {
         let key = format!("{}/pages/{}/{layer}", self.lock.cache, position / PAGE_ROWS);
         let allocated = write_rows(store, &key, position, row.len(), row)?;
         self.activity.written_rows += 1;

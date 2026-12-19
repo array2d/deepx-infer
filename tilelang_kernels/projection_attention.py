@@ -2,7 +2,7 @@ from pathlib import Path
 import re
 import tilelang
 import tilelang.language as language
-from deepseek_attention import shared_attention, launch_attention
+from deepseek_attention import cache_shared, shared_attention, launch_attention
 from experts import expert_functions, expert_launches
 
 from dflash2 import convolution, launch_draft
@@ -66,7 +66,7 @@ widths = (64, 128, 256)
 projections = [projection(dtype, tile) for dtype in ("float32", "uint8", "uint16") for tile in (1, 4, 8)]
 sources = [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
-    for function in [convolution, attention(128, True), *projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, shared_attention, *expert_functions]
+    for function in [convolution, attention(128, True), *projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, cache_shared, shared_attention, *expert_functions]
 ]
 sources.extend([expert_launches, launch_attention, launch_draft])
 for suffix, dtype in [("", "float"), ("_signed8", "unsigned char"), ("_float16_e8m7", "unsigned short")]:

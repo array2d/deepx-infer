@@ -55,7 +55,22 @@ impl Prompt {
             || self.history.len() - self.prompt_tokens == self.configuration.maximum_new_tokens
     }
 
-    fn block(&mut self, batch: usize) -> TokenBlock<'_> {
+    pub(crate) fn maximum_requests(&self) -> usize {
+        self.configuration.maximum_requests
+    }
+
+    fn demand(&self) -> usize {
+        let pending = self.history.len() - self.session.position();
+        if pending == 1 {
+            let remaining =
+                self.configuration.maximum_new_tokens - (self.history.len() - self.prompt_tokens);
+            remaining.min(1 + self.configuration.speculative_tokens)
+        } else {
+            pending.min(self.configuration.prefill_chunk)
+        }
+    }
+
+    fn block(&mut self, batch: usize, allowance: usize) -> TokenBlock<'_> {
         self.activity.iterations += 1;
         self.activity.peak_batch_requests = self.activity.peak_batch_requests.max(batch);
         let position = self.session.position();
@@ -64,14 +79,13 @@ impl Prompt {
             &self.history,
             self.session.prior_tokens(),
             &self.configuration,
-        );
+        )
+        .min(position + allowance);
         let mut tokens = self.history[position..end].to_vec();
         let score_from = tokens.len() - usize::from(end == self.history.len());
         let mut draft_limit = 0;
         if position + 1 == self.history.len() {
-            let remaining =
-                self.configuration.maximum_new_tokens - (self.history.len() - self.prompt_tokens);
-            let limit = self.configuration.speculative_tokens.min(remaining - 1);
+            let limit = allowance - 1;
             let (draft, from_session) = speculation::propose(
                 &self.history,
                 self.session.prior_tokens(),
@@ -94,6 +108,21 @@ impl Prompt {
             draft_limit,
             draft_history: &mut self.draft_history,
         }
+    }
+}
+
+fn distribute(allowances: &mut [usize], mut budget: usize) {
+    assert!(budget >= allowances.len());
+    if allowances.iter().sum::<usize>() <= budget {
+        return;
+    }
+    let mut indices: [usize; configuration::BATCH_LIMIT] = std::array::from_fn(|index| index);
+    let order = &mut indices[..allowances.len()];
+    order.sort_unstable_by_key(|&index| (allowances[index], index));
+    for (rank, &index) in order.iter().enumerate() {
+        let share = budget / (allowances.len() - rank);
+        allowances[index] = allowances[index].min(share);
+        budget -= allowances[index];
     }
 }
 
@@ -196,22 +225,47 @@ impl Engine {
         #[cfg(feature = "inference-profile")]
         let start_time = crate::inference_profile::begin();
         let batch = prompts.len();
-        let mut blocks = prompts
-            .iter_mut()
-            .map(|prompt| prompt.block(batch))
-            .collect::<Vec<_>>();
-        let mut logits = self.decoder.forward(
-            self.store.storage(),
-            &self.weights,
-            &mut self.work,
-            &mut blocks,
-        )?;
+        #[cfg(feature = "inference-profile")]
+        let decoding = prompts
+            .iter()
+            .filter(|p| p.history.len() > p.prompt_tokens)
+            .count();
+        let mut blocks = {
+            measure!("schedule");
+            let mut limits = [0; configuration::BATCH_LIMIT];
+            let allowances = &mut limits[..batch];
+            let mut budget = usize::MAX;
+            for (prompt, limit) in prompts.iter().zip(allowances.iter_mut()) {
+                *limit = prompt.demand();
+                budget = budget.min(prompt.configuration.maximum_batch_tokens);
+            }
+            distribute(allowances, budget);
+            prompts
+                .iter_mut()
+                .zip(allowances.iter().copied())
+                .map(|(prompt, allowance)| prompt.block(batch, allowance))
+                .collect::<Vec<_>>()
+        };
+        let mut logits = {
+            measure!("forward");
+            self.decoder.forward(
+                self.store.storage(),
+                &self.weights,
+                &mut self.work,
+                &mut blocks,
+            )?
+        };
+        #[cfg(feature = "inference-profile")]
+        let evaluated = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
+        #[cfg(feature = "inference-profile")]
+        let verification = blocks
+            .iter()
+            .map(|block| (block.tokens.len() - block.score_from).saturating_sub(1))
+            .sum();
         let positions = blocks
             .into_iter()
             .map(|block| (block.tokens, block.score_from, block.draft_limit))
             .collect::<Vec<_>>();
-        #[cfg(feature = "inference-profile")]
-        let evaluated = positions.iter().map(|(tokens, _, _)| tokens.len()).sum();
         let expected: usize = positions
             .iter()
             .map(|(tokens, start, _)| tokens.len() - start)
@@ -220,7 +274,7 @@ impl Engine {
             logits.len() == self.plan.vocabulary * expected,
             "unexpected logits"
         );
-        let mut scores = logits.chunks_exact_mut(self.plan.vocabulary);
+        let mut scores = logits.as_mut_slice();
         for (prompt, (tokens, start, draft_limit)) in prompts.iter_mut().zip(positions) {
             let count = tokens.len() - start;
             let proposed = count.saturating_sub(1);
@@ -228,10 +282,14 @@ impl Engine {
             if draft_limit != 0 {
                 prompt.activity.model_proposals += proposed;
             }
-            let mut rows = scores.by_ref().take(count);
+            let (rows, remaining) = scores.split_at_mut(count * self.plan.vocabulary);
+            scores = remaining;
             let mut consumed = 0;
-            for (index, row) in rows.by_ref().enumerate() {
-                let token = prompt.sampler.draw(row)?;
+            for (index, row) in rows.chunks_exact_mut(self.plan.vocabulary).enumerate() {
+                let token = {
+                    measure!("sample");
+                    prompt.sampler.draw(row)?
+                };
                 prompt.first_sample.get_or_insert_with(Instant::now);
                 prompt.history.push(token);
                 consumed += 1;
@@ -258,7 +316,6 @@ impl Engine {
                     break;
                 }
             }
-            rows.for_each(drop);
             if count > 1 {
                 measure!("accept");
                 prompt.session.accept(
@@ -266,10 +323,18 @@ impl Engine {
                     prompt.session.position() - count + consumed,
                 )?;
             }
+            measure!("publish_cache");
             prompt.session.publish_completed(self.store.storage())?;
         }
         #[cfg(feature = "inference-profile")]
-        crate::inference_profile::finish(start_time, batch, evaluated, expected);
+        crate::inference_profile::finish(
+            start_time,
+            batch,
+            evaluated,
+            expected,
+            decoding,
+            verification,
+        );
         Ok(())
     }
 
@@ -324,5 +389,40 @@ pub struct Generation {
 impl Generation {
     pub fn finish_reason(&self) -> &'static str {
         if self.stopped { "stop" } else { "length" }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_batches_reserve_decode_and_share_prefill_capacity() {
+        for (mut requests, budget, expected) in [
+            ([32, 1, 32, 1], 8, [3, 1, 3, 1]),
+            ([1, 1, 32, 5], 12, [1, 1, 5, 5]),
+            ([9, 8, 1, 1], 4, [1, 1, 1, 1]),
+            ([4, 1, 3, 2], 32, [4, 1, 3, 2]),
+        ] {
+            distribute(&mut requests, budget);
+            assert_eq!(requests, expected);
+        }
+        for count in 1..=configuration::BATCH_LIMIT {
+            let demand: Vec<_> = (0..count).map(|index| 1 + (index * 7) % 32).collect();
+            for budget in count..=count * 32 {
+                let mut actual = demand.clone();
+                distribute(&mut actual, budget);
+                assert_eq!(
+                    actual.iter().sum::<usize>(),
+                    budget.min(demand.iter().sum())
+                );
+                assert!(
+                    actual
+                        .iter()
+                        .zip(&demand)
+                        .all(|(&n, &limit)| (1..=limit).contains(&n))
+                );
+            }
+        }
     }
 }

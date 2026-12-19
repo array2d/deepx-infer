@@ -47,6 +47,13 @@ pub struct TokenBlock<'a> {
     pub(crate) draft_history: &'a mut Option<dense_qwen::dflash2::History>,
 }
 
+impl TokenBlock<'_> {
+    fn positions(&self) -> std::ops::Range<usize> {
+        let start = self.session.position();
+        start..start + self.tokens.len()
+    }
+}
+
 pub trait TransformerDecoder {
     fn plan(&self) -> Plan;
     fn forward(

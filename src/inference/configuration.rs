@@ -125,6 +125,7 @@ macro_rules! parameters {
 
 parameters! {
     maximum_requests: usize = 4 => "/inference/batch/maximum_requests",
+    maximum_batch_tokens: usize = 32 => "/inference/batch/maximum_tokens",
     prefill_chunk: usize = 8 => "/inference/batch/prefill_tokens",
     speculative_tokens: usize = 0 => "/inference/decoding/speculative_tokens",
     matching_tokens: usize = 3 => "/inference/decoding/matching_tokens",
@@ -181,6 +182,7 @@ impl Configuration {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             (1..=BATCH_LIMIT).contains(&self.maximum_requests)
+                && self.maximum_batch_tokens >= self.maximum_requests
                 && (1..=32).contains(&self.prefill_chunk)
                 && self.speculative_tokens <= 8
                 && self.matching_tokens > 0,
@@ -237,6 +239,15 @@ mod tests {
         let mut reader = InferenceStore::open(Store::open(directory.path())?)?;
         let bound = reader.repetition_penalty;
         let first = reader.load()?;
+        let budget = "/inference/batch/maximum_tokens";
+        assert!(writer.set(budget, "3").is_err());
+        writer.set(budget, "8")?;
+        assert!(
+            writer
+                .set("/inference/batch/maximum_requests", "9")
+                .is_err()
+        );
+        assert_eq!(reader.load()?.maximum_batch_tokens, 8);
         let key = "/inference/decoding/repetition_penalty";
         writer.set(key, "1.1")?;
         let longer = "简洁回答".repeat(256);

@@ -40,10 +40,13 @@ def analyze(result, steps):
     assert len(steps) == result["decoding"]["iterations"]
     assert all(step["requests"] == 1 for step in steps)
     assert sum(step["scores"] for step in steps) == len(result["tokens"])
+    assert sum(step["prefill_positions"] for step in steps) == result["prompt_tokens"]
+    assert sum(step["verification_positions"] for step in steps) == result["decoding"]["proposed_tokens"]
     total = summarize(steps)
     assert total["positions"] == result["prompt_tokens"] + len(result["tokens"]) - 1
     calls = total["calls"]
-    assert calls["attention_position"] == 40 * total["positions"]
+    assert calls["sample"] == len(result["tokens"])
+    assert calls["cache_batch"] == calls["attention_batch"] == 40 * len(steps)
     assert calls["route"] == calls["shared_expert"] == 40 * len(steps)
     assert calls["peer_copy"] == 2 * calls["peer_dispatch"] == 2 * calls["peer_merge"]
     scored = [step for step in steps if step["scores"]]

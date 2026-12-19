@@ -255,7 +255,7 @@ pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
     drop(sender);
     let nonce = rand::random();
     let mut clients: Vec<Client> = Vec::new();
-    let mut prompts = Vec::new();
+    let mut prompts: Vec<Prompt> = Vec::new();
     let mut waiting = VecDeque::new();
     loop {
         let first = if prompts.is_empty() && waiting.is_empty() {
@@ -278,6 +278,9 @@ pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
         while waiting
             .front()
             .is_some_and(|submission| prompts.len() < submission.configuration.maximum_requests)
+            && prompts
+                .iter()
+                .all(|prompt| prompts.len() < prompt.maximum_requests())
         {
             admit(
                 &mut engine,
