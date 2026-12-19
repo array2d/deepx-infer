@@ -27,7 +27,7 @@ pub struct Plan {
     pub layout: Layout,
     pub template: chat::Template,
     pub maximum: usize,
-    pub speculative: bool,
+    pub reversible_cache: bool,
 }
 
 pub struct Execution<'a> {
@@ -38,13 +38,24 @@ pub struct Execution<'a> {
     pub configuration: &'a crate::inference::configuration::Configuration,
 }
 
+pub struct DraftHistory {
+    pub(crate) pages: super::activation::DeviceHistory,
+    pub(crate) start: usize,
+}
+
+pub struct DraftRequest<'a> {
+    pub history: &'a DraftHistory,
+    pub anchor: u32,
+    pub position: usize,
+    pub candidates: &'a mut [u32],
+}
+
 pub struct TokenBlock<'a> {
     pub session: &'a mut Session,
     pub configuration: &'a crate::inference::configuration::Configuration,
-    pub tokens: Vec<u32>,
+    pub tokens: &'a [u32],
     pub score_from: usize,
-    pub(crate) draft_limit: usize,
-    pub(crate) draft_history: &'a mut Option<dense_qwen::dflash2::History>,
+    pub(crate) draft_history: &'a mut Option<DraftHistory>,
 }
 
 impl TokenBlock<'_> {
@@ -62,6 +73,11 @@ pub enum Logits<'a> {
 
 pub trait TransformerDecoder {
     fn plan(&self) -> Plan;
+
+    fn propose(&mut self, _: &mut Store, _: &Weights, _: DraftRequest<'_>) -> Result<usize> {
+        anyhow::bail!("draft history requires a proposal model")
+    }
+
     fn forward(
         &mut self,
         store: &mut Store,

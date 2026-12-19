@@ -4,7 +4,10 @@ use super::{
     silu_multiply,
 };
 use crate::{
-    nn::modules::activation::DeviceHistory,
+    nn::modules::{
+        activation::DeviceHistory,
+        transformer::{DraftHistory, DraftRequest},
+    },
     storage::{DeviceMapping, session::PAGE_ROWS},
 };
 use anyhow::{Result, ensure};
@@ -71,25 +74,18 @@ impl Parameters {
     }
 }
 
-pub(crate) struct History {
-    pages: DeviceHistory,
-    start: usize,
+fn draft_history(start: usize, layers: usize, target_pages: usize) -> Result<DraftHistory> {
+    let pages = (0..(target_pages + 1).min(ROWS / PAGE_ROWS))
+        .map(|_| DeviceMapping::allocate(layers * PAGE_ROWS * 2048))
+        .collect::<Result<_>>()?;
+    Ok(DraftHistory {
+        pages: DeviceHistory::new(pages, layers, 2048)?,
+        start,
+    })
 }
 
-impl History {
-    fn new(start: usize, layers: usize, target_pages: usize) -> Result<Self> {
-        let pages = (0..(target_pages + 1).min(ROWS / PAGE_ROWS))
-            .map(|_| DeviceMapping::allocate(layers * PAGE_ROWS * 2048))
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            pages: DeviceHistory::new(pages, layers, 2048)?,
-            start,
-        })
-    }
-
-    fn record(&self, position: usize) -> [u64; 3] {
-        [self.pages.table(), (position % ROWS) as u64, 0]
-    }
+fn record(history: &DraftHistory, position: usize) -> [u64; 3] {
+    [history.pages.table(), (position % ROWS) as u64, 0]
 }
 
 unsafe extern "C" {
@@ -315,7 +311,7 @@ impl Draft {
         for block in blocks {
             let position = block.session.position();
             if block.draft_history.is_none() {
-                *block.draft_history = Some(History::new(
+                *block.draft_history = Some(draft_history(
                     position,
                     self.layers.len(),
                     block.session.history.pages.len(),
@@ -323,7 +319,7 @@ impl Draft {
             }
             let history = block.draft_history.as_ref().unwrap();
             for offset in 0..block.tokens.len() {
-                records.extend(history.record(position + offset));
+                records.extend(record(history, position + offset));
             }
         }
         buffers.state.records.upload(0, &records)?;
@@ -351,11 +347,15 @@ impl Draft {
         weights: &Weights,
         target: &Target,
         output: &Linear,
-        history: &History,
-        block: &TokenBlock<'_>,
-    ) -> Result<Vec<u32>> {
-        let anchor = block.tokens[0] as usize;
-        let position = block.session.position();
+        request: DraftRequest<'_>,
+    ) -> Result<usize> {
+        let DraftRequest {
+            history,
+            anchor,
+            position,
+            candidates: proposal,
+        } = request;
+        let anchor = anchor as usize;
         let mut embeddings = weights.read(store, "model.embed_tokens.weight", anchor, 1)?;
         let mut rotations = Vec::with_capacity(BLOCK * 128);
         let mut records = Vec::with_capacity(BLOCK * 3);
@@ -364,7 +364,7 @@ impl Draft {
                 embeddings.extend_from_slice(&self.mask);
             }
             target.rotate(position + offset, &mut rotations);
-            records.extend(history.record(position + offset));
+            records.extend(record(history, position + offset));
         }
         let buffers = &mut self.buffers;
         buffers.state.hidden.upload(0, &embeddings)?;
@@ -403,18 +403,18 @@ impl Draft {
             BLOCK,
             null_mut(),
         )?;
-        let limit = block.draft_limit.min(BLOCK - 1);
+        let limit = proposal.len().min(BLOCK - 1);
         let logits = self.logits.download((limit + 1) * VOCABULARY)?;
         let projected = self.projected.download((limit + 1) * RANK)?;
         let mut previous = anchor;
-        let mut proposal = Vec::with_capacity(limit);
         let mut candidates: Vec<_> = (0..VOCABULARY).collect();
-        for (scores, projection) in logits
+        for ((scores, projection), token) in logits
             .as_chunks::<VOCABULARY>()
             .0
             .iter()
             .zip(projected.as_chunks::<RANK>().0)
             .skip(1)
+            .zip(proposal)
         {
             candidates.select_nth_unstable_by(16, |&left, &right| {
                 scores[right]
@@ -449,8 +449,8 @@ impl Draft {
                     previous = candidate;
                 }
             }
-            proposal.push(previous as u32);
+            *token = previous as u32;
         }
-        Ok(proposal)
+        Ok(limit)
     }
 }

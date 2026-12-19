@@ -4,6 +4,7 @@ use serde::Serialize;
 use std::ptr::NonNull;
 
 pub(crate) const BATCH_LIMIT: usize = 32;
+pub(super) const PROPOSAL_LIMIT: usize = 8;
 
 trait Parameter: Sized {
     const LANGTYPE: &'static str;
@@ -222,7 +223,7 @@ impl Configuration {
             (1..=BATCH_LIMIT).contains(&self.maximum_requests)
                 && self.maximum_batch_tokens >= self.maximum_requests
                 && (1..=32).contains(&self.prefill_chunk)
-                && self.speculative_tokens <= 8
+                && self.speculative_tokens <= PROPOSAL_LIMIT
                 && self.matching_tokens > 0,
             "invalid batch or speculation limits"
         );

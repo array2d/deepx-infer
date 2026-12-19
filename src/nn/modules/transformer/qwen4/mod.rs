@@ -34,7 +34,7 @@ impl TransformerDecoder for Parameters {
     fn plan(&self) -> Plan {
         Plan {
             context: 1_048_576,
-            speculative: false,
+            reversible_cache: false,
             vocabulary: VOCABULARY,
             stops: vec![248044, 248046],
             layout: Layout {

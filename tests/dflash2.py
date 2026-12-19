@@ -1,6 +1,7 @@
 import argparse
 import ctypes
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -48,8 +49,11 @@ def kernels():
 def verify(store):
     binary = "target/release/inkstone"
     prompt = "<|im_start|>user\n用中文简要解释为什么月亮有圆缺。<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    def configure(name, value):
+        subprocess.run([binary, "configure", store, "/inference/decoding/" + name, str(value)], check=True)
+
     def generate(name, window):
-        subprocess.run([binary, "configure", store, "/inference/decoding/speculative_tokens", str(window)], check=True)
+        configure("speculative_tokens", window)
         result = json.loads(subprocess.check_output([binary, "generate", store, name, "64", prompt]))
         print(name, result["decoding"], result["decode_tokens_per_second"], flush=True)
         return result
@@ -62,6 +66,15 @@ def verify(store):
     assert draft["cached"] == 0 and draft["decoding"]["model_proposals"] > 0
     assert 0 < draft["decoding"]["model_accepted_tokens"] < draft["decoding"]["model_proposals"]
     assert replay["decoding"]["session_proposals"] > 0
+    pattern = "春[0-9]{5}秋"
+    for key, value in dict(grammar=pattern, seed=3701, temperature=0.7, top_p=0.92, min_p=0.03,
+                           frequency_penalty=0.3, presence_penalty=0.25).items():
+        configure(key, value)
+    sampled = generate("sampled", 0)
+    constrained = generate("constrained", 8)
+    assert re.fullmatch(pattern, sampled["text"])
+    assert sampled["tokens"] == constrained["tokens"] and sampled["stopped"] == constrained["stopped"]
+    assert constrained["decoding"]["model_proposals"] > constrained["decoding"]["model_accepted_tokens"]
 
 
 if __name__ == "__main__":

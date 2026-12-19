@@ -10,7 +10,7 @@ use crate::{
     inference::chat::Message,
     nn::{
         TransformerDecoder, Workspace,
-        modules::transformer::{Logits, Plan, TokenBlock},
+        modules::transformer::{DraftHistory, Logits, Plan},
     },
     storage::{
         Store,
@@ -50,7 +50,8 @@ pub struct Prompt {
     prefix_index: usize,
     stopped: bool,
     activity: DecodingActivity,
-    draft_history: Option<crate::nn::modules::transformer::dense_qwen::dflash2::History>,
+    draft_history: Option<DraftHistory>,
+    verification: speculation::Verification,
 }
 
 impl Prompt {
@@ -59,58 +60,46 @@ impl Prompt {
             || self.history.len() - self.prompt_tokens == self.configuration.maximum_new_tokens
     }
 
+    fn verify(
+        &mut self,
+        logits: &mut Logits<'_>,
+        first: usize,
+        plan: &Plan,
+        tokenizer: &Tokenizer,
+        vocabulary: &grammar::Vocabulary,
+    ) -> Result<usize> {
+        self.verification
+            .verify(&mut self.session, &mut self.activity, |index| {
+                let token = {
+                    measure!("sample");
+                    self.sampler
+                        .draw_at(logits, first + index, plan.vocabulary)?
+                };
+                self.first_sample.get_or_insert_with(Instant::now);
+                self.history.push(token);
+                self.stopped = plan.stops.contains(&token);
+                if !self.stopped {
+                    if let Some(grammar) = &mut self.sampler.grammar {
+                        grammar.append(vocabulary, token, &mut self.text);
+                    } else if let Some(piece) = tokenizers::tokenizer::step_decode_stream(
+                        tokenizer,
+                        vec![token],
+                        true,
+                        &mut self.pending,
+                        &mut self.prefix,
+                        &mut self.prefix_index,
+                    )
+                    .map_err(anyhow::Error::from_boxed)?
+                    {
+                        self.text.push_str(&piece);
+                    }
+                }
+                Ok((token, self.stopped))
+            })
+    }
+
     pub(crate) fn maximum_requests(&self) -> usize {
         self.configuration.maximum_requests
-    }
-
-    fn demand(&self) -> usize {
-        let position = self.session.position();
-        if position + 1 == self.history.len() {
-            let remaining =
-                self.configuration.maximum_new_tokens - (self.history.len() - self.prompt_tokens);
-            remaining.min(1 + self.configuration.speculative_tokens)
-        } else {
-            speculation::prefill_demand(
-                position,
-                &self.history,
-                self.session.prior_tokens(),
-                &self.configuration,
-            )
-        }
-    }
-
-    fn block(&mut self, batch: usize, allowance: usize) -> TokenBlock<'_> {
-        self.activity.iterations += 1;
-        self.activity.peak_batch_requests = self.activity.peak_batch_requests.max(batch);
-        let position = self.session.position();
-        let end = (position + allowance).min(self.history.len());
-        let mut tokens = self.history[position..end].to_vec();
-        let score_from = tokens.len() - usize::from(end == self.history.len());
-        let mut draft_limit = 0;
-        if position + 1 == self.history.len() {
-            let limit = allowance - 1;
-            let (draft, from_session) = speculation::propose(
-                &self.history,
-                self.session.prior_tokens(),
-                self.configuration.matching_tokens,
-                limit,
-            );
-            if draft.is_empty() {
-                draft_limit = limit;
-            } else {
-                self.activity.session_proposals += usize::from(from_session) * draft.len();
-                tokens.extend_from_slice(draft);
-                self.session.begin_verification();
-            }
-        }
-        TokenBlock {
-            session: &mut self.session,
-            configuration: &self.configuration,
-            tokens,
-            score_from,
-            draft_limit,
-            draft_history: &mut self.draft_history,
-        }
     }
 }
 
@@ -204,7 +193,7 @@ impl Engine {
     ) -> Result<Prompt> {
         configuration.validate()?;
         ensure!(
-            configuration.speculative_tokens == 0 || self.plan.speculative,
+            configuration.speculative_tokens == 0 || self.plan.reversible_cache,
             "speculation requires a decoder with reversible cache state"
         );
         let count = configuration.maximum_new_tokens;
@@ -245,6 +234,7 @@ impl Engine {
             stopped: false,
             activity: DecodingActivity::default(),
             draft_history: None,
+            verification: speculation::Verification::default(),
         })
     }
 
@@ -270,8 +260,13 @@ impl Engine {
             prompts
                 .iter_mut()
                 .zip(allowances.iter().copied())
-                .map(|(prompt, allowance)| prompt.block(batch, allowance))
-                .collect::<Vec<_>>()
+                .map(|(prompt, allowance)| {
+                    prompt.block(batch, allowance, |request| {
+                        self.decoder
+                            .propose(self.store.storage(), &self.weights, request)
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
         };
         let mut logits = {
             measure!("forward");
@@ -289,14 +284,11 @@ impl Engine {
             .iter()
             .map(|block| (block.tokens.len() - block.score_from).saturating_sub(1))
             .sum();
-        let positions = blocks
-            .into_iter()
-            .map(|block| (block.tokens, block.score_from, block.draft_limit))
-            .collect::<Vec<_>>();
-        let expected: usize = positions
+        let expected: usize = blocks
             .iter()
-            .map(|(tokens, start, _)| tokens.len() - start)
+            .map(|block| block.tokens.len() - block.score_from)
             .sum();
+        drop(blocks);
         let vocabulary = self.plan.vocabulary;
         ensure!(
             match &logits {
@@ -307,57 +299,14 @@ impl Engine {
             "unexpected decoder output"
         );
         let mut offset = 0;
-        for (prompt, (tokens, start, draft_limit)) in prompts.iter_mut().zip(positions) {
-            let count = tokens.len() - start;
-            let proposed = count.saturating_sub(1);
-            prompt.activity.proposed_tokens += proposed;
-            if draft_limit != 0 {
-                prompt.activity.model_proposals += proposed;
-            }
-            let first = offset;
-            offset += count;
-            let mut consumed = 0;
-            for index in 0..count {
-                let token = {
-                    measure!("sample");
-                    prompt
-                        .sampler
-                        .draw_at(&mut logits, first + index, vocabulary)?
-                };
-                prompt.first_sample.get_or_insert_with(Instant::now);
-                prompt.history.push(token);
-                consumed += 1;
-                let accepted = tokens.get(start + index + 1) == Some(&token);
-                prompt.activity.accepted_tokens += usize::from(accepted);
-                prompt.activity.model_accepted_tokens += usize::from(accepted && draft_limit != 0);
-                if self.plan.stops.contains(&token) {
-                    prompt.stopped = true;
-                    break;
-                }
-                if let Some(grammar) = &mut prompt.sampler.grammar {
-                    grammar.append(&self.vocabulary, token, &mut prompt.text);
-                } else if let Some(piece) = tokenizers::tokenizer::step_decode_stream(
-                    &self.tokenizer,
-                    vec![token],
-                    true,
-                    &mut prompt.pending,
-                    &mut prompt.prefix,
-                    &mut prompt.prefix_index,
-                )
-                .map_err(anyhow::Error::from_boxed)?
-                {
-                    prompt.text.push_str(&piece);
-                }
-                if !accepted {
-                    break;
-                }
-            }
-            if count > 1 {
-                measure!("accept");
-                prompt
-                    .session
-                    .accept(prompt.session.position() - count + consumed);
-            }
+        for prompt in prompts {
+            offset += prompt.verify(
+                &mut logits,
+                offset,
+                &self.plan,
+                &self.tokenizer,
+                &self.vocabulary,
+            )?;
             measure!("publish_cache");
             prompt.session.publish_completed(self.store.storage())?;
         }

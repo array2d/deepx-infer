@@ -267,9 +267,8 @@ mod tests {
         let mut blocks = [TokenBlock {
             session: &mut session,
             configuration: &configuration,
-            tokens: vec![1, 0, 1],
+            tokens: &[1, 0, 1],
             score_from: 1,
-            draft_limit: 0,
             draft_history: &mut history,
         }];
         streams.begin(&mut store, &weights, &blocks)?;
@@ -313,7 +312,7 @@ mod tests {
             Ok(())
         };
         verify(&mut streams, -1.)?;
-        blocks[0].tokens = vec![0, 1, 0];
+        blocks[0].tokens = &[0, 1, 0];
         streams.begin(&mut store, &weights, &blocks)?;
         verify(&mut streams, 1.)
     }

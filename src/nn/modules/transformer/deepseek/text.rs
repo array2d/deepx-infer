@@ -229,7 +229,7 @@ impl TransformerDecoder for Decoder {
     fn plan(&self) -> Plan {
         Plan {
             context: self.attention.context,
-            speculative: true,
+            reversible_cache: true,
             vocabulary: VOCABULARY,
             stops: vec![1],
             layout: if self.attention.indexer.is_some() {
@@ -297,7 +297,7 @@ impl TransformerDecoder for Decoder {
                 for distance in (1..=3).rev() {
                     history.advance(&self.memory.mapping, block.session.previous(distance, 2))?;
                 }
-                for &token in &block.tokens {
+                for &token in block.tokens {
                     let rows = history.advance(&self.memory.mapping, token)?;
                     for (index, layer) in engram::LAYERS.into_iter().enumerate() {
                         let start = index * elements + sample * 6144;
@@ -340,7 +340,7 @@ impl TransformerDecoder for Decoder {
             self.experts.verify_schedule(0..LAYERS, batch)?;
         }
         for block in blocks {
-            block.session.advance_device(&block.tokens);
+            block.session.advance_device(block.tokens);
         }
         if greedy {
             Ok(Logits::Greedy(self.tokens.host_mut(scored)?))

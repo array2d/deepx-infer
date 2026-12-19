@@ -1,4 +1,145 @@
+use super::{Prompt, configuration::PROPOSAL_LIMIT};
+use crate::nn::modules::transformer::{DraftRequest, TokenBlock};
+use crate::storage::session::Session;
+use anyhow::{Result, ensure};
 use serde::Serialize;
+
+#[derive(Default)]
+enum Source {
+    #[default]
+    Prompt,
+    Session,
+    Model,
+}
+
+#[derive(Default)]
+pub(super) struct Verification {
+    input: [u32; PROPOSAL_LIMIT + 1],
+    source: Source,
+    scores: usize,
+}
+
+impl Verification {
+    pub(super) fn verify(
+        &self,
+        session: &mut Session,
+        activity: &mut DecodingActivity,
+        sample: impl FnMut(usize) -> Result<(u32, bool)>,
+    ) -> Result<usize> {
+        let consumed = self.consume(activity, sample)?;
+        if self.scores > 1 {
+            measure!("accept");
+            session.accept(session.position() - self.scores + consumed);
+        }
+        Ok(self.scores)
+    }
+
+    fn consume(
+        &self,
+        activity: &mut DecodingActivity,
+        mut sample: impl FnMut(usize) -> Result<(u32, bool)>,
+    ) -> Result<usize> {
+        let proposed = self.scores.saturating_sub(1);
+        activity.proposed_tokens += proposed;
+        match self.source {
+            Source::Prompt => (),
+            Source::Session => activity.session_proposals += proposed,
+            Source::Model => activity.model_proposals += proposed,
+        }
+        for index in 0..self.scores {
+            let (token, stopped) = sample(index)?;
+            if index == proposed || token != self.input[index + 1] {
+                return Ok(index + 1);
+            }
+            activity.accepted_tokens += 1;
+            activity.model_accepted_tokens += usize::from(matches!(self.source, Source::Model));
+            if stopped {
+                return Ok(index + 1);
+            }
+        }
+        Ok(0)
+    }
+}
+
+impl Prompt {
+    pub(super) fn demand(&self) -> usize {
+        let position = self.session.position();
+        if position + 1 == self.history.len() {
+            let remaining =
+                self.configuration.maximum_new_tokens - (self.history.len() - self.prompt_tokens);
+            remaining.min(1 + self.configuration.speculative_tokens)
+        } else {
+            prefill_demand(
+                position,
+                &self.history,
+                self.session.prior_tokens(),
+                &self.configuration,
+            )
+        }
+    }
+
+    pub(super) fn block(
+        &mut self,
+        batch: usize,
+        allowance: usize,
+        propose_model: impl FnOnce(DraftRequest<'_>) -> Result<usize>,
+    ) -> Result<TokenBlock<'_>> {
+        self.activity.iterations += 1;
+        self.activity.peak_batch_requests = self.activity.peak_batch_requests.max(batch);
+        let position = self.session.position();
+        let end = (position + allowance).min(self.history.len());
+        let known = &self.history[position..end];
+        let verification = &mut self.verification;
+        verification.scores = usize::from(end == self.history.len());
+        verification.source = Source::Prompt;
+        if allowance > known.len() {
+            let limit = allowance - 1;
+            let (draft, from_session) = propose(
+                &self.history,
+                self.session.prior_tokens(),
+                self.configuration.matching_tokens,
+                limit,
+            );
+            verification.input[0] = known[0];
+            let candidates = &mut verification.input[1..=limit];
+            if !draft.is_empty() {
+                verification.source = if from_session {
+                    Source::Session
+                } else {
+                    Source::Prompt
+                };
+                candidates[..draft.len()].copy_from_slice(draft);
+                verification.scores += draft.len();
+            } else if let Some(history) = &self.draft_history {
+                let count = propose_model(DraftRequest {
+                    history,
+                    anchor: known[0],
+                    position,
+                    candidates,
+                })?;
+                ensure!(
+                    (1..=limit).contains(&count),
+                    "invalid model proposal length"
+                );
+                verification.source = Source::Model;
+                verification.scores += count;
+            }
+        }
+        let tokens = if verification.scores > 1 {
+            self.session.begin_verification();
+            &verification.input[..verification.scores]
+        } else {
+            known
+        };
+        Ok(TokenBlock {
+            session: &mut self.session,
+            configuration: &self.configuration,
+            tokens,
+            score_from: tokens.len() - verification.scores,
+            draft_history: &mut self.draft_history,
+        })
+    }
+}
 
 #[derive(Default, Serialize)]
 pub struct DecodingActivity {
@@ -11,7 +152,7 @@ pub struct DecodingActivity {
     pub model_accepted_tokens: usize,
 }
 
-pub(super) fn prefill_demand(
+fn prefill_demand(
     position: usize,
     history: &[u32],
     prior: &[u32],
@@ -25,7 +166,7 @@ pub(super) fn prefill_demand(
     (pending - usize::from(reserve_anchor)).min(configuration.prefill_chunk)
 }
 
-pub fn propose<'a>(
+fn propose<'a>(
     history: &'a [u32],
     prior: &'a [u32],
     matching: usize,
@@ -59,6 +200,42 @@ pub fn propose<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_source_stops_on_the_first_disagreement_or_end_token() -> Result<()> {
+        for source in [Source::Prompt, Source::Session, Source::Model] {
+            let mut verification = Verification {
+                scores: 4,
+                source,
+                ..Default::default()
+            };
+            verification.input[..4].copy_from_slice(&[7, 8, 9, 10]);
+            for (target, stop, accepted) in [
+                (&[3][..], false, 0),
+                (&[8, 4], false, 1),
+                (&[8, 9], true, 2),
+                (&[8, 9, 10, 11], false, 3),
+            ] {
+                let mut activity = DecodingActivity::default();
+                let mut draws = 0;
+                let consumed = verification.consume(&mut activity, |index| {
+                    draws += 1;
+                    Ok((target[index], stop && draws == target.len()))
+                })?;
+                assert_eq!((consumed, draws), (target.len(), target.len()));
+                assert_eq!(activity.accepted_tokens, accepted);
+                assert_eq!(activity.proposed_tokens, 3);
+                assert_eq!(
+                    activity.session_proposals,
+                    3 * usize::from(matches!(verification.source, Source::Session))
+                );
+                let model = usize::from(matches!(verification.source, Source::Model));
+                assert_eq!(activity.model_proposals, 3 * model);
+                assert_eq!(activity.model_accepted_tokens, accepted * model);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn chunked_prefill_preserves_the_first_verification_position() {
         let configuration = crate::inference::configuration::Configuration {

@@ -1,5 +1,5 @@
-pub(crate) mod dflash2;
-use super::{Logits, Plan, TokenBlock, TransformerDecoder, chat::Template};
+mod dflash2;
+use super::{DraftRequest, Logits, Plan, TokenBlock, TransformerDecoder, chat::Template};
 use crate::{
     nn::{
         Embedding, Linear, RMSNorm, Workspace,
@@ -167,7 +167,7 @@ impl TransformerDecoder for DenseQwen {
         let parameters = &self.parameters;
         Plan {
             context: parameters.maximum_positions,
-            speculative: true,
+            reversible_cache: true,
             vocabulary: parameters.vocabulary_size,
             stops: vec![parameters.end_token, parameters.beginning_token],
             layout: Layout {
@@ -184,6 +184,21 @@ impl TransformerDecoder for DenseQwen {
         }
     }
 
+    fn propose(
+        &mut self,
+        store: &mut Store,
+        weights: &Weights,
+        request: DraftRequest<'_>,
+    ) -> Result<usize> {
+        self.draft.as_mut().unwrap().propose(
+            store,
+            weights,
+            &self.parameters,
+            &self.output,
+            request,
+        )
+    }
+
     fn forward(
         &mut self,
         store: &mut Store,
@@ -192,16 +207,6 @@ impl TransformerDecoder for DenseQwen {
         blocks: &mut [TokenBlock<'_>],
     ) -> Result<Logits<'_>> {
         let parameters = &self.parameters;
-        if let Some(draft) = &mut self.draft {
-            for block in blocks.iter_mut().filter(|block| block.draft_limit > 0) {
-                if let Some(history) = &*block.draft_history {
-                    let proposal =
-                        draft.propose(store, weights, parameters, &self.output, history, block)?;
-                    block.session.begin_verification();
-                    block.tokens.extend(proposal);
-                }
-            }
-        }
         let batch = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
         if batch > self.buffers.capacity {
             self.graphs.clear();
@@ -248,7 +253,7 @@ impl TransformerDecoder for DenseQwen {
             draft.update(buffers, blocks)?;
         }
         for block in blocks {
-            block.session.advance_device(&block.tokens);
+            block.session.advance_device(block.tokens);
         }
         if scores == 0 {
             return Ok(Logits::Owned(Vec::new()));
