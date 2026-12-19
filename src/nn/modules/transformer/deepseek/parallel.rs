@@ -141,6 +141,7 @@ unsafe extern "C" {
         result: *mut f32,
         batch: i32,
         heads: i32,
+        grouped: i32,
     ) -> i32;
     fn append_gather(
         chain: &mut Chain,
@@ -248,6 +249,7 @@ impl Worker {
         input: &Inputs<'_>,
         latent: &DeviceBuffer,
         destinations: &DeviceBuffer<u64>,
+        grouped: bool,
     ) -> Result<Handle> {
         cuda_memory::select(self.device)?;
         let mut chain = Chain {
@@ -283,6 +285,7 @@ impl Worker {
                 first,
                 batch,
                 heads,
+                grouped.into(),
             ))?;
             check(append_rotation(
                 &mut chain,
@@ -325,6 +328,7 @@ pub(super) struct Inputs<'a> {
 }
 
 pub(super) struct ParallelAttention {
+    shared_history_minimum: std::num::NonZeroU32,
     workers: Vec<Worker>,
     destinations: DeviceBuffer<u64>,
     pub latent: DeviceBuffer,
@@ -335,6 +339,12 @@ pub(super) struct ParallelAttention {
 impl ParallelAttention {
     pub fn load(store: &mut Store, devices: Vec<i32>, layers: usize) -> Result<Self> {
         let count = devices.len();
+        let shared_history_minimum = {
+            let _guard = store.lock("inference")?;
+            let minimum = super::shared_history_minimum(store)?;
+            store.write(super::SHARED_HISTORY_PLAN, &serde_json::to_vec(&minimum)?)?;
+            minimum
+        };
         let _guard = store.lock("device-weights")?;
         let mut workers = Vec::new();
         for (rank, &device) in devices.iter().enumerate() {
@@ -355,6 +365,7 @@ impl ParallelAttention {
         }
         cuda_memory::select(devices[0])?;
         let mut parallel = Self {
+            shared_history_minimum,
             workers,
             devices,
             destinations: DeviceBuffer::mapped(count)?,
@@ -371,6 +382,34 @@ impl ParallelAttention {
             *slot = worker.combined.address as u64;
         }
         Ok(())
+    }
+
+    fn grouped(&self, batch: usize) -> bool {
+        batch >= self.shared_history_minimum.get() as usize
+    }
+
+    #[cfg(feature = "inference-profile")]
+    pub(super) fn remote_history_bytes(
+        &self,
+        batch: usize,
+        blocks: &[super::super::TokenBlock<'_>],
+    ) -> usize {
+        let partitions = self.devices.len();
+        let remote_heads = HEADS / partitions * (partitions - 1);
+        let groups = if self.grouped(batch) {
+            remote_heads / 8
+        } else {
+            remote_heads
+        };
+        let rows = blocks
+            .iter()
+            .flat_map(|block| block.positions())
+            .map(|position| {
+                let length = position + 1;
+                40 * length.min(128) + 18 * (length / 2) + 20 * length
+            })
+            .sum::<usize>();
+        rows * groups * 2 * HEAD * size_of::<f32>()
     }
 
     pub fn reserve(&mut self, batch: usize) -> Result<()> {
@@ -391,10 +430,13 @@ impl ParallelAttention {
     }
 
     pub fn forward(&mut self, recording: &Recording, input: Inputs<'_>) -> Result<()> {
+        let grouped = self.grouped(input.batch as usize);
         let nodes = self
             .workers
             .iter()
-            .map(|worker| worker.heads(recording, &input, &self.latent, &self.destinations))
+            .map(|worker| {
+                worker.heads(recording, &input, &self.latent, &self.destinations, grouped)
+            })
             .collect::<Result<Vec<_>>>()?;
         recording.join(&nodes)?;
         let mut outputs = Vec::with_capacity(self.workers.len());

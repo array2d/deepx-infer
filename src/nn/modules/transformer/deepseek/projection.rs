@@ -350,9 +350,14 @@ mod tests {
         sink.upload(0, &(0..64).map(|i| i as f32 / 16.).collect::<Vec<_>>())?;
         let size = parallel::publish(&mut store, devices, 1)?;
         assert_eq!(size, 117555200 / devices.len() * (devices.len() - 1));
+        use super::super::{SHARED_HISTORY_MINIMUM, configure, shared_history_minimum};
+        assert_eq!(shared_history_minimum(&mut store)?.get(), 4);
+        assert!(configure(&mut store, SHARED_HISTORY_MINIMUM, "0").is_err());
+        configure(&mut store, SHARED_HISTORY_MINIMUM, "33")?;
         let mut single = ParallelAttention::load(&mut store, vec![0], 1)?;
+        configure(&mut store, SHARED_HISTORY_MINIMUM, "4")?;
         let mut parallel = ParallelAttention::load(&mut store, devices.to_vec(), 1)?;
-        for (step, batch) in [1, 4, 5, 9, 1, 8, 9, 16, 24, 32, 17, 32]
+        for (step, batch) in [1, 2, 3, 4, 5, 9, 1, 8, 9, 16, 24, 32, 17, 32]
             .into_iter()
             .enumerate()
         {

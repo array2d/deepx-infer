@@ -106,6 +106,9 @@ def main():
     library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
     cache = library.cache_shared
     cache.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5
+    append = library.append_attention
+    append.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3
+    chain = (ctypes.c_void_p * 2)()
     attention = library.attend_shared
     attention.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int]
     if baseline:
@@ -134,6 +137,11 @@ def main():
         assert cache(records.data_ptr(), keys.data_ptr(), compressed.data_ptr(), history.data_ptr(),
                      batch, layer, ratio, source, write) == 0
         assert attention(query.data_ptr(), history.data_ptr(), sink.data_ptr(), result.data_ptr(), batch) == 0
+        for grouped in (0, 1):
+            candidate = torch.full_like(result, torch.nan)
+            assert append(chain, query.data_ptr(), history.data_ptr(), sink.data_ptr(), candidate.data_ptr(),
+                          batch, 64, grouped) == 0
+            torch.testing.assert_close(candidate, result, rtol=0, atol=0)
         if baseline:
             before = torch.empty_like(query)
             assert original(query.data_ptr(), history.data_ptr(), sink.data_ptr(), before.data_ptr(), batch) == 0

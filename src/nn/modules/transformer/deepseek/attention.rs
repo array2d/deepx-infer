@@ -171,6 +171,10 @@ impl Attention {
             self.compressed = DeviceBuffer::new(batch * HEAD)?;
             self.pairs = DeviceBuffer::mapped(batch)?;
         }
+        measure!(
+            "remote_history_read",
+            self.parallel.remote_history_bytes(batch, blocks)
+        );
         measure!("position_records", batch * 3 * size_of::<u64>());
         let mut pairs = self.pairs.host_mut(batch)?.iter_mut();
         let records = self.records.host_mut(batch * 2)?;

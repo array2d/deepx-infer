@@ -22,6 +22,8 @@ use std::path::Path;
 
 pub const READY: &str = "/model/deepseek/ready";
 pub const PLACEMENT: &str = "/inference/device/expert_placement";
+pub const SHARED_HISTORY_PLAN: &str = "/execution/graphs/attention/history/shared/minimum_batch";
+pub const SHARED_HISTORY_MINIMUM: &str = "/inference/device/attention/history/shared/minimum_batch";
 pub const REDUCTION_ORDER: &str = "/inference/device/reductions/float32/e8m23/order";
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -29,6 +31,13 @@ pub const REDUCTION_ORDER: &str = "/inference/device/reductions/float32/e8m23/or
 pub enum ReductionOrder {
     Ordered,
     Parallel,
+}
+
+pub fn shared_history_minimum(store: &mut Store) -> Result<std::num::NonZeroU32> {
+    if !store.contains(SHARED_HISTORY_MINIMUM)? {
+        store.write(SHARED_HISTORY_MINIMUM, b"4")?;
+    }
+    Ok(serde_json::from_slice(store.read(SHARED_HISTORY_MINIMUM)?)?)
 }
 
 pub fn reduction_order(store: &mut Store) -> Result<ReductionOrder> {
@@ -41,6 +50,10 @@ pub fn reduction_order(store: &mut Store) -> Result<ReductionOrder> {
 pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
     let _guard = store.lock("inference")?;
     match path {
+        SHARED_HISTORY_MINIMUM => {
+            let minimum = value.parse::<std::num::NonZeroU32>()?;
+            store.write(path, &serde_json::to_vec(&minimum)?)
+        }
         REDUCTION_ORDER => {
             let order: ReductionOrder = serde_json::from_value(value.into())?;
             store.write(path, &serde_json::to_vec(&order)?)

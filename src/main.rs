@@ -15,7 +15,12 @@ fn main() -> Result<()> {
             float8::record_benchmark(&mut Store::open(Path::new(path))?, data.as_bytes())
         }
         [command, path] if command == "kernel-plan" => {
-            let plan = float8::snapshot(&mut Store::open(Path::new(path))?)?;
+            let mut store = Store::open(Path::new(path))?;
+            let mut plan = float8::snapshot(&mut store)?;
+            if store.contains(deepseek::SHARED_HISTORY_PLAN)? {
+                plan[deepseek::SHARED_HISTORY_PLAN] =
+                    serde_json::from_slice(store.read(deepseek::SHARED_HISTORY_PLAN)?)?;
+            }
             println!("{}", serde_json::to_string_pretty(&plan)?);
             Ok(())
         }
@@ -27,6 +32,7 @@ fn main() -> Result<()> {
                     deepseek::experts::placement(store.read(deepseek::PLACEMENT)?)?,
                     float8::policy(&mut store)?,
                     deepseek::reduction_order(&mut store)?,
+                    deepseek::shared_history_minimum(&mut store)?,
                 ))
             } else {
                 None
@@ -36,8 +42,9 @@ fn main() -> Result<()> {
             } else {
                 serde_json::to_value(InferenceStore::open(store)?.load()?)?
             };
-            if let Some((devices, minimum, reduction)) = placement {
+            if let Some((devices, minimum, reduction, history)) = placement {
                 settings[float8::MINIMUM] = minimum;
+                settings[deepseek::SHARED_HISTORY_MINIMUM] = serde_json::json!(history);
                 settings[deepseek::REDUCTION_ORDER] = serde_json::json!(reduction);
                 settings[deepseek::PLACEMENT] = serde_json::json!(devices);
             }
@@ -48,7 +55,10 @@ fn main() -> Result<()> {
             let mut store = Store::open(Path::new(path))?;
             if matches!(
                 key.as_str(),
-                deepseek::PLACEMENT | deepseek::REDUCTION_ORDER | float8::MINIMUM
+                deepseek::PLACEMENT
+                    | deepseek::SHARED_HISTORY_MINIMUM
+                    | deepseek::REDUCTION_ORDER
+                    | float8::MINIMUM
             ) && store.contains(deepseek::READY)?
             {
                 return deepseek::configure(&mut store, key, value);
