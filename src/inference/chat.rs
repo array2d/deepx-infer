@@ -8,6 +8,16 @@ pub struct Message {
     content: String,
 }
 
+#[cfg(test)]
+impl Message {
+    pub(super) fn user(content: String) -> Self {
+        Self {
+            role: "user".into(),
+            content,
+        }
+    }
+}
+
 #[derive(Clone, Copy, serde::Serialize, Deserialize)]
 pub enum Template {
     DeepSeekReasoning,

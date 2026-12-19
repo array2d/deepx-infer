@@ -15,8 +15,8 @@ use crate::storage::{
 use anyhow::Result;
 
 pub(super) const CONTEXT: usize = 512;
-pub(super) const HEAD: usize = 512;
-pub(super) const PAIRED_WIDTH: usize = (SOURCES.len() - 1) * 2 * HEAD;
+pub(crate) const HEAD: usize = 512;
+pub(crate) const PAIRED_WIDTH: usize = (SOURCES.len() - 1) * 2 * HEAD;
 pub(super) const LATENT: usize = 1280;
 const HISTORY: usize = 1 + 128 + super::index::SELECTED_ROWS;
 
@@ -106,6 +106,8 @@ pub(super) fn rotate(row: &mut [f32], pairs: &[f32; 64]) {
 pub(super) struct Attention {
     pub(super) indexer: Option<indexer::Indexer>,
     pub(super) context: usize,
+    pub(super) extent: usize,
+    prepared_positions: usize,
     parallel: ParallelAttention,
     sink: DeviceBuffer,
     records: DeviceBuffer<u64>,
@@ -120,7 +122,7 @@ pub(super) struct Attention {
 }
 
 impl Attention {
-    pub(super) fn new(store: &mut Store, devices: Vec<i32>, indexed: bool) -> Result<Self> {
+    pub(super) fn new(store: &mut Store, devices: Vec<i32>, context: usize) -> Result<Self> {
         let mut sink = DeviceBuffer::new(LAYERS * 64)?;
         let mut query_gain = DeviceBuffer::new(LAYERS * LATENT)?;
         let mut key_gain = DeviceBuffer::new(LAYERS * HEAD)?;
@@ -143,18 +145,14 @@ impl Attention {
             let path = format!("layers/{layer}/attn/compressor/norm/weight");
             compressor_gain.upload(index * HEAD, &vector(store, &path, HEAD)?)?;
         }
-        let context = if indexed { indexer::CONTEXT } else { CONTEXT };
-        let angles: Vec<_> = [false, true]
-            .into_iter()
-            .flat_map(|compressed| {
-                (0..context).map(move |position| rotations(position, compressed))
-            })
-            .collect();
-        let mut rotations = DeviceBuffer::new(context * 128)?;
-        rotations.upload(0, angles.as_flattened())?;
+        let rotations = DeviceBuffer::new(context * 128)?;
         Ok(Self {
             context,
-            indexer: indexed.then(|| indexer::Indexer::new(1)).transpose()?,
+            extent: 0,
+            prepared_positions: 0,
+            indexer: (context > CONTEXT)
+                .then(|| indexer::Indexer::new(1))
+                .transpose()?,
             parallel: ParallelAttention::load(store, devices, LAYERS)?,
             sink,
             records: DeviceBuffer::mapped(2)?,
@@ -169,7 +167,7 @@ impl Attention {
         })
     }
 
-    pub(super) fn prepare(&mut self, blocks: &[TokenBlock<'_>]) -> Result<()> {
+    pub(super) fn prepare(&mut self, blocks: &mut [TokenBlock<'_>]) -> Result<()> {
         let batch = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
         self.parallel.reserve(batch)?;
         if batch * HISTORY > self.addresses.size {
@@ -182,33 +180,42 @@ impl Attention {
             self.compressed = DeviceBuffer::new(batch * HEAD)?;
             self.pairs = DeviceBuffer::mapped(batch)?;
         }
+        let end = blocks
+            .iter()
+            .map(|block| block.positions().end)
+            .max()
+            .unwrap();
+        anyhow::ensure!(
+            end <= self.context,
+            "attention position outside rotation table"
+        );
+        self.extent = end.next_power_of_two().max(CONTEXT).min(self.context);
+        while self.prepared_positions < end {
+            let stop = (self.prepared_positions + 4096).min(self.context);
+            for compressed in [false, true] {
+                let angles: Vec<_> = (self.prepared_positions..stop)
+                    .map(|position| rotations(position, compressed))
+                    .collect();
+                self.rotations.upload(
+                    (usize::from(compressed) * self.context + self.prepared_positions) * 64,
+                    angles.as_flattened(),
+                )?;
+            }
+            self.prepared_positions = stop;
+        }
         measure!(
             "remote_history_read",
             self.parallel.remote_history_bytes(batch, blocks)
         );
-        measure!(
-            "position_records",
-            batch * (3 + usize::from(self.indexer.is_some())) * size_of::<u64>()
-        );
-        if let Some(indexer) = &mut self.indexer {
-            let mut tables = indexer.tables.host_mut(batch)?.iter_mut();
-            for block in blocks {
-                let address = block.session.index_address();
-                for _ in block.positions() {
-                    *tables.next().unwrap() = address;
-                }
-            }
-        }
+        measure!("position_records", batch * 3 * size_of::<u64>());
         let mut pairs = self.pairs.host_mut(batch)?.iter_mut();
         let records = self.records.host_mut(batch * 2)?;
         let mut rows = records.as_chunks_mut::<2>().0.iter_mut();
         for block in blocks {
-            anyhow::ensure!(
-                block.positions().end <= self.context,
-                "attention position outside rotation table"
-            );
-            block.session.history.share(&self.parallel.devices[1..])?;
-            let table = block.session.history.table();
+            let end = block.positions().end;
+            let table = block
+                .session
+                .attention_table(end, &self.parallel.devices[1..])?;
             for position in block.positions() {
                 *rows.next().unwrap() = [table, position as u64];
                 *pairs.next().unwrap() = block.session.pair_address(position);
@@ -247,6 +254,7 @@ impl Attention {
             batch,
             rotations,
             records: self.records.address,
+            extent: self.extent,
             ratio,
             source: sources as i32 - 1,
         };
@@ -346,6 +354,7 @@ impl Attention {
             )
         })?;
         if let Some(indexer) = &mut self.indexer
+            && self.extent / ratio as usize > index::SELECTED_ROWS
             && index::LAYERS.contains(&layer)
         {
             indexer.query(&inputs, &work.output, &self.parallel.latent)?;
@@ -495,7 +504,6 @@ mod tests {
             restoration: Restoration::Checkpoint {
                 resident_rows: CONTEXT,
                 paired_width: PAIRED_WIDTH,
-                index_bytes_per_row: 0,
             },
         };
         let mut store = Store::open(directory.path())?;

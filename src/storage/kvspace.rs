@@ -48,6 +48,11 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+pub(super) fn langtype_attribute(langtype: &str) -> Result<Vec<u8>> {
+    let length = u16::try_from(langtype.len())?.to_le_bytes();
+    Ok([&[1, length[0], length[1]], langtype.as_bytes()].concat())
+}
+
 pub struct Store {
     pub(super) handle: NonNull<c_void>,
     base: NonNull<u8>,
@@ -170,9 +175,27 @@ impl Store {
     }
 
     pub fn allocate(&mut self, key: &str, length: usize) -> Result<&mut [u8]> {
+        self.allocate_with_attributes(key, length, &[])
+    }
+
+    pub(crate) fn allocate_typed(
+        &mut self,
+        key: &str,
+        length: usize,
+        langtype: &str,
+    ) -> Result<&mut [u8]> {
+        self.allocate_with_attributes(key, length, &langtype_attribute(langtype)?)
+    }
+
+    fn allocate_with_attributes(
+        &mut self,
+        key: &str,
+        length: usize,
+        attributes: &[u8],
+    ) -> Result<&mut [u8]> {
         self.weight_pages.remove(key);
         ensure!(
-            length <= i32::MAX as usize - 16,
+            length <= i32::MAX as usize - 16 - attributes.len(),
             "{key} exceeds one KVSpace value"
         );
         let name = CString::new(key)?;
@@ -183,7 +206,7 @@ impl Store {
                 name.as_ptr(),
                 ptr::null(),
                 length as u64,
-                0,
+                u16::try_from(attributes.len())? as u64,
                 &mut offset,
             )
         };
@@ -191,9 +214,15 @@ impl Store {
             status == 0,
             "allocate {key} ({length} bytes) returned {status}"
         );
-        Ok(unsafe {
-            std::slice::from_raw_parts_mut(self.base.as_ptr().add(offset as usize + 16), length)
-        })
+        let value = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.base.as_ptr().add(offset as usize + 16),
+                length + attributes.len(),
+            )
+        };
+        let (body, tail) = value.split_at_mut(length);
+        tail.copy_from_slice(attributes);
+        Ok(body)
     }
 
     pub fn invalidate(&mut self, key: &str) -> Result<()> {
@@ -312,6 +341,21 @@ impl Drop for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn langtype_follows_the_binary_body() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let key = "/sessions/one/cache/index/20/0";
+        store.allocate_typed(key, 68, "[1][68]uint8")?.fill(5);
+        let offset = store.resolve(key)?.unwrap();
+        let wire =
+            unsafe { std::slice::from_raw_parts(store.base.as_ptr().add(offset), 16 + 68 + 15) };
+        assert_eq!(&wire[8..10], &15u16.to_le_bytes());
+        assert_eq!(&wire[84..], b"\x01\x0c\x00[1][68]uint8");
+        assert_eq!(store.read(key)?, &[5; 68]);
+        Ok(())
+    }
 
     #[test]
     fn weight_page_addresses_expire_with_their_allocations() -> Result<()> {

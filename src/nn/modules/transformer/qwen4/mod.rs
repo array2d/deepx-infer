@@ -42,7 +42,6 @@ impl TransformerDecoder for Parameters {
                 stride: 1024,
                 restoration: Restoration::Checkpoint {
                     paired_width: 0,
-                    index_bytes_per_row: 0,
                     resident_rows: sparse_attention::WINDOW,
                 },
             },

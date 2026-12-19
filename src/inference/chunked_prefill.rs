@@ -14,10 +14,10 @@ fn prepare(engine: &mut Engine, name: &str, length: usize, chunk: usize) -> Resu
         "greedy benchmark required"
     );
     let render = |padding: usize| {
-        let message = serde_json::from_value(serde_json::json!({
-            "role": "user",
-            "content": format!("hello{}\n从 11 开始连续列出一百个整数，用逗号分隔。", " hello".repeat(padding))
-        }))?;
+        let message = Message::user(format!(
+            "hello{}\n从 11 开始连续列出一百个整数，用逗号分隔。",
+            " hello".repeat(padding)
+        ));
         engine.plan.template.render(&[message], &configuration)
     };
     let base = engine
@@ -188,20 +188,24 @@ fn indexed_generation(
     Ok(generation.tokens)
 }
 
-#[test]
-#[ignore = "requires the complete DeepSeek model and separate indexer publication"]
-fn indexed_context() -> Result<()> {
+fn indexed_engine(context: usize) -> Result<Engine> {
     use crate::nn::modules::transformer::deepseek;
     let path = std::env::var("INKSTONE_BENCHMARK_STORE")?;
     let mut store = Store::open(std::path::Path::new(&path))?;
     let (catalog, tokenizer) = Catalog::load(&mut store)?;
-    let decoder = deepseek::Decoder::with_context(&mut store, 4096)?;
-    let mut engine = Engine::from_decoder(
+    let decoder = deepseek::Decoder::with_context(&mut store, context)?;
+    Engine::from_decoder(
         InferenceStore::open(store)?,
         catalog.weights,
         tokenizer,
         Box::new(decoder),
-    )?;
+    )
+}
+
+#[test]
+#[ignore = "requires the complete DeepSeek model and separate indexer publication"]
+fn indexed_context() -> Result<()> {
+    let mut engine = indexed_engine(4096)?;
     let name = format!("index-{}", rand::random::<u64>());
     let mut generate = |length, chunk, reopen| {
         let result = indexed_generation(&mut engine, &name, length, chunk, reopen);
@@ -221,4 +225,139 @@ fn indexed_context() -> Result<()> {
     let full = generate(4080, 32, false)?;
     ensure!(generate(4080, 16, false)? == full, "4K chunk mismatch");
     Ok(())
+}
+
+fn retrieval(engine: &mut Engine, name: &str, context: usize) -> Result<Prompt> {
+    let mut configuration = engine.configuration()?;
+    configuration.maximum_context_tokens = context;
+    configuration.maximum_new_tokens = 64;
+    configuration.maximum_batch_tokens = 32;
+    configuration.prefill_chunk = 32;
+    configuration.speculative_tokens = 0;
+    configuration.reuse_prompt = false;
+    ensure!(
+        configuration.temperature == 0.0 && configuration.repetition_penalty == 1.0,
+        "greedy retrieval required"
+    );
+    let target = context - configuration.maximum_new_tokens;
+    let archive: String = (0..256)
+        .map(|i| {
+            format!(
+                "观测站{}报告，风速{}米每秒，气温{}摄氏度，相对湿度{}%。\n",
+                i + 1,
+                (i * 17) % 31,
+                (i * 13) % 45,
+                (i * 7) % 97
+            )
+        })
+        .collect();
+    let count = |text: &str| -> Result<usize> {
+        Ok(engine
+            .tokenizer
+            .encode(text, false)
+            .map_err(anyhow::Error::from_boxed)?
+            .len())
+    };
+    let render = |records: &str, padding: usize| -> Result<String> {
+        let message = Message::user(format!(
+            "请查阅观测记录。\n琥珀站的观测编号为572913。\n{records}钴蓝站的观测编号为841625。\n{records}{}\n翠绿站的观测编号为369047。\n请按琥珀、钴蓝、翠绿顺序列出三个观测编号，随后用一百字概括气象记录。",
+            " hello".repeat(padding)
+        ));
+        engine.plan.template.render(&[message], &configuration)
+    };
+    let repeats = target / (2 * count(&archive)?);
+    let mut records = archive.repeat(repeats);
+    while count(&render(&records, 1)?)? > target {
+        records.truncate(records.len() - archive.len());
+    }
+    let remaining = target - count(&render(&records, 1)?)?;
+    let line = archive.lines().next().unwrap().to_owned() + "\n";
+    records.push_str(&line.repeat(remaining / (2 * count(&line)? + 2)));
+    let base = count(&render(&records, 1)?)? - 1;
+    let text = render(
+        &records,
+        target
+            .checked_sub(base)
+            .context("retrieval template exceeds target")?,
+    )?;
+    let prompt = engine.prepare(name, &text, configuration)?;
+    ensure!(
+        prompt.prompt_tokens == target && prompt.cached == 0,
+        "retrieval length {} expected {target}",
+        prompt.prompt_tokens
+    );
+    Ok(prompt)
+}
+
+fn run_segmented(engine: &mut Engine, name: &str, context: usize) -> Result<()> {
+    let mut prompt = retrieval(engine, name, context)?;
+    let target = prompt.prompt_tokens;
+    let mut start = 0;
+    let mut elapsed = 0.;
+    for end in [
+        512, 1026, 4096, 8192, 16385, 32769, 65537, 131073, 262145, 524289, 786433,
+    ]
+    .into_iter()
+    .filter(|&end| end < target)
+    .chain([target])
+    {
+        let timer = Instant::now();
+        while prompt.session.position() < end {
+            prompt.configuration.prefill_chunk = 32.min(end - prompt.session.position());
+            engine.step(std::slice::from_mut(&mut prompt))?;
+        }
+        ensure!(prompt.session.position() == end, "incorrect chunk boundary");
+        let seconds = timer.elapsed().as_secs_f64();
+        elapsed += seconds;
+        println!(
+            "prefill start={start} end={end} seconds={seconds:.6} tokens_per_second={:.3}",
+            (end - start) as f64 / seconds
+        );
+        if end >= 32769 && end < target {
+            let timer = Instant::now();
+            prompt.session.commit(engine.store.storage())?;
+            prompt.session = Session::start(
+                engine.store.storage(),
+                name,
+                &prompt.history,
+                context,
+                engine.plan.layout,
+                true,
+            )?;
+            ensure!(prompt.session.position() == end, "checkpoint lost at {end}");
+            println!(
+                "reopened position={end} seconds={:.6}",
+                timer.elapsed().as_secs_f64()
+            );
+        }
+        start = end;
+    }
+    let result = engine.generate(prompt, |_| Ok(()))?;
+    let hits = ["572913", "841625", "369047"].map(|code| result.text.contains(code));
+    println!(
+        "retrieval input={target} generated={} prefill_tokens_per_second={:.3} first_token_seconds={:.6} decode_tokens_per_second={:?} hits={hits:?} output={:?}",
+        result.tokens.len(),
+        target as f64 / elapsed,
+        result.first_token_seconds,
+        result.decode_tokens_per_second,
+        result.text
+    );
+    ensure!(result.tokens.len() == 64, "early stop before full context");
+    ensure!(hits == [true; 3], "missing retrieval result");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires published DeepSeek, indexer and explicit context length"]
+fn segmented_context() -> Result<()> {
+    let context = std::env::var("INKSTONE_CONTEXT_TOKENS")?.parse()?;
+    ensure!(
+        (4096..=1048576).contains(&context),
+        "benchmark context outside 4K..1M"
+    );
+    let mut engine = indexed_engine(context)?;
+    let name = format!("segments-{}", rand::random::<u64>());
+    let result = run_segmented(&mut engine, &name, context);
+    engine.release(&name)?;
+    result
 }

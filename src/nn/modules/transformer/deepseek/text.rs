@@ -71,7 +71,7 @@ unsafe extern "C" {
 
 pub struct Decoder {
     reduction: super::ReductionOrder,
-    graphs: std::collections::BTreeMap<(usize, usize, bool), Graph>,
+    graphs: std::collections::BTreeMap<(usize, usize, bool, usize), Graph>,
     workspace: [usize; 2],
     projections: Projections,
     attention: Attention,
@@ -131,7 +131,7 @@ impl Decoder {
             graphs: std::collections::BTreeMap::new(),
             workspace: [0; 2],
             projections,
-            attention: Attention::new(store, experts.devices(), indexed)?,
+            attention: Attention::new(store, experts.devices(), context.max(CONTEXT))?,
             streams: Streams::load(store)?,
             memory,
             inputs: DeviceBuffer::mapped(6144 * engram::LAYERS.len())?,
@@ -232,15 +232,17 @@ impl TransformerDecoder for Decoder {
             speculative: true,
             vocabulary: VOCABULARY,
             stops: vec![1],
-            layout: Layout {
-                layers: LAYERS + SOURCES.len(),
-                stride: 512,
-                restoration: Restoration::Checkpoint {
-                    resident_rows: self.attention.context,
-                    paired_width: super::attention::PAIRED_WIDTH,
-                    index_bytes_per_row: usize::from(self.attention.indexer.is_some())
-                        * super::indexer::ROW_BYTES,
-                },
+            layout: if self.attention.indexer.is_some() {
+                Layout::DEEPSEEK_INDEXED
+            } else {
+                Layout {
+                    layers: LAYERS + SOURCES.len(),
+                    stride: super::attention::HEAD,
+                    restoration: Restoration::Checkpoint {
+                        resident_rows: CONTEXT,
+                        paired_width: super::attention::PAIRED_WIDTH,
+                    },
+                }
             },
             template: Template::DeepSeekV41,
             maximum: VOCABULARY,
@@ -320,7 +322,7 @@ impl TransformerDecoder for Decoder {
             self.graphs.clear();
             self.workspace = workspace;
         }
-        let key = (batch, scored, greedy);
+        let key = (batch, scored, greedy, self.attention.extent);
         if !self.graphs.contains_key(&key) {
             measure!("graph_definition");
             let graph =

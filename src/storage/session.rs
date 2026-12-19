@@ -3,6 +3,7 @@ use crate::nn::modules::activation::DeviceHistory;
 use anyhow::{Result, ensure};
 use std::fs::File;
 
+mod indexed;
 mod key_value_cache;
 mod shared_prefix;
 pub use key_value_cache::{CacheActivity, PAGE_ROWS};
@@ -14,7 +15,9 @@ pub enum Restoration {
     Checkpoint {
         resident_rows: usize,
         paired_width: usize,
-        index_bytes_per_row: usize,
+    },
+    Indexed {
+        paired_width: usize,
     },
 }
 
@@ -83,7 +86,7 @@ pub struct Session {
     speculative_start: usize,
     device_start: Option<usize>,
     paired: Option<(DeviceBuffer, usize)>,
-    index_rows: Option<(DeviceBuffer<u8>, usize)>,
+    indexed: Option<indexed::IndexedHistory>,
     lock: SessionLock,
     activity: CacheActivity,
     pub history: DeviceHistory,
@@ -109,6 +112,7 @@ impl Session {
         } else {
             &[]
         };
+        let indexed = matches!(layout.restoration, Restoration::Indexed { .. });
         let committed = store.contains(&lock.committed)?;
         let mut prior_tokens = Vec::new();
         let previous = if committed {
@@ -124,19 +128,17 @@ impl Session {
                     .zip(history)
                     .take_while(|(left, right)| left == right)
                     .count(),
-                Restoration::Checkpoint { .. } if consumed.starts_with(history) => history.len(),
-                Restoration::Checkpoint { .. } => 0,
+                Restoration::Checkpoint { .. } | Restoration::Indexed { .. }
+                    if consumed.starts_with(history) =>
+                {
+                    history.len()
+                }
+                Restoration::Checkpoint { .. } | Restoration::Indexed { .. } => 0,
             };
-            if length > 0
-                && let Restoration::Checkpoint {
-                    index_bytes_per_row,
-                    ..
-                } = layout.restoration
-            {
+            if length > 0 && !matches!(layout.restoration, Restoration::CommonPrefix) {
                 ensure!(
-                    store.contains(&format!("{}/state/index", lock.cache))?
-                        == (index_bytes_per_row != 0),
-                    "session index layout changed, start a new session"
+                    store.contains(&format!("{}/window/0", lock.cache))? == indexed,
+                    "session window layout changed, start a new session"
                 );
             }
             store.invalidate(&lock.committed)?;
@@ -144,6 +146,10 @@ impl Session {
         } else {
             0
         };
+        if previous == 0 && !matches!(layout.restoration, Restoration::CommonPrefix) {
+            store.delete_tree(&format!("{}/", lock.cache))?;
+            lock.release_prefix(store)?;
+        }
         let (position, resident, shared) = match layout.restoration {
             Restoration::CommonPrefix => {
                 let shared = lock.match_prefix(store, consumed, previous, committed)?;
@@ -154,10 +160,7 @@ impl Session {
                 )
             }
             Restoration::Checkpoint { resident_rows, .. } => {
-                if previous == 0 {
-                    store.delete_tree(&format!("{}/", lock.cache))?;
-                }
-                if previous == 0 || capacity > resident_rows {
+                if previous > 0 && capacity > resident_rows {
                     lock.release_prefix(store)?;
                 }
                 let shared = (capacity <= resident_rows)
@@ -165,51 +168,53 @@ impl Session {
                     .transpose()?;
                 (previous, capacity.min(resident_rows), shared)
             }
+            Restoration::Indexed { .. } => (previous, capacity.min(indexed::WINDOW), None),
         };
-        let (history, activity) = Self::restore_pages(
+        let (mut history, mut activity) = Self::restore_pages(
             store,
             &lock.cache,
             layout,
             resident,
-            position,
+            if indexed { 0 } else { position },
             shared.as_deref().unwrap_or_default(),
         )?;
         let paired = match layout.restoration {
             Restoration::Checkpoint {
                 paired_width: width,
                 ..
+            }
+            | Restoration::Indexed {
+                paired_width: width,
             } if width > 0 => {
-                let mut rows = DeviceBuffer::new(resident.next_multiple_of(2) * width)?;
+                let slots = resident.next_multiple_of(2).min(64);
+                let mut rows = DeviceBuffer::new(slots * width)?;
                 if position % 2 == 1 {
                     let bytes = store.read(&format!("{}/state/unpaired", lock.cache))?;
                     ensure!(
                         bytes.len() == width * size_of::<f32>(),
                         "unpaired row width"
                     );
-                    rows.upload((position - 1) * width, bytemuck::cast_slice(bytes))?;
+                    rows.upload((position - 1) % slots * width, bytemuck::cast_slice(bytes))?;
                 }
                 Some((rows, width))
             }
             _ => None,
         };
-        let index_rows = match layout.restoration {
-            Restoration::Checkpoint {
-                index_bytes_per_row: width,
-                ..
-            } if width > 0 => {
-                let mut rows = DeviceBuffer::new(resident * width)?;
-                if position > 0 {
-                    let bytes = store.read(&format!("{}/state/index", lock.cache))?;
-                    ensure!(bytes.len() == position * width, "index checkpoint size");
-                    rows.upload(0, bytes)?;
-                }
-                Some((rows, width))
-            }
-            _ => None,
-        };
+        let indexed = indexed
+            .then(|| {
+                indexed::IndexedHistory::reopen(
+                    store,
+                    &lock,
+                    &mut history,
+                    position,
+                    capacity,
+                    &mut activity,
+                )
+            })
+            .transpose()?;
         Ok(Self {
             paired,
-            index_rows,
+            indexed,
             prior_tokens,
             speculative_start: usize::MAX,
             device_start: None,
@@ -224,14 +229,22 @@ impl Session {
         })
     }
 
-    pub(crate) fn index_address(&self) -> u64 {
-        self.index_rows.as_ref().unwrap().0.address as u64
+    pub(crate) fn attention_table(&mut self, end: usize, peers: &[i32]) -> Result<u64> {
+        ensure!(
+            end - self.position() <= 32,
+            "attention block exceeds 32 tokens"
+        );
+        self.history.share(peers)?;
+        match &mut self.indexed {
+            Some(indexed) => indexed.table(end, peers),
+            None => Ok(self.history.table()),
+        }
     }
 
     pub(crate) fn pair_address(&self, position: usize) -> u64 {
         let (rows, width) = self.paired.as_ref().unwrap();
-        assert!(position < self.resident);
-        rows.address.wrapping_add((position & !1) * width) as u64
+        rows.address
+            .wrapping_add((position & !1) * width % rows.size) as u64
     }
 
     pub(crate) fn prior_tokens(&self) -> &[u32] {
@@ -285,6 +298,10 @@ impl Session {
 
     pub(crate) fn publish_completed(&mut self, store: &mut Store) -> Result<()> {
         ensure!(self.speculative_start == usize::MAX, "unverified session");
+        if let Some(indexed) = &mut self.indexed {
+            self.activity.published_pages += indexed.seal(store, &self.lock, &self.tokens)?;
+            return Ok(());
+        }
         self.flush_device_rows(store, self.position() / PAGE_ROWS * PAGE_ROWS)?;
         if let Some(pages) = &mut self.shared {
             self.activity.published_pages += self.lock.publish_prefix(
@@ -300,30 +317,32 @@ impl Session {
 
     pub fn commit(mut self, store: &mut Store) -> Result<CacheActivity> {
         self.publish_completed(store)?;
-        self.flush_device_rows(store, self.position())?;
-        if let Some((rows, width)) = &self.index_rows {
-            let bytes = store.allocate(
-                &format!("{}/state/index", self.lock.cache),
-                self.position() * width,
-            )?;
-            rows.download_into(0, bytes)?;
+        if let Some(indexed) = &self.indexed {
+            indexed.commit(store, &self.lock.cache, &self.history, self.position())?;
+        } else {
+            self.flush_device_rows(store, self.position())?;
         }
         if let Some((rows, width)) = &self.paired
             && self.position() % 2 == 1
         {
-            let bytes = store.allocate(
+            let bytes = store.allocate_typed(
                 &format!("{}/state/unpaired", self.lock.cache),
                 width * size_of::<f32>(),
+                &format!("[{width}]float32"),
             )?;
             rows.download_into(
-                (self.position() - 1) * width,
+                (self.position() - 1) * width % rows.size,
                 bytemuck::cast_slice_mut(bytes),
             )?;
         }
-        store.write(
-            &format!("{}/tokens", self.lock.cache),
-            bytemuck::cast_slice(&self.tokens),
-        )?;
+        let tokens = bytemuck::cast_slice(&self.tokens);
+        store
+            .allocate_typed(
+                &format!("{}/tokens", self.lock.cache),
+                tokens.len(),
+                &format!("[{}]uint32", self.tokens.len()),
+            )?
+            .copy_from_slice(tokens);
         store.write(&self.lock.committed, &[])?;
         Ok(self.activity)
     }
@@ -475,19 +494,12 @@ mod tests {
             restoration: Restoration::Checkpoint {
                 resident_rows: 512,
                 paired_width: 1,
-                index_bytes_per_row: 2,
             },
             ..LAYOUT
         };
         let mut request = Session::start(&mut store, "draft", &[3], 5, layout, true)?;
         request.begin_verification();
         let draft = [3, 4, 5, 6, 7];
-        request
-            .index_rows
-            .as_mut()
-            .unwrap()
-            .0
-            .upload(0, &[3, 3, 4, 4, 5, 5, 6, 6, 7, 7])?;
         request
             .paired
             .as_mut()
@@ -500,18 +512,10 @@ mod tests {
         request.advance_device(&draft);
         request.accept(3);
         assert_eq!(request.commit(&mut store)?.written_rows, 3);
-        assert_eq!(
-            store.read("/sessions/draft/cache/state/index")?,
-            [3, 3, 4, 4, 5, 5]
-        );
         let next = Session::start(&mut store, "draft", &[3, 4, 5, 9], 5, layout, true)?;
         let mut row = [0.; 1];
         next.paired.as_ref().unwrap().0.download_into(2, &mut row)?;
         assert_eq!(row, [5.]);
-        assert_eq!(
-            next.index_rows.as_ref().unwrap().0.download(6)?,
-            [3, 3, 4, 4, 5, 5]
-        );
         assert_eq!(next.prior_tokens(), [3, 4, 5]);
         Ok(())
     }

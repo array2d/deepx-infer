@@ -257,6 +257,22 @@ impl<T> Drop for DeviceBuffer<T> {
     }
 }
 
+pub(crate) fn download_bytes(mapping: &super::DeviceMapping, destination: &mut [u8]) -> Result<()> {
+    ensure!(
+        destination.len() <= mapping.bytes(),
+        "mapping download range"
+    );
+    measure!("download", destination.len());
+    check(unsafe {
+        cudaMemcpy(
+            destination.as_mut_ptr().cast(),
+            mapping.address().cast(),
+            destination.len(),
+            2,
+        )
+    })
+}
+
 pub(crate) fn download_layers(
     page: &super::DeviceMapping,
     stride: usize,

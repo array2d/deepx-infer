@@ -41,15 +41,16 @@ def kernel(library, name, pointers, integers):
 
 
 def projections(library):
-    prepare_keys = kernel(library, "prepare_index_keys", 5, 3)
+    prepare_keys = kernel(library, "prepare_index_keys", 4, 3)
     prepare_queries = kernel(library, "prepare_index_queries", 4, 1)
     positions = torch.tensor([0, 1, 126, 127, 510, 511, 512, 1023, 1024, 1025, 4095], device="cuda")
     batch = len(positions)
     records = torch.stack((torch.zeros_like(positions), positions), 1)
     angles = torch.randn(4096, 32, device="cuda")
     angles = torch.stack([angles.sin(), angles.cos()], -1)
-    storage = torch.full((4096, 4, 68), 255, device="cuda", dtype=torch.uint8)
-    tables = torch.full((batch,), storage.data_ptr(), device="cuda", dtype=torch.int64)
+    storage = torch.full((4, 4096, 68), 255, device="cuda", dtype=torch.uint8)
+    table = torch.zeros(258, device="cuda", dtype=torch.int64)
+    records[:, 0] = table.data_ptr()
     for source in range(4):
         offset = int(source < 3)
         keys = torch.randn(batch, 128, device="cuda")
@@ -57,10 +58,13 @@ def projections(library):
         expected = rounded(keys)
         expected = rounded(expected * (expected.square().mean(1, keepdim=True) + 1e-20).sqrt().reciprocal() * gain)
         rotate(expected, angles[(positions - offset).clamp_min(0)])
-        prepare_keys(keys, gain, angles, records, tables, batch, offset, source)
+        table[130 + source * 32] = storage[source].data_ptr()
+        prepare_keys(keys, gain, angles, records, batch, offset, source)
         torch.testing.assert_close(keys, expected, atol=0, rtol=0)
-        torch.testing.assert_close(storage[positions, source], quantize(expected)[1], atol=0, rtol=0)
-    assert (storage[2] == 255).all()
+        complete = (positions + 1) % (offset + 1) == 0
+        rows = positions[complete] // (offset + 1)
+        torch.testing.assert_close(storage[source, rows], quantize(expected)[1][complete], atol=0, rtol=0)
+    assert (storage[:, 2] == 255).all()
     queries = rounded(torch.randn(batch, 32, 128, device="cuda"))
     queries[0, 0, :32] = 0
     queries[0, 1, :8] = torch.tensor([0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5., -6.])
@@ -75,18 +79,25 @@ def projections(library):
 
 
 def selection(library):
-    select = kernel(library, "select_index_history", 6, 3)
+    select = kernel(library, "select_index_history", 6, 5)
     cache = kernel(library, "cache_shared", 5, 5)
     lengths = [511, 512, 513, 1023, 1024, 1025, 1026, 2048, 4095, 4096]
     batch = len(lengths)
     values = torch.randint(-3, 4, (2, 4096, 4, 128), device="cuda").float()
     decoded, packed = quantize(values)
-    packed = packed.view(2, 4096, 4, 68)
-    tables = torch.tensor([packed[i % 2].data_ptr() for i in range(batch)], device="cuda", dtype=torch.int64)
-    pages = torch.empty(32, 44, 128, 512, device="cuda")
-    addresses = torch.tensor([page.data_ptr() for page in pages], device="cuda", dtype=torch.int64)
-    records = torch.tensor([[addresses.data_ptr(), length - 1] for length in lengths], device="cuda", dtype=torch.int64)
-    scores = torch.empty(batch, 4096, device="cuda")
+    packed = packed.view(2, 4096, 4, 68).transpose(1, 2).contiguous()
+    pages = torch.empty(2, 40, 128, 512, device="cuda")
+    memory = torch.empty(4, 4096, 512, device="cuda")
+    tables = torch.zeros(2, 258, device="cuda", dtype=torch.int64)
+    for page in range(2):
+        tables[:, page] = pages[page].data_ptr()
+        for source in range(4):
+            tables[page, 130 + source * 32] = packed[page, source].data_ptr()
+            tables[page, 2 + source * 32] = memory[source].data_ptr()
+    records = torch.tensor([[tables[i % 2].data_ptr(), length - 1] for i, length in enumerate(lengths)],
+                           device="cuda", dtype=torch.int64)
+    scores = torch.empty(batch, 131072, device="cuda")
+    candidates = torch.empty(batch, 2048, device="cuda", dtype=torch.int32)
     rows = torch.empty(batch, 512, device="cuda", dtype=torch.int32)
     history = torch.empty(batch, 641, device="cuda", dtype=torch.int64)
     keys, compressed = torch.randn(2, batch, 512, device="cuda")
@@ -99,13 +110,13 @@ def selection(library):
         weights[-1] = -weights[-1].abs()
         scores.fill_(torch.nan)
         rows.fill_(-1)
-        select(records, tables, query, weights, scores, rows, batch, ratio, source)
+        select(records, query, weights, scores, candidates, rows, batch, ratio, source, int(layer <= 20), 4096)
         cache(records, keys, compressed, history, rows, batch, layer, ratio, 40 + source, int(layer <= 20))
         for sample, length in enumerate(lengths):
             visible = length // ratio
             expected = torch.arange(visible, device="cuda")
             if visible > 512:
-                keys_visible = decoded[sample % 2, ratio - 1:length:ratio, source]
+                keys_visible = decoded[sample % 2, :visible, source]
                 expected_scores = rounded((keys_visible @ query[sample].T).relu() @ weights[sample])
                 torch.testing.assert_close(scores[sample, :visible], expected_scores, atol=0, rtol=0)
                 expected = expected_scores.argsort(stable=True, descending=True)[:512].sort().values
@@ -113,11 +124,74 @@ def selection(library):
             else:
                 assert (rows[sample] == -1).all()
             assert scores[sample, visible:].isnan().all()
-            offsets = (expected + 1) * ratio - 1
-            pointers = addresses[offsets // 128] + ((40 + source) * 128 + offsets % 128) * 2048
+            offsets = torch.arange(length - 128, length, device="cuda")
+            window = tables[0, offsets // 128 % 2] + (layer * 128 + offsets % 128) * 2048
+            assert torch.equal(history[sample, 1:129], window)
+            pointers = memory[source].data_ptr() + expected * 2048
             assert history[sample, 0] == 128 + len(expected)
             assert torch.equal(history[sample, 129:129 + len(expected)], pointers), (layer, length)
     print("visible index selections and addresses passed", 8 * batch)
+
+
+def segments(library):
+    select = kernel(library, "select_index_history", 6, 5)
+    lengths = [4097, 8194, 16383, 16384, 16385, 32767, 32768, 32769, 65537, 131072, 1048575, 1048576]
+    total = lengths[-1]
+    packed = torch.zeros(total, 68, device="cuda", dtype=torch.uint8)
+    packed[:, 64:] = 127
+    codes = torch.randint(0, 8, (total, 4), device="cuda", dtype=torch.uint8)
+    packed[:, 0] = codes[:, 0] | (codes[:, 1] << 4)
+    packed[:, 1] = codes[:, 2] | (codes[:, 3] << 4)
+    features = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.], device="cuda")[codes.long()]
+    addresses = torch.tensor([part.data_ptr() for part in packed.split(32768)], device="cuda", dtype=torch.int64)
+    table = torch.zeros(258, device="cuda", dtype=torch.int64)
+    table[130:] = addresses.repeat(4)
+    batch = len(lengths)
+    records = torch.tensor([[table.data_ptr(), length - 1] for length in lengths], device="cuda", dtype=torch.int64)
+    query = torch.zeros(batch, 32, 128, device="cuda")
+    query[:, :4, :4] = torch.eye(4, device="cuda")
+    weights = torch.zeros(batch, 32, device="cuda")
+    scores = torch.empty(batch, 131072, device="cuda")
+    candidates = torch.empty(batch, 2048, device="cuda", dtype=torch.int32)
+    selected = torch.empty(batch, 512, device="cuda", dtype=torch.int32)
+    cache = kernel(library, "cache_shared", 5, 5)
+    memory = torch.empty(32768 + 32, 512, device="cuda")
+    bases = torch.tensor([memory[i].data_ptr() for i in range(32)], device="cuda", dtype=torch.int64)
+    pages = torch.empty(2, 40, 128, 512, device="cuda")
+    table[2:130] = bases.repeat(4)
+    table[0], table[1] = pages[0].data_ptr(), pages[1].data_ptr()
+    keys, compressed = torch.randn(2, 1, 512, device="cuda")
+    history = torch.empty(1, 641, device="cuda", dtype=torch.int64)
+    shortlist = {}
+    for layer in (2, 8, 14, 20, 24, 28, 32, 36):
+        source = min(3, (layer - 2) // 6)
+        ratio = 2 if layer < 20 else 1
+        weights[:, :4] = torch.tensor([layer - 22, 8, -32, 10], device="cuda")
+        expected = rounded(features @ weights[0, :4])
+        select(records, query, weights, scores, candidates, selected, batch, ratio, source, int(layer <= 20), total)
+        for sample, length in enumerate(lengths):
+            visible = length // ratio
+            values = expected[:visible]
+            if layer == 20 and visible > 16384:
+                padded = torch.nn.functional.pad(values, (0, -visible % 8), value=-torch.inf)
+                peaks = padded.view(-1, 8).amax(1)
+                peaks[-1] = torch.inf
+                kept = peaks.argsort(stable=True, descending=True)[:2048].sort().values
+                assert torch.equal(kept, candidates[sample]), (layer, length, "blocks")
+                shortlist[length] = torch.zeros_like(peaks, dtype=torch.bool)
+                shortlist[length][kept] = True
+            if layer > 20 and visible > 16384:
+                values = values.masked_fill(~shortlist[length].repeat_interleave(8)[:visible], -torch.inf)
+            rows = values.argsort(stable=True, descending=True)[:512].sort().values
+            assert torch.equal(rows, selected[sample]), (layer, length, "rows", (rows != selected[sample]).sum().item())
+        cache(records[-1:], keys, compressed, history, selected[-1:], 1, layer, ratio, 40 + source, int(layer <= 20))
+        assert history[0, 0] == 640
+        assert torch.equal(history[0, 129:], bases[rows // 32768] + (rows % 32768) * 2048)
+        if layer <= 20:
+            from deepseek_attention import quantized_compression
+            last = 32767 + (total // ratio - 1) // 32768
+            assert torch.equal(memory[last], quantized_compression(compressed)[0])
+    print("segmented index comparisons passed", len(lengths) * 8)
 
 
 if __name__ == "__main__":
@@ -126,3 +200,4 @@ if __name__ == "__main__":
     library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
     projections(library)
     selection(library)
+    segments(library)

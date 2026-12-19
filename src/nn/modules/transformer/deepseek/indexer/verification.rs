@@ -23,17 +23,25 @@ fn verify(store: &mut Store, device: i32) -> Result<()> {
     projections.open_indexer(store, device)?;
     let mut indexer = Indexer::new(1)?;
     let mut records = DeviceBuffer::<u64>::mapped(2)?;
-    let mut angles = DeviceBuffer::new(CONTEXT * 64)?;
+    let extent = 4096;
+    let mut angles = DeviceBuffer::new(extent * 64)?;
     angles.upload(
         0,
-        (0..CONTEXT)
+        (0..extent)
             .map(|position| rotations(position, true))
             .collect::<Vec<_>>()
             .as_flattened(),
     )?;
-    let mut table = DeviceBuffer::<u8>::new(CONTEXT * ROW_BYTES)?;
+    let mut table = DeviceBuffer::<u8>::new(extent * index::KEY_BYTES * 4)?;
     table.upload(0, &vec![0; table.size])?;
-    indexer.tables.host_mut(1)?[0] = table.address as u64;
+    let mut addresses = DeviceBuffer::<u64>::mapped(258)?;
+    for source in 0..4 {
+        addresses.host_mut(258)?[130 + source * 32] = table
+            .address
+            .wrapping_add(source * extent * index::KEY_BYTES)
+            as u64;
+    }
+    records.host_mut(2)?[0] = addresses.address as u64;
     let mut hidden = DeviceBuffer::new(experts::WIDTH)?;
     let mut latent = DeviceBuffer::new(LATENT)?;
     let mut compressed = DeviceBuffer::new(HEAD)?;
@@ -48,6 +56,7 @@ fn verify(store: &mut Store, device: i32) -> Result<()> {
             rotations: angles.address,
             records: records.address,
             ratio,
+            extent,
             source: source as i32,
         };
         let graph = Graph::define(|_| {
@@ -103,8 +112,11 @@ fn verify(store: &mut Store, device: i32) -> Result<()> {
                 let gain = column(store, &format!("{root}/k_norm"), 1, 0)?;
                 normalize(&mut key, &gain);
                 rotate(&mut key, &rotations(position + 1 - ratio as usize, true));
-                let mut packed = [0; KEY_BYTES];
-                table.download_into(position * ROW_BYTES + source * KEY_BYTES, &mut packed)?;
+                let mut packed = [0; index::KEY_BYTES];
+                table.download_into(
+                    (source * extent + position / ratio as usize) * index::KEY_BYTES,
+                    &mut packed,
+                )?;
                 let reference = index::encode_key(&key);
                 ensure!(packed == reference, "packed key at {layer}/{position}");
             }

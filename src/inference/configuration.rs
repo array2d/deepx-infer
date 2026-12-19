@@ -6,7 +6,15 @@ use std::ptr::NonNull;
 pub(crate) const BATCH_LIMIT: usize = 32;
 
 trait Parameter: Sized {
+    const LANGTYPE: &'static str;
     type Binding;
+    fn publish(&self, store: &mut Store, path: &str) -> Result<()> {
+        let bytes = self.bytes();
+        store
+            .allocate_typed(path, bytes.len(), Self::LANGTYPE)?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
     fn bind(store: &mut Store, path: &'static str) -> Result<Self::Binding>;
     fn read(store: &mut Store, binding: &Self::Binding) -> Result<Self>;
     fn update(&self, store: &mut Store, binding: &mut Self::Binding) -> Result<()>;
@@ -14,8 +22,9 @@ trait Parameter: Sized {
 }
 
 macro_rules! numbers {
-    ($($kind:ty),+) => {$(
+    ($($kind:ty => $langtype:literal),+) => {$(
         impl Parameter for $kind {
+            const LANGTYPE: &'static str = $langtype;
             type Binding = NonNull<[u8]>;
 
             fn bind(store: &mut Store, path: &'static str) -> Result<Self::Binding> {
@@ -39,9 +48,13 @@ macro_rules! numbers {
     )+};
 }
 
-numbers!(usize, u64, u16, f32, f64, bool);
+numbers!(
+    usize => "uint64", u64 => "uint64", u16 => "uint16",
+    f32 => "float32", f64 => "float64", bool => "bool"
+);
 
 impl Parameter for String {
+    const LANGTYPE: &'static str = "[]char/utf8";
     type Binding = &'static str;
 
     fn bind(_: &mut Store, path: &'static str) -> Result<Self::Binding> {
@@ -53,7 +66,7 @@ impl Parameter for String {
     }
 
     fn update(&self, store: &mut Store, path: &mut Self::Binding) -> Result<()> {
-        store.write(path, self.as_bytes())
+        self.publish(store, path)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -76,7 +89,7 @@ macro_rules! parameters {
 
         impl Configuration {
             fn write(&self, store: &mut Store) -> Result<()> {
-                $(store.write($path, self.$field.bytes())?;)+
+                $(self.$field.publish(store,$path)?;)+
                 Ok(())
             }
         }

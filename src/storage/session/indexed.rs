@@ -1,0 +1,515 @@
+use super::{
+    CacheActivity, DeviceHistory, Layout, PAGE_ROWS, Restoration, SessionLock, Store,
+    shared_prefix::{PageHash, directory, published},
+};
+use crate::{
+    nn::modules::transformer::deepseek::{
+        HEAD as WIDTH, PAIRED_WIDTH, SOURCES,
+        experts::LAYERS,
+        index::{KEY_BYTES, SEGMENT_ROWS},
+    },
+    storage::{
+        DeviceMapping,
+        cuda_memory::{DeviceBuffer, download_bytes, download_layers},
+    },
+};
+use anyhow::{Result, ensure};
+use sha2::{Digest, Sha256};
+
+const SEGMENTS: usize = 32;
+const WINDOW_PAGES: usize = 2;
+pub(super) const WINDOW: usize = PAGE_ROWS * WINDOW_PAGES;
+const TABLE_SIZE: usize = WINDOW_PAGES + SOURCES.len() * SEGMENTS * 2;
+
+impl Layout {
+    pub(crate) const DEEPSEEK_INDEXED: Self = Self {
+        layers: LAYERS,
+        stride: WIDTH,
+        restoration: Restoration::Indexed {
+            paired_width: PAIRED_WIDTH,
+        },
+    };
+}
+
+fn ratio(source: usize) -> usize {
+    if source == 3 { 1 } else { 2 }
+}
+
+fn objects(rows: usize) -> [(&'static str, usize, String); 2] {
+    [
+        (
+            "compressed",
+            rows * WIDTH * 4,
+            format!("[{rows}][{WIDTH}]float32"),
+        ),
+        (
+            "index",
+            rows * KEY_BYTES,
+            format!("[{rows}][{KEY_BYTES}]uint8"),
+        ),
+    ]
+}
+
+struct Segment {
+    compressed: DeviceMapping,
+    index: DeviceMapping,
+}
+
+impl Segment {
+    fn allocate(rows: usize) -> Result<Self> {
+        Ok(Self {
+            compressed: DeviceMapping::allocate(rows * WIDTH)?,
+            index: DeviceMapping::allocate_bytes(rows * KEY_BYTES)?,
+        })
+    }
+
+    fn checkpoint(
+        &self,
+        store: &mut Store,
+        root: &str,
+        source: usize,
+        number: usize,
+        rows: usize,
+    ) -> Result<()> {
+        for ((kind, bytes, langtype), mapping) in objects(rows)
+            .into_iter()
+            .zip([&self.compressed, &self.index])
+        {
+            let key = format!("{root}/{kind}/{source}/{number}");
+            download_bytes(mapping, store.allocate_typed(&key, bytes, &langtype)?)?;
+            if rows == SEGMENT_ROWS {
+                mapping.publish_typed(store, &format!("{key}/device"), &langtype)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reopen(
+        store: &mut Store,
+        root: &str,
+        source: usize,
+        number: usize,
+        rows: usize,
+        capacity: usize,
+        activity: &mut CacheActivity,
+    ) -> Result<Self> {
+        let [compressed, index] = objects(rows);
+        let mut load = |(kind, bytes, langtype): (&str, usize, String)| -> Result<DeviceMapping> {
+            let key = format!("{root}/{kind}/{source}/{number}");
+            let device = format!("{key}/device");
+            if rows == SEGMENT_ROWS
+                && let Some(mapping) = store.open_device_bytes(&device, bytes)?
+            {
+                activity.device_page_hits += 1;
+                return Ok(mapping);
+            }
+            let contents = store.read(&key)?;
+            ensure!(contents.len() == bytes, "invalid segment {key}");
+            let mut mapping = DeviceMapping::allocate_bytes(bytes / rows * capacity)?;
+            mapping.upload_bytes(0, contents)?;
+            if rows == SEGMENT_ROWS {
+                mapping.publish_typed(store, &device, &langtype)?;
+            }
+            activity.restored_bytes += bytes;
+            Ok(mapping)
+        };
+        Ok(Self {
+            compressed: load(compressed)?,
+            index: load(index)?,
+        })
+    }
+}
+
+pub(super) struct IndexedHistory {
+    capacity: usize,
+    sources: [Vec<Segment>; 4],
+    addresses: DeviceBuffer<u64>,
+    mapped: [usize; 4],
+    shared: Vec<PageHash>,
+}
+
+fn window(position: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let start = position.saturating_sub(PAGE_ROWS);
+    (start / PAGE_ROWS..position.div_ceil(PAGE_ROWS))
+        .enumerate()
+        .map(move |(piece, page)| {
+            let first = start.max(page * PAGE_ROWS);
+            (
+                piece,
+                first % WINDOW,
+                position.min((page + 1) * PAGE_ROWS) - first,
+            )
+        })
+}
+
+impl IndexedHistory {
+    pub(super) fn reopen(
+        store: &mut Store,
+        lock: &SessionLock,
+        history: &mut DeviceHistory,
+        position: usize,
+        capacity: usize,
+        activity: &mut CacheActivity,
+    ) -> Result<Self> {
+        ensure!(
+            capacity <= SEGMENTS * SEGMENT_ROWS && history.layers == LAYERS,
+            "invalid DeepSeek indexed layout"
+        );
+        let shared = lock.owned(store)?;
+        ensure!(
+            shared.len() == position / SEGMENT_ROWS,
+            "invalid index segment count"
+        );
+        let mut indexed = Self {
+            capacity,
+            sources: Default::default(),
+            addresses: DeviceBuffer::new(TABLE_SIZE)?,
+            mapped: [0; 4],
+            shared,
+        };
+        for (piece, start, count) in window(position) {
+            let data = store.read(&format!("{}/window/{piece}", lock.cache))?;
+            ensure!(
+                data.len() == count * LAYERS * WIDTH * 4,
+                "invalid window checkpoint"
+            );
+            for (layer, rows) in bytemuck::cast_slice::<_, f32>(data)
+                .chunks_exact(count * WIDTH)
+                .enumerate()
+            {
+                history.upload(layer, start, rows)?;
+            }
+            activity.restored_bytes += data.len();
+        }
+        for (source, layer) in SOURCES.into_iter().enumerate() {
+            let length = position / ratio(source);
+            for number in 0..length.div_ceil(SEGMENT_ROWS) {
+                let rows = (length - number * SEGMENT_ROWS).min(SEGMENT_ROWS);
+                let capacity = indexed.segment_rows(source, number);
+                let segment = if rows == SEGMENT_ROWS {
+                    let _guard = store.lock("prefixes")?;
+                    let root = directory(&indexed.shared[(number + 1) * ratio(source) - 1]);
+                    Segment::reopen(store, &root, layer, number, rows, capacity, activity)?
+                } else {
+                    Segment::reopen(store, &lock.cache, layer, number, rows, capacity, activity)?
+                };
+                indexed.sources[source].push(segment);
+            }
+        }
+        let mut slots = [0; TABLE_SIZE];
+        for (slot, page) in slots.iter_mut().zip(&history.pages) {
+            *slot = page.address() as u64;
+        }
+        indexed.addresses.upload(0, &slots)?;
+        Ok(indexed)
+    }
+
+    fn segment_rows(&self, source: usize, number: usize) -> usize {
+        (self.capacity / ratio(source) - number * SEGMENT_ROWS).min(SEGMENT_ROWS)
+    }
+
+    pub(super) fn table(&mut self, end: usize, peers: &[i32]) -> Result<u64> {
+        ensure!(end <= self.capacity, "indexed history capacity");
+        for source in 0..4 {
+            let count = (end / ratio(source)).div_ceil(SEGMENT_ROWS);
+            for number in self.mapped[source]..count {
+                if number == self.sources[source].len() {
+                    let segment = Segment::allocate(self.segment_rows(source, number))?;
+                    self.sources[source].push(segment);
+                }
+                let segment = &self.sources[source][number];
+                segment.compressed.share(peers)?;
+                let slot = WINDOW_PAGES + source * SEGMENTS + number;
+                self.addresses
+                    .upload(slot, &[segment.compressed.address() as u64])?;
+                self.addresses.upload(
+                    slot + SOURCES.len() * SEGMENTS,
+                    &[segment.index.address() as u64],
+                )?;
+                self.mapped[source] += 1;
+            }
+        }
+        Ok(self.addresses.address as u64)
+    }
+
+    pub(super) fn seal(
+        &mut self,
+        store: &mut Store,
+        lock: &SessionLock,
+        tokens: &[u32],
+    ) -> Result<usize> {
+        let mut created = 0;
+        while self.shared.len() < tokens.len() / SEGMENT_ROWS {
+            let start = self.shared.len() * SEGMENT_ROWS;
+            let block = &tokens[start..start + SEGMENT_ROWS];
+            let mut digest = Sha256::new();
+            digest.update(self.shared.last().copied().unwrap_or([0; 32]));
+            digest.update(bytemuck::cast_slice::<_, u8>(block));
+            let hash = digest.finalize().into();
+            let root = directory(&hash);
+            let _guard = store.lock("prefixes")?;
+            let mut next = self.shared.clone();
+            next.push(hash);
+            lock.replace_owners(store, &self.shared, &next)?;
+            if !published(store, &root, block)? {
+                for (source, layer) in SOURCES.into_iter().enumerate() {
+                    if next.len().is_multiple_of(ratio(source)) {
+                        let number = next.len() / ratio(source) - 1;
+                        self.sources[source][number].checkpoint(
+                            store,
+                            &root,
+                            layer,
+                            number,
+                            SEGMENT_ROWS,
+                        )?;
+                    }
+                }
+                store
+                    .allocate_typed(
+                        &format!("{root}/tokens"),
+                        SEGMENT_ROWS * 4,
+                        &format!("[{SEGMENT_ROWS}]uint32"),
+                    )?
+                    .copy_from_slice(bytemuck::cast_slice(block));
+                created += 1;
+            }
+            self.shared = next;
+        }
+        Ok(created)
+    }
+
+    pub(super) fn commit(
+        &self,
+        store: &mut Store,
+        root: &str,
+        history: &DeviceHistory,
+        position: usize,
+    ) -> Result<()> {
+        for branch in ["window", "compressed", "index"] {
+            store.delete_tree(&format!("{root}/{branch}/"))?;
+        }
+        for (piece, start, count) in window(position) {
+            let data = download_layers(
+                &history.pages[start / PAGE_ROWS],
+                WIDTH,
+                start % PAGE_ROWS,
+                count,
+                LAYERS,
+            )?;
+            let bytes = store.allocate_typed(
+                &format!("{root}/window/{piece}"),
+                data.len() * 4,
+                &format!("[{LAYERS}][{count}][{WIDTH}]float32"),
+            )?;
+            bytes.copy_from_slice(bytemuck::cast_slice(&data));
+        }
+        for (source, layer) in SOURCES.into_iter().enumerate() {
+            let length = position / ratio(source);
+            let rows = length % SEGMENT_ROWS;
+            if rows > 0 {
+                let number = length / SEGMENT_ROWS;
+                self.sources[source][number].checkpoint(store, root, layer, number, rows)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::session::{Session, fork, release};
+    const LAYOUT: Layout = Layout::DEEPSEEK_INDEXED;
+
+    #[test]
+    #[ignore = "requires six GiB of free device memory"]
+    fn million_token_history_is_allocated_by_segment() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let limit = SEGMENT_ROWS * SEGMENTS;
+        let mut request = Session::start(&mut store, "capacity", &[3], limit, LAYOUT, false)?;
+        let table = request.attention_table(1, &[])?;
+        let history = request.indexed.as_ref().unwrap();
+        assert_eq!(history.sources.each_ref().map(Vec::len), [0, 0, 0, 1]);
+        for end in (32..=limit).step_by(32) {
+            assert_eq!(request.attention_table(end, &[])?, table);
+            request.advance_device(&[3; 32]);
+        }
+        let history = request.indexed.as_ref().unwrap();
+        assert_eq!(history.sources.each_ref().map(Vec::len), [16, 16, 16, 32]);
+        let slots = history.addresses.download(TABLE_SIZE)?;
+        let mut bytes = 0;
+        for (source, segments) in history.sources.iter().enumerate() {
+            for (number, segment) in segments.iter().enumerate() {
+                let offset = WINDOW_PAGES + source * SEGMENTS + number;
+                assert_eq!(slots[offset], segment.compressed.address() as u64);
+                assert_eq!(
+                    slots[offset + SOURCES.len() * SEGMENTS],
+                    segment.index.address() as u64
+                );
+                bytes += segment.compressed.bytes() + segment.index.bytes();
+            }
+        }
+        assert_eq!(bytes, 5_546_967_040);
+        let window: usize = request.history.pages.iter().map(DeviceMapping::bytes).sum();
+        let pairs = request.paired.as_ref().unwrap().0.size * 4;
+        assert_eq!((window, pairs), (20 * 1024 * 1024, 64 * 3072 * 4));
+        println!(
+            "full indexed history rows={limit} segment_bytes={bytes} window_bytes={window} pair_bytes={pairs}"
+        );
+        assert!(request.attention_table(limit + 1, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn private_tail_survives_rejection_and_reopen() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let mut session = Session::start(&mut store, "original", &[7], 1050, LAYOUT, true)?;
+        assert!(Session::start(&mut store, "original", &[7], 1050, LAYOUT, true).is_err());
+        session.advance_device(&[7; 1024]);
+        session.begin_verification();
+        session.attention_table(1033, &[])?;
+        let indexed = session.indexed.as_mut().unwrap();
+        for source in 0..4 {
+            let segment = &mut indexed.sources[source][0];
+            let count = 1033 / ratio(source);
+            segment
+                .index
+                .upload_bytes(0, &vec![source as u8 + 1; count * KEY_BYTES])?;
+            segment
+                .compressed
+                .upload(0, &vec![source as f32 + 1.; count * WIDTH])?;
+        }
+        for page in &mut session.history.pages {
+            page.upload(0, &vec![7.; page.elements()])?;
+        }
+        session.paired.as_mut().unwrap().0.upload(0, &[8.; 3072])?;
+        session.advance_device(&[7; 9]);
+        session.accept(1025);
+        session.commit(&mut store)?;
+        assert_eq!(
+            store.read("/sessions/original/cache/index/2/0")?.len(),
+            512 * KEY_BYTES
+        );
+        assert_eq!(
+            store.read("/sessions/original/cache/index/20/0")?.len(),
+            1025 * KEY_BYTES
+        );
+        fork(&mut store, "original", "copy")?;
+        release(&mut store, "original")?;
+        let mut copy = Session::start(&mut store, "copy", &[7; 1026], 2050, LAYOUT, true)?;
+        assert_eq!(copy.position(), 1025);
+        assert_eq!(copy.paired.as_ref().unwrap().0.download(3072)?, [8.; 3072]);
+        let table = copy.attention_table(1026, &[])?;
+        assert_ne!(table, 0);
+        for (piece, start, count) in window(1025) {
+            let data = download_layers(
+                &copy.history.pages[start / PAGE_ROWS],
+                WIDTH,
+                start % PAGE_ROWS,
+                count,
+                LAYERS,
+            )?;
+            assert!(data.iter().all(|&v| v == 7.), "window piece {piece}");
+        }
+        for source in 0..4 {
+            let segment = &copy.indexed.as_ref().unwrap().sources[source][0];
+            let mut values = vec![0; (1025 / ratio(source)) * KEY_BYTES];
+            download_bytes(&segment.index, &mut values)?;
+            assert!(values.iter().all(|&v| v == source as u8 + 1));
+        }
+        drop(copy);
+        release(&mut store, "copy")
+    }
+
+    #[test]
+    #[ignore = "requires CUDA device sharing across processes"]
+    fn sealed_segments_survive_fork_and_owner_exit() -> Result<()> {
+        let length = SEGMENT_ROWS * 2;
+        let tokens = vec![3; length + 1];
+        if let Some(path) = std::env::var_os("INKSTONE_SEGMENT_READER") {
+            let mut reader = Store::open(std::path::Path::new(&path))?;
+            let mut copy = Session::start(&mut reader, "copy", &tokens, length + 2, LAYOUT, true)?;
+            assert_eq!(copy.position(), length);
+            copy.attention_table(length + 1, &[])?;
+            let hits = copy.activity.device_page_hits;
+            println!("shared mappings {hits}");
+            for (source, segments) in copy.indexed.as_ref().unwrap().sources.iter().enumerate() {
+                for (number, segment) in segments.iter().take(2 / ratio(source)).enumerate() {
+                    let mut data = [0; KEY_BYTES];
+                    download_bytes(&segment.index, &mut data)?;
+                    assert_eq!(data, [1 + (source * 2 + number) as u8; KEY_BYTES]);
+                    let mut values = [0u8; 4];
+                    download_bytes(&segment.compressed, &mut values)?;
+                    assert_eq!(
+                        f32::from_ne_bytes(values),
+                        1. + (source * 2 + number) as f32
+                    );
+                }
+            }
+            copy.commit(&mut reader)?;
+            if std::env::var_os("INKSTONE_OWNER_LIVE").is_some() {
+                assert_eq!(hits, 10);
+            }
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let mut session = Session::start(&mut store, "writer", &[3], length + 2, LAYOUT, true)?;
+        session.attention_table(32, &[])?;
+        assert_eq!(
+            session
+                .indexed
+                .as_ref()
+                .unwrap()
+                .sources
+                .each_ref()
+                .map(Vec::len),
+            [1, 1, 1, 1]
+        );
+        session.advance_device(&tokens[..length - 1]);
+        session.attention_table(length, &[])?;
+        let indexed = session.indexed.as_mut().unwrap();
+        for (source, segments) in indexed.sources.iter_mut().enumerate() {
+            for (number, segment) in segments.iter_mut().enumerate() {
+                segment.index.upload_bytes(
+                    0,
+                    &vec![1 + (source * 2 + number) as u8; SEGMENT_ROWS * KEY_BYTES],
+                )?;
+                segment.compressed.upload(
+                    0,
+                    &vec![1. + (source * 2 + number) as f32; SEGMENT_ROWS * WIDTH],
+                )?;
+            }
+        }
+        session.history.pages[1].upload(0, &vec![7.; PAGE_ROWS * WIDTH * LAYERS])?;
+        session.advance_device(&[3]);
+        assert_eq!(session.commit(&mut store)?.published_pages, 2);
+        fork(&mut store, "writer", "copy")?;
+        release(&mut store, "writer")?;
+        let child = |live: bool| -> Result<()> {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "storage::session::indexed::tests::sealed_segments_survive_fork_and_owner_exit",
+                    "--nocapture",
+                ])
+                .env("INKSTONE_SEGMENT_READER", directory.path());
+            if live {
+                command.env("INKSTONE_OWNER_LIVE", "1");
+            }
+            ensure!(command.status()?.success(), "segment reader failed");
+            Ok(())
+        };
+        child(true)?;
+        drop(store);
+        child(false)?;
+        let mut store = Store::open(directory.path())?;
+        release(&mut store, "copy")?;
+        assert!(!store.has_children("/prefixes/")?);
+        Ok(())
+    }
+}

@@ -58,6 +58,7 @@ impl Session {
                             let source = match layout.restoration {
                                 Restoration::CommonPrefix => format!("{path}/layers"),
                                 Restoration::Checkpoint { .. } => private,
+                                Restoration::Indexed { .. } => unreachable!(),
                             };
                             let mapping = load_page(store, &source, layout, rows)?;
                             mapping.publish(store, &key)?;

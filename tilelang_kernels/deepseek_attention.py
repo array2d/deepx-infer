@@ -28,87 +28,141 @@ def index_score(packed, row, query, weights, sample, lane):
     return language.Cast("float32", language.Cast("bfloat16", score[0]))
 
 
+@language.macro
+def segment_address(records, sample, base, source, row):
+    table = language.make_tensor_from_addr(records[sample, 0], (258,), "uint64")
+    return table[base + source * 32 + row // 32768]
+
+
 @language.prim_func
 def score_index_history(
     records: language.Tensor((batch, 2), "uint64"),
-    tables: language.Tensor((batch,), "uint64"),
     queries: language.Tensor((batch, 32, 128), "float32"),
     weights: language.Tensor((batch, 32), "float32"),
-    scores: language.Tensor((batch, 4096), "float32"),
+    scores: language.Tensor((batch, 131072), "float32"),
+    candidates: language.Tensor((batch, 2048), "int32"),
     ratio: language.int32,
     source: language.int32,
+    peaks: language.int32,
+    groups: language.int32,
 ):
-    with language.Kernel(512, batch, threads=256) as (block, sample):
+    with language.Kernel(groups, batch, threads=256) as (block, sample):
         thread = language.get_thread_binding()
-        slot = block * 8 + thread // 32
-        length = language.Cast("int32", records[sample, 1]) + 1
-        visible = length // ratio
-        if visible > 512 and slot < visible:
-            table = language.make_tensor_from_addr(tables[sample], (length * 4, 68), "uint8")
-            row = (slot + 1) * ratio - 1
-            value = index_score(table, row * 4 + source, queries, weights, sample, thread % 32)
-            if thread % 32 == 0:
-                scores[sample, slot] = value
+        visible = language.truncdiv(language.Cast("int32", records[sample, 1]) + 1, ratio)
+        limit = language.if_then_else(source == 3, 2048, 512)
+        restricted = visible > limit * 8
+        values = language.alloc_shared((8,), "float32")
+        if visible > 512 and (peaks == 0 or restricted) and block * 8 < visible:
+            group = language.if_then_else(peaks == 0 and restricted, candidates[sample, block], block)
+            row = group * 8 + thread // 32
+            if row < visible:
+                address = segment_address(records, sample, 130, source, row)
+                table = language.make_tensor_from_addr(address, (32768, 68), "uint8")
+                value = index_score(table, row % 32768, queries, weights, sample, thread % 32)
+                if thread % 32 == 0:
+                    if peaks != 0:
+                        values[thread // 32] = value
+                    else:
+                        scores[sample, block * 8 + thread // 32] = value
+            if peaks != 0:
+                language.sync_threads()
+                if thread < 32:
+                    item = language.if_then_else(thread < language.min(8, visible - block * 8),
+                                                 values[thread % 8], -language.infinity("float32"))
+                    peak = language.warp_reduce_max(item)
+                    if thread == 0:
+                        scores[sample, block] = language.if_then_else(
+                            source == 3 and (block + 1) * 8 >= visible, language.infinity("float32"), peak)
+
+
+@language.macro
+def score_order(value):
+    bits = language.if_then_else(value == 0.0, 0, language.reinterpret("int32", value) >> 16)
+    return (bits ^ ((bits >> 31) & 32767)) + 32768
 
 
 @language.prim_func
 def select_index_rows(
     records: language.Tensor((batch, 2), "uint64"),
-    scores: language.Tensor((batch, 4096), "float32"),
+    scores: language.Tensor((batch, 131072), "float32"),
+    candidates: language.Tensor((batch, 2048), "int32"),
     selected: language.Tensor((batch, 512), "int32"),
     ratio: language.int32,
+    source: language.int32,
+    peaks: language.int32,
 ):
     with language.Kernel(batch, threads=256) as sample:
         thread = language.get_thread_binding()
-        visible = (language.Cast("int32", records[sample, 1]) + 1) // ratio
-        if visible > 512:
-            priorities = language.alloc_local((16,), "int32")
-            counts = language.alloc_shared((128,), "int32")
-            threshold = language.alloc_local((1,), "int32")
-            threshold[0] = 0
-            for part in language.unroll(16):
-                slot = part * 256 + thread
-                priorities[part] = 0
-                if slot < visible:
-                    value = scores[sample, slot]
-                    bits = language.if_then_else(value == 0.0, 0, language.reinterpret("int32", value) >> 16)
-                    order = (bits ^ ((bits >> 31) & 32767)) + 32768
-                    priorities[part] = (order << 12) | (4095 - slot)
-            for bit in language.serial(28):
-                pivot = threshold[0] | (1 << (27 - bit))
-                above = language.alloc_local((1,), "int32")
-                above[0] = 0
-                for part in language.unroll(16):
-                    above[0] += language.Cast("int32", priorities[part] >= pivot)
-                subtotal = language.warp_reduce_sum(above[0])
-                if thread % 32 == 0:
-                    counts[thread // 32] = subtotal
+        visible = language.truncdiv(language.Cast("int32", records[sample, 1]) + 1, ratio)
+        limit = language.if_then_else(source == 3, 2048, 512)
+        restricted = visible > limit * 8
+        if visible > 512 and (peaks == 0 or restricted):
+            available = language.ceildiv(visible, 8)
+            last = language.if_then_else(peaks == 0 and restricted, candidates[sample, limit - 1], available - 1)
+            missing = language.if_then_else(last == available - 1, available * 8 - visible, 0)
+            count = language.if_then_else(peaks != 0, available, language.min(available, limit) * 8 - missing)
+            buckets = language.alloc_shared((256,), "int32")
+            state = language.alloc_shared((2,), "int32")
+            if thread == 0:
+                state[0] = 0
+                state[1] = language.if_then_else(peaks != 0, limit, 512)
+            for pass_number in language.unroll(2):
+                buckets[thread] = 0
                 language.sync_threads()
-                total = language.alloc_local((1,), "int32")
-                total[0] = 0
-                for group in language.unroll(8):
-                    total[0] += counts[group]
+                for part in language.serial(language.ceildiv(count, 256)):
+                    slot = part * 256 + thread
+                    if slot < count:
+                        order = score_order(scores[sample, slot])
+                        if pass_number == 0 or order >> 8 == state[0] >> 8:
+                            language.atomic_add(buckets[(order >> ((1 - pass_number) * 8)) & 255], 1)
                 language.sync_threads()
-                if total[0] >= 512:
-                    threshold[0] = pivot
-            masks = language.alloc_local((16,), "uint32")
-            for part in language.unroll(16):
-                masks[part] = language.Cast("uint32", language.ballot_sync(priorities[part] >= threshold[0]))
-                if thread % 32 == 0:
-                    counts[part * 8 + thread // 32] = language.call_extern("int32", "__popc", masks[part])
+                if thread == 0:
+                    remaining = language.alloc_local((1,), "int32")
+                    remaining[0] = state[1]
+                    for digit in language.serial(256):
+                        if remaining[0] > 0:
+                            size = buckets[255 - digit]
+                            if remaining[0] <= size:
+                                state[0] += (255 - digit) << ((1 - pass_number) * 8)
+                                state[1] = remaining[0]
+                            remaining[0] -= size
+                language.sync_threads()
+            start = language.truncdiv(count * thread, 256)
+            end = language.truncdiv(count * (thread + 1), 256)
+            totals = language.alloc_local((1,), "int32")
+            totals[0] = 0
+            for slot in language.serial(start, end):
+                order = score_order(scores[sample, slot])
+                totals[0] += language.if_then_else(order > state[0], 65536, language.Cast("int32", order == state[0]))
+            buckets[thread] = totals[0]
             language.sync_threads()
             if thread == 0:
-                offset = language.alloc_local((1,), "int32")
-                offset[0] = 0
-                for group in language.serial(128):
-                    offset[0] += counts[group]
-                    counts[group] = offset[0] - counts[group]
+                prefix = language.alloc_local((1,), "int32")
+                ties = language.alloc_local((1,), "int32")
+                prefix[0] = 0
+                ties[0] = state[1]
+                for group in language.serial(256):
+                    size = language.alloc_local((1,), "int32")
+                    size[0] = buckets[group]
+                    buckets[group] = (prefix[0] << 16) | ties[0]
+                    kept = language.min(ties[0], size[0] & 65535)
+                    prefix[0] += (size[0] >> 16) + kept
+                    ties[0] -= kept
             language.sync_threads()
-            lower = (language.uint32(1) << (thread % 32)) - language.uint32(1)
-            for part in language.unroll(16):
-                if priorities[part] >= threshold[0]:
-                    rank = counts[part * 8 + thread // 32] + language.call_extern("int32", "__popc", masks[part] & lower)
-                    selected[sample, rank] = part * 256 + thread
+            rank = language.alloc_local((1,), "int32")
+            allowance = language.alloc_local((1,), "int32")
+            rank[0] = buckets[thread] >> 16
+            allowance[0] = buckets[thread] & 65535
+            for slot in language.serial(start, end):
+                order = score_order(scores[sample, slot])
+                if order > state[0] or (order == state[0] and allowance[0] > 0):
+                    if peaks != 0:
+                        candidates[sample, rank[0]] = slot
+                    else:
+                        selected[sample, rank[0]] = language.if_then_else(
+                            restricted, candidates[sample, slot // 8] * 8 + slot % 8, slot)
+                    rank[0] += 1
+                    allowance[0] -= language.Cast("int32", order == state[0])
 
 
 @language.prim_func
@@ -169,7 +223,7 @@ def rotation(channels):
     @language.prim_func
     def rotate_heads(
         queries: language.Tensor((batch, heads, channels), "float32"),
-        rotations: language.Tensor((4096, 32, 2), "float32"),
+        rotations: language.Tensor((1048576, 32, 2), "float32"),
         records: language.Tensor((batch, 2), "uint64"),
         direction: language.float32,
         offset: language.int32,
@@ -225,7 +279,6 @@ def index_code(value, code, exponent):
 def encode_index_keys(
     keys: language.Tensor((batch, 128), "float32"),
     records: language.Tensor((batch, 2), "uint64"),
-    tables: language.Tensor((batch,), "uint64"),
     source: language.int32,
 ):
     with language.Kernel(batch, threads=128) as sample:
@@ -233,13 +286,17 @@ def encode_index_keys(
         code = language.alloc_local((1,), "int32")
         exponent = language.alloc_local((1,), "int32")
         position = language.Cast("int32", records[sample, 1])
-        packed = language.make_tensor_from_addr(tables[sample], (position + 1, 4, 68), "uint8")
+        ratio = language.if_then_else(source == 3, 1, 2)
+        row = language.truncdiv(position, ratio)
         index_code(keys[sample, thread], code, exponent)
         high = language.shfl_xor(code[0], 1, 32)
-        if thread % 2 == 0:
-            packed[position, source, thread // 2] = language.Cast("uint8", code[0] | (high << 4))
-        if thread % 32 == 0:
-            packed[position, source, 64 + thread // 32] = language.Cast("uint8", exponent[0])
+        if position % ratio == ratio - 1:
+            address = segment_address(records, sample, 130, source, row)
+            packed = language.make_tensor_from_addr(address, (32768, 68), "uint8")
+            if thread % 2 == 0:
+                packed[row % 32768, thread // 2] = language.Cast("uint8", code[0] | (high << 4))
+            if thread % 32 == 0:
+                packed[row % 32768, 64 + thread // 32] = language.Cast("uint8", exponent[0])
 
 
 @language.prim_func
@@ -324,42 +381,65 @@ def compressed_lane(value: language.float32) -> language.float32:
     return language.Cast("float32", language.Cast("bfloat16", language.round(scaled / spacing) * spacing * scale))
 
 
-@language.prim_func
-def cache_shared(
-    records: language.Tensor((batch, 2), "uint64"),
-    keys: language.Tensor((batch, 512), "float32"),
-    compressed: language.Tensor((batch, 512), "float32"),
-    history: language.Tensor((batch, 641), "uint64"),
-    selected: language.Tensor((batch, 512), "int32"),
-    layer: language.int32,
-    ratio: language.int32,
-    source: language.int32,
-    write_compressed: language.int32,
-):
-    with language.Kernel(batch, threads=256) as sample:
-        lane = language.get_thread_binding()
-        position = language.Cast("int32", records[sample, 1])
-        length = position + 1
-        table = language.make_tensor_from_addr(records[sample, 0], (language.ceildiv(length, page_rows),), "uint64")
-        page = language.make_tensor_from_addr(table[position // page_rows], (44, page_rows, 512), "float32")
-        for side in language.unroll(2):
-            channel = side * 256 + lane
-            page[layer, position % page_rows, channel] = quantized_lane(keys[sample, channel])
-            if write_compressed != 0:
-                page[source, position % page_rows, channel] = compressed_lane(compressed[sample, channel])
-        window = language.min(length, 128)
-        visible = language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
-        count = window + language.min(visible, 512)
-        if lane == 0:
-            history[sample, 0] = language.Cast("uint64", count)
-        for part in language.unroll(3):
-            index = part * 256 + lane
-            if index < count:
-                slot = language.if_then_else(index >= window and visible > 512, selected[sample, index - window], index - window)
-                row = language.if_then_else(index < window, length - window + index, (slot + 1) * ratio - 1)
-                level = language.if_then_else(index < window, layer, source)
-                offset = (level * page_rows + row % page_rows) * 512 * 4
-                history[sample, index + 1] = table[row // page_rows] + language.Cast("uint64", offset)
+def history_cache(indexed):
+    @language.prim_func
+    def cache_shared(
+        records: language.Tensor((batch, 2), "uint64"),
+        keys: language.Tensor((batch, 512), "float32"),
+        compressed: language.Tensor((batch, 512), "float32"),
+        history: language.Tensor((batch, 641), "uint64"),
+        selected: language.Tensor((batch, 512), "int32"),
+        layer: language.int32,
+        ratio: language.int32,
+        source: language.int32,
+        write_compressed: language.int32,
+    ):
+        with language.Kernel(batch, threads=256) as sample:
+            lane = language.get_thread_binding()
+            position = language.Cast("int32", records[sample, 1])
+            length = position + 1
+            if indexed:
+                table = language.make_tensor_from_addr(records[sample, 0], (258,), "uint64")
+                page = language.make_tensor_from_addr(table[position // page_rows % 2], (40, page_rows, 512), "float32")
+            else:
+                table = language.make_tensor_from_addr(records[sample, 0], (language.ceildiv(length, page_rows),), "uint64")
+                page = language.make_tensor_from_addr(table[position // page_rows], (44, page_rows, 512), "float32")
+            for side in language.unroll(2):
+                channel = side * 256 + lane
+                page[layer, position % page_rows, channel] = quantized_lane(keys[sample, channel])
+                if indexed:
+                    if write_compressed != 0 and length % ratio == 0:
+                        row = language.truncdiv(position, ratio)
+                        address = segment_address(records, sample, 2, source - 40, row)
+                        segment = language.make_tensor_from_addr(address, (32768, 512), "float32")
+                        segment[row % 32768, channel] = compressed_lane(compressed[sample, channel])
+                else:
+                    if write_compressed != 0:
+                        page[source, position % page_rows, channel] = compressed_lane(compressed[sample, channel])
+            window = language.min(length, 128)
+            visible = language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
+            count = window + language.min(visible, 512)
+            if lane == 0:
+                history[sample, 0] = language.Cast("uint64", count)
+            for part in language.unroll(3):
+                index = part * 256 + lane
+                if index < count:
+                    if indexed:
+                        if index < window:
+                            row = length - window + index
+                            offset = (layer * page_rows + row % page_rows) * 2048
+                            history[sample, index + 1] = table[row // page_rows % 2] + language.Cast("uint64", offset)
+                        else:
+                            slot = index - window
+                            row = language.if_then_else(visible > 512, selected[sample, slot], slot)
+                            base = segment_address(records, sample, 2, source - 40, row)
+                            history[sample, index + 1] = base + language.Cast("uint64", (row % 32768) * 2048)
+                    else:
+                        row = language.if_then_else(index < window, length - window + index, (index - window + 1) * ratio - 1)
+                        level = language.if_then_else(index < window, layer, source)
+                        offset = (level * page_rows + row % page_rows) * 2048
+                        history[sample, index + 1] = table[row // page_rows] + language.Cast("uint64", offset)
+    return cache_shared.with_attr("global_symbol", "cache_indexed" if indexed else "cache_shared")
 
 
 @language.macro
@@ -491,22 +571,29 @@ extern "C" int normalize_projection(float* values, const float* gain, int batch,
 extern "C" int rotate_heads(float* queries, const float* rotations, const uint64_t* records, int batch, int heads, float direction, int offset) {
     return submit(rotate_heads_kernel, dim3(heads, batch), 32, 0, queries, records, rotations, batch, direction, heads, offset);
 }
-extern "C" int prepare_index_keys(float* keys, const float* gain, const float* rotations, const uint64_t* records, const uint64_t* tables, int batch, int offset, int source) {
+extern "C" int prepare_index_keys(float* keys, const float* gain, const float* rotations, const uint64_t* records, int batch, int offset, int source) {
     int status = submit(normalize_index_keys_kernel, batch, 128, reduction_storage(), gain, keys, batch, ordered_reduction);
     if (status) return status;
     status = submit(rotate_index_heads_kernel, dim3(1, batch), 32, 0, keys, records, rotations, batch, 1.0f, 1, offset);
     if (status) return status;
-    return submit(encode_index_keys_kernel, batch, 128, 0, keys, records, tables, batch, source);
+    return submit(encode_index_keys_kernel, batch, 128, 0, keys, records, batch, source);
 }
 extern "C" int prepare_index_queries(float* queries, float* weights, const float* rotations, const uint64_t* records, int batch) {
     int status = submit(rotate_index_heads_kernel, dim3(32, batch), 32, 0, queries, records, rotations, batch, 1.0f, 32, 0);
     if (status) return status;
     return submit(encode_index_queries_kernel, dim3(32, batch), 128, 0, queries, weights, batch);
 }
-extern "C" int select_index_history(const uint64_t* records, const uint64_t* tables, const float* queries, const float* weights, float* scores, int* selected, int batch, int ratio, int source) {
-    int status = submit(score_index_history_kernel, dim3(512, batch), 256, 0, queries, records, scores, tables, weights, batch, ratio, source);
-    if (status) return status;
-    return submit(select_index_rows_kernel, batch, 256, 128 * sizeof(int), records, scores, selected, batch, ratio);
+extern "C" int select_index_history(const uint64_t* records, const float* queries, const float* weights, float* scores, int* candidates, int* selected, int batch, int ratio, int source, int write_candidates, int extent) {
+    int blocks = (extent / ratio + 7) / 8;
+    int limit = source == 3 ? 2048 : 512;
+    for (int peaks = write_candidates && blocks > limit; peaks >= 0; --peaks) {
+        int groups = peaks ? blocks : std::min(blocks, limit);
+        int status = submit(score_index_history_kernel, dim3(groups, batch), 256, 8 * sizeof(float), candidates, queries, records, scores, weights, batch, groups, peaks, ratio, source);
+        if (status) return status;
+        status = submit(select_index_rows_kernel, batch, 256, 258 * sizeof(int), candidates, records, scores, selected, batch, peaks, ratio, source);
+        if (status) return status;
+    }
+    return 0;
 }
 extern "C" int index_scores(const uint64_t* table, const float* query, const float* weights, const int* blocks, float* scores, int rows, int segments, int restricted, int reduce_blocks) {
     const int groups = (rows + 7) / 8;
@@ -520,7 +607,8 @@ extern "C" int pool_projection(const uint64_t* pairs, const uint64_t* records, f
     return submit(pool_projection_kernel, dim3(2, batch), 256, 0, pairs, records, result, batch, source);
 }
 extern "C" int cache_shared(const uint64_t* records, const float* keys, const float* compressed, uint64_t* history, const int* selected, int batch, int layer, int ratio, int source, int write_compressed) {
-    return submit(cache_shared_kernel, batch, 256, 0, compressed, history, keys, records, selected, batch, layer, ratio, source, write_compressed);
+    if (selected) return submit(cache_indexed_kernel, batch, 256, 0, compressed, history, keys, records, selected, batch, layer, ratio, source, write_compressed);
+    return submit(cache_shared_kernel, batch, 256, 0, compressed, history, keys, records, batch, layer, ratio, source, write_compressed);
 }
 extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int batch) {
     return submit(shared_attention_kernel, dim3(8, batch), 256, 8 * 512 * sizeof(float), history, query, result, sink, batch, 64);

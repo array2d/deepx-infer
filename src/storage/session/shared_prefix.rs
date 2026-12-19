@@ -29,7 +29,7 @@ fn chain(parent: PageHash, tokens: &[u32]) -> impl Iterator<Item = (PageHash, &[
         })
 }
 
-fn published(store: &mut Store, path: &str, block: &[u32]) -> Result<bool> {
+pub(super) fn published(store: &mut Store, path: &str, block: &[u32]) -> Result<bool> {
     let key = format!("{path}/tokens");
     if !store.contains(&key)? {
         return Ok(false);
@@ -54,7 +54,7 @@ impl SessionLock {
         Ok(bytemuck::cast_slice(store.read(&key)?).to_vec())
     }
 
-    fn replace_owners(
+    pub(super) fn replace_owners(
         &self,
         store: &mut Store,
         previous: &[PageHash],
@@ -275,7 +275,6 @@ mod tests {
         let layout = Layout {
             restoration: Restoration::Checkpoint {
                 paired_width: 0,
-                index_bytes_per_row: 0,
                 resident_rows: PAGE_ROWS * 2,
             },
             ..LAYOUT

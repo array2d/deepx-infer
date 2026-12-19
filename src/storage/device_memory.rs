@@ -99,14 +99,22 @@ impl DeviceMapping {
     }
 
     pub fn publish(&self, store: &Store, key: &str) -> Result<()> {
+        self.publish_attributes(store, key, &[])
+    }
+
+    pub(crate) fn publish_typed(&self, store: &Store, key: &str, langtype: &str) -> Result<()> {
+        self.publish_attributes(store, key, &super::kvspace::langtype_attribute(langtype)?)
+    }
+
+    fn publish_attributes(&self, store: &Store, key: &str, attributes: &[u8]) -> Result<()> {
         let name = CString::new(key)?;
         let status = unsafe {
             kvspaceDevicePublish(
                 store.handle.as_ptr(),
                 name.as_ptr(),
                 self.0.as_ptr(),
-                ptr::null(),
-                0,
+                attributes.as_ptr().cast(),
+                attributes.len().try_into()?,
             )
         };
         ensure!(

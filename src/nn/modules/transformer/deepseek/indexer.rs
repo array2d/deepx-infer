@@ -2,7 +2,7 @@ use super::{
     attention::{HEAD, LATENT},
     computation::quantize_vector,
     experts,
-    index::{HEADS, KEY_BYTES, WIDTH},
+    index::{HEADS, WIDTH},
     projection::{Projections, SOURCES},
 };
 use crate::storage::cuda_memory::{DeviceBuffer, check};
@@ -14,21 +14,22 @@ unsafe extern "C" {
         gain: *const f32,
         rotations: *const f32,
         records: *const u64,
-        tables: *const u64,
         batch: i32,
         offset: i32,
         source: i32,
     ) -> i32;
     fn select_index_history(
         records: *const u64,
-        tables: *const u64,
         queries: *const f32,
         weights: *const f32,
         scores: *mut f32,
+        candidates: *mut i32,
         selected: *mut i32,
         batch: i32,
         ratio: i32,
         source: i32,
+        write_candidates: i32,
+        extent: i32,
     ) -> i32;
     fn prepare_index_queries(
         queries: *mut f32,
@@ -39,13 +40,12 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-pub(super) const CONTEXT: usize = 4096;
-pub(super) const ROW_BYTES: usize = KEY_BYTES * SOURCES.len();
+pub(super) const CONTEXT: usize = 1 << 20;
 
 pub(super) struct Indexer {
     queries: DeviceBuffer,
     weights: DeviceBuffer,
-    pub(super) tables: DeviceBuffer<u64>,
+    candidates: DeviceBuffer<i32>,
     pub(super) selected: DeviceBuffer<i32>,
     scores: DeviceBuffer,
     latent: DeviceBuffer,
@@ -58,6 +58,7 @@ pub(super) struct Inputs<'a> {
     pub batch: usize,
     pub rotations: *const f32,
     pub records: *const u64,
+    pub extent: usize,
     pub ratio: i32,
     pub source: i32,
 }
@@ -67,9 +68,9 @@ impl Indexer {
         Ok(Self {
             queries: DeviceBuffer::new(batch * HEADS * WIDTH)?,
             weights: DeviceBuffer::new(batch * HEADS)?,
-            tables: DeviceBuffer::mapped(batch)?,
+            candidates: DeviceBuffer::new(batch * 2048)?,
             selected: DeviceBuffer::new(batch * super::index::SELECTED_ROWS)?,
-            scores: DeviceBuffer::new(batch * CONTEXT)?,
+            scores: DeviceBuffer::new(batch * (CONTEXT / 8))?,
             latent: DeviceBuffer::new(batch * LATENT)?,
             projected: DeviceBuffer::new(batch * WIDTH)?,
         })
@@ -89,7 +90,6 @@ impl Indexer {
                 inputs.projections.index_gain(layer),
                 inputs.rotations,
                 inputs.records,
-                self.tables.address,
                 inputs.batch as i32,
                 inputs.ratio - 1,
                 inputs.source,
@@ -130,14 +130,16 @@ impl Indexer {
         check(unsafe {
             select_index_history(
                 inputs.records,
-                self.tables.address,
                 self.queries.address,
                 self.weights.address,
                 self.scores.address,
+                self.candidates.address,
                 self.selected.address,
                 inputs.batch as i32,
                 inputs.ratio,
                 inputs.source,
+                SOURCES.contains(&inputs.layer).into(),
+                inputs.extent as i32,
             )
         })
     }

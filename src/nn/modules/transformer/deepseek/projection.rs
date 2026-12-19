@@ -25,7 +25,7 @@ use safetensors::Dtype;
 use std::collections::BTreeMap;
 
 pub(super) const VOCABULARY: usize = 129280;
-pub(super) const SOURCES: [usize; 4] = [2, 8, 14, 20];
+pub(crate) const SOURCES: [usize; 4] = [2, 8, 14, 20];
 
 unsafe extern "C" {
     fn project_vocabulary(
