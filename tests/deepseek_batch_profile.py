@@ -133,6 +133,7 @@ def benchmark(store, directory):
     finally:
         for key in (prefill, speculation):
             configure(key, original[key])
+        subprocess.run([normal, "release-session", store, session], check=True)
 
 
 if __name__ == "__main__":

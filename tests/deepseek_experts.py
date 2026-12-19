@@ -3,7 +3,6 @@ import json
 import mmap
 from pathlib import Path
 import subprocess
-import sys
 
 import torch
 
@@ -91,11 +90,10 @@ def verify():
     if not arguments.resident:
         assert len(arguments.layers) == 1
         command.append(str(arguments.layers[0]))
-    owner, ready = start([sys.executable, "-m", "model.deepseek_v41", "resident", *command[2:]])
     runtime = reader = None
     try:
-        assert sum(item["experts"] for item in ready["devices"]) == 384
         runtime, opened = start(command)
+        assert sum(item["experts"] for item in opened["devices"]) == 384
         assert all(item["imported_layers"] == item["layers"] for item in opened["devices"])
         frame = [command[0], "expert-frame", arguments.store, opened["frame"]]
         assert json.loads(subprocess.check_output(frame)) == {"instruction": "waiting"}
@@ -125,12 +123,14 @@ def verify():
             torch.testing.assert_close(torch.tensor([item["coefficient"] for item in result["routes"]]),
                                        coefficients, rtol=1e-5, atol=1e-6)
             assert actual.shape == (5120,) and relative < 0.01
-        stop(owner)
-        assert evaluate(runtime, layer, vector) == result
         if reader:
-            assert evaluate(reader, layer, vector) == result
+            stop(reader)
+        stop(runtime)
+        runtime, reopened = start(command)
+        assert reopened["devices"] == opened["devices"] and reopened["frame"] != opened["frame"]
+        assert evaluate(runtime, layer, vector) == result
     finally:
-        for process in (reader, runtime, owner):
+        for process in (reader, runtime):
             if process and process.poll() is None:
                 stop(process)
 

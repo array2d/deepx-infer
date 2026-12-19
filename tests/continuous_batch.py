@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 import urllib.error
 import urllib.request
+from uuid import uuid4
 
 from deepseek_batch_profile import verify_transfers
 
@@ -60,6 +61,9 @@ def verify_candidates():
 
 
 def request(index, session, count=24, stream=False, speculative=0):
+    if session:
+        session = experiment + session
+        sessions.add(session)
     body = dict(model=model_name, messages=[dict(role="user", content=questions[index])],
                 session=session, max_tokens=count, stream=stream, speculative_tokens=speculative)
     return urllib.request.urlopen(urllib.request.Request(
@@ -181,6 +185,8 @@ if __name__ == "__main__":
             subprocess.run([sys.executable, "-m", "model." + arguments.loader, store, arguments.model], check=True)
             if not arguments.service_only and not arguments.mixed_profile:
                 verify_candidates()
+        experiment = uuid4().hex + "-"
+        sessions = set()
         original = json.loads(subprocess.check_output([binary, "configuration", store]))
         model_name = original["/inference/service/model_name"]
         with socket.socket() as listener:
@@ -215,3 +221,5 @@ if __name__ == "__main__":
                              "decoding/top_k", "decoding/top_p", "decoding/seed", "decoding/repetition_penalty"):
                     value = original["/inference/" + name]
                     configure(name, json.dumps(value))
+                for session in sessions:
+                    subprocess.run([binary, "release-session", store, session], check=True)

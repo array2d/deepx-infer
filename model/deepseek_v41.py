@@ -1,7 +1,7 @@
 import argparse
 import json
 from pathlib import Path
-import sys
+import signal
 from .modelloader import publication, publish
 
 
@@ -46,9 +46,12 @@ def main():
     arguments = parser.parse_args()
     match arguments.command:
         case "resident":
+            shutdown = {signal.SIGINT, signal.SIGTERM}
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            signal.pthread_sigmask(signal.SIG_BLOCK, shutdown)
             with publication("resident", store=arguments.store, layer=arguments.layer) as result:
                 print(json.dumps(result), flush=True)
-                sys.stdin.readline()
+                signal.sigwait(shutdown)
             return
         case "engram-rows":
             result = publish("engram_rows", tokenizer=arguments.tokenizer, tokens=arguments.tokens)
