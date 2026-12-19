@@ -31,9 +31,21 @@ pub(super) fn round(value: f32) -> f32 {
 
 #[cfg(test)]
 fn inverse_norm(input: &[f32]) -> f32 {
-    (input.iter().map(|value| value * value).sum::<f32>() / input.len() as f32 + 1e-20)
-        .sqrt()
-        .recip()
+    let mut lanes = [0f32; 128];
+    for row in input.as_chunks::<128>().0 {
+        for (sum, value) in lanes.iter_mut().zip(row) {
+            *sum += value * value;
+        }
+    }
+    for warp in lanes.as_chunks_mut::<32>().0 {
+        for width in [16, 8, 4, 2, 1] {
+            for index in 0..width {
+                warp[index] += warp[index + width];
+            }
+        }
+    }
+    let total = (lanes[0] + lanes[32]) + (lanes[64] + lanes[96]);
+    (total / input.len() as f32 + 1e-20).sqrt().recip()
 }
 
 #[cfg(test)]

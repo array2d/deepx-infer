@@ -38,6 +38,22 @@ def collapse_streams(
         output[row, column] = rounded(total[0])
 
 
+@language.macro
+def squared_norm(values, sample, width):
+    lane = language.get_thread_binding()
+    partial = language.alloc_local((1,), "float32")
+    sums = language.alloc_shared((4,), "float32")
+    partial[0] = 0.0
+    for block in language.serial(width // 128):
+        value = values[sample, block * 128 + lane]
+        partial[0] += product(value, value)
+    subtotal = language.warp_reduce_sum(partial[0])
+    if lane % 32 == 0:
+        sums[lane // 32] = subtotal
+    language.sync_threads()
+    return (sums[0] + sums[1]) + (sums[2] + sums[3])
+
+
 @language.prim_func
 def mix_coefficients(
     hidden: language.Tensor((batch, 20480), "float32"),
@@ -46,22 +62,9 @@ def mix_coefficients(
 ):
     with language.Kernel(batch, threads=128) as sample:
         lane = language.get_thread_binding()
-        squares = language.alloc_shared((5120,), "float32")
-        total = language.alloc_local((1,), "float32")
-        total[0] = 0.0
-        for stream in language.serial(4):
-            for part in language.serial(40):
-                column = part * 128 + lane
-                value = hidden[sample, stream * 5120 + column]
-                squares[column] = value * value
-            language.sync_threads()
-            if lane == 0:
-                for group in language.serial(320):
-                    for index in language.unroll(16):
-                        total[0] += squares[group * 16 + index]
-            language.sync_threads()
+        total = squared_norm(hidden, sample, 20480)
         if lane == 0:
-            scale = 1.0 / language.sqrt(total[0] / 20480.0 + 1.0e-20)
+            scale = 1.0 / language.sqrt(total / 20480.0 + 1.0e-20)
             matrix = language.alloc_local((4, 4), "float32")
             for index in language.unroll(8):
                 value = product(coefficients[sample, index], scale)
@@ -161,7 +164,7 @@ extern "C" int collapse_streams(const float* embedding, float* hidden, const flo
     return cudaGetLastError();
 }
 extern "C" int mix_coefficients(const float* hidden, float* coefficients, const float* parameters, int batch) {
-    mix_coefficients_kernel<<<batch, 128, 5120 * sizeof(float)>>>(coefficients, hidden, parameters, batch);
+    mix_coefficients_kernel<<<batch, 128, 4 * sizeof(float)>>>(coefficients, hidden, parameters, batch);
     return cudaGetLastError();
 }
 extern "C" int expand_streams(float* hidden, const float* coefficients, const float* update, int batch) {

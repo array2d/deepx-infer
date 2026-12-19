@@ -1,5 +1,6 @@
 import tilelang.language as language
 from decoder import page_rows
+from deepseek_mixing import squared_norm
 from experts import quantized_lane
 from quantization import decode_float4_e2m1
 
@@ -65,24 +66,13 @@ def normalize_projection(
 ):
     with language.Kernel(batch, threads=128) as sample:
         lane = language.get_thread_binding()
-        squares = language.alloc_shared((width,), "float32")
+        total = squared_norm(values, sample, width)
+        mean = language.call_extern("float32", "__fdiv_rn", total, language.Cast("float32", width))
+        root = language.call_extern("float32", "__fsqrt_rn", mean + 1.0e-20)
+        factor = language.call_extern("float32", "__fdiv_rn", language.float32(1.0), root)
         for part in language.serial(width // 128):
             column = part * 128 + lane
-            value = values[sample, column]
-            squares[column] = value * value
-        language.sync_threads()
-        if lane == 0:
-            total = language.alloc_local((1,), "float32")
-            total[0] = 0.0
-            for column in language.serial(width):
-                total[0] += squares[column]
-            mean = language.call_extern("float32", "__fdiv_rn", total[0], language.Cast("float32", width))
-            root = language.call_extern("float32", "__fsqrt_rn", mean + 1.0e-20)
-            squares[0] = language.call_extern("float32", "__fdiv_rn", language.float32(1.0), root)
-        language.sync_threads()
-        for part in language.serial(width // 128):
-            column = part * 128 + lane
-            normalized = values[sample, column] * squares[0] * gain[column]
+            normalized = values[sample, column] * factor * gain[column]
             values[sample, column] = language.Cast("float32", language.Cast("bfloat16", normalized))
 
 
@@ -299,7 +289,7 @@ extern "C" int share_device_mapping(const void* address, size_t bytes, const int
     return cuMemSetAccess(reinterpret_cast<CUdeviceptr>(address), capacity, access, count);
 }
 extern "C" int normalize_projection(float* values, const float* gain, int batch, int width) {
-    normalize_projection_kernel<<<batch, 128, width * sizeof(float)>>>(gain, values, batch, width);
+    normalize_projection_kernel<<<batch, 128, 4 * sizeof(float)>>>(gain, values, batch, width);
     return cudaGetLastError();
 }
 extern "C" int rotate_heads(float* queries, const float* rotations, const uint64_t* records, int batch, int heads, float direction, int offset) {

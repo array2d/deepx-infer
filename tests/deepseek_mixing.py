@@ -7,7 +7,11 @@ import torch
 
 def inverse_norm(values):
     squares = values.square().cpu().numpy()
-    total = numpy.add.accumulate(squares, axis=-1)[..., -1:]
+    lanes = squares.reshape(*squares.shape[:-1], -1, 128)
+    sums = numpy.add.accumulate(lanes, axis=-2)[..., -1, :].reshape(*squares.shape[:-1], 4, 32)
+    for width in [16, 8, 4, 2, 1]:
+        sums = sums[..., :width] + sums[..., width:]
+    total = (sums[..., 0, :] + sums[..., 1, :]) + (sums[..., 2, :] + sums[..., 3, :])
     return torch.from_numpy(total / values.size(-1) + 1e-20).sqrt().reciprocal().cuda()
 
 
