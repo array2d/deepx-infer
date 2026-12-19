@@ -38,31 +38,44 @@ def fixture(source, directory):
                     file.write(b"\x80\x3f" * 256)
 
 
-def kernels(checkpoint):
+def kernels(checkpoint, requests):
     import torch
     from deepseek_indexer import kernel
     torch.manual_seed(408)
     library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
-    dispatch = kernel(library, "dispatch_draft", 9, 0)
-    inputs = torch.randn((5, 5120), device="cuda")
-    scores = torch.randn((5, 128), device="cuda")
+    rows = 5 * requests
+    dispatch = kernel(library, "dispatch_draft", 9, 1)
+    inputs = torch.randn((rows, 5120), device="cuda")
+    begin = kernel(library, "begin_draft", 6, 1)
+    anchors = torch.randn((requests, 5120), device="cuda")
+    noise = torch.randn(5120, device="cuda")
+    metadata = torch.randint(129280, (requests, 3), dtype=torch.int64, device="cuda")
+    first = torch.empty(requests, dtype=torch.int32, device="cuda")
+    hidden = torch.empty((rows, 4, 5120), device="cuda")
+    begin(anchors, noise, metadata, first, hidden, inputs, requests)
+    assert torch.equal(first, metadata[:, 2])
+    assert torch.equal(inputs[:requests], anchors)
+    assert torch.equal(inputs[requests:], noise.expand(4 * requests, -1))
+    assert torch.equal(hidden, inputs[:, None, :].expand_as(hidden))
+    inputs.normal_()
+    scores = torch.randn((rows, 128), device="cuda")
     bias = torch.randn(128, device="cuda")
-    routes = torch.empty((5, 3, 2), device="cuda")
-    records = torch.empty((16, 3), dtype=torch.int64, device="cuda")
-    indices = torch.empty((5, 6), dtype=torch.int32, device="cuda")
+    routes = torch.empty((rows, 3, 2), device="cuda")
+    records = torch.empty((rows * 3 + 1, 3), dtype=torch.int64, device="cuda")
+    indices = torch.empty((rows, 6), dtype=torch.int32, device="cuda")
     shared = torch.empty_like(inputs)
     routed = torch.empty_like(inputs, dtype=torch.bfloat16)
-    dispatch(inputs, scores, bias, inputs, routes, records, indices, routed, shared)
+    dispatch(inputs, scores, bias, inputs, routes, records, indices, routed, shared, rows)
     probabilities = torch.nn.functional.softplus(scores).sqrt()
     selected = (probabilities + bias).topk(3, dim=1).indices.sort().values
     values = probabilities.gather(1, selected)
     assert torch.equal(routes[:, :, 0].long(), selected)
     torch.testing.assert_close(routes[:, :, 1], values / values.sum(1, keepdim=True) * 1.5)
     assert torch.equal(shared, routed.float())
-    assert records[0, 0] == 15 and (indices[:, 3:] == -1).all()
-    assert torch.equal(indices[:, :3].flatten(), torch.arange(15, device="cuda"))
+    assert records[0, 0] == rows * 3 and (indices[:, 3:] == -1).all()
+    assert torch.equal(indices[:, :3].flatten(), torch.arange(rows * 3, device="cuda"))
     assert torch.equal(records[1:, 0], inputs.data_ptr() + selected.flatten() * (3 * 2304 * 5120 * 17 // 32))
-    assert torch.equal(records[1:, 1], torch.arange(15, device="cuda") // 3)
+    assert torch.equal(records[1:, 1], torch.arange(rows * 3, device="cuda") // 3)
     assert torch.equal(records[1:, 2], routes[:, :, 1].contiguous().view(torch.int32).flatten())
     if checkpoint:
         path = checkpoint / "model-00046-of-00048.safetensors"
@@ -84,26 +97,29 @@ def kernels(checkpoint):
         embedding = torch.randn((129280, 256), device="cuda").bfloat16().float()
         head = (torch.randn_like(embedding) / 16).bfloat16().float()
         projection = (torch.randn(5376, device="cuda") / 64).bfloat16().float()
-    markov = kernel(library, "markov_bias", 4, 0)
+    markov = kernel(library, "markov_bias", 4, 1)
     greedy = kernel(library, "select_greedy_tokens", 2, 1)
-    confidence = kernel(library, "draft_confidence", 5, 0)
-    tokens = torch.zeros(6, device="cuda", dtype=torch.int32)
-    tokens[0] = 128799
-    logits = torch.randn((5, 129280), device="cuda")
+    confidence = kernel(library, "draft_confidence", 5, 1)
+    tokens = torch.zeros((6, requests), device="cuda", dtype=torch.int32)
+    tokens[0] = 128799 - torch.arange(requests, device="cuda")
+    logits = torch.randn((5, requests, 129280), device="cuda")
     expected = logits.clone()
     for index in range(5):
         previous = tokens[index]
-        expected[index] += head @ embedding[previous]
-        markov(embedding, head, logits[index], previous)
-        greedy(logits[index], tokens[index + 1], 1)
-        assert tokens[index + 1] == expected[index].argmax()
+        expected[index] += embedding[previous] @ head.T
+        markov(embedding, head, logits[index], previous, requests)
+        greedy(logits[index], tokens[index + 1], requests)
+        assert torch.equal(tokens[index + 1], expected[index].argmax(1))
     torch.testing.assert_close(logits, expected, atol=2e-4, rtol=2e-5)
-    output = torch.empty(5, device="cuda")
-    confidence(embedding, inputs, tokens, projection, output)
-    reference = torch.sigmoid(torch.cat((inputs, embedding[tokens[:-1]]), 1) @ projection)
-    torch.testing.assert_close(output, reference, atol=2e-5, rtol=2e-5)
-    print("DSpark routing, Markov and confidence passed", tokens.tolist(),
-          (logits - expected).abs().max().item(), (output - reference).abs().max().item())
+    output = torch.empty((requests, 5, 2), dtype=torch.int32, device="cuda")
+    confidence(embedding, inputs, tokens, projection, output, requests)
+    assert torch.equal(output[:, :, 0], tokens[1:].T)
+    scores = output[:, :, 1].contiguous().view(torch.float32)
+    features = torch.cat((inputs.view(5, requests, 5120), embedding[tokens[:-1]]), 2)
+    reference = torch.sigmoid(features @ projection).T
+    torch.testing.assert_close(scores, reference, atol=2e-5, rtol=2e-5)
+    print("DSpark routing, Markov and confidence passed", requests,
+          (logits - expected).abs().max().item(), (scores - reference).abs().max().item())
 
 
 def verify(source):
@@ -137,4 +153,5 @@ if __name__ == "__main__":
     arguments = parser.parse_args()
     if arguments.fixture:
         verify(arguments.fixture)
-    kernels(arguments.checkpoint)
+    for requests in (1, 3, 4, 7, 8, 32):
+        kernels(arguments.checkpoint, requests)

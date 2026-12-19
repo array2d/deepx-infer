@@ -270,12 +270,12 @@ impl TransformerDecoder for Decoder {
         &mut self,
         store: &mut Store,
         weights: &Weights,
-        request: super::super::DraftRequest<'_>,
-    ) -> Result<usize> {
+        requests: &mut [super::super::DraftRequest<'_>],
+    ) -> Result<()> {
         self.draft
             .as_mut()
             .unwrap()
-            .propose(store, weights, &self.projections, request)
+            .propose(store, weights, &self.projections, requests)
     }
 
     fn forward(

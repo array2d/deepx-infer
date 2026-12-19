@@ -33,44 +33,66 @@ def store_draft_keys(
             cache[layer, row, column] = quantized_lane(keys[sample, column])
 
 
+requests = language.dynamic("requests")
+
+
+@language.prim_func
+def begin_draft(
+    anchors: language.Tensor((requests, 5120), "float32"),
+    noise: language.Tensor((5120,), "float32"),
+    metadata: language.Tensor((requests, 3), "uint64"),
+    tokens: language.Tensor((requests,), "uint32"),
+    hidden: language.Tensor((5, requests, 4, 5120), "float32"),
+    inputs: language.Tensor((5, requests, 5120), "float32"),
+):
+    with language.Kernel(20, requests, 5, threads=256) as (group, request, position):
+        column = group * 256 + language.get_thread_binding()
+        value = language.if_then_else(position == 0, anchors[request, column], noise[column])
+        inputs[position, request, column] = value
+        for stream in language.unroll(4):
+            hidden[position, request, stream, column] = value
+        if position == 0 and column == 0:
+            tokens[request] = language.Cast("uint32", metadata[request, 2])
+
+
 @language.prim_func
 def draft_history(
-    records: language.Tensor((5, 2), "uint64"),
-    history: language.Tensor((5, 641), "uint64"),
+    records: language.Tensor((requests, 3), "uint64"),
+    history: language.Tensor((5, requests, 641), "uint64"),
     keys: language.uint64,
     layer: language.int32,
 ):
-    with language.Kernel(5, threads=160) as sample:
+    with language.Kernel(5, requests, threads=160) as (sample, request):
         index = language.get_thread_binding()
-        position = language.Cast("int32", records[0, 1])
+        position = language.Cast("int32", records[request, 1])
         count = language.min(128, position)
         if index == 0:
-            history[sample, 0] = language.Cast("uint64", count + 5)
+            history[sample, request, 0] = language.Cast("uint64", count + 5)
         if index < count:
             row = (position - 1) // 128 * 128 + index
             slot = language.if_then_else(row < position, row, row - 128) % 256
-            history[sample, 1 + index] = records[0, 0] + language.Cast("uint64", (layer * 256 + slot) * 2048)
+            history[sample, request, 1 + index] = records[request, 0] + language.Cast("uint64", (layer * 256 + slot) * 2048)
         if index < 5:
-            history[sample, 1 + count + index] = keys + language.Cast("uint64", index * 2048)
+            history[sample, request, 1 + count + index] = keys + language.Cast("uint64", (index * requests + request) * 2048)
 
 
 @language.prim_func
 def dispatch_draft(
-    inputs: language.Tensor((5, 5120), "float32"),
-    routes: language.Tensor((5, 3, 2), "float32"),
-    records: language.Tensor((16, 3), "uint64"),
-    indices: language.Tensor((5, 6), "int32"),
-    routed: language.Tensor((5, 5120), "bfloat16"),
-    shared: language.Tensor((5, 5120), "float32"),
+    inputs: language.Tensor((batch, 5120), "float32"),
+    routes: language.Tensor((batch, 3, 2), "float32"),
+    records: language.Tensor((batch * 3 + 1, 3), "uint64"),
+    indices: language.Tensor((batch, 6), "int32"),
+    routed: language.Tensor((batch, 5120), "bfloat16"),
+    shared: language.Tensor((batch, 5120), "float32"),
     experts: language.uint64,
 ):
-    with language.Kernel(20, 5, threads=256) as (group, sample):
+    with language.Kernel(20, batch, threads=256) as (group, sample):
         column = group * 256 + language.get_thread_binding()
         value = quantized_lane(inputs[sample, column])
         shared[sample, column] = value
         routed[sample, column] = language.Cast("bfloat16", value)
         if column == 0 and sample == 0:
-            records[0, 0] = language.uint64(15)
+            records[0, 0] = language.Cast("uint64", batch * 3)
         if column < 3:
             item = sample * 3 + column
             expert = language.Cast("uint64", routes[sample, column, 0])
@@ -81,55 +103,66 @@ def dispatch_draft(
             indices[sample, column + 3] = -1
 
 
-@language.prim_func
-def markov_bias(
-    embedding: language.Tensor((129280, 256), "float32"),
-    head: language.Tensor((129280, 256), "float32"),
-    logits: language.Tensor((129280,), "float32"),
-    previous: language.Tensor((1,), "uint32"),
-):
-    with language.Kernel(32320, threads=128) as group:
-        thread = language.get_thread_binding()
-        row = group * 4 + thread // 32
-        token = language.Cast("int32", previous[0])
-        score = language.alloc_local((1,), "float32")
-        score[0] = 0.0
-        if token < 129280:
+def markov_bias(tile):
+    @language.prim_func
+    def project(
+        embedding: language.Tensor((129280, 256), "float32"),
+        head: language.Tensor((129280, 256), "float32"),
+        logits: language.Tensor((requests, 129280), "float32"),
+        previous: language.Tensor((requests,), "uint32"),
+    ):
+        with language.Kernel(32320, language.ceildiv(requests, tile), threads=128) as (group, block):
+            thread = language.get_thread_binding()
+            row = group * 4 + thread // 32
+            scores = language.alloc_local((tile,), "float32")
+            tokens = language.alloc_local((tile,), "int32")
+            for index in language.unroll(tile):
+                request = block * tile + index
+                scores[index] = 0.0
+                tokens[index] = language.if_then_else(request < requests, language.Cast("int32", previous[request]), 129280)
             for part in language.unroll(8):
                 column = part * 32 + thread % 32
-                score[0] += embedding[token, column] * head[row, column]
-            total = language.warp_reduce_sum(score[0])
-            if thread % 32 == 0:
-                logits[row] += total
+                value = head[row, column]
+                for index in language.unroll(tile):
+                    if tokens[index] < 129280:
+                        scores[index] += embedding[tokens[index], column] * value
+            for index in language.unroll(tile):
+                total = language.warp_reduce_sum(scores[index])
+                request = block * tile + index
+                if thread % 32 == 0 and request < requests:
+                    logits[request, row] += total
+
+    return project.with_attr("global_symbol", f"markov_bias_{tile}")
 
 
 @language.prim_func
 def draft_confidence(
     embedding: language.Tensor((129280, 256), "float32"),
-    hidden: language.Tensor((5, 5120), "float32"),
-    previous: language.Tensor((6,), "uint32"),
+    hidden: language.Tensor((5, requests, 5120), "float32"),
+    previous: language.Tensor((6, requests), "uint32"),
     weight: language.Tensor((5376,), "float32"),
-    result: language.Tensor((5,), "float32"),
+    result: language.Tensor((requests, 5, 2), "uint32"),
 ):
-    with language.Kernel(5, threads=32) as sample:
+    with language.Kernel(5, requests, threads=32) as (position, request):
         lane = language.get_thread_binding()
-        token = language.Cast("int32", previous[sample])
+        token = language.Cast("int32", previous[position, request])
         score = language.alloc_local((1,), "float32")
         score[0] = 0.0
         for part in language.serial(160):
             column = part * 32 + lane
-            score[0] += hidden[sample, column] * weight[column]
+            score[0] += hidden[position, request, column] * weight[column]
         if token < 129280:
             for part in language.unroll(8):
                 column = part * 32 + lane
                 score[0] += embedding[token, column] * weight[column + 5120]
         total = language.warp_reduce_sum(score[0])
         if lane == 0:
-            result[sample] = 1.0 / (1.0 + language.exp(-total))
+            result[request, position, 0] = previous[position + 1, request]
+            result[request, position, 1] = language.reinterpret("uint32", 1.0 / (1.0 + language.exp(-total)))
 
 
-dspark_functions = [capture_streams, store_draft_keys, draft_history, routing(128, 3, "route_draft"),
-                    dispatch_draft, markov_bias, draft_confidence]
+dspark_functions = [begin_draft, capture_streams, store_draft_keys, draft_history, routing(128, 3, "route_draft"),
+                    dispatch_draft, markov_bias(1), markov_bias(4), draft_confidence]
 dspark_launches = """
 extern "C" int capture_streams(const float* hidden, float* result, int batch, int layer) {
     return submit(capture_streams_kernel, dim3(20, batch), 256, 0, hidden, result, batch, layer);
@@ -137,21 +170,26 @@ extern "C" int capture_streams(const float* hidden, float* result, int batch, in
 extern "C" int store_draft_keys(const float* keys, const uint64_t* records, int batch, int layer) {
     return submit(store_draft_keys_kernel, dim3(2, batch), 256, 0, keys, records, batch, layer);
 }
-extern "C" int draft_history(const uint64_t* records, uint64_t* history, const float* keys, int layer) {
-    return submit(draft_history_kernel, 5, 160, 0, history, records, reinterpret_cast<uint64_t>(keys), layer);
+extern "C" int begin_draft(const float* anchors, const float* noise, const uint64_t* metadata, uint32_t* tokens,
+                           float* hidden, float* inputs, int requests) {
+    return submit(begin_draft_kernel, dim3(20, requests, 5), 256, 0, anchors, hidden, inputs, metadata, noise, tokens, requests);
+}
+extern "C" int draft_history(const uint64_t* records, uint64_t* history, const float* keys, int layer, int requests) {
+    return submit(draft_history_kernel, dim3(5, requests), 160, 0, history, records, reinterpret_cast<uint64_t>(keys), layer, requests);
 }
 extern "C" int dispatch_draft(const float* inputs, const float* logits, const float* bias, const void* experts,
-                              float* routes, uint64_t* records, int* indices, void* routed, float* shared) {
-    int status = submit(route_draft_kernel, 5, 128, (2 * 128 + 3) * sizeof(float), bias, logits, routes, 5, 1.5f);
+                              float* routes, uint64_t* records, int* indices, void* routed, float* shared, int batch) {
+    int status = submit(route_draft_kernel, batch, 128, (2 * 128 + 3) * sizeof(float), bias, logits, routes, batch, 1.5f);
     if (status) return status;
-    return submit(dispatch_draft_kernel, dim3(20, 5), 256, 0, indices, inputs, records,
-                  static_cast<bfloat16_t*>(routed), routes, shared, reinterpret_cast<uint64_t>(experts));
+    return submit(dispatch_draft_kernel, dim3(20, batch), 256, 0, indices, inputs, records,
+                  static_cast<bfloat16_t*>(routed), routes, shared, batch, reinterpret_cast<uint64_t>(experts));
 }
-extern "C" int markov_bias(const float* embedding, const float* head, float* logits, const uint32_t* previous) {
-    return submit(markov_bias_kernel, 32320, 128, 0, embedding, head, logits, previous);
+extern "C" int markov_bias(const float* embedding, const float* head, float* logits, const uint32_t* previous, int requests) {
+    if (requests == 1) return submit(markov_bias_1_kernel, 32320, 128, 0, embedding, head, logits, previous, requests);
+    return submit(markov_bias_4_kernel, dim3(32320, (requests + 3) / 4), 128, 0, embedding, head, logits, previous, requests);
 }
 extern "C" int draft_confidence(const float* embedding, const float* hidden, const uint32_t* previous,
-                                 const float* weight, float* result) {
-    return submit(draft_confidence_kernel, 5, 32, 0, embedding, hidden, previous, result, weight);
+                                 const float* weight, uint32_t* result, int requests) {
+    return submit(draft_confidence_kernel, dim3(5, requests), 32, 0, embedding, hidden, previous, result, weight, requests);
 }
 """

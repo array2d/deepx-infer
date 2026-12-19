@@ -24,7 +24,7 @@ fn window(start: usize) -> Result<DraftHistory> {
     let cache = DeviceMapping::allocate(LAYERS * 2 * WINDOW * HEAD)?;
     Ok(DraftHistory {
         pages: DeviceHistory::new(vec![cache], LAYERS, HEAD)?,
-        start,
+        ready_at: if start == 0 { 0 } else { start + WINDOW },
     })
 }
 
@@ -146,8 +146,9 @@ impl DSpark {
 #[test]
 #[ignore = "requires the isolated DSpark fixture from tests/deepseek_dspark.py"]
 fn synthetic_checkpoint() -> Result<()> {
-    use super::{BLOCK, DraftRequest, Graph, Plan, Store, VOCABULARY};
-    use crate::{nn::modules::linear::project, storage::cuda_memory::download_bytes};
+    use super::super::projection::Matrix;
+    use super::{BLOCK, Batch, DraftRequest, Graph, Plan, Store, VOCABULARY};
+    use crate::storage::cuda_memory::download_bytes;
     let path = std::env::var("INKSTONE_BENCHMARK_STORE")?;
     let mut store = Store::open(std::path::Path::new(&path))?;
     let mut draft = DSpark::open(&mut store, 0, Plan::default())?.unwrap();
@@ -180,63 +181,130 @@ fn synthetic_checkpoint() -> Result<()> {
     for layer in values.as_chunks::<{ 2 * WINDOW * HEAD }>().0 {
         assert!(layer[0] > 20. && layer[0] < 24. && layer[1..].iter().all(|&value| value == 0.));
     }
-    draft.streams.embedding.host_mut(BLOCK * WIDTH)?.fill(1.);
-    let mut weight = DeviceBuffer::new(VOCABULARY * 32)?;
-    weight.upload(0, &vec![0.; weight.size])?;
-    draft.graph = Some(Graph::define(|recording| {
-        draft.record(recording, |input, logits| {
-            check(unsafe {
-                project(
-                    weight.address,
-                    input.address,
-                    logits.address,
-                    VOCABULARY as i32,
-                    32,
-                    BLOCK as i32,
-                )
+    let matrix = Matrix {
+        rows: VOCABULARY,
+        columns: WIDTH,
+        groups: 1,
+        dtype: safetensors::Dtype::BF16,
+    };
+    let mut weight = DeviceBuffer::new(VOCABULARY * WIDTH)?;
+    let zeros = vec![0.; WIDTH * 256];
+    for offset in (0..weight.size).step_by(zeros.len()) {
+        weight.upload(offset, &zeros)?;
+    }
+    let mut histories = vec![history];
+    for _ in 1..32 {
+        let mut history = window(0)?;
+        let cache = &mut history.pages.pages[0];
+        cache.upload(0, &vec![0.; cache.elements()])?;
+        histories.push(history);
+    }
+    let positions = [1usize, 127, 128, 129, 134, 130, 255, 256, 257, 1048570];
+    let mut batch = Batch::new(0, 32, &[1.; WIDTH])?;
+    batch.streams.embedding.host_mut(32 * WIDTH)?.fill(1.);
+    for (iteration, count) in [1, 4, 8, 3, 8, 32, 1].into_iter().enumerate() {
+        let mut outputs = vec![(0, [0; 8], [0.; 8]); count];
+        let mut requests: Vec<_> = outputs
+            .iter_mut()
+            .enumerate()
+            .map(|(index, (proposed, tokens, scores))| {
+                let slot = (iteration + count - index) % histories.len();
+                let limit = 1 + slot % tokens.len();
+                DraftRequest {
+                    history: &histories[slot],
+                    anchor: (slot % 3) as u32,
+                    position: positions[slot % positions.len()],
+                    candidates: &mut tokens[..limit],
+                    conditional_acceptance: &mut scores[..limit],
+                    proposed,
+                }
             })
-        })
-    })?);
-    for position in [1usize, 127, 128, 129, 134, 130, 255, 256, 257, 1048570] {
-        let anchor = (position % 3) as u32;
-        let mut candidates = [0; BLOCK];
-        let mut confidence = [0.; BLOCK];
-        let count = draft.run(DraftRequest {
-            history: &history,
-            anchor,
-            position,
-            candidates: &mut candidates,
-            conditional_acceptance: &mut confidence,
-        })?;
-        assert_eq!(count, BLOCK);
-        assert_eq!(candidates, [1, 2, 3, 4, 5].map(|item| item + anchor));
-        assert!(
-            confidence
-                .iter()
-                .all(|&value| (value - 0.7310586).abs() < 1e-6)
-        );
-        let routes = draft.routes.download(BLOCK * 6)?;
+            .collect();
+        let head = |input: &DeviceBuffer, logits: &mut DeviceBuffer, elements| {
+            matrix.forward(
+                &draft.parameters.plan,
+                weight.address,
+                input,
+                logits,
+                elements,
+            )?;
+            Ok(())
+        };
+        for chunk in [1, count] {
+            let mut timings = Vec::new();
+            for trial in 0..4 {
+                let start = std::time::Instant::now();
+                for group in requests.chunks_mut(chunk) {
+                    batch.run(&draft.parameters, group, head)?;
+                }
+                if trial > 0 {
+                    timings.push(start.elapsed());
+                }
+            }
+            timings.sort();
+            println!(
+                "DSpark synthetic requests={count} batch={chunk} median={:?}",
+                timings[1]
+            );
+            for request in &mut requests {
+                let proposed = request.candidates.len().min(BLOCK);
+                assert_eq!(*request.proposed, proposed);
+                assert!(request.candidates[proposed..].iter().all(|&id| id == 0));
+                assert!(
+                    request.conditional_acceptance[proposed..]
+                        .iter()
+                        .all(|&score| score == 0.)
+                );
+                for (offset, &token) in request.candidates[..proposed].iter().enumerate() {
+                    assert_eq!(token, request.anchor + 1 + offset as u32);
+                }
+                assert!(
+                    request.conditional_acceptance[..proposed]
+                        .iter()
+                        .all(|&value| (value - 0.7310586).abs() < 1e-6)
+                );
+                request.candidates.fill(0);
+                request.conditional_acceptance.fill(0.);
+                *request.proposed = 0;
+            }
+        }
+        let routes = batch.routes.download(count * BLOCK * 6)?;
         for route in routes.as_chunks::<6>().0 {
             for (index, pair) in route.as_chunks::<2>().0.iter().enumerate() {
                 assert_eq!(pair[0], index as f32);
                 assert!((pair[1] - 0.5).abs() < 1e-6);
             }
         }
-        let addresses = draft.addresses.download(BLOCK * 641)?;
-        let length = position.min(WINDOW);
-        for row in addresses.as_chunks::<641>().0 {
-            assert_eq!(row[0] as usize, length + BLOCK);
-            for past in position - length..position {
-                let offset = ((LAYERS - 1) * 2 * WINDOW + past % (2 * WINDOW)) * HEAD * 4;
-                assert_eq!(row[1 + past % WINDOW], base + offset as u64);
-            }
-            for item in 0..BLOCK {
-                assert_eq!(
-                    row[1 + length + item],
-                    draft.keys.address.wrapping_add(item * HEAD) as u64
-                );
+        let addresses = batch.addresses.download(count * BLOCK * 641)?;
+        for (index, request) in requests.iter().enumerate() {
+            let position = request.position;
+            let length = position.min(WINDOW);
+            let base = request.history.pages.pages[0].address() as u64;
+            for row in addresses
+                .as_chunks::<641>()
+                .0
+                .iter()
+                .skip(index)
+                .step_by(count)
+            {
+                assert_eq!(row[0] as usize, length + BLOCK);
+                for past in position - length..position {
+                    let offset = ((LAYERS - 1) * 2 * WINDOW + past % (2 * WINDOW)) * HEAD * 4;
+                    assert_eq!(row[1 + past % WINDOW], base + offset as u64);
+                }
+                for item in 0..BLOCK {
+                    assert_eq!(
+                        row[1 + length + item],
+                        batch
+                            .keys
+                            .address
+                            .wrapping_add((item * count + index) * HEAD)
+                            as u64
+                    );
+                }
             }
         }
     }
+    assert_eq!(batch.graphs.len(), 5);
     Ok(())
 }

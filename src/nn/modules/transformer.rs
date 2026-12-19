@@ -40,7 +40,7 @@ pub struct Execution<'a> {
 
 pub struct DraftHistory {
     pub(crate) pages: super::activation::DeviceHistory,
-    pub(crate) start: usize,
+    pub(crate) ready_at: usize,
 }
 
 pub struct DraftRequest<'a> {
@@ -48,6 +48,7 @@ pub struct DraftRequest<'a> {
     pub anchor: u32,
     pub position: usize,
     pub candidates: &'a mut [u32],
+    pub proposed: &'a mut usize,
     pub conditional_acceptance: &'a mut [f32],
 }
 
@@ -76,7 +77,7 @@ pub enum Logits<'a> {
 pub trait TransformerDecoder {
     fn plan(&self) -> Plan;
 
-    fn propose(&mut self, _: &mut Store, _: &Weights, _: DraftRequest<'_>) -> Result<usize> {
+    fn propose(&mut self, _: &mut Store, _: &Weights, _: &mut [DraftRequest<'_>]) -> Result<()> {
         anyhow::bail!("draft history requires a proposal model")
     }
 

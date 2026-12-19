@@ -188,15 +188,14 @@ impl TransformerDecoder for DenseQwen {
         &mut self,
         store: &mut Store,
         weights: &Weights,
-        request: DraftRequest<'_>,
-    ) -> Result<usize> {
-        self.draft.as_mut().unwrap().propose(
-            store,
-            weights,
-            &self.parameters,
-            &self.output,
-            request,
-        )
+        requests: &mut [DraftRequest<'_>],
+    ) -> Result<()> {
+        let draft = self.draft.as_mut().unwrap();
+        for request in requests {
+            *request.proposed =
+                draft.propose(store, weights, &self.parameters, &self.output, request)?;
+        }
+        Ok(())
     }
 
     fn forward(

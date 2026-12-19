@@ -53,7 +53,7 @@ pub(super) struct Streams<Parameter = DeviceBuffer> {
     parameters: Parameter,
     gains: Parameter,
     indices: DeviceBuffer<i32>,
-    batch: usize,
+    pub(super) batch: usize,
     scored: usize,
 }
 

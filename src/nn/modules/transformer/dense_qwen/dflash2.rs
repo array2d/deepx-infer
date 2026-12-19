@@ -80,7 +80,7 @@ fn draft_history(start: usize, layers: usize, target_pages: usize) -> Result<Dra
         .collect::<Result<_>>()?;
     Ok(DraftHistory {
         pages: DeviceHistory::new(pages, layers, 2048)?,
-        start,
+        ready_at: start,
     })
 }
 
@@ -347,16 +347,12 @@ impl Draft {
         weights: &Weights,
         target: &Target,
         output: &Linear,
-        request: DraftRequest<'_>,
+        request: &mut DraftRequest<'_>,
     ) -> Result<usize> {
-        let DraftRequest {
-            history,
-            anchor,
-            position,
-            candidates: proposal,
-            ..
-        } = request;
-        let anchor = anchor as usize;
+        let history = request.history;
+        let position = request.position;
+        let anchor = request.anchor as usize;
+        let proposal = &mut *request.candidates;
         let mut embeddings = weights.read(store, "model.embed_tokens.weight", anchor, 1)?;
         let mut rotations = Vec::with_capacity(BLOCK * 128);
         let mut records = Vec::with_capacity(BLOCK * 3);
@@ -371,7 +367,7 @@ impl Draft {
         buffers.state.hidden.upload(0, &embeddings)?;
         buffers.state.records.upload(0, &records)?;
         buffers.rotations.upload(0, &rotations)?;
-        let first = history.start.max(position.saturating_sub(WINDOW));
+        let first = history.ready_at.max(position.saturating_sub(WINDOW));
         self.records.upload(
             0,
             &[

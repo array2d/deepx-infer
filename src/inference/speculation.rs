@@ -80,13 +80,13 @@ impl Prompt {
         }
     }
 
-    fn prepare(
-        &mut self,
+    fn prepare<'a>(
+        &'a mut self,
         batch: usize,
         allowance: usize,
-        conditional: &mut [f32; PROPOSAL_LIMIT],
-        propose_model: impl FnOnce(DraftRequest<'_>) -> Result<usize>,
-    ) -> Result<()> {
+        proposed: &'a mut usize,
+        conditional: &'a mut [f32; PROPOSAL_LIMIT],
+    ) -> Option<DraftRequest<'a>> {
         self.activity.iterations += 1;
         self.activity.peak_batch_requests = self.activity.peak_batch_requests.max(batch);
         let position = self.session.position();
@@ -112,22 +112,22 @@ impl Prompt {
                     Source::Prompt
                 };
                 candidates[..draft.len()].copy_from_slice(draft);
-                verification.scores += draft.len();
-            } else if let Some(history) = &self.draft_history {
-                measure!("draft");
-                let count = propose_model(DraftRequest {
+                *proposed = draft.len();
+            } else if let Some(history) = &self.draft_history
+                && position >= history.ready_at
+            {
+                verification.source = Source::Model;
+                return Some(DraftRequest {
                     history,
                     anchor: known[0],
                     position,
                     candidates,
+                    proposed,
                     conditional_acceptance: &mut conditional[..limit],
-                })?;
-                ensure!(count <= limit, "invalid model proposal length");
-                verification.source = Source::Model;
-                verification.scores += count;
+                });
             }
         }
-        Ok(())
+        None
     }
 
     fn block(&mut self, rows: usize) -> TokenBlock<'_> {
@@ -188,7 +188,7 @@ impl Budget {
 
 pub(super) fn schedule<'a>(
     prompts: &'a mut [Prompt],
-    mut propose: impl FnMut(DraftRequest<'_>) -> Result<usize>,
+    propose: impl FnOnce(&mut [DraftRequest<'_>]) -> Result<()>,
 ) -> Result<Vec<TokenBlock<'a>>> {
     let batch = prompts.len();
     let mut limits = [0; super::configuration::BATCH_LIMIT];
@@ -203,19 +203,34 @@ pub(super) fn schedule<'a>(
         *count = (*count).min(prompt.history.len() - prompt.session.position());
     }
     let available = budget - rows.iter().sum::<usize>();
-    let mut candidates = Budget::default();
-    for (index, (prompt, &count)) in prompts.iter_mut().zip(rows.iter()).enumerate() {
-        let mut conditional = [1.0; PROPOSAL_LIMIT];
+    let mut outputs = [(0, [1.; PROPOSAL_LIMIT]); super::configuration::BATCH_LIMIT];
+    let mut requests = Vec::new();
+    for ((prompt, &count), (proposed, conditional)) in
+        prompts.iter_mut().zip(rows.iter()).zip(&mut outputs)
+    {
         let allowance = if prompt.session.position() + 1 == prompt.history.len() {
             prompt.demand().min(1 + available)
         } else {
             count
         };
-        prompt.prepare(batch, allowance, &mut conditional, &mut propose)?;
-        candidates.offer(
-            index,
-            &conditional[..prompt.verification.scores.saturating_sub(1)],
-        )?;
+        if let Some(request) = prompt.prepare(batch, allowance, proposed, conditional) {
+            requests.push(request);
+        }
+    }
+    if !requests.is_empty() {
+        measure!("draft");
+        propose(&mut requests)?;
+        for request in requests {
+            ensure!(
+                *request.proposed <= request.candidates.len(),
+                "invalid model proposal length"
+            );
+        }
+    }
+    let mut candidates = Budget::default();
+    for (index, (prompt, (count, conditional))) in prompts.iter_mut().zip(&outputs).enumerate() {
+        prompt.verification.scores += *count;
+        candidates.offer(index, &conditional[..*count])?;
     }
     candidates.assign(rows, available);
     Ok(prompts

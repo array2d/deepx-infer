@@ -250,9 +250,9 @@ impl Engine {
             .count();
         let mut blocks = {
             measure!("schedule");
-            speculation::schedule(prompts, |request| {
+            speculation::schedule(prompts, |requests| {
                 self.decoder
-                    .propose(self.store.storage(), &self.weights, request)
+                    .propose(self.store.storage(), &self.weights, requests)
             })?
         };
         let mut logits = {

@@ -143,3 +143,120 @@ fn throughput() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a published target and draft model"]
+fn mixed_requests() -> Result<()> {
+    let mut engine = engine()?;
+    let run = rand::random::<u64>();
+    let mut prompts = Vec::new();
+    let mut indices = Vec::new();
+    let mut references = Vec::new();
+    let mut sessions = Vec::new();
+    let mut pending = Vec::new();
+    for (index, (length, width)) in [(21, 5), (9, 3), (16, 1), (13, 5), (7, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("mixed-{run}-{index}");
+        let messages = [Message::user(format!(
+            "从{}开始，按顺序写下五十个数字，逗号隔开。{}",
+            11 + index,
+            "不要解释。".repeat(index)
+        ))];
+        let mut configuration = engine.configuration()?;
+        configuration.maximum_requests = 5;
+        configuration.maximum_batch_tokens = 16;
+        configuration.prefill_chunk = 8;
+        configuration.matching_tokens = engine.plan.context;
+        configuration.maximum_new_tokens = length;
+        configuration.speculative_tokens = 0;
+        configuration.reuse_prompt = false;
+        if index == 3 {
+            configuration.grammar = "[0-9]{12}".into();
+            configuration.temperature = 0.7;
+            configuration.seed = 3701;
+        }
+        let reference = engine.chat(&name, &messages, configuration.clone())?;
+        references.push(engine.generate(reference, |_| Ok(()))?);
+        configuration.speculative_tokens = width;
+        configuration.reuse_prompt = index == 1;
+        if !configuration.reuse_prompt {
+            engine.release(&name)?;
+        }
+        let mut prompt = engine.chat(&name, &messages, configuration)?;
+        sessions.push(name);
+        if index < 3 {
+            while prompt.first_sample.is_none() {
+                engine.step(std::slice::from_mut(&mut prompt))?;
+            }
+            indices.push(index);
+            prompts.push(prompt);
+        } else {
+            pending.push((index, prompt));
+        }
+    }
+    let mut steps = 0;
+    let mut peak = 0;
+    let mut replayed = 0;
+    let mut proposed = 0;
+    let mut accepted = 0;
+    while !prompts.is_empty() {
+        if let Some((index, prompt)) = pending.pop() {
+            indices.push(index);
+            prompts.push(prompt);
+        }
+        prompts.rotate_left(1);
+        indices.rotate_left(1);
+        peak = peak.max(prompts.len());
+        engine.step(&mut prompts)?;
+        steps += 1;
+        for row in (0..prompts.len()).rev() {
+            let prompt = &prompts[row];
+            let index = indices[row];
+            let expected = &references[index];
+            ensure!(
+                expected
+                    .tokens
+                    .starts_with(&prompt.history[prompt.prompt_tokens..]),
+                "mixed output request={index} step={steps}"
+            );
+            if prompt.first_sample.is_some() {
+                ensure!(
+                    prompt.session.position() + 1 == prompt.history.len(),
+                    "mixed cache request={index} step={steps}"
+                );
+            }
+            if prompt.done() {
+                indices.remove(row);
+                let result = engine.finish(prompts.remove(row))?;
+                engine.release(&sessions[index])?;
+                ensure!(
+                    result.tokens == expected.tokens
+                        && result.text == expected.text
+                        && result.stopped == expected.stopped,
+                    "mixed completion request={index}"
+                );
+                let activity = result.decoding;
+                match index {
+                    1 => replayed = activity.session_proposals,
+                    4 => ensure!(activity.proposed_tokens == 0, "disabled request drafted"),
+                    _ => ensure!(
+                        activity.model_proposals > 0,
+                        "missing model proposals request={index}"
+                    ),
+                }
+                proposed += activity.model_proposals;
+                accepted += activity.model_accepted_tokens;
+            }
+        }
+    }
+    println!(
+        "mixed requests peak={peak} steps={steps} replayed={replayed} proposed={proposed} accepted={accepted}"
+    );
+    ensure!(
+        peak == 5 && replayed > 0 && proposed > accepted,
+        "missing mixed verification coverage"
+    );
+    Ok(())
+}
