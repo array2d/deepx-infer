@@ -76,7 +76,7 @@ impl Parameter for String {
 
 macro_rules! parameters {
     ($($field:ident: $kind:ty = $default:expr => $path:literal),+ $(,)?) => {
-        #[derive(Serialize)]
+        #[derive(Clone, Serialize)]
         pub struct Configuration {
             $(#[serde(rename = $path)] pub $field: $kind,)+
         }

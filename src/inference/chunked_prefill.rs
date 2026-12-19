@@ -227,7 +227,7 @@ fn indexed_context() -> Result<()> {
     Ok(())
 }
 
-fn retrieval(engine: &mut Engine, name: &str, context: usize) -> Result<Prompt> {
+fn retrieval(engine: &mut Engine, context: usize) -> Result<(String, Configuration)> {
     let mut configuration = engine.configuration()?;
     configuration.maximum_context_tokens = context;
     configuration.maximum_new_tokens = 64;
@@ -280,26 +280,32 @@ fn retrieval(engine: &mut Engine, name: &str, context: usize) -> Result<Prompt> 
             .checked_sub(base)
             .context("retrieval template exceeds target")?,
     )?;
-    let prompt = engine.prepare(name, &text, configuration)?;
+    Ok((text, configuration))
+}
+
+fn run_segmented(
+    engine: &mut Engine,
+    name: &str,
+    branch: &str,
+    mut prompt: Prompt,
+) -> Result<(Generation, usize)> {
+    let context = prompt.configuration.maximum_context_tokens;
+    let target = context - prompt.configuration.maximum_new_tokens;
     ensure!(
         prompt.prompt_tokens == target && prompt.cached == 0,
         "retrieval length {} expected {target}",
         prompt.prompt_tokens
     );
-    Ok(prompt)
-}
-
-fn run_segmented(engine: &mut Engine, name: &str, context: usize) -> Result<()> {
-    let mut prompt = retrieval(engine, name, context)?;
-    let target = prompt.prompt_tokens;
+    let reopen = context - 256 + 1;
+    let fork = reopen - prompt.configuration.prefill_chunk;
     let mut start = 0;
     let mut elapsed = 0.;
     for end in [
         512, 1026, 4096, 8192, 16385, 32769, 65537, 131073, 262145, 524289, 786433,
     ]
     .into_iter()
-    .filter(|&end| end < target)
-    .chain([target])
+    .filter(|&end| end < fork)
+    .chain([fork, reopen, target])
     {
         let timer = Instant::now();
         while prompt.session.position() < end {
@@ -313,9 +319,12 @@ fn run_segmented(engine: &mut Engine, name: &str, context: usize) -> Result<()> 
             "prefill start={start} end={end} seconds={seconds:.6} tokens_per_second={:.3}",
             (end - start) as f64 / seconds
         );
-        if end >= 32769 && end < target {
+        if end < target && (end >= 32769 || end >= fork) {
             let timer = Instant::now();
             prompt.session.commit(engine.store.storage())?;
+            if end == fork {
+                crate::storage::session::fork(engine.store.storage(), name, branch)?;
+            }
             prompt.session = Session::start(
                 engine.store.storage(),
                 name,
@@ -333,17 +342,67 @@ fn run_segmented(engine: &mut Engine, name: &str, context: usize) -> Result<()> 
         start = end;
     }
     let result = engine.generate(prompt, |_| Ok(()))?;
-    let hits = ["572913", "841625", "369047"].map(|code| result.text.contains(code));
     println!(
-        "retrieval input={target} generated={} prefill_tokens_per_second={:.3} first_token_seconds={:.6} decode_tokens_per_second={:?} hits={hits:?} output={:?}",
-        result.tokens.len(),
+        "prefill tokens_per_second={:.3} first_token_seconds={:.6} decode_tokens_per_second={:?}",
         target as f64 / elapsed,
         result.first_token_seconds,
-        result.decode_tokens_per_second,
+        result.decode_tokens_per_second
+    );
+    Ok((result, fork))
+}
+
+fn segmented_generation(engine: &mut Engine, context: usize) -> Result<Generation> {
+    let name = format!("segments-{}", rand::random::<u64>());
+    let branch = format!("{name}-continuous");
+    let (text, mut configuration) = retrieval(engine, context)?;
+    let prompt = engine.prepare(&name, &text, configuration.clone())?;
+    let generation = run_segmented(engine, &name, &branch, prompt);
+    engine.release(&name)?;
+    let compared = generation.and_then(|(result, fork)| {
+        configuration.reuse_prompt = true;
+        let continuous = engine.prepare(&branch, &text, configuration)?;
+        ensure!(
+            continuous.cached == fork,
+            "expected fork at {fork}, got {}",
+            continuous.cached
+        );
+        let reference = engine.generate(continuous, |_| Ok(()))?;
+        ensure!(
+            result.tokens == reference.tokens,
+            "different tokens after fork at {fork}: {:?} vs {:?}",
+            result.tokens,
+            reference.tokens
+        );
+        println!("replay fork={fork} compared={}", result.tokens.len());
+        Ok(result)
+    });
+    engine.release(&branch)?;
+    compared
+}
+
+#[test]
+#[ignore = "requires an isolated benchmark on a published model with at least 4096 positions"]
+fn replay_context() -> Result<()> {
+    let path = std::env::var("INKSTONE_BENCHMARK_STORE")?;
+    let mut engine = Engine::load(Store::open(std::path::Path::new(&path))?)?;
+    let result = segmented_generation(&mut engine, 4096)?;
+    ensure!(!result.tokens.is_empty(), "empty comparison");
+    Ok(())
+}
+
+fn verify_retrieval(result: Generation) -> Result<()> {
+    let positions = ["572913", "841625", "369047"].map(|code| result.text.find(code));
+    println!(
+        "retrieval input={} generated={} positions={positions:?} output={:?}",
+        result.prompt_tokens,
+        result.tokens.len(),
         result.text
     );
     ensure!(result.tokens.len() == 64, "early stop before full context");
-    ensure!(hits == [true; 3], "missing retrieval result");
+    ensure!(
+        matches!(positions, [Some(first), Some(middle), Some(last)] if first < middle && middle < last),
+        "missing or unordered retrieval result"
+    );
     Ok(())
 }
 
@@ -356,8 +415,5 @@ fn segmented_context() -> Result<()> {
         "benchmark context outside 4K..1M"
     );
     let mut engine = indexed_engine(context)?;
-    let name = format!("segments-{}", rand::random::<u64>());
-    let result = run_segmented(&mut engine, &name, context);
-    engine.release(&name)?;
-    result
+    verify_retrieval(segmented_generation(&mut engine, context)?)
 }
