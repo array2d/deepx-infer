@@ -74,17 +74,27 @@ def squared_norm(values, sample, width, ordered):
 
 
 @language.prim_func
-def mix_coefficients(
+def mixing_squared_norm(
     hidden: language.Tensor((batch, 20480), "float32"),
-    coefficients: language.Tensor((batch, 24), "float32"),
-    parameters: language.Tensor((27,), "float32"),
+    norms: language.Tensor((batch,), "float32"),
     ordered: language.int32,
 ):
     with language.Kernel(batch, threads=128) as sample:
         lane = language.get_thread_binding()
         total = squared_norm(hidden, sample, 20480, ordered != 0)
         if lane == 0:
-            scale = 1.0 / language.sqrt(total / 20480.0 + 1.0e-20)
+            norms[sample] = total
+
+
+@language.prim_func
+def mix_coefficients(
+    norms: language.Tensor((batch,), "float32"),
+    coefficients: language.Tensor((batch, 24), "float32"),
+    parameters: language.Tensor((27,), "float32"),
+):
+    with language.Kernel(batch, threads=32) as sample:
+        if language.get_thread_binding() == 0:
+            scale = 1.0 / language.sqrt(norms[sample] / 20480.0 + 1.0e-20)
             matrix = language.alloc_local((4, 4), "float32")
             for index in language.unroll(8):
                 value = product(coefficients[sample, index], scale)
@@ -176,14 +186,17 @@ def inject_engram(
             hidden[sample, stream, column] = rounded(hidden[sample, stream, column] + delta)
 
 
-mixing_functions = [collapse_streams, mix_coefficients, expand_streams, inject_engram]
+mixing_functions = [collapse_streams, mixing_squared_norm, mix_coefficients, expand_streams, inject_engram]
 mixing_launches = """
 extern "C" int collapse_streams(const float* embedding, float* hidden, const float* coefficients, const int* indices,
                               float* output, int batch, int rows, int first, int select_rows) {
     return submit(collapse_streams_kernel, dim3(20, rows), 256, 0, coefficients, embedding, hidden, indices, output, batch, first, select_rows);
 }
-extern "C" int mix_coefficients(const float* hidden, float* coefficients, const float* parameters, int batch) {
-    return submit(mix_coefficients_kernel, batch, 128, reduction_storage(), coefficients, hidden, parameters, batch, ordered_reduction);
+extern "C" int mixing_squared_norm(const float* hidden, float* norms, int batch) {
+    return submit(mixing_squared_norm_kernel, batch, 128, reduction_storage(), hidden, norms, batch, ordered_reduction);
+}
+extern "C" int mix_coefficients(const float* norms, float* coefficients, const float* parameters, int batch) {
+    return submit(mix_coefficients_kernel, batch, 32, 0, coefficients, norms, parameters, batch);
 }
 extern "C" int expand_streams(float* hidden, const float* coefficients, const float* update, int batch) {
     return submit(expand_streams_kernel, dim3(20, batch), 256, 0, coefficients, hidden, update, batch);

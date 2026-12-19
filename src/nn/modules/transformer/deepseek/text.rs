@@ -178,6 +178,7 @@ impl Decoder {
                 let normalized = recording.last();
                 recording.resume(collapsed);
                 self.streams.mix(
+                    recording,
                     &self.projections,
                     stage,
                     &format!("layers/{layer}/hc_{name}_fn"),

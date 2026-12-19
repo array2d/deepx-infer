@@ -16,20 +16,27 @@ def compare(libraries, batch, width, ordered):
     parameters = torch.randn(27 if mixing else width, device="cuda")
     outputs = [initial.clone() for _ in libraries]
     launches = []
-    for library, output in zip(libraries, outputs):
+    norms = torch.empty(batch, device="cuda")
+    for index, (library, output) in enumerate(zip(libraries, outputs)):
+        split = mixing and index == 1
         function = getattr(library, name)
-        tensors = [source, output, parameters] if mixing else [output, parameters]
+        tensors = [norms if split else source, output, parameters] if mixing else [output, parameters]
         numbers = [batch] if mixing else [batch, width]
         function.argtypes = [ctypes.c_void_p] * len(tensors) + [ctypes.c_int] * len(numbers)
         arguments = [tensor.data_ptr() for tensor in tensors] + numbers
 
-        def launch(function=function, arguments=arguments):
+        def launch(function=function, arguments=arguments, split=split):
+            if split:
+                assert libraries[1].mixing_squared_norm(source.data_ptr(), norms.data_ptr(), batch) == 0
             assert function(*arguments) == 0
 
         launch()
         launches.append(launch)
-    if ordered:
-        torch.testing.assert_close(*outputs, rtol=0, atol=0)
+    torch.testing.assert_close(*outputs, rtol=0, atol=0)
+    if mixing and ordered:
+        squares = source.square().cpu().numpy()
+        expected = torch.from_numpy(squares.cumsum(axis=1)[:, -1]).cuda()
+        torch.testing.assert_close(norms, expected, rtol=0, atol=0)
     difference = outputs[1] - outputs[0]
     relative = (difference.norm() / outputs[0].norm()).item()
     samples = [[], []]
@@ -53,8 +60,10 @@ if __name__ == "__main__":
     parser.add_argument("--ordered", action="store_true")
     arguments = parser.parse_args()
     binaries = [ctypes.CDLL(str(file.resolve())) for file in [arguments.baseline, Path("target/libinference.so")]]
-    binaries[1].set_reduction_order.restype = None
-    binaries[1].set_reduction_order(int(arguments.ordered))
+    binaries[1].mixing_squared_norm.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    for binary in binaries:
+        binary.set_reduction_order.restype = None
+        binary.set_reduction_order(int(arguments.ordered))
     for count in [1, 4, 8, 16, 32]:
         for columns in [512, 1280, 5120, 20480]:
             compare(binaries, count, columns, arguments.ordered)

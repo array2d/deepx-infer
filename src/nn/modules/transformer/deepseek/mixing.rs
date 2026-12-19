@@ -11,6 +11,8 @@ use crate::storage::{
 };
 use anyhow::Result;
 
+const COEFFICIENTS: usize = 24;
+
 unsafe extern "C" {
     fn collapse_streams(
         embedding: *const f32,
@@ -23,8 +25,9 @@ unsafe extern "C" {
         first: i32,
         select_rows: i32,
     ) -> i32;
+    fn mixing_squared_norm(hidden: *const f32, norms: *mut f32, batch: i32) -> i32;
     fn mix_coefficients(
-        hidden: *const f32,
+        norms: *const f32,
         coefficients: *mut f32,
         parameters: *const f32,
         batch: i32,
@@ -60,7 +63,7 @@ impl Streams {
         let mut gains = Vec::new();
         for layer in 0..LAYERS {
             for name in ["attn", "ffn"] {
-                for (part, length) in [("scale", 3), ("base", 24)] {
+                for (part, length) in [("scale", 3), ("base", COEFFICIENTS)] {
                     let key = format!("deepseek/layers/{layer}/hc_{name}_{part}");
                     let data = store.weight_page(&key, 0)?;
                     anyhow::ensure!(data.len() == length * 4, "invalid mixing parameter {key}");
@@ -82,7 +85,7 @@ impl Streams {
         Ok(Self {
             hidden: DeviceBuffer::new(4 * WIDTH)?,
             embedding: DeviceBuffer::mapped(WIDTH)?,
-            coefficients: DeviceBuffer::new(24)?,
+            coefficients: DeviceBuffer::new(COEFFICIENTS + 1)?,
             parameters: upload(&parameters)?,
             gains: upload(&gains)?,
             indices: DeviceBuffer::mapped(1)?,
@@ -102,7 +105,7 @@ impl Streams {
         if self.batch > self.indices.size {
             self.hidden = DeviceBuffer::new(self.batch * 4 * WIDTH)?;
             self.embedding = DeviceBuffer::mapped(self.batch * WIDTH)?;
-            self.coefficients = DeviceBuffer::new(self.batch * 24)?;
+            self.coefficients = DeviceBuffer::new(self.batch * (COEFFICIENTS + 1))?;
             self.indices = DeviceBuffer::mapped(self.batch)?;
         }
         let indices = self.indices.host_mut(self.batch)?;
@@ -169,22 +172,30 @@ impl Streams {
 
     pub(super) fn mix(
         &mut self,
+        recording: &Recording,
         projections: &Projections,
         stage: usize,
         name: &str,
     ) -> Result<()> {
+        let fork = recording.last();
+        let batch = self.batch.try_into()?;
+        let norms = unsafe { self.coefficients.address.add(self.batch * COEFFICIENTS) };
+        check(unsafe { mixing_squared_norm(self.hidden.address, norms, batch) })?;
+        let reduced = recording.last();
+        recording.resume(fork);
         projections.project(
             name,
             &self.hidden,
             &mut self.coefficients,
             self.batch * 4 * WIDTH,
         )?;
+        recording.join(&[reduced, recording.last()])?;
         check(unsafe {
             mix_coefficients(
-                self.hidden.address,
+                norms,
                 self.coefficients.address,
                 self.parameters.address.add(stage * 27),
-                self.batch.try_into()?,
+                batch,
             )
         })
     }
@@ -240,7 +251,7 @@ mod tests {
         let mut streams = Streams {
             hidden: DeviceBuffer::new(WIDTH * 4)?,
             embedding: DeviceBuffer::mapped(WIDTH)?,
-            coefficients: DeviceBuffer::new(24)?,
+            coefficients: DeviceBuffer::new(COEFFICIENTS + 1)?,
             parameters: DeviceBuffer::new(27)?,
             gains: DeviceBuffer::new(WIDTH)?,
             indices: DeviceBuffer::mapped(1)?,
