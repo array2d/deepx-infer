@@ -142,6 +142,7 @@ impl Prompt {
             configuration: &self.configuration,
             tokens,
             score_from: tokens.len() - verification.scores,
+            remaining_prompt: self.prompt_tokens.saturating_sub(position + rows),
             draft_history: &mut self.draft_history,
         }
     }

@@ -27,18 +27,12 @@ impl Layout {
             _ => 1,
         };
         self.bytes += shape.iter().product::<usize>() * width;
-        assert!(
-            self.tensors
-                .insert(
-                    name,
-                    Tensor {
-                        dtype,
-                        shape: shape.into(),
-                        offset
-                    }
-                )
-                .is_none()
-        );
+        let tensor = Tensor {
+            dtype,
+            shape: shape.into(),
+            offset,
+        };
+        assert!(self.tensors.insert(name, tensor).is_none());
     }
 
     fn projection(&mut self, name: String, rows: usize, columns: usize, routed: bool) {
@@ -78,13 +72,10 @@ impl Layout {
             layout.insert(format!("{root}.attn.attn_sink"), Dtype::F32, &[64]);
             layout.insert(format!("{root}.attn.q_norm.weight"), Dtype::BF16, &[1280]);
             layout.insert(format!("{root}.attn.kv_norm.weight"), Dtype::BF16, &[512]);
-            for (name, rows, columns) in [
-                ("wq_a", 1280, WIDTH),
-                ("wq_b", 32768, 1280),
-                ("wkv", 512, WIDTH),
-                ("wo_a", 8192, 4096),
-                ("wo_b", WIDTH, 8192),
-            ] {
+            for (name, rows, columns, _) in [("wq_a", 1280, WIDTH, 1), ("wkv", 512, WIDTH, 1)]
+                .into_iter()
+                .chain(super::super::parallel::MATRICES)
+            {
                 layout.projection(format!("{root}.attn.{name}"), rows, columns, false);
             }
             layout.insert(
@@ -188,4 +179,72 @@ pub fn publish(store: &mut Store, directory: &Path) -> Result<serde_json::Value>
     }
     mapping.publish_typed(store, &key, &format!("[{}]uint8", layout.bytes))?;
     Ok(serde_json::json!({"tensors":tensors.len(), "device_bytes":layout.bytes, "device_key":key}))
+}
+
+pub(super) struct Parameters {
+    pub(super) mapping: DeviceMapping,
+    layout: Layout,
+    pub(super) plan: crate::nn::linear::float8::Plan,
+}
+
+impl Parameters {
+    pub(super) fn open(
+        store: &mut Store,
+        device: i32,
+        plan: crate::nn::linear::float8::Plan,
+    ) -> Result<Option<Self>> {
+        cuda_memory::select(device)?;
+        let key = key(device)?;
+        let _guard = store.lock("device-weights")?;
+        if !store.contains(&key)? {
+            return Ok(None);
+        }
+        let layout = Layout::new();
+        let Some(mapping) = store.open_device_bytes(&key, layout.bytes)? else {
+            return Ok(None);
+        };
+        for (name, tensor) in &layout.tensors {
+            ensure!(
+                store.read(&offset_key(name))? == (tensor.offset as u64).to_le_bytes(),
+                "invalid offset for {name}"
+            );
+        }
+        Ok(Some(Self {
+            mapping,
+            layout,
+            plan,
+        }))
+    }
+
+    pub(super) fn offset(&self, name: &str) -> usize {
+        self.layout.tensors[name].offset
+    }
+
+    pub(super) fn address(&self, name: &str) -> *const f32 {
+        self.mapping.address().wrapping_byte_add(self.offset(name))
+    }
+
+    pub(super) fn project(
+        &self,
+        name: &str,
+        input: &cuda_memory::DeviceBuffer,
+        output: &mut cuda_memory::DeviceBuffer,
+        batch: usize,
+    ) -> Result<()> {
+        let tensor = &self.layout.tensors[name];
+        let matrix = super::super::projection::Matrix {
+            rows: tensor.shape[0],
+            columns: tensor.shape[1],
+            groups: if name.ends_with(".wo_a.weight") { 8 } else { 1 },
+            dtype: tensor.dtype,
+        };
+        matrix.forward(
+            &self.plan,
+            self.address(name),
+            input,
+            output,
+            batch * matrix.columns * matrix.groups,
+        )?;
+        Ok(())
+    }
 }

@@ -36,11 +36,11 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-struct Matrix {
-    rows: usize,
-    columns: usize,
-    groups: usize,
-    dtype: Dtype,
+pub(super) struct Matrix {
+    pub(super) rows: usize,
+    pub(super) columns: usize,
+    pub(super) groups: usize,
+    pub(super) dtype: Dtype,
 }
 
 fn layout() -> BTreeMap<String, Matrix> {
@@ -318,19 +318,32 @@ impl Projections {
     ) -> Result<usize> {
         measure!("projection");
         let (matrix, mapping) = &self.matrices[name];
-        let columns = matrix.columns;
-        let batch = elements / (matrix.groups * columns);
-        let length = matrix.rows * batch;
+        matrix.forward(&self.plan, mapping.address(), input, output, elements)
+    }
+}
+
+impl Matrix {
+    pub(super) fn forward(
+        &self,
+        plan: &Plan,
+        address: *const f32,
+        input: &DeviceBuffer,
+        output: &mut DeviceBuffer,
+        elements: usize,
+    ) -> Result<usize> {
+        let columns = self.columns;
+        let batch = elements / (self.groups * columns);
+        let length = self.rows * batch;
         ensure!(
             batch > 0
-                && elements == batch * matrix.groups * columns
+                && elements == batch * self.groups * columns
                 && elements <= input.size
                 && length <= output.size,
-            "projection shape {name}"
+            "projection shape"
         );
-        if matrix.dtype == Dtype::F8_E4M3 {
-            let weight = mapping.address().cast::<u8>();
-            let scale = weight.wrapping_add(columns * matrix.rows);
+        if self.dtype == Dtype::F8_E4M3 {
+            let weight = address.cast::<u8>();
+            let scale = weight.wrapping_add(columns * self.rows);
             check(unsafe {
                 measure!("grouped_projection");
                 project_grouped_float8(
@@ -338,31 +351,24 @@ impl Projections {
                     scale,
                     input.address,
                     output.address,
-                    matrix.rows as i32,
+                    self.rows as i32,
                     columns as i32,
-                    matrix.groups as i32,
+                    self.groups as i32,
                     batch as i32,
-                    self.plan
-                        .kernel(matrix.rows, columns, matrix.groups, batch)
-                        .0,
+                    plan.kernel(self.rows, columns, self.groups, batch).0,
                 )
             })?;
-        } else if name == "head" {
+        } else if self.rows == VOCABULARY && self.columns == WIDTH {
             check(unsafe {
-                project_vocabulary(
-                    mapping.address(),
-                    input.address,
-                    output.address,
-                    batch as i32,
-                )
+                project_vocabulary(address, input.address, output.address, batch as i32)
             })?;
         } else {
             check(unsafe {
                 project(
-                    mapping.address(),
+                    address,
                     input.address,
                     output.address,
-                    matrix.rows as i32,
+                    self.rows as i32,
                     columns as i32,
                     batch as i32,
                 )

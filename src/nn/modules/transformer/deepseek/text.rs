@@ -4,6 +4,7 @@ use super::super::{
 use super::{
     Engram,
     attention::{Attention, CONTEXT},
+    dspark::DSpark,
     engram,
     experts::{Experts, LAYERS, WIDTH},
     mixing::Streams,
@@ -66,12 +67,13 @@ pub(super) fn vector(store: &mut Store, path: &str, length: usize) -> Result<Vec
 
 unsafe extern "C" {
     fn set_reduction_order(ordered: i32);
-    fn select_greedy_tokens(logits: *const f32, tokens: *mut u32, scored: i32) -> i32;
+    pub(super) fn select_greedy_tokens(logits: *const f32, tokens: *mut u32, scored: i32) -> i32;
 }
 
 pub struct Decoder {
     reduction: super::ReductionOrder,
-    graphs: std::collections::BTreeMap<(usize, usize, bool, usize), Graph>,
+    graphs: std::collections::BTreeMap<(usize, usize, bool, usize, bool), Graph>,
+    draft: Option<DSpark>,
     workspace: [usize; 2],
     projections: Projections,
     attention: Attention,
@@ -128,6 +130,7 @@ impl Decoder {
         };
         Ok(Self {
             reduction,
+            draft: DSpark::open(store, experts.primary(), experts.plan.clone())?,
             graphs: std::collections::BTreeMap::new(),
             workspace: [0; 2],
             projections,
@@ -149,6 +152,7 @@ impl Decoder {
         batch: usize,
         scored: usize,
         greedy: bool,
+        capture: bool,
     ) -> Result<()> {
         unsafe {
             set_reduction_order(matches!(self.reduction, super::ReductionOrder::Ordered).into())
@@ -171,6 +175,13 @@ impl Decoder {
                     elements,
                 )?;
                 self.streams.inject(&work.input, &self.gates[index])?;
+            }
+            if capture && layer >= LAYERS - 3 {
+                self.draft.as_ref().unwrap().history.capture(
+                    &self.streams.hidden,
+                    batch,
+                    layer - (LAYERS - 3),
+                )?;
             }
             for (branch, name) in ["attn", "ffn"].into_iter().enumerate() {
                 let stage = layer * 2 + branch;
@@ -203,6 +214,12 @@ impl Decoder {
                 recording.join(&[coefficients, recording.last()])?;
                 self.streams.expand(output)?;
             }
+        }
+        if capture {
+            self.draft
+                .as_mut()
+                .unwrap()
+                .update(batch, &self.attention.rotations)?;
         }
         if scored > 0 {
             measure!("head");
@@ -247,6 +264,19 @@ impl TransformerDecoder for Decoder {
             template: Template::DeepSeekV41,
             maximum: VOCABULARY,
         }
+    }
+
+    fn propose(
+        &mut self,
+        store: &mut Store,
+        weights: &Weights,
+        request: super::super::DraftRequest<'_>,
+    ) -> Result<usize> {
+        measure!("draft");
+        self.draft
+            .as_mut()
+            .unwrap()
+            .propose(store, weights, &self.projections, request)
     }
 
     fn forward(
@@ -319,11 +349,23 @@ impl TransformerDecoder for Decoder {
             self.graphs.clear();
             self.workspace = workspace;
         }
-        let key = (batch, scored, greedy, self.attention.extent);
+        let capture = self.draft.is_some() && blocks.iter().any(DSpark::captures);
+        if capture
+            && self
+                .draft
+                .as_mut()
+                .unwrap()
+                .history
+                .prepare(blocks, batch)?
+        {
+            self.graphs.clear();
+        }
+        let key = (batch, scored, greedy, self.attention.extent, capture);
         if !self.graphs.contains_key(&key) {
             measure!("graph_definition");
-            let graph =
-                Graph::define(|recording| self.record(recording, work, batch, scored, greedy))?;
+            let graph = Graph::define(|recording| {
+                self.record(recording, work, batch, scored, greedy, capture)
+            })?;
             self.graphs.insert(key, graph);
         }
         measure!(

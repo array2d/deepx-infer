@@ -55,7 +55,7 @@ unsafe extern "C" {
         batch: i32,
         width: i32,
     ) -> i32;
-    fn rotate_heads(
+    pub(super) fn rotate_heads(
         values: *mut f32,
         rotations: *const f32,
         records: *const u64,
@@ -117,7 +117,7 @@ pub(super) struct Attention {
     compressed: DeviceBuffer,
     pairs: DeviceBuffer<u64>,
     compressor_gain: DeviceBuffer,
-    rotations: DeviceBuffer,
+    pub(super) rotations: DeviceBuffer,
     addresses: DeviceBuffer<u64>,
 }
 

@@ -46,12 +46,12 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-pub(super) struct Streams {
-    hidden: DeviceBuffer,
-    embedding: DeviceBuffer,
+pub(super) struct Streams<Parameter = DeviceBuffer> {
+    pub(super) hidden: DeviceBuffer,
+    pub(super) embedding: DeviceBuffer,
     coefficients: DeviceBuffer,
-    parameters: DeviceBuffer,
-    gains: DeviceBuffer,
+    parameters: Parameter,
+    gains: Parameter,
     indices: DeviceBuffer<i32>,
     batch: usize,
     scored: usize,
@@ -82,16 +82,7 @@ impl Streams {
             buffer.upload(0, data)?;
             Ok(buffer)
         };
-        Ok(Self {
-            hidden: DeviceBuffer::new(4 * WIDTH)?,
-            embedding: DeviceBuffer::mapped(WIDTH)?,
-            coefficients: DeviceBuffer::new(COEFFICIENTS + 1)?,
-            parameters: upload(&parameters)?,
-            gains: upload(&gains)?,
-            indices: DeviceBuffer::mapped(1)?,
-            batch: 0,
-            scored: 0,
-        })
+        Self::new(1, upload(&parameters)?, upload(&gains)?)
     }
 
     pub(super) fn begin(
@@ -145,19 +136,7 @@ impl Streams {
     ) -> Result<Handle> {
         let final_stage = stage == LAYERS * 2;
         let rows = if final_stage { self.scored } else { self.batch };
-        check(unsafe {
-            collapse_streams(
-                self.embedding.address,
-                self.hidden.address,
-                self.coefficients.address,
-                self.indices.address,
-                output.address,
-                self.batch.try_into()?,
-                rows.try_into()?,
-                (stage == 0).into(),
-                final_stage.into(),
-            )
-        })?;
+        self.combine(output, stage == 0, final_stage)?;
         let collapsed = recording.last();
         check(unsafe {
             normalize_projection(
@@ -177,27 +156,69 @@ impl Streams {
         stage: usize,
         name: &str,
     ) -> Result<()> {
+        let elements = self.batch * 4 * WIDTH;
+        self.update(
+            recording,
+            self.parameters.address.wrapping_add(stage * 27),
+            |hidden, output| {
+                projections.project(name, hidden, output, elements)?;
+                Ok(())
+            },
+        )
+    }
+}
+
+impl<Parameter> Streams<Parameter> {
+    pub(super) fn new(batch: usize, parameters: Parameter, gains: Parameter) -> Result<Self> {
+        Ok(Self {
+            hidden: DeviceBuffer::new(batch * 4 * WIDTH)?,
+            embedding: DeviceBuffer::mapped(batch * WIDTH)?,
+            coefficients: DeviceBuffer::new(batch * (COEFFICIENTS + 1))?,
+            parameters,
+            gains,
+            indices: DeviceBuffer::mapped(batch)?,
+            batch,
+            scored: 0,
+        })
+    }
+
+    pub(super) fn combine(
+        &self,
+        output: &mut DeviceBuffer,
+        first: bool,
+        select: bool,
+    ) -> Result<()> {
+        let rows = if select { self.scored } else { self.batch };
+        check(unsafe {
+            collapse_streams(
+                self.embedding.address,
+                self.hidden.address,
+                self.coefficients.address,
+                self.indices.address,
+                output.address,
+                self.batch.try_into()?,
+                rows.try_into()?,
+                (first).into(),
+                select.into(),
+            )
+        })
+    }
+
+    pub(super) fn update(
+        &mut self,
+        recording: &Recording,
+        parameters: *const f32,
+        project: impl FnOnce(&DeviceBuffer, &mut DeviceBuffer) -> Result<()>,
+    ) -> Result<()> {
         let fork = recording.last();
         let batch = self.batch.try_into()?;
         let norms = unsafe { self.coefficients.address.add(self.batch * COEFFICIENTS) };
         check(unsafe { mixing_squared_norm(self.hidden.address, norms, batch) })?;
         let reduced = recording.last();
         recording.resume(fork);
-        projections.project(
-            name,
-            &self.hidden,
-            &mut self.coefficients,
-            self.batch * 4 * WIDTH,
-        )?;
+        project(&self.hidden, &mut self.coefficients)?;
         recording.join(&[reduced, recording.last()])?;
-        check(unsafe {
-            mix_coefficients(
-                norms,
-                self.coefficients.address,
-                self.parameters.address.add(stage * 27),
-                batch,
-            )
-        })
+        check(unsafe { mix_coefficients(norms, self.coefficients.address, parameters, batch) })
     }
 
     pub(super) fn expand(&mut self, output: &DeviceBuffer) -> Result<()> {
@@ -248,16 +269,7 @@ mod tests {
         let mut session = Session::start(&mut store, "boundary", &[1], 6, layout, false)?;
         let configuration = Configuration::default();
         let mut history = None;
-        let mut streams = Streams {
-            hidden: DeviceBuffer::new(WIDTH * 4)?,
-            embedding: DeviceBuffer::mapped(WIDTH)?,
-            coefficients: DeviceBuffer::new(COEFFICIENTS + 1)?,
-            parameters: DeviceBuffer::new(27)?,
-            gains: DeviceBuffer::new(WIDTH)?,
-            indices: DeviceBuffer::mapped(1)?,
-            batch: 0,
-            scored: 0,
-        };
+        let mut streams = Streams::new(1, DeviceBuffer::new(27)?, DeviceBuffer::new(WIDTH)?)?;
         let mut matrix = DeviceBuffer::new(4 * WIDTH)?;
         matrix.upload(0, &[1.; 4 * WIDTH])?;
         streams.gains.upload(0, &[2.; WIDTH])?;
@@ -269,6 +281,7 @@ mod tests {
             configuration: &configuration,
             tokens: &[1, 0, 1],
             score_from: 1,
+            remaining_prompt: 0,
             draft_history: &mut history,
         }];
         streams.begin(&mut store, &weights, &blocks)?;

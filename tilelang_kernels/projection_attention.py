@@ -7,6 +7,7 @@ from deepseek_attention import gather_projection, project_pair, pool_projection,
 from deepseek_mixing import mixing_functions, mixing_launches
 from experts import expert_functions, expert_launches
 
+from dspark import dspark_functions, dspark_launches
 from dflash2 import convolution, launch_draft
 from decoder import attention, silu_multiply, page_rows, prepare_heads, residual_normalization
 
@@ -129,14 +130,14 @@ projections = [projection(dtype, tile) for dtype in ("float32", "uint8", "uint16
 projections.extend(vocabulary_projection(tile) for tile in (8, 9))
 sources = [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
-    for function in [convolution, greedy_tokens, attention(128, True), *projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, gather_projection, project_pair, pool_projection, history_cache(False), history_cache(True), score_index_history, select_index_rows, normalize_projection, rotation(512), rotation(128), normalize_index_keys, encode_index_keys, encode_index_queries, history_attention(False), history_attention(True), *mixing_functions, *expert_functions]
+    for function in [convolution, greedy_tokens, attention(128, True), *projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, gather_projection, project_pair, pool_projection, history_cache(False), history_cache(True), score_index_history, select_index_rows, normalize_projection, rotation(512), rotation(128), normalize_index_keys, encode_index_keys, encode_index_queries, history_attention(False), history_attention(True), *mixing_functions, *expert_functions, *dspark_functions]
 ]
 target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
 sources.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800")
 with target:
     sources.extend(tilelang.lower(tensor_core_projection(tile), target=target).kernel_source for tile in (8, 16, 32))
 sources.append("#endif")
-sources.extend([expert_launches, mixing_launches, launch_attention, launch_draft])
+sources.extend([expert_launches, mixing_launches, launch_attention, launch_draft, dspark_launches])
 for suffix, dtype in [("", "float"), ("_signed8", "unsigned char"), ("_float16_e8m7", "unsigned short")]:
     sources.append(f"""
 extern "C" int project{suffix}_stream(const {dtype}* weight, const float* vector, float* result, int rows, int columns, int batch, cudaStream_t stream) {{

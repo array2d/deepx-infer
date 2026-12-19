@@ -42,8 +42,8 @@ unsafe extern "C" {
 
 pub(super) struct ExpertWorkspace {
     device: i32,
-    records: DeviceBuffer<u64>,
-    indices: DeviceBuffer<i32>,
+    pub(super) records: DeviceBuffer<u64>,
+    pub(super) indices: DeviceBuffer<i32>,
     pub(super) endpoints: DeviceBuffer<u64>,
     pub(super) input: DeviceBuffer<u16>,
     gate: DeviceBuffer,
@@ -171,8 +171,11 @@ impl ExpertWorkspace {
     }
 
     pub(super) fn routed(&mut self, batch: usize, shared: bool) -> Result<()> {
+        self.reduce(batch, shared, batch * ACTIVE)
+    }
+
+    pub(super) fn reduce(&mut self, batch: usize, shared: bool, assignments: usize) -> Result<()> {
         measure!("routed_experts");
-        let assignments = batch * ACTIVE;
         let count = assignments.try_into()?;
         let rows = batch.try_into()?;
         check(unsafe {
