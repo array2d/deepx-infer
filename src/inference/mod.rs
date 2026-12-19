@@ -7,7 +7,7 @@ use crate::{
     inference::chat::Message,
     nn::{
         TransformerDecoder, Workspace,
-        modules::transformer::{Plan, TokenBlock},
+        modules::transformer::{Logits, Plan, TokenBlock},
     },
     storage::{
         Store,
@@ -270,11 +270,14 @@ impl Engine {
             .iter()
             .map(|(tokens, start, _)| tokens.len() - start)
             .sum();
+        let mut scores = match &mut logits {
+            Logits::Owned(values) => values.as_mut_slice(),
+            Logits::Mapped(values) => &mut **values,
+        };
         ensure!(
-            logits.len() == self.plan.vocabulary * expected,
+            scores.len() == self.plan.vocabulary * expected,
             "unexpected logits"
         );
-        let mut scores = logits.as_mut_slice();
         for (prompt, (tokens, start, draft_limit)) in prompts.iter_mut().zip(positions) {
             let count = tokens.len() - start;
             let proposed = count.saturating_sub(1);
@@ -318,10 +321,9 @@ impl Engine {
             }
             if count > 1 {
                 measure!("accept");
-                prompt.session.accept(
-                    self.store.storage(),
-                    prompt.session.position() - count + consumed,
-                )?;
+                prompt
+                    .session
+                    .accept(prompt.session.position() - count + consumed);
             }
             measure!("publish_cache");
             prompt.session.publish_completed(self.store.storage())?;

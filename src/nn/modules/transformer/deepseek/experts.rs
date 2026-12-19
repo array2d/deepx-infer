@@ -1,5 +1,6 @@
 use super::{PLACEMENT, READY, computation::ExpertWorkspace};
 use crate::{
+    storage::cuda_graph::{Graph, Handle},
     storage::cuda_memory::{self, DeviceBuffer},
     storage::{DeviceMapping, Store},
 };
@@ -96,27 +97,6 @@ struct Worker {
     work: ExpertWorkspace,
 }
 
-struct Assignments {
-    records: Vec<[u64; 3]>,
-    indices: Vec<[i32; ACTIVE]>,
-}
-
-impl Assignments {
-    fn new(batch: usize) -> Self {
-        Self {
-            records: Vec::new(),
-            indices: vec![[-1; ACTIVE]; batch],
-        }
-    }
-
-    fn push(&mut self, slot: usize, address: u64, coefficient: f32) {
-        let sample = slot / ACTIVE;
-        self.indices[sample][slot % ACTIVE] = self.records.len() as i32;
-        self.records
-            .push([address, sample as u64, coefficient.to_bits() as u64]);
-    }
-}
-
 impl Drop for Worker {
     fn drop(&mut self) {
         cuda_memory::select(self.partition.device).expect("release expert device");
@@ -130,6 +110,21 @@ pub struct Route {
 }
 
 unsafe extern "C" {
+    fn expert_schedule(
+        graph: Handle,
+        logits: *const f32,
+        bias: *const f32,
+        routes: *mut f32,
+        addresses: *const u64,
+        statistics: *mut i32,
+        batch: i32,
+        partitions: i32,
+        layer: i32,
+        experts: i32,
+        stride: i32,
+        scale: f32,
+    ) -> i32;
+    #[cfg(test)]
     fn route_experts(
         logits: *const f32,
         bias: *const f32,
@@ -139,30 +134,9 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-fn route(
-    scores: &DeviceBuffer,
-    bias: &DeviceBuffer,
-    output: &mut DeviceBuffer,
-    batch: usize,
-    scale: f32,
-) -> Result<Vec<Route>> {
-    let length = batch * ACTIVE * 2;
-    ensure!(
-        batch * COUNT <= scores.size && bias.size == COUNT && length <= output.size,
-        "router shape"
-    );
-    measure!("mapped_write", length * size_of::<f32>());
-    cuda_memory::check(unsafe {
-        route_experts(
-            scores.address,
-            bias.address,
-            output.address,
-            batch.try_into()?,
-            scale,
-        )
-    })?;
+fn read_routes(output: &DeviceBuffer, batch: usize) -> Result<Vec<Route>> {
     output
-        .host_mut(length)?
+        .download(batch * ACTIVE * 2)?
         .as_chunks::<2>()
         .0
         .iter()
@@ -181,9 +155,12 @@ fn route(
 }
 
 pub struct Experts {
+    schedules: BTreeMap<(usize, usize), Graph>,
     workers: Vec<Worker>,
     biases: BTreeMap<usize, DeviceBuffer>,
     routes: DeviceBuffer,
+    addresses: DeviceBuffer<u64>,
+    statistics: DeviceBuffer<i32>,
     scale: f32,
 }
 
@@ -230,12 +207,51 @@ impl Experts {
             values.upload(0, bytemuck::cast_slice(bias))?;
             biases.insert(layer, values);
         }
-        Ok(Self {
+        Self::new(workers, biases, scale)
+    }
+
+    fn new(
+        workers: Vec<Worker>,
+        biases: BTreeMap<usize, DeviceBuffer>,
+        scale: f32,
+    ) -> Result<Self> {
+        cuda_memory::select(workers[0].partition.device)?;
+        let partitions = workers.len();
+        let mut experts = Self {
+            schedules: BTreeMap::new(),
             workers,
             biases,
-            routes: DeviceBuffer::mapped(ACTIVE * 2)?,
+            addresses: DeviceBuffer::mapped(partitions * (LAYERS + 2))?,
+            statistics: DeviceBuffer::mapped(LAYERS * partitions * 2)?,
+            routes: DeviceBuffer::new(ACTIVE * 2)?,
             scale,
-        })
+        };
+        experts.bind(1)?;
+        Ok(experts)
+    }
+
+    fn bind(&mut self, batch: usize) -> Result<()> {
+        let primary = self.primary();
+        cuda_memory::select(primary)?;
+        let table = self.addresses.host_mut(self.addresses.size)?;
+        self.schedules.clear();
+        for (row, worker) in table
+            .as_chunks_mut::<{ LAYERS + 2 }>()
+            .0
+            .iter_mut()
+            .zip(&mut self.workers)
+        {
+            worker.work.reserve(batch)?;
+            for (&layer, mapping) in &worker.weights {
+                row[layer] = mapping.address() as u64;
+            }
+            [row[LAYERS], row[LAYERS + 1]] = worker.work.destinations();
+        }
+        cuda_memory::select(primary)
+    }
+
+    pub(super) fn selected(&self, batch: usize) -> Result<Vec<Route>> {
+        read_routes(&self.routes, batch)
     }
 
     pub fn report(&self) -> serde_json::Value {
@@ -251,12 +267,21 @@ impl Experts {
         serde_json::json!({"devices":devices})
     }
 
-    pub(super) fn upload_input(&self, input: &[f32]) -> Result<DeviceBuffer> {
+    pub(super) fn reserve(&mut self, batch: usize) -> Result<()> {
+        if self.routes.size < batch * ACTIVE * 2 {
+            self.bind(batch)?;
+            self.routes = DeviceBuffer::new(batch * ACTIVE * 2)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn upload_input(&mut self, input: &[f32]) -> Result<DeviceBuffer> {
         ensure!(
             !input.is_empty() && input.len().is_multiple_of(WIDTH),
             "router input shape"
         );
         cuda_memory::select(self.primary())?;
+        self.reserve(input.len() / WIDTH)?;
         let mut values = DeviceBuffer::new(input.len())?;
         values.upload(
             0,
@@ -274,98 +299,117 @@ impl Experts {
         layer: usize,
         input: &DeviceBuffer,
         batch: usize,
-    ) -> Result<Vec<Route>> {
+    ) -> Result<()> {
         measure!("route");
         let bias = self.biases.get(&layer).context("unloaded layer")?;
+        let partitions = self.workers.len();
         let primary = &mut self.workers[0];
-        primary.work.reserve(batch)?;
         let scores = primary
             .work
             .scores(&primary.weights[&layer], input, batch)?;
-        if self.routes.size < batch * ACTIVE * 2 {
-            self.routes = DeviceBuffer::mapped(batch * ACTIVE * 2)?;
+        let key = (layer, batch);
+        measure!("expert_schedule", partitions * 2 * size_of::<i32>());
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.schedules.entry(key) {
+            entry.insert(Graph::define(|graph| {
+                cuda_memory::check(unsafe {
+                    expert_schedule(
+                        graph,
+                        scores.address,
+                        bias.address,
+                        self.routes.address,
+                        self.addresses.address,
+                        self.statistics.address.add(layer * partitions * 2),
+                        batch.try_into()?,
+                        partitions.try_into()?,
+                        layer.try_into()?,
+                        primary.partition.count.try_into()?,
+                        ROUTED_BYTES.try_into()?,
+                        self.scale,
+                    )
+                })
+            })?);
         }
-        route(scores, bias, &mut self.routes, batch, self.scale)
+        self.schedules[&key].launch()?;
+        primary.work.complete()
     }
 
     pub(super) fn forward_device(
         &mut self,
         layer: usize,
         input: &DeviceBuffer,
-        routes: &[Route],
+        batch: usize,
     ) -> Result<&DeviceBuffer> {
         measure!("expert_execution");
-        ensure!(
-            !routes.is_empty() && routes.len().is_multiple_of(ACTIVE),
-            "invalid routes"
-        );
-        let batch = routes.len() / ACTIVE;
-        ensure!(batch * WIDTH <= input.size, "expert input length");
-        let mut plans: Vec<_> = self
-            .workers
-            .iter()
-            .map(|_| Assignments::new(batch))
-            .collect();
-        let count = self.workers[0].partition.count;
-        let mut sorted: Vec<_> = routes.iter().enumerate().collect();
-        sorted.sort_by_key(|(_, route)| route.expert);
-        for (slot, route) in sorted {
-            let rank = route.expert / count;
-            let worker = self.workers.get(rank).context("invalid expert")?;
-            let address = worker.weights[&layer]
-                .address()
-                .cast::<u8>()
-                .wrapping_add((route.expert % count) * ROUTED_BYTES);
-            plans[rank].push(slot, address as u64, route.coefficient);
-        }
         let (primary, peers) = self.workers.split_first_mut().unwrap();
-        let (local, remote) = plans.split_first().unwrap();
-        for (peer, plan) in peers
-            .iter_mut()
-            .zip(remote)
-            .filter(|(_, plan)| !plan.records.is_empty())
-        {
+        for peer in peers.iter_mut() {
             measure!("peer_dispatch");
             cuda_memory::select(peer.partition.device)?;
-            peer.work.reserve(batch)?;
-            peer.work.prepare(&plan.records, &plan.indices)?;
-            {
-                measure!("peer_input_read", batch * WIDTH * size_of::<f32>());
-                peer.work.quantize(input, batch)?;
-            }
-            peer.work.routed(batch, plan.records.len(), false)?;
+            peer.work.receive(&primary.work, input, batch)?;
+            peer.work.routed(batch, false)?;
             peer.work.complete()?;
         }
         cuda_memory::select(primary.partition.device)?;
-        if !local.records.is_empty() {
-            primary.work.prepare(&local.records, &local.indices)?;
-        }
         primary.work.quantize(input, batch)?;
-        primary
-            .work
-            .shared(&primary.weights[&layer], count * ROUTED_BYTES, batch)?;
-        if !local.records.is_empty() {
-            primary.work.routed(batch, local.records.len(), true)?;
-        }
-        for (peer, _) in peers
-            .iter()
-            .zip(remote)
-            .filter(|(_, plan)| !plan.records.is_empty())
-        {
-            primary.work.merge(&peer.work, batch)?;
+        primary.work.shared(
+            &primary.weights[&layer],
+            primary.partition.count * ROUTED_BYTES,
+            batch,
+        )?;
+        primary.work.routed(batch, true)?;
+        for peer in peers.iter() {
+            let first = peer.partition.start;
+            primary.work.merge(
+                &peer.work,
+                &self.routes,
+                batch,
+                first..first + peer.partition.count,
+            )?;
         }
         Ok(&primary.work.sum)
+    }
+
+    pub(super) fn verify_schedule(
+        &mut self,
+        layers: std::ops::Range<usize>,
+        batch: usize,
+    ) -> Result<()> {
+        let partitions = self.workers.len();
+        let statistics = self
+            .statistics
+            .host_mut(self.statistics.size)?
+            .as_chunks::<2>()
+            .0;
+        for layer in layers {
+            let row = &statistics[layer * partitions..(layer + 1) * partitions];
+            ensure!(
+                row.iter().all(|&[count, samples]| samples >= 0
+                    && samples <= count
+                    && samples as usize <= batch)
+                    && row.iter().map(|entry| entry[0]).sum::<i32>() as usize == batch * ACTIVE,
+                "invalid expert assignments at layer {layer}"
+            );
+            #[cfg(feature = "inference-profile")]
+            for &[_, samples] in &row[1..] {
+                measure!(
+                    "peer_input_read",
+                    samples as usize * WIDTH * size_of::<f32>()
+                );
+                measure!("peer_sum_read", samples as usize * WIDTH * size_of::<f32>());
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn forward(
         &mut self,
         layer: usize,
         input: &DeviceBuffer,
-        routes: &[Route],
+        batch: usize,
     ) -> Result<Vec<f32>> {
         let mut output = self
-            .forward_device(layer, input, routes)?
-            .download(routes.len() / ACTIVE * WIDTH)?;
+            .forward_device(layer, input, batch)?
+            .download(batch * WIDTH)?;
+        self.verify_schedule(layer..layer + 1, batch)?;
         for value in &mut output {
             *value = Float16E8M7::from_f32(*value).to_f32();
         }
@@ -430,19 +474,19 @@ mod tests {
         cuda_memory::select(0)?;
         let mut bias = DeviceBuffer::new(COUNT)?;
         bias.upload(0, &[0.; COUNT])?;
-        let mut experts = Experts {
-            biases: BTreeMap::from([(0, bias)]),
-            routes: DeviceBuffer::mapped(ACTIVE * 2)?,
-            workers: vec![test_partition(0, 0)?, test_partition(1, peer)?],
-            scale: 1.5,
-        };
+        let mut experts = Experts::new(
+            vec![test_partition(0, 0)?, test_partition(1, peer)?],
+            BTreeMap::from([(0, bias)]),
+            1.5,
+        )?;
         let mut inputs = Vec::new();
         let mut expected = Vec::new();
         for value in [1., -2., -0.5, 3., -1., 2., 1.5, -4.] {
             let mut input = [value; WIDTH];
             input[1] = if value == 3. { 12. } else { 0. };
             let values = experts.upload_input(&input)?;
-            let routes = experts.select_device(0, &values, 1)?;
+            experts.select_device(0, &values, 1)?;
+            let routes = experts.selected(1)?;
             if value == 3. {
                 assert_eq!(
                     routes.iter().map(|route| route.expert).collect::<Vec<_>>(),
@@ -451,18 +495,20 @@ mod tests {
             } else {
                 assert_eq!(routes[0].expert, if value > 0. { 0 } else { ACTIVE });
             }
-            expected.extend(experts.forward(0, &values, &routes)?);
+            expected.extend(experts.forward(0, &values, 1)?);
             inputs.extend(input);
         }
+        assert_eq!(experts.schedules.len(), 1);
         assert!(expected.iter().all(|&value| value != 0.));
         for batch in [2, 4, 5, 8, 1] {
             let values = experts.upload_input(&inputs[..batch * WIDTH])?;
-            let routes = experts.select_device(0, &values, batch)?;
+            experts.select_device(0, &values, batch)?;
             assert_eq!(
-                experts.forward(0, &values, &routes)?,
+                experts.forward(0, &values, batch)?,
                 expected[..batch * WIDTH]
             );
         }
+        assert_eq!(experts.schedules.len(), 2);
         Ok(expected)
     }
 
@@ -492,8 +538,14 @@ mod tests {
         scores.upload(0, &[0.; COUNT])?;
         let mut priorities = DeviceBuffer::new(COUNT)?;
         priorities.upload(0, &bias)?;
-        let mut output = DeviceBuffer::mapped(ACTIVE * 2)?;
-        let routes = route(&scores, &priorities, &mut output, 1, 1.5)?;
+        let output = DeviceBuffer::new(ACTIVE * 2)?;
+        let route = |scores: &DeviceBuffer| {
+            cuda_memory::check(unsafe {
+                route_experts(scores.address, priorities.address, output.address, 1, 1.5)
+            })
+        };
+        route(&scores)?;
+        let routes = read_routes(&output, 1)?;
         assert_eq!(
             routes.iter().map(|r| r.expert).collect::<Vec<_>>(),
             expected
@@ -505,7 +557,8 @@ mod tests {
         );
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             scores.upload(1, &[invalid])?;
-            assert!(route(&scores, &priorities, &mut output, 1, 1.5).is_err());
+            route(&scores)?;
+            assert!(read_routes(&output, 1).is_err());
         }
         Ok(())
     }

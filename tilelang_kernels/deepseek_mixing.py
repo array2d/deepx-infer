@@ -15,6 +15,7 @@ def rounded(value: language.float32) -> language.float32:
 
 @language.prim_func
 def collapse_streams(
+    embedding: language.Tensor((batch, 5120), "float32"),
     hidden: language.Tensor((batch, 4, 5120), "float32"),
     coefficients: language.Tensor((batch, 24), "float32"),
     indices: language.Tensor((batch,), "int32"),
@@ -28,7 +29,9 @@ def collapse_streams(
         total = language.alloc_local((1,), "float32")
         total[0] = 0.0
         if first != 0:
-            total[0] = hidden[sample, 0, column]
+            total[0] = embedding[sample, column]
+            for stream in language.unroll(4):
+                hidden[sample, stream, column] = total[0]
         else:
             for stream in language.unroll(4):
                 total[0] += product(hidden[sample, stream, column], coefficients[sample, stream])
@@ -152,9 +155,9 @@ def inject_engram(
 
 mixing_functions = [collapse_streams, mix_coefficients, expand_streams, inject_engram]
 mixing_launches = """
-extern "C" int collapse_streams(const float* hidden, const float* coefficients, const int* indices,
+extern "C" int collapse_streams(const float* embedding, float* hidden, const float* coefficients, const int* indices,
                               float* output, int batch, int rows, int first, int select_rows) {
-    collapse_streams_kernel<<<dim3(20, rows), 256>>>(coefficients, hidden, indices, output, batch, first, select_rows);
+    collapse_streams_kernel<<<dim3(20, rows), 256>>>(coefficients, embedding, hidden, indices, output, batch, first, select_rows);
     return cudaGetLastError();
 }
 extern "C" int mix_coefficients(const float* hidden, float* coefficients, const float* parameters, int batch) {

@@ -90,6 +90,7 @@ mod tests {
         layers: 1,
         stride: 128,
         restoration: Restoration::Checkpoint {
+            paired_width: 0,
             resident_rows: WINDOW,
         },
     };

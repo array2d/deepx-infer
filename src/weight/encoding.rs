@@ -31,7 +31,7 @@ impl Encoding {
     }
 }
 
-fn float8_e4_m3(code: u8) -> f32 {
+pub(super) fn float8_e4_m3(code: u8) -> f32 {
     let magnitude = code & 127;
     let value = match magnitude {
         0..=7 => f32::from(magnitude) / 512.0,

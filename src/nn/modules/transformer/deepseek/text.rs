@@ -1,7 +1,9 @@
-use super::super::{Plan, TokenBlock, TransformerDecoder, Weights, Workspace, chat::Template};
+use super::super::{
+    Logits, Plan, TokenBlock, TransformerDecoder, Weights, Workspace, chat::Template,
+};
 use super::{
     Engram,
-    attention::Attention,
+    attention::{Attention, CONTEXT},
     engram,
     experts::{Experts, LAYERS, WIDTH},
     mixing::Streams,
@@ -9,10 +11,11 @@ use super::{
 };
 use crate::storage::{
     Store,
-    cuda_memory::DeviceBuffer,
+    cuda_memory::{DeviceBuffer, check},
     session::{Layout, Restoration},
 };
 use anyhow::{Result, ensure};
+#[cfg(test)]
 use half::bf16 as Float16E8M7;
 
 pub(super) fn round(value: f32) -> f32 {
@@ -26,12 +29,14 @@ pub(super) fn round(value: f32) -> f32 {
     f32::from_bits(rounded & 0xffff_0000)
 }
 
+#[cfg(test)]
 fn inverse_norm(input: &[f32]) -> f32 {
     (input.iter().map(|value| value * value).sum::<f32>() / input.len() as f32 + 1e-20)
         .sqrt()
         .recip()
 }
 
+#[cfg(test)]
 pub(super) fn normalize(input: &mut [f32], weight: &[f32]) {
     assert_eq!(input.len(), weight.len());
     let scale = inverse_norm(input);
@@ -50,6 +55,8 @@ pub struct Decoder {
     projections: Projections,
     attention: Attention,
     memory: Engram,
+    inputs: DeviceBuffer,
+    logits: DeviceBuffer,
     gates: Vec<DeviceBuffer>,
     streams: Streams,
     experts: Experts,
@@ -85,6 +92,8 @@ impl Decoder {
             attention: Attention::new(store)?,
             streams: Streams::load(store)?,
             memory,
+            inputs: DeviceBuffer::mapped(6144 * engram::LAYERS.len())?,
+            logits: DeviceBuffer::mapped(VOCABULARY)?,
             gates,
             experts,
         })
@@ -94,14 +103,17 @@ impl Decoder {
 impl TransformerDecoder for Decoder {
     fn plan(&self) -> Plan {
         Plan {
-            context: 512,
+            context: CONTEXT,
             speculative: true,
             vocabulary: VOCABULARY,
             stops: vec![1],
             layout: Layout {
                 layers: LAYERS + SOURCES.len(),
                 stride: 512,
-                restoration: Restoration::Checkpoint { resident_rows: 512 },
+                restoration: Restoration::Checkpoint {
+                    resident_rows: CONTEXT,
+                    paired_width: super::attention::PAIRED_WIDTH,
+                },
             },
             template: Template::DeepSeekV41,
             maximum: VOCABULARY,
@@ -114,46 +126,63 @@ impl TransformerDecoder for Decoder {
         weights: &Weights,
         work: &mut Workspace,
         blocks: &mut [TokenBlock<'_>],
-    ) -> Result<Vec<f32>> {
-        let mut hidden = Vec::new();
-        let mut rows = Vec::new();
-        let mut selected = Vec::new();
-        for block in blocks.iter() {
-            let mut history = engram::History::new(&self.memory.mapping);
-            for distance in (1..=3).rev() {
-                history.advance(&self.memory.mapping, block.session.previous(distance, 2))?;
-            }
-            for (index, &token) in block.tokens.iter().enumerate() {
-                if index >= block.score_from {
-                    selected.push(rows.len().try_into()?);
+    ) -> Result<Logits<'_>> {
+        let batch: usize = blocks.iter().map(|block| block.tokens.len()).sum();
+        self.experts.reserve(batch)?;
+        self.attention.prepare(blocks)?;
+        let scored = self.streams.begin(store, weights, blocks)?;
+        let logits = scored * VOCABULARY;
+        if logits > self.logits.size {
+            self.logits = DeviceBuffer::mapped(logits)?;
+        }
+        let extent = batch * 64 * 512;
+        work.reserve(extent, extent)?;
+        let elements = batch * 6144;
+        let length = elements * engram::LAYERS.len();
+        if self.inputs.size < length {
+            self.inputs = DeviceBuffer::mapped(length)?;
+        }
+        {
+            measure!("engram_input", length * size_of::<f32>());
+            let inputs = self.inputs.host_mut(length)?;
+            let mut sample = 0;
+            for block in blocks.iter() {
+                let mut history = engram::History::new(&self.memory.mapping);
+                for distance in (1..=3).rev() {
+                    history.advance(&self.memory.mapping, block.session.previous(distance, 2))?;
                 }
-                let embedding = weights.read(store, "deepseek/embed/weight", token as usize, 1)?;
-                hidden.extend(embedding.repeat(4));
-                rows.push(history.advance(&self.memory.mapping, token)?);
+                for &token in &block.tokens {
+                    let rows = history.advance(&self.memory.mapping, token)?;
+                    for (index, layer) in engram::LAYERS.into_iter().enumerate() {
+                        let start = index * elements + sample * 6144;
+                        let mut row = inputs[start..start + 6144].iter_mut();
+                        self.memory.weights.visit_scaled(
+                            store,
+                            &format!("layers/{layer}/engram/embedding"),
+                            &rows[index],
+                            |value| *row.next().unwrap() = value.to_f32(),
+                        )?;
+                        ensure!(row.len() == 0, "incomplete engram embedding");
+                    }
+                    sample += 1;
+                }
             }
         }
-        self.attention.prepare(blocks)?;
-        let batch = rows.len();
-        let extent = (batch * 64 * 512).max(selected.len() * VOCABULARY);
-        work.reserve(extent, extent)?;
-        self.streams.begin(&hidden, &selected)?;
         for layer in 0..LAYERS {
             if let Ok(index) = engram::LAYERS.binary_search(&layer) {
                 measure!("engram");
-                let mut embeddings = Vec::with_capacity(rows.len() * 6144);
-                for positions in &rows {
-                    embeddings.extend(
-                        self.memory
-                            .lookup(store, layer, &positions[index])?
-                            .into_iter()
-                            .map(Float16E8M7::to_f32),
-                    );
-                }
-                work.input.upload(0, &embeddings)?;
-                self.projections.forward_device(
-                    work,
+                check(unsafe {
+                    super::computation::quantize_vector(
+                        self.inputs.address.add(index * elements),
+                        work.output.address,
+                        elements.try_into()?,
+                    )
+                })?;
+                self.projections.project(
                     &format!("layers/{layer}/engram/wkv"),
-                    embeddings.len(),
+                    &work.output,
+                    &mut work.input,
+                    elements,
                 )?;
                 self.streams.inject(&work.input, &self.gates[index])?;
             }
@@ -170,28 +199,28 @@ impl TransformerDecoder for Decoder {
                 }
                 let output = if branch == 0 {
                     self.attention
-                        .forward(store, work, blocks, &self.projections, layer, batch)?;
+                        .forward(work, &self.projections, layer, batch)?;
                     &work.input
                 } else {
                     measure!("experts");
-                    let routes = self.experts.select_device(layer, &work.input, batch)?;
-                    self.experts.forward_device(layer, &work.input, &routes)?
+                    self.experts.select_device(layer, &work.input, batch)?;
+                    self.experts.forward_device(layer, &work.input, batch)?
                 };
                 self.streams.expand(output)?;
             }
         }
+        if scored > 0 {
+            measure!("head");
+            self.streams.collapse(&mut work.input, 2 * LAYERS)?;
+            measure!("logits_output", logits * size_of::<f32>());
+            self.projections
+                .project("head", &work.input, &mut self.logits, scored * WIDTH)?;
+        }
+        self.experts.verify_schedule(0..LAYERS, batch)?;
         for block in blocks {
             block.session.advance_device(&block.tokens);
         }
-        if selected.is_empty() {
-            return Ok(Vec::new());
-        }
-        measure!("head");
-        self.streams.collapse(&mut work.input, 2 * LAYERS)?;
-        let length = self
-            .projections
-            .forward_device(work, "head", selected.len() * WIDTH)?;
-        work.input.download(length)
+        Ok(Logits::Mapped(self.logits.host_mut(logits)?))
     }
 }
 

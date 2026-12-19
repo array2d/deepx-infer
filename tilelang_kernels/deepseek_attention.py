@@ -1,5 +1,6 @@
 import tilelang.language as language
 from decoder import page_rows
+from experts import quantized_lane
 from quantization import decode_float4_e2m1
 
 batch = language.dynamic("batch")
@@ -88,14 +89,17 @@ def normalize_projection(
 @language.prim_func
 def rotate_heads(
     queries: language.Tensor((batch, heads, 512), "float32"),
-    rotations: language.Tensor((batch, 32, 2), "float32"),
+    rotations: language.Tensor((512, 32, 2), "float32"),
+    records: language.Tensor((batch, 2), "uint64"),
     direction: language.float32,
+    offset: language.int32,
 ):
     with language.Kernel(heads, batch, threads=32) as (head, sample):
         lane = language.get_thread_binding()
         channel = 448 + lane * 2
-        sine = rotations[sample, lane, 0] * direction
-        cosine = rotations[sample, lane, 1]
+        position = language.max(0, language.Cast("int32", records[sample, 1]) - offset)
+        sine = rotations[position, lane, 0] * direction
+        cosine = rotations[position, lane, 1]
         left = language.alloc_local((1,), "float32")
         right = language.alloc_local((1,), "float32")
         left[0] = queries[sample, head, channel]
@@ -106,6 +110,72 @@ def rotate_heads(
                   + language.call_extern("float32", "__fmul_rn", right[0], cosine))
         queries[sample, head, channel] = language.Cast("float32", language.Cast("bfloat16", first))
         queries[sample, head, channel + 1] = language.Cast("float32", language.Cast("bfloat16", second))
+
+
+@language.prim_func
+def project_pair(
+    inputs: language.Tensor((batch, 5120), "float32"),
+    weights: language.Tensor((512, 5120), "float32"),
+    gates: language.Tensor((512, 5120), "float32"),
+    pairs: language.Tensor((batch,), "uint64"),
+    records: language.Tensor((batch, 2), "uint64"),
+    source: language.int32,
+):
+    with language.Kernel(512, batch, threads=32) as (row, sample):
+        lane = language.get_thread_binding()
+        total = language.alloc_local((2,), "float32")
+        total[0] = 0.0
+        total[1] = 0.0
+        for group in language.serial(160):
+            column = group * 32 + lane
+            value = inputs[sample, column]
+            total[0] += weights[row, column] * value
+            total[1] += gates[row, column] * value
+        left = language.warp_reduce_sum(total[0])
+        right = language.warp_reduce_sum(total[1])
+        if lane == 0:
+            pair = language.make_tensor_from_addr(pairs[sample], (2, 3, 2, 512), "float32")
+            position = language.Cast("int32", records[sample, 1]) % 2
+            pair[position, source, 0, row] = left
+            pair[position, source, 1, row] = right
+
+
+@language.prim_func
+def pool_projection(
+    pairs: language.Tensor((batch,), "uint64"),
+    records: language.Tensor((batch, 2), "uint64"),
+    result: language.Tensor((batch, 512), "float32"),
+    source: language.int32,
+):
+    with language.Kernel(2, batch, threads=256) as (group, sample):
+        column = group * 256 + language.get_thread_binding()
+        value = language.alloc_local((1,), "float32")
+        value[0] = 0.0
+        if source == 3:
+            value[0] = result[sample, column]
+        elif records[sample, 1] % 2 == 1:
+            pair = language.make_tensor_from_addr(pairs[sample], (2, 3, 2, 512), "float32")
+            delta = pair[0, source, 1, column] - pair[1, source, 1, column]
+            first = 1.0 / (1.0 + language.exp(-delta))
+            second = 1.0 / (1.0 + language.exp(delta))
+            value[0] = (language.call_extern("float32", "__fmul_rn", first, pair[0, source, 0, column])
+                        + language.call_extern("float32", "__fmul_rn", second, pair[1, source, 0, column]))
+        result[sample, column] = language.Cast("float32", language.Cast("bfloat16", value[0]))
+
+
+@language.macro
+def compressed_lane(value: language.float32) -> language.float32:
+    peak = language.alloc_local((1,), "float32")
+    peak[0] = language.abs(value)
+    for stage in language.unroll(4):
+        peak[0] = language.max(peak[0], language.shfl_xor(peak[0], 1 << stage, 16))
+    raw = language.min(448.0, language.max(1.0 / 512.0, language.call_extern("float32", "__fdiv_rn", peak[0], language.float32(6.0))))
+    bits = (language.reinterpret("int32", raw) & 2139095040) - 25165824
+    step = language.max(1.0 / 512.0, language.reinterpret("float32", bits))
+    scale = language.round(raw / step) * step
+    scaled = language.min(6.0, language.max(-6.0, value / scale))
+    spacing = language.if_then_else(language.abs(scaled) < 2.0, 0.5, language.if_then_else(language.abs(scaled) < 4.0, 1.0, 2.0))
+    return language.Cast("float32", language.Cast("bfloat16", language.round(scaled / spacing) * spacing * scale))
 
 
 @language.prim_func
@@ -127,9 +197,9 @@ def cache_shared(
         page = language.make_tensor_from_addr(table[position // page_rows], (44, page_rows, 512), "float32")
         for side in language.unroll(2):
             channel = side * 256 + lane
-            page[layer, position % page_rows, channel] = keys[sample, channel]
+            page[layer, position % page_rows, channel] = quantized_lane(keys[sample, channel])
             if write_compressed != 0:
-                page[source, position % page_rows, channel] = compressed[sample, channel]
+                page[source, position % page_rows, channel] = compressed_lane(compressed[sample, channel])
         window = language.min(length, 128)
         count = window + language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
         if lane == 0:
@@ -195,13 +265,22 @@ extern "C" int normalize_projection(float* values, const float* gain, int batch,
     normalize_projection_kernel<<<batch, 128, width * sizeof(float)>>>(gain, values, batch, width);
     return cudaGetLastError();
 }
-extern "C" int rotate_heads(float* queries, const float* rotations, int batch, int heads, float direction) {
-    rotate_heads_kernel<<<dim3(heads, batch), 32>>>(queries, rotations, batch, direction, heads);
+extern "C" int rotate_heads(float* queries, const float* rotations, const uint64_t* records, int batch, int heads, float direction, int offset) {
+    rotate_heads_kernel<<<dim3(heads, batch), 32>>>(queries, records, rotations, batch, direction, heads, offset);
     return cudaGetLastError();
 }
 extern "C" int index_scores(const uint64_t* table, const float* query, const float* weights, const int* blocks, float* scores, int rows, int segments, int restricted, int reduce_blocks) {
     const int groups = (rows + 7) / 8;
     index_scores_kernel<<<groups, 256, 8 * sizeof(float)>>>(blocks, query, scores, table, weights, reduce_blocks ? groups : rows, reduce_blocks, restricted, rows, segments);
+    return cudaGetLastError();
+}
+extern "C" int project_pair(const float* inputs, const float* weights, const float* gates, const uint64_t* pairs,
+                            const uint64_t* records, int batch, int source) {
+    project_pair_kernel<<<dim3(512, batch), 32>>>(gates, inputs, pairs, records, weights, batch, source);
+    return cudaGetLastError();
+}
+extern "C" int pool_projection(const uint64_t* pairs, const uint64_t* records, float* result, int batch, int source) {
+    pool_projection_kernel<<<dim3(2, batch), 256>>>(pairs, records, result, batch, source);
     return cudaGetLastError();
 }
 extern "C" int cache_shared(const uint64_t* records, const float* keys, const float* compressed, uint64_t* history, int batch, int layer, int ratio, int source, int write_compressed) {

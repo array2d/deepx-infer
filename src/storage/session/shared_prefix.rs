@@ -221,7 +221,7 @@ mod tests {
             active.advance_device(&[token]);
         }
         assert!(active.publish_completed(&mut writer).is_err());
-        active.accept(&mut writer, PAGE_ROWS - 1)?;
+        active.accept(PAGE_ROWS - 1);
         active.publish_completed(&mut writer)?;
         assert!(writer.children("/prefixes/")?.is_empty());
         active.history.upload(0, active.position(), &[7.; 128])?;
@@ -274,6 +274,7 @@ mod tests {
         let mut second = Store::open(temporary.path())?;
         let layout = Layout {
             restoration: Restoration::Checkpoint {
+                paired_width: 0,
                 resident_rows: PAGE_ROWS * 2,
             },
             ..LAYOUT

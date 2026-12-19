@@ -12,7 +12,8 @@ use anyhow::Result;
 
 unsafe extern "C" {
     fn collapse_streams(
-        hidden: *const f32,
+        embedding: *const f32,
+        hidden: *mut f32,
         coefficients: *const f32,
         indices: *const i32,
         output: *mut f32,
@@ -43,6 +44,7 @@ unsafe extern "C" {
 
 pub(super) struct Streams {
     hidden: DeviceBuffer,
+    embedding: DeviceBuffer,
     coefficients: DeviceBuffer,
     parameters: DeviceBuffer,
     gains: DeviceBuffer,
@@ -78,28 +80,46 @@ impl Streams {
         };
         Ok(Self {
             hidden: DeviceBuffer::new(4 * WIDTH)?,
+            embedding: DeviceBuffer::mapped(WIDTH)?,
             coefficients: DeviceBuffer::new(24)?,
             parameters: upload(&parameters)?,
             gains: upload(&gains)?,
-            indices: DeviceBuffer::new(1)?,
+            indices: DeviceBuffer::mapped(1)?,
             batch: 0,
             scored: 0,
         })
     }
 
-    pub(super) fn begin(&mut self, hidden: &[f32], indices: &[i32]) -> Result<()> {
-        self.batch = hidden.len() / (4 * WIDTH);
-        self.scored = indices.len();
+    pub(super) fn begin(
+        &mut self,
+        store: &mut Store,
+        weights: &crate::weight::Weights,
+        blocks: &[super::super::TokenBlock<'_>],
+    ) -> Result<usize> {
+        self.batch = blocks.iter().map(|block| block.tokens.len()).sum();
+        self.scored = 0;
         if self.batch > self.indices.size {
             self.hidden = DeviceBuffer::new(self.batch * 4 * WIDTH)?;
+            self.embedding = DeviceBuffer::mapped(self.batch * WIDTH)?;
             self.coefficients = DeviceBuffer::new(self.batch * 24)?;
-            self.indices = DeviceBuffer::new(self.batch)?;
+            self.indices = DeviceBuffer::mapped(self.batch)?;
         }
-        self.hidden.upload(0, hidden)?;
-        if !indices.is_empty() {
-            self.indices.upload(0, indices)?;
+        let indices = self.indices.host_mut(self.batch)?;
+        let embedding = self.embedding.host_mut(self.batch * WIDTH)?;
+        let mut rows = embedding.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate();
+        for block in blocks {
+            for (index, &token) in block.tokens.iter().enumerate() {
+                let (sample, row) = rows.next().unwrap();
+                weights.embedding_into(store, "deepseek/embed/weight", token as usize, row)?;
+                if index >= block.score_from {
+                    indices[self.scored] = sample.try_into()?;
+                    self.scored += 1;
+                }
+            }
         }
-        Ok(())
+        measure!("embedding_input", self.batch * WIDTH * size_of::<f32>());
+        measure!("score_indices", self.scored * size_of::<i32>());
+        Ok(self.scored)
     }
 
     pub(super) fn inject(&mut self, projection: &DeviceBuffer, gate: &DeviceBuffer) -> Result<()> {
@@ -113,11 +133,12 @@ impl Streams {
         })
     }
 
-    pub(super) fn collapse(&self, output: &mut DeviceBuffer, stage: usize) -> Result<()> {
+    pub(super) fn collapse(&mut self, output: &mut DeviceBuffer, stage: usize) -> Result<()> {
         let final_stage = stage == LAYERS * 2;
         let rows = if final_stage { self.scored } else { self.batch };
         check(unsafe {
             collapse_streams(
+                self.embedding.address,
                 self.hidden.address,
                 self.coefficients.address,
                 self.indices.address,
@@ -170,5 +191,91 @@ impl Streams {
                 self.batch.try_into()?,
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        inference::configuration::Configuration,
+        nn::modules::{linear::project, transformer::TokenBlock},
+        storage::session::{Layout, Restoration, Session},
+        weight::Source,
+    };
+
+    #[test]
+    fn mapped_boundaries_preserve_batch_order_and_storage() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let mut data = vec![half::bf16::ONE.to_bits(); WIDTH * 2];
+        data[WIDTH..].fill(half::bf16::NEG_ONE.to_bits());
+        let mut source = Source::default();
+        source.import_matrix(
+            bytemuck::cast_slice(&data),
+            "deepseek/embed/weight",
+            [2, WIDTH],
+            safetensors::Dtype::BF16,
+        )?;
+        let weights = source.publish(&mut store)?;
+        let layout = Layout {
+            layers: 1,
+            stride: 128,
+            restoration: Restoration::CommonPrefix,
+        };
+        let mut session = Session::start(&mut store, "boundary", &[1], 6, layout, false)?;
+        let configuration = Configuration::default();
+        let mut history = None;
+        let mut streams = Streams {
+            hidden: DeviceBuffer::new(WIDTH * 4)?,
+            embedding: DeviceBuffer::mapped(WIDTH)?,
+            coefficients: DeviceBuffer::new(24)?,
+            parameters: DeviceBuffer::new(27)?,
+            gains: DeviceBuffer::new(WIDTH)?,
+            indices: DeviceBuffer::mapped(1)?,
+            batch: 0,
+            scored: 0,
+        };
+        let mut matrix = DeviceBuffer::new(WIDTH)?;
+        matrix.upload(0, &[1.; WIDTH])?;
+        streams.gains.upload(0, &[1.; WIDTH])?;
+        let mut collapsed = DeviceBuffer::new(3 * WIDTH)?;
+        let mut logits = DeviceBuffer::mapped(3)?;
+        let output = logits.address;
+        let mut blocks = [TokenBlock {
+            session: &mut session,
+            configuration: &configuration,
+            tokens: vec![1, 0, 1],
+            score_from: 1,
+            draft_limit: 0,
+            draft_history: &mut history,
+        }];
+        for iteration in 0..2 {
+            streams.begin(&mut store, &weights, &blocks)?;
+            streams.collapse(&mut collapsed, 0)?;
+            check(unsafe {
+                project(
+                    matrix.address,
+                    collapsed.address,
+                    logits.address,
+                    1,
+                    WIDTH as i32,
+                    3,
+                )
+            })?;
+            assert_eq!(logits.address, output);
+            assert_eq!(streams.indices.host_mut(2)?, &[1, 2]);
+            let sign = if iteration == 0 { -1. } else { 1. };
+            assert_eq!(
+                logits.host_mut(3)?,
+                &[
+                    sign * WIDTH as f32,
+                    -sign * WIDTH as f32,
+                    sign * WIDTH as f32
+                ]
+            );
+            blocks[0].tokens = vec![0, 1, 0];
+        }
+        Ok(())
     }
 }

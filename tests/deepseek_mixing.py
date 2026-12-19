@@ -29,6 +29,36 @@ def coefficients_for(hidden, projection, parameters):
     return torch.cat((gates[:, 0] + 1e-6, gates[:, 1] * 2, weights.flatten(1)), dim=1)
 
 
+def dispatch(library, routes):
+    batch = routes.shape[0]
+    schedule = library.dispatch_experts
+    schedule.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 5
+    stride = 3 * 5120 * 2304 * 17 // 32
+    for partitions in (1, 2, 4, 8):
+        experts = 384 // partitions
+        statistics = torch.full((partitions, 2), -1, dtype=torch.int32, device="cuda")
+        records = torch.full((partitions, batch * 6 + 1, 3), -1, dtype=torch.int64, device="cuda")
+        indices = torch.full((partitions, batch * 6), -2, dtype=torch.int32, device="cuda")
+        addresses = torch.zeros((partitions, 42), dtype=torch.int64, device="cuda")
+        for rank in range(partitions):
+            addresses[rank, 39] = (rank + 1) << 36
+            addresses[rank, 40] = records[rank].data_ptr()
+            addresses[rank, 41] = indices[rank].data_ptr()
+        assert schedule(routes.data_ptr(), addresses.data_ptr(), statistics.data_ptr(), batch, partitions, 39, experts, stride) == 0
+        slots = routes.reshape(-1, 2)
+        for rank in range(partitions):
+            selected = (slots[:, 0].int() // experts == rank).nonzero().flatten()
+            assert statistics[rank, 0] == records[rank, 0, 0] == selected.numel()
+            assert statistics[rank, 1] == (selected // 6).unique().numel()
+            expected = torch.full_like(indices[rank], -1)
+            expected[selected] = torch.arange(len(selected), device="cuda", dtype=torch.int32)
+            assert torch.equal(indices[rank], expected)
+            rows = records[rank, 1:len(selected) + 1]
+            assert torch.equal(rows[:, 0], addresses[rank, 39] + slots[selected, 0].long() % experts * stride)
+            assert torch.equal(rows[:, 1], selected // 6)
+            assert torch.equal(rows[:, 2], slots[selected, 1].contiguous().view(torch.int32).long())
+
+
 def routing(library, batch):
     route = library.route_experts
     route.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_float]
@@ -37,6 +67,7 @@ def routing(library, batch):
     output = torch.empty(batch, 6, 2, device="cuda")
     for bias in (torch.randn(384, device="cuda"), torch.zeros(384, device="cuda")):
         assert route(logits.data_ptr(), bias.data_ptr(), output.data_ptr(), batch, 1.5) == 0
+        dispatch(library, output)
         score = (logits.clamp_min(0) + (-logits.abs()).exp().log1p()).sqrt()
         indices = (score + bias).argsort(dim=-1, descending=True, stable=True)[:, :6].sort().values
         assert torch.equal(output[:, :, 0], indices)
@@ -53,14 +84,17 @@ def check(library, batch):
         function.argtypes = [ctypes.c_void_p] * len(tensors) + [ctypes.c_int] * len(numbers)
         assert function(*(item.data_ptr() for item in tensors), *numbers) == 0
 
-    hidden = random(4, 5120)
+    embedding = random(5120)
+    hidden = torch.empty((batch, 4, 5120), device="cuda")
     address = hidden.data_ptr()
     coefficients = random(24)
     parameters = torch.randn(27, device="cuda")
     indices = torch.arange(batch - 1, -1, -2, dtype=torch.int32, device="cuda")
     output = torch.empty(batch, 5120, device="cuda")
-    launch(library.collapse_streams, [hidden, coefficients, indices, output], batch, batch, 1, 0)
+    launch(library.collapse_streams, [embedding, hidden, coefficients, indices, output], batch, batch, 1, 0)
+    assert torch.equal(hidden, embedding[:, None, :].expand_as(hidden))
     assert torch.equal(output, hidden[:, 0])
+    hidden.copy_(random(4, 5120))
     for _ in range(4):
         projection = random(24)
         coefficients.copy_(projection)
@@ -78,14 +112,14 @@ def check(library, batch):
         assert hidden.data_ptr() == address
         assert torch.equal(hidden, expected.bfloat16().float())
         expected = collapse(hidden, coefficients)
-        launch(library.collapse_streams, [hidden, coefficients, indices, output], batch, batch, 0, 0)
+        launch(library.collapse_streams, [embedding, hidden, coefficients, indices, output], batch, batch, 0, 0)
         assert torch.equal(output, expected)
         gain = random(5120)[0]
         expected = (expected * inverse_norm(expected) * gain).bfloat16().float()
         launch(library.normalize_projection, [output, gain], batch, 5120)
         assert torch.equal(output, expected)
     output.fill_(torch.nan)
-    launch(library.collapse_streams, [hidden, coefficients, indices, output], batch, len(indices), 0, 1)
+    launch(library.collapse_streams, [embedding, hidden, coefficients, indices, output], batch, len(indices), 0, 1)
     assert torch.equal(output[:len(indices)], collapse(hidden, coefficients)[indices])
     assert output[len(indices):].isnan().all()
     projection = random(5, 5120)

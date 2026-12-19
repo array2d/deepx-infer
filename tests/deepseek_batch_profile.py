@@ -21,7 +21,7 @@ def summarize(steps):
         for name, measurement in step["inclusive"].items():
             times[name] += measurement["nanoseconds"]
             calls[name] += measurement["calls"]
-            if measurement["bytes"]:
+            if measurement["bytes"] and not name.endswith("_capacity"):
                 transfers[name] += measurement["bytes"]
     elapsed = sum(step["nanoseconds"] for step in steps)
     stages = {name: times[name] for name in ("experts", "attention", "engram", "head", "mix_input", "mix_output")}
@@ -39,20 +39,22 @@ def verify_transfers(step):
     scored = step["scores"]
     measurements = step["inclusive"]
     calls = Counter({name: record["calls"] for name, record in measurements.items()})
-    assert "peer_copy" not in measurements
+    assert measurements.keys().isdisjoint({"peer_copy", "upload", "download"})
+    assert calls["expert_schedule"] == calls["route"] == 40
     assert calls["peer_input_read"] == calls["peer_dispatch"] == calls["peer_merge"] == calls["peer_sum_read"]
-    for name in ("peer_input_read", "peer_sum_read"):
-        assert measurements.get(name, {}).get("bytes", 0) == calls[name] * positions * 5120 * 4
-    download = measurements.get("download", {"calls": 0, "bytes": 0})
-    assert download["calls"] == int(scored != 0)
-    assert download["bytes"] == scored * 129280 * 4
-    embeddings = positions * (4 * 5120 + 2 * 6144) * 4
-    attention = positions * (128 * 4 + 2 * 8)
-    assignments = positions * 40 * 6 * 3 * 8
-    indices = positions * measurements["routed_experts"]["calls"] * 6 * 4
-    assert measurements["upload"]["bytes"] == embeddings + attention + assignments + indices + scored * 4
-    assert measurements["mapped_write"]["bytes"] == positions * (7 * 512 + 40 * 6 * 2) * 4
-    assert measurements["mapped_read"]["bytes"] == positions * 4 * 512 * 4
+    assert calls["routed_experts"] == calls["peer_dispatch"] + 40
+    assert measurements["expert_schedule"]["bytes"] == calls["routed_experts"] * 2 * 4
+    assert measurements["position_records"]["bytes"] == positions * 3 * 8
+    assert measurements["embedding_input"]["bytes"] == positions * 5120 * 4
+    assert measurements["engram_input"]["bytes"] == positions * 2 * 6144 * 4
+    assert measurements["score_indices"]["bytes"] == scored * 4
+    assert measurements.get("logits_output", {}).get("bytes", 0) == scored * 129280 * 4
+    if calls["peer_dispatch"]:
+        moved = measurements["peer_input_read"]["bytes"]
+        assert moved == measurements["peer_sum_read"]["bytes"]
+        assert moved % (5120 * 4) == 0
+        for name in ("peer_input_capacity", "peer_sum_capacity"):
+            assert moved <= measurements[name]["bytes"] == calls["peer_dispatch"] * positions * 5120 * 4
 
 
 def analyze(result, steps):

@@ -37,7 +37,20 @@ unsafe extern "C" {
         batch: i32,
         shared: i32,
     ) -> i32;
-    fn add_vector(partial: *const f32, result: *mut f32, columns: i32) -> i32;
+    fn quantize_peer_input(
+        source: *const f32,
+        indices: *const i32,
+        result: *mut f32,
+        batch: i32,
+    ) -> i32;
+    fn add_vector(
+        partial: *const f32,
+        result: *mut f32,
+        routes: *const f32,
+        batch: i32,
+        first: i32,
+        limit: i32,
+    ) -> i32;
 }
 
 pub(super) struct ExpertWorkspace {
@@ -48,7 +61,6 @@ pub(super) struct ExpertWorkspace {
     input: DeviceBuffer,
     gate: DeviceBuffer,
     up: DeviceBuffer,
-    hidden: DeviceBuffer,
     activated: DeviceBuffer,
     partial: DeviceBuffer,
     pub(super) sum: DeviceBuffer,
@@ -61,12 +73,11 @@ impl ExpertWorkspace {
         Ok(Self {
             device,
             ready: Completion::new()?,
-            records: DeviceBuffer::new(assignments * 3)?,
+            records: DeviceBuffer::new((assignments + 1) * 3)?,
             indices: DeviceBuffer::new(assignments)?,
             input: DeviceBuffer::new(batch * WIDTH)?,
             gate: DeviceBuffer::new(assignments * INTERMEDIATE)?,
             up: DeviceBuffer::new(assignments * INTERMEDIATE)?,
-            hidden: DeviceBuffer::new(assignments * INTERMEDIATE)?,
             activated: DeviceBuffer::new(assignments * INTERMEDIATE)?,
             partial: DeviceBuffer::new(assignments * WIDTH)?,
             sum: DeviceBuffer::new(batch * WIDTH)?,
@@ -119,15 +130,42 @@ impl ExpertWorkspace {
         self.ready.record()
     }
 
-    pub(super) fn merge(&mut self, peer: &Self, batch: usize) -> Result<()> {
+    pub(super) fn receive(
+        &mut self,
+        primary: &Self,
+        input: &DeviceBuffer,
+        batch: usize,
+    ) -> Result<()> {
+        primary.ready.wait()?;
+        measure!("peer_input_capacity", batch * WIDTH * size_of::<f32>());
+        check(unsafe {
+            quantize_peer_input(
+                input.address,
+                self.indices.address,
+                self.input.address,
+                batch.try_into()?,
+            )
+        })
+    }
+
+    pub(super) fn merge(
+        &mut self,
+        peer: &Self,
+        routes: &DeviceBuffer,
+        batch: usize,
+        experts: std::ops::Range<usize>,
+    ) -> Result<()> {
         measure!("peer_merge");
         peer.ready.wait()?;
-        measure!("peer_sum_read", batch * WIDTH * size_of::<f32>());
+        measure!("peer_sum_capacity", batch * WIDTH * size_of::<f32>());
         check(unsafe {
             add_vector(
                 peer.sum.address,
                 self.sum.address,
-                (batch * WIDTH).try_into()?,
+                routes.address,
+                batch.try_into()?,
+                experts.start.try_into()?,
+                experts.end.try_into()?,
             )
         })
     }
@@ -138,16 +176,9 @@ impl ExpertWorkspace {
                 self.gate.address,
                 self.up.address,
                 self.records.address,
-                self.hidden.address,
+                self.activated.address,
                 count.try_into()?,
                 shared.into(),
-            )
-        })?;
-        check(unsafe {
-            quantize_vector(
-                self.hidden.address,
-                self.activated.address,
-                (count * INTERMEDIATE).try_into()?,
             )
         })
     }
@@ -194,17 +225,13 @@ impl ExpertWorkspace {
         projection(1, &self.activated, &self.sum, WIDTH, INTERMEDIATE)
     }
 
-    pub(super) fn prepare(
-        &mut self,
-        records: &[[u64; 3]],
-        indices: &[[i32; ACTIVE]],
-    ) -> Result<()> {
-        self.records.upload(0, records.as_flattened())?;
-        self.indices.upload(0, indices.as_flattened())
+    pub(super) fn destinations(&self) -> [u64; 2] {
+        [self.records.address as u64, self.indices.address as u64]
     }
 
-    pub(super) fn routed(&mut self, batch: usize, assignments: usize, shared: bool) -> Result<()> {
+    pub(super) fn routed(&mut self, batch: usize, shared: bool) -> Result<()> {
         measure!("routed_experts");
+        let assignments = batch * ACTIVE;
         let count = assignments.try_into()?;
         let rows = batch.try_into()?;
         check(unsafe {

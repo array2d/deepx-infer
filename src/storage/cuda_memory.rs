@@ -12,9 +12,9 @@ unsafe extern "C" {
     fn cudaEventDestroy(event: *mut c_void) -> c_int;
     fn cudaEventRecord(event: *mut c_void, stream: *mut c_void) -> c_int;
     fn cudaStreamWaitEvent(stream: *mut c_void, event: *mut c_void, flags: u32) -> c_int;
-    fn cudaHostAlloc(host: *mut *mut f32, bytes: usize, flags: u32) -> c_int;
-    fn cudaHostGetDevicePointer(device: *mut *mut f32, host: *mut f32, flags: u32) -> c_int;
-    fn cudaFreeHost(host: *mut f32) -> c_int;
+    fn cudaHostAlloc(host: *mut *mut c_void, bytes: usize, flags: u32) -> c_int;
+    fn cudaHostGetDevicePointer(device: *mut *mut c_void, host: *mut c_void, flags: u32) -> c_int;
+    fn cudaFreeHost(host: *mut c_void) -> c_int;
     fn cudaStreamSynchronize(stream: *mut c_void) -> c_int;
     fn cudaMalloc(address: *mut *mut f32, bytes: usize) -> c_int;
     fn cudaFree(address: *mut f32) -> c_int;
@@ -112,27 +112,31 @@ impl<T> DeviceBuffer<T> {
     }
 }
 
-impl DeviceBuffer {
+impl<T: bytemuck::Pod> DeviceBuffer<T> {
     pub(crate) fn mapped(size: usize) -> Result<Self> {
         let mut host = ptr::null_mut();
-        check(unsafe { cudaHostAlloc(&mut host, size * size_of::<f32>(), 2) })?;
+        check(unsafe { cudaHostAlloc(&mut host, size * size_of::<T>(), 2) })?;
         let mut buffer = Self {
             address: ptr::null_mut(),
-            host: ptr::NonNull::new(host),
+            host: ptr::NonNull::new(host.cast()),
             size,
         };
-        check(unsafe { cudaHostGetDevicePointer(&mut buffer.address, host, 0) })?;
-        unsafe { host.write_bytes(0, size) };
+        let mut device = ptr::null_mut();
+        check(unsafe { cudaHostGetDevicePointer(&mut device, host, 0) })?;
+        buffer.address = device.cast();
+        unsafe { host.cast::<T>().write_bytes(0, size) };
         Ok(buffer)
     }
 
-    pub(crate) fn host_mut(&mut self, length: usize) -> Result<&mut [f32]> {
+    pub(crate) fn host_mut(&mut self, length: usize) -> Result<&mut [T]> {
         assert!(length <= self.size);
         let host = self.host.unwrap();
         check(unsafe { cudaStreamSynchronize(ptr::null_mut()) })?;
         Ok(unsafe { std::slice::from_raw_parts_mut(host.as_ptr(), length) })
     }
+}
 
+impl DeviceBuffer {
     pub(crate) fn capture_columns(
         &mut self,
         input: &Self,
@@ -163,9 +167,18 @@ impl DeviceBuffer {
     pub(crate) fn download(&self, length: usize) -> Result<Vec<f32>> {
         ensure!(length <= self.size, "device download exceeds allocation");
         let mut values = vec![0.0; length];
-        measure!("download", length * 4);
-        check(unsafe { cudaMemcpy(values.as_mut_ptr(), self.address, length * 4, 2) })?;
+        self.download_into(0, &mut values)?;
         Ok(values)
+    }
+
+    pub(crate) fn download_into(&self, offset: usize, values: &mut [f32]) -> Result<()> {
+        ensure!(
+            offset + values.len() <= self.size,
+            "device download exceeds allocation"
+        );
+        let bytes = std::mem::size_of_val(values);
+        measure!("download", bytes);
+        check(unsafe { cudaMemcpy(values.as_mut_ptr(), self.address.add(offset), bytes, 2) })
     }
 }
 

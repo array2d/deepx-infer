@@ -54,6 +54,11 @@ impl TokenBlock<'_> {
     }
 }
 
+pub enum Logits<'a> {
+    Owned(Vec<f32>),
+    Mapped(&'a mut [f32]),
+}
+
 pub trait TransformerDecoder {
     fn plan(&self) -> Plan;
     fn forward(
@@ -62,7 +67,7 @@ pub trait TransformerDecoder {
         weights: &Weights,
         work: &mut Workspace,
         blocks: &mut [TokenBlock<'_>],
-    ) -> Result<Vec<f32>>;
+    ) -> Result<Logits<'_>>;
 }
 
 impl Architecture {

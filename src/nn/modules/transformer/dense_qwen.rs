@@ -1,5 +1,5 @@
 pub(crate) mod dflash2;
-use super::{Plan, TokenBlock, TransformerDecoder, chat::Template};
+use super::{Logits, Plan, TokenBlock, TransformerDecoder, chat::Template};
 use crate::{
     nn::{
         Embedding, Linear, RMSNorm, Workspace,
@@ -190,7 +190,7 @@ impl TransformerDecoder for DenseQwen {
         weights: &Weights,
         work: &mut Workspace,
         blocks: &mut [TokenBlock<'_>],
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Logits<'_>> {
         let parameters = &self.parameters;
         if let Some(draft) = &mut self.draft {
             for block in blocks.iter_mut().filter(|block| block.draft_limit > 0) {
@@ -251,7 +251,7 @@ impl TransformerDecoder for DenseQwen {
             block.session.advance_device(&block.tokens);
         }
         if scores == 0 {
-            return Ok(Vec::new());
+            return Ok(Logits::Owned(Vec::new()));
         }
         let length = scores * parameters.vocabulary_size;
         work.reserve(0, length)?;
@@ -261,7 +261,7 @@ impl TransformerDecoder for DenseQwen {
             scores,
             std::ptr::null_mut(),
         )?;
-        work.output.download(length)
+        work.output.download(length).map(Logits::Owned)
     }
 }
 

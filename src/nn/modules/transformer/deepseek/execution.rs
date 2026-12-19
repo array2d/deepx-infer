@@ -60,14 +60,15 @@ fn execute(
         match instruction {
             Instruction::Route { next } => {
                 ensure!(next == COMPUTE, "invalid routing target");
-                let selected = experts.select_device(number, &values, 1)?;
+                experts.select_device(number, &values, 1)?;
+                let selected = experts.selected(1)?;
                 let _guard = store.lock("expert-frames")?;
                 store.write(&routes, &serde_json::to_vec(&selected)?)?;
                 store.write(&counter, next.as_bytes())?;
             }
             Instruction::Compute => {
                 let selected: [Route; ACTIVE] = serde_json::from_slice(store.read(&routes)?)?;
-                let output = experts.forward(number, &values, &selected)?;
+                let output = experts.forward(number, &values, 1)?;
                 let _guard = store.lock("expert-frames")?;
                 store.write(&format!("{frame}/output"), bytemuck::cast_slice(&output))?;
                 store.write(&counter, b"return")?;

@@ -3,9 +3,10 @@ use anyhow::Result;
 use std::{ffi::c_void, ptr::null_mut};
 
 pub(crate) type Stream = *mut c_void;
-type Handle = *mut c_void;
+pub(crate) type Handle = *mut c_void;
 
 unsafe extern "C" {
+    fn cudaGraphCreate(graph: *mut Handle, flags: u32) -> i32;
     fn cudaStreamCreateWithFlags(stream: *mut Stream, flags: u32) -> i32;
     fn cudaStreamBeginCapture(stream: Stream, mode: i32) -> i32;
     fn cudaStreamEndCapture(stream: Stream, graph: *mut Handle) -> i32;
@@ -19,26 +20,38 @@ unsafe extern "C" {
 pub(crate) struct Graph(Handle);
 
 impl Graph {
-    pub(crate) fn capture(record: impl FnOnce(Stream) -> Result<()>) -> Result<Self> {
-        let mut stream = null_mut();
+    fn instantiate(create: impl FnOnce(&mut Handle) -> Result<()>) -> Result<Self> {
         let mut graph = null_mut();
         let mut executable = null_mut();
-        unsafe {
+        let result = create(&mut graph).and_then(|_| {
+            check(unsafe { cudaGraphInstantiateWithFlags(&mut executable, graph, 0) })
+        });
+        if !graph.is_null() {
+            unsafe { cudaGraphDestroy(graph) };
+        }
+        result?;
+        Ok(Self(executable))
+    }
+
+    pub(crate) fn define(nodes: impl FnOnce(Handle) -> Result<()>) -> Result<Self> {
+        Self::instantiate(|graph| {
+            check(unsafe { cudaGraphCreate(graph, 0) })?;
+            nodes(*graph)
+        })
+    }
+
+    pub(crate) fn capture(record: impl FnOnce(Stream) -> Result<()>) -> Result<Self> {
+        Self::instantiate(|graph| unsafe {
+            let mut stream = null_mut();
             check(cudaStreamCreateWithFlags(&mut stream, 1))?;
             let capture = check(cudaStreamBeginCapture(stream, 1)).and_then(|_| {
                 let result = record(stream);
-                let finish = check(cudaStreamEndCapture(stream, &mut graph));
+                let finish = check(cudaStreamEndCapture(stream, graph));
                 result.and(finish)
             });
             cudaStreamDestroy(stream);
-            let result = capture
-                .and_then(|_| check(cudaGraphInstantiateWithFlags(&mut executable, graph, 0)));
-            if !graph.is_null() {
-                cudaGraphDestroy(graph);
-            }
-            result?;
-        }
-        Ok(Self(executable))
+            capture
+        })
     }
 
     pub(crate) fn launch(&self) -> Result<()> {

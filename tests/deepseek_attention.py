@@ -80,6 +80,22 @@ def verify_projections(library):
     print("18 grouped projection cases passed")
 
 
+def quantized_keys(keys):
+    grouped = keys.reshape(-1, 32)
+    peak = grouped.abs().amax(1, keepdim=True).clamp_min(0.0001)
+    scale = torch.exp2(torch.ceil(torch.log2(peak / 448)))
+    return ((grouped / scale).to(torch.float8_e4m3fn).float() * scale).reshape_as(keys)
+
+
+def quantized_compression(values):
+    grouped = values.reshape(-1, 16)
+    raw = (grouped.abs().amax(1, keepdim=True) / 6).clamp(1 / 512, 448)
+    scale = raw.to(torch.float8_e4m3fn).float()
+    scaled = (grouped / scale).clamp(-6, 6)
+    step = torch.where(scaled.abs() < 2, 0.5, torch.where(scaled.abs() < 4, 1., 2.))
+    return ((scaled / step).round() * step * scale).bfloat16().float().reshape_as(values)
+
+
 def main():
     torch.manual_seed(257)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -104,6 +120,9 @@ def main():
         ratio = 2 if layer < 20 else 1
         write = layer in (2, 8, 14, 20)
         keys, compressed = torch.randn(2, batch, 512, device="cuda").bfloat16().float()
+        compressed[0, :16] = torch.tensor([0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5, -6, -1.25, 1, 2, 3, 4, 6, -5])
+        expected_keys = quantized_keys(keys)
+        expected_compressed = quantized_compression(compressed)
         previous = pages[:, :, source].clone()
         assert cache(records.data_ptr(), keys.data_ptr(), compressed.data_ptr(), history.data_ptr(),
                      batch, layer, ratio, source, write) == 0
@@ -114,9 +133,9 @@ def main():
             def row(level, index):
                 return pages[session, index // 128, level, index % 128]
 
-            assert torch.equal(row(layer, position), keys[sample])
+            assert torch.equal(row(layer, position), expected_keys[sample])
             if write:
-                assert torch.equal(row(source, position), compressed[sample])
+                assert torch.equal(row(source, position), expected_compressed[sample])
             rows = [row(layer, index) for index in range(max(0, position - 127), position + 1)]
             if source:
                 rows.extend(row(source, index) for index in range(ratio - 1, position + 1, ratio))

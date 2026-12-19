@@ -1,15 +1,57 @@
-use super::{Weights, encoding::Encoding};
+use super::{
+    Weights,
+    encoding::{Encoding, float8_e4_m3},
+};
 use crate::storage::Store;
 use anyhow::{Result, ensure};
 use half::bf16 as Float16E8M7;
 
 impl Weights {
+    fn row_bytes<'a>(&self, store: &'a mut Store, name: &str, row: usize) -> Result<&'a [u8]> {
+        let tensor = &self.tensors[name];
+        ensure!(row < tensor.rows, "embedding row outside {name}");
+        let page = store.weight_page(name, row / tensor.page_rows())?;
+        let start = row % tensor.page_rows() * tensor.stride;
+        Ok(&page[start..start + tensor.stride])
+    }
+
+    pub(crate) fn embedding_into(
+        &self,
+        store: &mut Store,
+        name: &str,
+        row: usize,
+        output: &mut [f32],
+    ) -> Result<()> {
+        ensure!(
+            self.shape(name)?.0 == output.len()
+                && self.tensors[name].format == Encoding::Float16E8M7,
+            "embedding layout {name}"
+        );
+        let data = self.row_bytes(store, name, row)?;
+        for (value, &bytes) in output.iter_mut().zip(data.as_chunks::<2>().0) {
+            *value = Float16E8M7::from_le_bytes(bytes).to_f32();
+        }
+        Ok(())
+    }
+
     pub fn gather_scaled(
         &self,
         store: &mut Store,
         name: &str,
         rows: &[usize],
     ) -> Result<Vec<Float16E8M7>> {
+        let mut values = Vec::new();
+        self.visit_scaled(store, name, rows, |value| values.push(value))?;
+        Ok(values)
+    }
+
+    pub(crate) fn visit_scaled(
+        &self,
+        store: &mut Store,
+        name: &str,
+        rows: &[usize],
+        mut emit: impl FnMut(Float16E8M7),
+    ) -> Result<()> {
         let weight = format!("{name}/weight");
         let scale = format!("{name}/scale");
         let (width, count) = self.shape(&weight)?;
@@ -20,19 +62,16 @@ impl Weights {
                 && self.tensors[&scale].format == Encoding::Float8E8M0,
             "invalid scaled embedding {name}"
         );
-        let mut values = Vec::with_capacity(rows.len() * width);
         for &row in rows {
             let factors = self.read(store, &scale, row, 1)?;
-            let data = self.read(store, &weight, row, 1)?;
+            let data = self.row_bytes(store, &weight, row)?;
             for (block, factor) in data.as_chunks::<32>().0.iter().zip(factors) {
-                values.extend(
-                    block
-                        .iter()
-                        .map(|value| Float16E8M7::from_f32(value * factor)),
-                );
+                for &code in block {
+                    emit(Float16E8M7::from_f32(float8_e4_m3(code) * factor));
+                }
             }
         }
-        Ok(values)
+        Ok(())
     }
 }
 

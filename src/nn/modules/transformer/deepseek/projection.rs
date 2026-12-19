@@ -224,6 +224,15 @@ impl Projections {
         Ok(length)
     }
 
+    pub(super) fn compressor_weight(&self, name: &str) -> *const f32 {
+        let (matrix, weights) = &self.0[name];
+        assert_eq!(
+            (matrix.dtype, matrix.rows, matrix.columns),
+            (Dtype::BF16, 512, WIDTH)
+        );
+        weights.address()
+    }
+
     pub(super) fn project(
         &self,
         name: &str,

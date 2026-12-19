@@ -2,7 +2,8 @@ mod parameters;
 mod recurrent;
 mod sparse_attention;
 use super::{
-    Execution, Plan, Store, TokenBlock, TransformerDecoder, Weights, Workspace, chat::Template,
+    Execution, Logits, Plan, Store, TokenBlock, TransformerDecoder, Weights, Workspace,
+    chat::Template,
 };
 use crate::{
     nn::functional::{add, gated, rms_norm, rotate, sigmoid},
@@ -40,6 +41,7 @@ impl TransformerDecoder for Parameters {
                 layers: 10,
                 stride: 1024,
                 restoration: Restoration::Checkpoint {
+                    paired_width: 0,
                     resident_rows: sparse_attention::WINDOW,
                 },
             },
@@ -54,7 +56,7 @@ impl TransformerDecoder for Parameters {
         weights: &Weights,
         work: &mut Workspace,
         blocks: &mut [TokenBlock<'_>],
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Logits<'_>> {
         let mut logits = Vec::new();
         for block in blocks {
             let mut execution = Execution {
@@ -73,7 +75,7 @@ impl TransformerDecoder for Parameters {
                 }
             }
         }
-        Ok(logits)
+        Ok(Logits::Owned(logits))
     }
 }
 

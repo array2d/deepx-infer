@@ -1,4 +1,4 @@
-use super::Store;
+use super::{Store, cuda_memory::DeviceBuffer};
 use crate::nn::modules::activation::DeviceHistory;
 use anyhow::{Result, ensure};
 use std::fs::File;
@@ -11,7 +11,10 @@ use shared_prefix::PageHash;
 #[derive(Clone, Copy)]
 pub enum Restoration {
     CommonPrefix,
-    Checkpoint { resident_rows: usize },
+    Checkpoint {
+        resident_rows: usize,
+        paired_width: usize,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -74,16 +77,11 @@ pub fn fork(store: &mut Store, source: &str, destination: &str) -> Result<()> {
     store.write(&destination.committed, &[])
 }
 
-struct PendingState {
-    position: usize,
-    key: String,
-    values: Vec<f32>,
-}
 pub struct Session {
     prior_tokens: Vec<u32>,
     speculative_start: usize,
     device_start: Option<usize>,
-    pending_state: Vec<PendingState>,
+    paired: Option<(DeviceBuffer, usize)>,
     lock: SessionLock,
     activity: CacheActivity,
     pub history: DeviceHistory,
@@ -141,7 +139,7 @@ impl Session {
                     Some(shared),
                 )
             }
-            Restoration::Checkpoint { resident_rows } => {
+            Restoration::Checkpoint { resident_rows, .. } => {
                 if previous == 0 {
                     store.delete_tree(&format!("{}/", lock.cache))?;
                 }
@@ -162,11 +160,29 @@ impl Session {
             position,
             shared.as_deref().unwrap_or_default(),
         )?;
+        let paired = match layout.restoration {
+            Restoration::Checkpoint {
+                paired_width: width,
+                ..
+            } if width > 0 => {
+                let mut rows = DeviceBuffer::new(resident.next_multiple_of(2) * width)?;
+                if position % 2 == 1 {
+                    let bytes = store.read(&format!("{}/state/unpaired", lock.cache))?;
+                    ensure!(
+                        bytes.len() == width * size_of::<f32>(),
+                        "unpaired row width"
+                    );
+                    rows.upload((position - 1) * width, bytemuck::cast_slice(bytes))?;
+                }
+                Some((rows, width))
+            }
+            _ => None,
+        };
         Ok(Self {
+            paired,
             prior_tokens,
             speculative_start: usize::MAX,
             device_start: None,
-            pending_state: Vec::new(),
             lock,
             activity,
             history,
@@ -178,6 +194,12 @@ impl Session {
         })
     }
 
+    pub(crate) fn pair_address(&self, position: usize) -> u64 {
+        let (rows, width) = self.paired.as_ref().unwrap();
+        assert!(position < self.resident);
+        rows.address.wrapping_add((position & !1) * width) as u64
+    }
+
     pub(crate) fn prior_tokens(&self) -> &[u32] {
         &self.prior_tokens
     }
@@ -186,18 +208,10 @@ impl Session {
         self.speculative_start = self.position() + 1;
     }
 
-    pub(crate) fn accept(&mut self, store: &mut Store, position: usize) -> Result<()> {
+    pub(crate) fn accept(&mut self, position: usize) {
         assert!((self.speculative_start..=self.position()).contains(&position));
         self.tokens.truncate(position);
         self.speculative_start = usize::MAX;
-        for state in self.pending_state.drain(..) {
-            if state.position < position {
-                store
-                    .existing_mut(&state.key, state.values.len() * 4)?
-                    .copy_from_slice(bytemuck::cast_slice(&state.values));
-            }
-        }
-        Ok(())
     }
 
     pub fn position(&self) -> usize {
@@ -219,35 +233,9 @@ impl Session {
         name: &str,
         size: usize,
     ) -> Result<&'a mut [f32]> {
-        self.state_at(store, name, size, self.position())
-    }
-
-    pub(crate) fn state_at<'a>(
-        &'a mut self,
-        store: &'a mut Store,
-        name: &str,
-        size: usize,
-        position: usize,
-    ) -> Result<&'a mut [f32]> {
+        assert_eq!(self.speculative_start, usize::MAX);
         let path = format!("{}/state/{name}", self.lock.cache);
-        if position >= self.speculative_start {
-            let values = match self
-                .pending_state
-                .iter()
-                .rev()
-                .find(|entry| entry.key == path)
-            {
-                Some(entry) => entry.values.clone(),
-                None => bytemuck::cast_slice(store.existing_mut(&path, size * 4)?).to_vec(),
-            };
-            self.pending_state.push(PendingState {
-                position,
-                key: path,
-                values,
-            });
-            return Ok(&mut self.pending_state.last_mut().unwrap().values);
-        }
-        let bytes = if position == 0 {
+        let bytes = if self.position() == 0 {
             let bytes = store.allocate(&path, size * 4)?;
             bytes.fill(0);
             bytes
@@ -279,6 +267,18 @@ impl Session {
     pub fn commit(mut self, store: &mut Store) -> Result<CacheActivity> {
         self.publish_completed(store)?;
         self.flush_device_rows(store, self.position())?;
+        if let Some((rows, width)) = &self.paired
+            && self.position() % 2 == 1
+        {
+            let bytes = store.allocate(
+                &format!("{}/state/unpaired", self.lock.cache),
+                width * size_of::<f32>(),
+            )?;
+            rows.download_into(
+                (self.position() - 1) * width,
+                bytemuck::cast_slice_mut(bytes),
+            )?;
+        }
         store.write(
             &format!("{}/tokens", self.lock.cache),
             bytemuck::cast_slice(&self.tokens),
@@ -402,7 +402,7 @@ mod tests {
         session.advance_device(&[1; PAGE_ROWS - 1]);
         session.begin_verification();
         session.advance_device(&[1, 2, 3]);
-        session.accept(&mut store, PAGE_ROWS)?;
+        session.accept(PAGE_ROWS);
         session.publish_completed(&mut store)?;
         assert_eq!(session.activity.written_rows, PAGE_ROWS * layout.layers);
         assert!(!store.contains("/sessions/device/cache/pages/1/0")?);
@@ -427,28 +427,36 @@ mod tests {
     }
 
     #[test]
-    fn rejected_drafts_do_not_mutate_checkpoint_state() -> Result<()> {
+    fn rejected_pairs_do_not_overwrite_the_committed_row() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
         let layout = Layout {
-            restoration: Restoration::Checkpoint { resident_rows: 512 },
+            restoration: Restoration::Checkpoint {
+                resident_rows: 512,
+                paired_width: 1,
+            },
             ..LAYOUT
         };
         let mut request = Session::start(&mut store, "draft", &[3], 5, layout, true)?;
         request.begin_verification();
-        let draft = [3, 4, 5, 6];
+        let draft = [3, 4, 5, 6, 7];
+        request
+            .paired
+            .as_mut()
+            .unwrap()
+            .0
+            .upload(0, &[3., 4., 5., 6., 7.])?;
         for (position, &value) in draft.iter().enumerate() {
-            let state = request.state_at(&mut store, "compressor/2", 1, position)?;
-            state[0] += value as f32;
             request.history.upload(0, position, &[value as f32; 128])?;
         }
         request.advance_device(&draft);
-        request.accept(&mut store, 2)?;
-        assert_eq!(request.commit(&mut store)?.written_rows, 2);
-        let mut next = Session::start(&mut store, "draft", &[3, 4, 9], 5, layout, true)?;
-        assert_eq!(next.position(), 2);
-        assert_eq!(next.state(&mut store, "compressor/2", 1)?, [7.0]);
-        assert_eq!(next.prior_tokens(), [3, 4]);
+        request.accept(3);
+        assert_eq!(request.commit(&mut store)?.written_rows, 3);
+        let next = Session::start(&mut store, "draft", &[3, 4, 5, 9], 5, layout, true)?;
+        let mut row = [0.; 1];
+        next.paired.as_ref().unwrap().0.download_into(2, &mut row)?;
+        assert_eq!(row, [5.]);
+        assert_eq!(next.prior_tokens(), [3, 4, 5]);
         Ok(())
     }
 }
