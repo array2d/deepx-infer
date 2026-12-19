@@ -3,6 +3,8 @@ name = "deepx-infer"
 version = "0.1.0"
 edition = "2024"
 default-run = "deepx-infer"
+description = "Rust and TileLang inference with KVSpace shared weights and key-value cache"
+repository = "https://github.com/array2d/deepx-infer"
 license = "MIT"
 
 [lib]
