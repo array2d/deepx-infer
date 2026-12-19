@@ -1,7 +1,42 @@
 import tilelang.language as language
 from decoder import page_rows
+from quantization import decode_float4_e2m1
 
 batch = language.dynamic("batch")
+rows = language.dynamic("rows")
+segments = language.dynamic("segments")
+
+
+@language.prim_func
+def index_scores(
+    table: language.Tensor((segments,), "uint64"),
+    query: language.Tensor((32, 128), "float32"),
+    weights: language.Tensor((32,), "float32"),
+    blocks: language.Tensor((2048,), "int32"),
+    scores: language.Tensor((rows,), "float32"),
+    restricted: language.int32,
+):
+    with language.Kernel(language.ceildiv(rows, 8), threads=256) as block:
+        thread = language.get_thread_binding()
+        lane = thread % 32
+        slot = block * 8 + thread // 32
+        if slot < rows:
+            row = language.if_then_else(restricted != 0, blocks[block] * 8 + thread // 32, slot)
+            segment = language.make_tensor_from_addr(table[row // 32768], (32768, 68), "uint8")
+            key = language.alloc_local((4,), "float32")
+            for part in language.unroll(4):
+                key[part] = decode_float4_e2m1(segment[row % 32768, part * 16 + lane // 2],
+                                                lane, segment[row % 32768, 64 + part])
+            score = language.alloc_local((1,), "float32")
+            score[0] = 0.0
+            for head in language.serial(32):
+                product = language.alloc_local((1,), "float32")
+                product[0] = 0.0
+                for part in language.unroll(4):
+                    product[0] += query[head, part * 32 + lane] * key[part]
+                score[0] += weights[head] * language.max(0.0, language.warp_reduce_sum(product[0]))
+            if lane == 0:
+                scores[slot] = language.Cast("float32", language.Cast("bfloat16", score[0]))
 
 
 @language.prim_func
@@ -87,6 +122,10 @@ def shared_attention(
 
 
 launch_attention = """
+extern "C" int index_scores(const uint64_t* table, const float* query, const float* weights, const int* blocks, float* scores, int rows, int segments, int restricted) {
+    index_scores_kernel<<<(rows + 7) / 8, 256>>>(blocks, query, scores, table, weights, restricted, rows, segments);
+    return cudaGetLastError();
+}
 extern "C" int cache_shared(const uint64_t* records, const float* keys, const float* compressed, uint64_t* history, int batch, int layer, int ratio, int source, int write_compressed) {
     cache_shared_kernel<<<batch, 256>>>(compressed, history, keys, records, batch, layer, ratio, source, write_compressed);
     return cudaGetLastError();

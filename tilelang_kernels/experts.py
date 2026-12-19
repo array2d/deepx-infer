@@ -1,4 +1,5 @@
 import tilelang.language as language
+from quantization import decode_float4_e2m1
 
 rows = language.dynamic("rows")
 columns = language.dynamic("columns")
@@ -81,15 +82,8 @@ def routed_projection(down):
             total[0] = 0.0
             for group in language.unroll(inputs // 32, annotations={"pragma_unroll_factor": 8}):
                 column = group * 32 + lane
-                pair = language.Cast("int32", weight[row, column // 2])
-                code = (pair >> ((lane % 2) * 4)) & 15
-                magnitude = code & 7
-                value = language.if_then_else(magnitude < 2, language.Cast("float32", magnitude) * 0.5,
-                                              language.reinterpret("float32", (magnitude + 252) << 22))
-                decoded_weight = language.if_then_else(code < 8, value, -value)
-                exponent = language.Cast("int32", scale[row, group])
-                factor = language.reinterpret("float32", language.max(exponent << 23, 4194304))
-                total[0] += decoded_weight * factor * vector[sample, column]
+                value = decode_float4_e2m1(weight[row, column // 2], lane, scale[row, group])
+                total[0] += value * vector[sample, column]
             total[0] = language.warp_reduce_sum(total[0])
             if lane == 0:
                 result[item, row] = language.Cast("float32", language.Cast("bfloat16", total[0]))

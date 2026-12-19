@@ -19,6 +19,32 @@ def reference(query, history, sink):
     return (result / (denominator + (sink - maximum).exp())[:, None]).bfloat16().float()
 
 
+def verify_index(library):
+    score = library.index_scores
+    score.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3
+    values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda")
+    codes = torch.randint(16, (65536, 128), dtype=torch.uint8, device="cuda")
+    scales = torch.randint(124, 131, (65536, 4), dtype=torch.uint8, device="cuda")
+    packed = torch.cat((codes[:, ::2] | (codes[:, 1::2] << 4), scales), dim=1)
+    keys = values[(codes & 7).long()] * torch.where(codes < 8, 1., -1.)
+    keys *= torch.exp2(scales.float() - 127).repeat_interleave(32, 1)
+    table = torch.tensor([part.data_ptr() for part in packed.chunk(2)], dtype=torch.int64, device="cuda")
+    blocks = torch.arange(0, 8192, 4, device="cuda", dtype=torch.int32)
+    query = torch.randint(-3, 4, (32, 128), device="cuda").float()
+    weights = torch.randint(-4, 5, (32,), device="cuda").float()
+    expected = ((keys @ query.T).relu() @ weights).bfloat16().float()
+    cases = [(False, count) for count in (1, 511, 512, 513, 32767, 32768, 32769, 65536)]
+    cases.extend((True, count) for count in (1, 7, 8, 9, 16377, 16384))
+    for restricted, count in cases:
+        output = torch.full((count + 1,), torch.nan, device="cuda")
+        assert score(table.data_ptr(), query.data_ptr(), weights.data_ptr(), blocks.data_ptr(),
+                     output.data_ptr(), count, len(table), int(restricted)) == 0
+        reference = expected.view(-1, 8)[blocks].flatten() if restricted else expected
+        torch.testing.assert_close(output[:count], reference[:count], rtol=0, atol=0)
+        assert output[count].isnan()
+    print(len(cases), "sparse index cases passed")
+
+
 def verify_projections(library):
     project = library.project_grouped
     project.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 4
@@ -96,6 +122,7 @@ def main():
             assert torch.equal(result[sample], single)
     print(dict(cases=batch * len(layers), maximum_relative_error=maximum_error))
     verify_projections(library)
+    verify_index(library)
 
 
 if __name__ == "__main__":

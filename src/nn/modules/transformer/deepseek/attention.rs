@@ -15,7 +15,7 @@ use crate::{
 use anyhow::Result;
 
 const HEAD: usize = 512;
-const HISTORY: usize = 1 + 128 + 512;
+const HISTORY: usize = 1 + 128 + super::index::SELECTED_ROWS;
 
 unsafe extern "C" {
     fn cache_shared(
