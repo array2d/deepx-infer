@@ -289,34 +289,27 @@ extern "C" int share_device_mapping(const void* address, size_t bytes, const int
     return cuMemSetAccess(reinterpret_cast<CUdeviceptr>(address), capacity, access, count);
 }
 extern "C" int normalize_projection(float* values, const float* gain, int batch, int width) {
-    normalize_projection_kernel<<<batch, 128, 4 * sizeof(float)>>>(gain, values, batch, width);
-    return cudaGetLastError();
+    return submit(normalize_projection_kernel, batch, 128, 4 * sizeof(float), gain, values, batch, width);
 }
 extern "C" int rotate_heads(float* queries, const float* rotations, const uint64_t* records, int batch, int heads, float direction, int offset) {
-    rotate_heads_kernel<<<dim3(heads, batch), 32>>>(queries, records, rotations, batch, direction, heads, offset);
-    return cudaGetLastError();
+    return submit(rotate_heads_kernel, dim3(heads, batch), 32, 0, queries, records, rotations, batch, direction, heads, offset);
 }
 extern "C" int index_scores(const uint64_t* table, const float* query, const float* weights, const int* blocks, float* scores, int rows, int segments, int restricted, int reduce_blocks) {
     const int groups = (rows + 7) / 8;
-    index_scores_kernel<<<groups, 256, 8 * sizeof(float)>>>(blocks, query, scores, table, weights, reduce_blocks ? groups : rows, reduce_blocks, restricted, rows, segments);
-    return cudaGetLastError();
+    return submit(index_scores_kernel, groups, 256, 8 * sizeof(float), blocks, query, scores, table, weights, reduce_blocks ? groups : rows, reduce_blocks, restricted, rows, segments);
 }
 extern "C" int project_pair(const float* inputs, const float* weights, const float* gates, const uint64_t* pairs,
                             const uint64_t* records, int batch, int source) {
-    project_pair_kernel<<<dim3(512, batch), 32>>>(gates, inputs, pairs, records, weights, batch, source);
-    return cudaGetLastError();
+    return submit(project_pair_kernel, dim3(512, batch), 32, 0, gates, inputs, pairs, records, weights, batch, source);
 }
 extern "C" int pool_projection(const uint64_t* pairs, const uint64_t* records, float* result, int batch, int source) {
-    pool_projection_kernel<<<dim3(2, batch), 256>>>(pairs, records, result, batch, source);
-    return cudaGetLastError();
+    return submit(pool_projection_kernel, dim3(2, batch), 256, 0, pairs, records, result, batch, source);
 }
 extern "C" int cache_shared(const uint64_t* records, const float* keys, const float* compressed, uint64_t* history, int batch, int layer, int ratio, int source, int write_compressed) {
-    cache_shared_kernel<<<batch, 256>>>(compressed, history, keys, records, batch, layer, ratio, source, write_compressed);
-    return cudaGetLastError();
+    return submit(cache_shared_kernel, batch, 256, 0, compressed, history, keys, records, batch, layer, ratio, source, write_compressed);
 }
 extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int batch) {
-    shared_attention_kernel<<<dim3(64, batch), 32>>>(history, query, result, sink, batch, 64);
-    return cudaGetLastError();
+    return submit(shared_attention_kernel, dim3(64, batch), 32, 0, history, query, result, sink, batch, 64);
 }
 extern "C" int append_rotation(KernelChain* chain, float* queries, const float* rotations, const uint64_t* records,
                                int batch, int heads, float direction) {

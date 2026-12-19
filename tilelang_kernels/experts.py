@@ -291,37 +291,6 @@ expert_functions = [*[projection_float8(tile) for tile in range(1, 9)], routed_p
 
 
 expert_launches = """
-extern "C" int expert_schedule(cudaGraph_t graph, cudaGraphNode_t* dispatch, const float* logits, const float* bias, float* routes,
-                              const uint64_t* addresses, int* statistics, int batch, int partitions,
-                              int layer, int experts, int stride, float scale) {
-    cudaGraphNode_t selection;
-    void* inputs[] = {&bias, &logits, &routes, &batch, &scale};
-    cudaKernelNodeParams parameters{};
-    parameters.func = reinterpret_cast<void*>(route_experts_kernel);
-    parameters.gridDim = dim3(batch);
-    parameters.blockDim = dim3(32);
-    parameters.kernelParams = inputs;
-    auto status = cudaGraphAddKernelNode(&selection, graph, nullptr, 0, &parameters);
-    if (status != cudaSuccess) return status;
-    void* destinations[] = {&addresses, &routes, &statistics, &batch, &experts, &layer, &partitions, &stride};
-    parameters.func = reinterpret_cast<void*>(dispatch_experts_kernel);
-    parameters.gridDim = dim3(partitions);
-    parameters.kernelParams = destinations;
-    return cudaGraphAddKernelNode(dispatch, graph, &selection, 1, &parameters);
-}
-extern "C" int dispatch_experts(const float* routes, const uint64_t* addresses, int* statistics,
-                                 int batch, int partitions, int layer, int experts, int stride) {
-    dispatch_experts_kernel<<<partitions, 32>>>(addresses, routes, statistics, batch, experts, layer, partitions, stride);
-    return cudaGetLastError();
-}
-extern "C" int route_experts(const float* logits, const float* bias, float* result, int batch, float scale) {
-    route_experts_kernel<<<batch, 32>>>(bias, logits, result, batch, scale);
-    return cudaGetLastError();
-}
-extern "C" int quantize_vector(const float* source, float* result, int columns) {
-    quantize_activation_kernel<<<columns / 32, 32>>>(result, source, columns);
-    return cudaGetLastError();
-}
 struct KernelChain {
     cudaGraph_t graph;
     cudaGraphNode_t previous;
@@ -338,6 +307,27 @@ struct KernelChain {
         return cudaGraphAddKernelNode(&previous, graph, dependency ? &dependency : nullptr, dependency ? 1 : 0, &parameters);
     }
 };
+
+static thread_local KernelChain recording{};
+extern "C" void record_kernels(cudaGraph_t graph, cudaGraphNode_t previous) {
+    recording = {graph, previous};
+}
+extern "C" cudaGraphNode_t last_kernel() { return recording.previous; }
+template<typename Kernel, typename... Values>
+static int submit(Kernel kernel, dim3 grid, int threads, unsigned shared, Values... values) {
+    void* arguments[] = {&values...};
+    return recording.append(reinterpret_cast<const void*>(kernel), grid, threads, arguments, shared);
+}
+extern "C" int dispatch_experts(const float* routes, const uint64_t* addresses, int* statistics,
+                                 int batch, int partitions, int layer, int experts, int stride) {
+    return submit(dispatch_experts_kernel, partitions, 32, 0, addresses, routes, statistics, batch, experts, layer, partitions, stride);
+}
+extern "C" int route_experts(const float* logits, const float* bias, float* result, int batch, float scale) {
+    return submit(route_experts_kernel, batch, 32, 0, bias, logits, result, batch, scale);
+}
+extern "C" int quantize_vector(const float* source, float* result, int columns) {
+    return submit(quantize_activation_kernel, columns / 32, 32, 0, result, source, columns);
+}
 extern "C" int append_quantization(KernelChain* chain, const float* source, float* result, int columns) {
     void* arguments[] = {&result, &source, &columns};
     return chain->append(reinterpret_cast<const void*>(quantize_activation_kernel), dim3(columns / 32), 32, arguments);
@@ -372,41 +362,22 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
     return cudaSuccess;
 }
 extern "C" int project_grouped_float8(const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch, int minimum) {
-    KernelChain chain{};
-    return append_grouped(&chain, weight, scale, input, output, rows, columns, groups, batch, 1, minimum);
+    return append_grouped(&recording, weight, scale, input, output, rows, columns, groups, batch, 1, minimum);
 }
 extern "C" int project_routed(const uint64_t* records, const void* input, float* output, int part, int assignments, int batch) {
-    if (part == 1) routed_down_kernel<<<dim3(1280, assignments), 128>>>(records, output, static_cast<const float*>(input), assignments, part);
-    else routed_input_kernel<<<dim3(576, assignments), 128>>>(records, output, static_cast<const bfloat16_t*>(input), assignments, batch, part);
-    return cudaGetLastError();
+    if (part == 1) return submit(routed_down_kernel, dim3(1280, assignments), 128, 0, records, output, static_cast<const float*>(input), assignments, part);
+    return submit(routed_input_kernel, dim3(576, assignments), 128, 0, records, output, static_cast<const bfloat16_t*>(input), assignments, batch, part);
 }
 extern "C" int gate_expert(const float* gate, const float* up, const uint64_t* records, float* result, int assignments, int shared) {
-    gated_activation_kernel<<<dim3(9, assignments), 256>>>(gate, records, result, up, assignments, shared);
-    return cudaGetLastError();
+    return submit(gated_activation_kernel, dim3(9, assignments), 256, 0, gate, records, result, up, assignments, shared);
 }
 extern "C" int sum_experts(const float* partial, const int* indices, float* result, int assignments, int batch, int shared) {
-    reduce_experts_kernel<<<dim3(20, batch), 256>>>(indices, partial, result, assignments, batch, shared);
-    return cudaGetLastError();
+    return submit(reduce_experts_kernel, dim3(20, batch), 256, 0, indices, partial, result, assignments, batch, shared);
 }
-extern "C" int distribute_channels(cudaGraph_t graph, cudaGraphNode_t dispatch, const float* inputs,
-                                   const uint64_t* endpoints, int batch, int partitions, int rank) {
-    cudaGraphNode_t node;
-    void* arguments[] = {&endpoints, &inputs, &batch, &partitions, &rank};
-    cudaKernelNodeParams parameters{};
-    parameters.func = reinterpret_cast<void*>(distribute_experts_kernel);
-    parameters.gridDim = dim3(rank == 0 ? 160 : 160 / partitions, batch);
-    parameters.blockDim = dim3(32);
-    parameters.kernelParams = arguments;
-    return cudaGraphAddKernelNode(&node, graph, &dispatch, 1, &parameters);
+extern "C" int distribute_channels(const float* inputs, const uint64_t* endpoints, int batch, int partitions, int rank) {
+    return submit(distribute_experts_kernel, dim3(rank == 0 ? 160 : 160 / partitions, batch), 32, 0, endpoints, inputs, batch, partitions, rank);
 }
-extern "C" int combine_channels(cudaGraph_t graph, const uint64_t* endpoints, float* result, int batch, int partitions, int rank) {
-    cudaGraphNode_t node;
-    void* arguments[] = {&endpoints, &result, &batch, &partitions, &rank};
-    cudaKernelNodeParams parameters{};
-    parameters.func = reinterpret_cast<void*>(combine_experts_kernel);
-    parameters.gridDim = dim3(160 / partitions, batch);
-    parameters.blockDim = dim3(32);
-    parameters.kernelParams = arguments;
-    return cudaGraphAddKernelNode(&node, graph, nullptr, 0, &parameters);
+extern "C" int combine_channels(const uint64_t* endpoints, float* result, int batch, int partitions, int rank) {
+    return submit(combine_experts_kernel, dim3(160 / partitions, batch), 32, 0, endpoints, result, batch, partitions, rank);
 }
 """

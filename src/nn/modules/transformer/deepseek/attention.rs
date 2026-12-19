@@ -192,6 +192,7 @@ impl Attention {
 
     pub(super) fn forward(
         &mut self,
+        recording: &crate::storage::cuda_graph::Recording,
         work: &mut Workspace,
         projections: &Projections,
         layer: usize,
@@ -321,15 +322,18 @@ impl Attention {
                 LATENT as i32,
             )
         })?;
-        self.parallel.forward(Inputs {
-            projections,
-            layer,
-            batch: count,
-            rotations,
-            records: self.records.address,
-            history: self.addresses.address,
-            sink: self.sink.address.wrapping_add(layer * 64),
-        })?;
+        self.parallel.forward(
+            recording,
+            Inputs {
+                projections,
+                layer,
+                batch: count,
+                rotations,
+                records: self.records.address,
+                history: self.addresses.address,
+                sink: self.sink.address.wrapping_add(layer * 64),
+            },
+        )?;
         Ok(&self.parallel.output)
     }
 }

@@ -357,15 +357,21 @@ mod tests {
             let evaluate = |worker: &mut ParallelAttention| -> Result<Vec<f32>> {
                 worker.reserve(batch)?;
                 worker.latent.upload(0, &latent)?;
-                worker.forward(Inputs {
-                    projections: &projections,
-                    layer: 0,
-                    batch: batch as i32,
-                    rotations: rotations.address,
-                    records: records.address,
-                    history: history.address,
-                    sink: sink.address,
+                let graph = crate::storage::cuda_graph::Graph::define(|recording| {
+                    worker.forward(
+                        recording,
+                        Inputs {
+                            projections: &projections,
+                            layer: 0,
+                            batch: batch as i32,
+                            rotations: rotations.address,
+                            records: records.address,
+                            history: history.address,
+                            sink: sink.address,
+                        },
+                    )
                 })?;
+                graph.launch()?;
                 worker.output.download(batch * WIDTH)
             };
             let reference = evaluate(&mut single)?;

@@ -11,6 +11,7 @@ use super::{
 };
 use crate::storage::{
     Store,
+    cuda_graph::{Graph, Recording},
     cuda_memory::{DeviceBuffer, check},
     session::{Layout, Restoration},
 };
@@ -64,6 +65,8 @@ pub(super) fn vector(store: &mut Store, path: &str, length: usize) -> Result<Vec
 }
 
 pub struct Decoder {
+    graphs: std::collections::BTreeMap<(usize, usize), Graph>,
+    workspace: [usize; 2],
     projections: Projections,
     attention: Attention,
     memory: Engram,
@@ -100,6 +103,8 @@ impl Decoder {
             gates.push(gate);
         }
         Ok(Self {
+            graphs: std::collections::BTreeMap::new(),
+            workspace: [0; 2],
             projections,
             attention: Attention::new(store, experts.devices())?,
             streams: Streams::load(store)?,
@@ -109,6 +114,71 @@ impl Decoder {
             gates,
             experts,
         })
+    }
+
+    fn record(
+        &mut self,
+        recording: &Recording,
+        work: &mut Workspace,
+        batch: usize,
+        scored: usize,
+    ) -> Result<()> {
+        let elements = batch * 6144;
+        for layer in 0..LAYERS {
+            if let Ok(index) = engram::LAYERS.binary_search(&layer) {
+                measure!("engram");
+                check(unsafe {
+                    super::computation::quantize_vector(
+                        self.inputs.address.add(index * elements),
+                        work.output.address,
+                        elements.try_into()?,
+                    )
+                })?;
+                self.projections.project(
+                    &format!("layers/{layer}/engram/wkv"),
+                    &work.output,
+                    &mut work.input,
+                    elements,
+                )?;
+                self.streams.inject(&work.input, &self.gates[index])?;
+            }
+            for (branch, name) in ["attn", "ffn"].into_iter().enumerate() {
+                let stage = layer * 2 + branch;
+                {
+                    measure!("mix_input");
+                    let input = if branch == 0 {
+                        &mut work.input
+                    } else {
+                        &mut self.experts.input
+                    };
+                    self.streams.collapse(input, stage)?;
+                }
+                let fork = recording.last();
+                self.streams.mix(
+                    &self.projections,
+                    stage,
+                    &format!("layers/{layer}/hc_{name}_fn"),
+                )?;
+                let coefficients = recording.last();
+                recording.resume(fork);
+                let output = if branch == 0 {
+                    self.attention
+                        .forward(recording, work, &self.projections, layer, batch)?
+                } else {
+                    measure!("experts");
+                    self.experts.append(recording, layer, batch)?
+                };
+                recording.join(&[coefficients, recording.last()])?;
+                self.streams.expand(output)?;
+            }
+        }
+        if scored > 0 {
+            measure!("head");
+            self.streams.collapse(&mut work.input, 2 * LAYERS)?;
+            self.projections
+                .project("head", &work.input, &mut self.logits, scored * WIDTH)?;
+        }
+        Ok(())
     }
 }
 
@@ -140,11 +210,15 @@ impl TransformerDecoder for Decoder {
         blocks: &mut [TokenBlock<'_>],
     ) -> Result<Logits<'_>> {
         let batch: usize = blocks.iter().map(|block| block.tokens.len()).sum();
+        if batch * 6144 * engram::LAYERS.len() > self.inputs.size {
+            self.graphs.clear();
+        }
         self.experts.reserve(batch)?;
         self.attention.prepare(blocks)?;
         let scored = self.streams.begin(store, weights, blocks)?;
         let logits = scored * VOCABULARY;
         if logits > self.logits.size {
+            self.graphs.clear();
             self.logits = DeviceBuffer::mapped(logits)?;
         }
         let extent = batch * 5 * WIDTH;
@@ -180,59 +254,23 @@ impl TransformerDecoder for Decoder {
                 }
             }
         }
-        for layer in 0..LAYERS {
-            if let Ok(index) = engram::LAYERS.binary_search(&layer) {
-                measure!("engram");
-                check(unsafe {
-                    super::computation::quantize_vector(
-                        self.inputs.address.add(index * elements),
-                        work.output.address,
-                        elements.try_into()?,
-                    )
-                })?;
-                self.projections.project(
-                    &format!("layers/{layer}/engram/wkv"),
-                    &work.output,
-                    &mut work.input,
-                    elements,
-                )?;
-                self.streams.inject(&work.input, &self.gates[index])?;
-            }
-            for (branch, name) in ["attn", "ffn"].into_iter().enumerate() {
-                let stage = layer * 2 + branch;
-                {
-                    measure!("mix_input");
-                    let input = if branch == 0 {
-                        &mut work.input
-                    } else {
-                        &mut self.experts.input
-                    };
-                    self.streams.collapse(input, stage)?;
-                    self.streams.mix(
-                        &self.projections,
-                        stage,
-                        &format!("layers/{layer}/hc_{name}_fn"),
-                    )?;
-                }
-                let output = if branch == 0 {
-                    self.attention
-                        .forward(work, &self.projections, layer, batch)?
-                } else {
-                    measure!("experts");
-                    self.experts.select_device(layer, batch)?;
-                    self.experts.forward_device(layer, batch)?
-                };
-                self.streams.expand(output)?;
-            }
+        let workspace = [work.input.address as usize, work.output.address as usize];
+        if self.workspace != workspace {
+            self.graphs.clear();
+            self.workspace = workspace;
         }
-        if scored > 0 {
-            measure!("head");
-            self.streams.collapse(&mut work.input, 2 * LAYERS)?;
-            measure!("logits_output", logits * size_of::<f32>());
-            self.projections
-                .project("head", &work.input, &mut self.logits, scored * WIDTH)?;
+        let key = (batch, scored);
+        if !self.graphs.contains_key(&key) {
+            measure!("graph_definition");
+            let graph = Graph::define(|recording| self.record(recording, work, batch, scored))?;
+            self.graphs.insert(key, graph);
         }
-        self.experts.verify_schedule(0..LAYERS, batch)?;
+        measure!("logits_output", logits * size_of::<f32>());
+        {
+            measure!("graph_execution");
+            self.graphs[&key].launch()?;
+            self.experts.verify_schedule(0..LAYERS, batch)?;
+        }
         for block in blocks {
             block.session.advance_device(&block.tokens);
         }

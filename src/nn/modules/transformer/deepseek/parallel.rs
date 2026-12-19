@@ -5,11 +5,10 @@ use super::{
 };
 use crate::storage::{
     DeviceMapping, Store,
-    cuda_graph::{Graph, Handle},
+    cuda_graph::{Handle, Recording},
     cuda_memory::{self, DeviceBuffer, check},
 };
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, ptr};
 
 const HEADS: usize = 64;
 const GROUPS: usize = 8;
@@ -236,15 +235,15 @@ impl Worker {
 
     fn heads(
         &self,
-        graph: Handle,
+        recording: &Recording,
         input: &Inputs<'_>,
         latent: &DeviceBuffer,
         destinations: &DeviceBuffer<u64>,
     ) -> Result<Handle> {
         cuda_memory::select(self.device)?;
         let mut chain = Chain {
-            graph,
-            previous: ptr::null_mut(),
+            graph: recording.graph,
+            previous: recording.last(),
         };
         let heads = (HEADS / self.count) as i32;
         let batch = input.batch;
@@ -317,7 +316,6 @@ pub(super) struct Inputs<'a> {
 }
 
 pub(super) struct ParallelAttention {
-    graphs: BTreeMap<(usize, i32), Graph>,
     workers: Vec<Worker>,
     destinations: DeviceBuffer<u64>,
     pub latent: DeviceBuffer,
@@ -348,7 +346,6 @@ impl ParallelAttention {
         }
         cuda_memory::select(devices[0])?;
         let mut parallel = Self {
-            graphs: BTreeMap::new(),
             workers,
             devices,
             destinations: DeviceBuffer::mapped(count)?,
@@ -371,7 +368,6 @@ impl ParallelAttention {
         if batch * WIDTH <= self.output.size {
             return Ok(());
         }
-        self.graphs.clear();
         for worker in &mut self.workers {
             cuda_memory::select(worker.device)?;
             let size = batch * HEADS * HEAD / worker.count;
@@ -385,31 +381,24 @@ impl ParallelAttention {
         self.bind()
     }
 
-    pub fn forward(&mut self, input: Inputs<'_>) -> Result<()> {
-        measure!("attention_batch");
-        let key = (input.layer, input.batch);
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.graphs.entry(key) {
-            entry.insert(Graph::define(|graph| {
-                let nodes = self
-                    .workers
-                    .iter()
-                    .map(|worker| worker.heads(graph, &input, &self.latent, &self.destinations))
-                    .collect::<Result<Vec<_>>>()?;
-                cuda_memory::select(self.devices[0])?;
-                let previous = Graph::join(graph, &nodes)?;
-                for worker in &self.workers {
-                    cuda_memory::select(worker.device)?;
-                    worker.project(
-                        &mut Chain { graph, previous },
-                        &input,
-                        2,
-                        &worker.combined,
-                        &self.output,
-                    )?;
-                }
-                cuda_memory::select(self.devices[0])
-            })?);
+    pub fn forward(&mut self, recording: &Recording, input: Inputs<'_>) -> Result<()> {
+        let nodes = self
+            .workers
+            .iter()
+            .map(|worker| worker.heads(recording, &input, &self.latent, &self.destinations))
+            .collect::<Result<Vec<_>>>()?;
+        recording.join(&nodes)?;
+        let mut outputs = Vec::with_capacity(self.workers.len());
+        for worker in &self.workers {
+            cuda_memory::select(worker.device)?;
+            let mut chain = Chain {
+                graph: recording.graph,
+                previous: recording.last(),
+            };
+            worker.project(&mut chain, &input, 2, &worker.combined, &self.output)?;
+            outputs.push(chain.previous);
         }
-        self.graphs[&key].launch()
+        cuda_memory::select(self.devices[0])?;
+        recording.join(&outputs)
     }
 }

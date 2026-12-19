@@ -11,10 +11,6 @@ unsafe extern "C" {
     fn cudaDeviceGetPCIBusId(identity: *mut c_char, length: c_int, device: c_int) -> c_int;
     fn cudaDeviceCanAccessPeer(available: *mut c_int, device: c_int, peer: c_int) -> c_int;
     fn cudaDeviceEnablePeerAccess(peer: c_int, flags: u32) -> c_int;
-    fn cudaEventCreateWithFlags(event: *mut *mut c_void, flags: u32) -> c_int;
-    fn cudaEventDestroy(event: *mut c_void) -> c_int;
-    fn cudaEventRecord(event: *mut c_void, stream: *mut c_void) -> c_int;
-    fn cudaStreamWaitEvent(stream: *mut c_void, event: *mut c_void, flags: u32) -> c_int;
     fn cudaHostAlloc(host: *mut *mut c_void, bytes: usize, flags: u32) -> c_int;
     fn cudaHostGetDevicePointer(device: *mut *mut c_void, host: *mut c_void, flags: u32) -> c_int;
     fn cudaFreeHost(host: *mut c_void) -> c_int;
@@ -285,30 +281,4 @@ pub(crate) fn download_layers(
         )
     })?;
     Ok(values)
-}
-
-pub(crate) struct Completion(*mut c_void);
-
-impl Completion {
-    pub(crate) fn new() -> Result<Self> {
-        let mut event = ptr::null_mut();
-        check(unsafe { cudaEventCreateWithFlags(&mut event, 2) })?;
-        Ok(Self(event))
-    }
-
-    pub(crate) fn record(&self) -> Result<()> {
-        check(unsafe { cudaEventRecord(self.0, ptr::null_mut()) })
-    }
-
-    pub(crate) fn wait(&self) -> Result<()> {
-        check(unsafe { cudaStreamWaitEvent(ptr::null_mut(), self.0, 0) })
-    }
-}
-
-impl Drop for Completion {
-    fn drop(&mut self) {
-        unsafe {
-            cudaEventDestroy(self.0);
-        }
-    }
 }

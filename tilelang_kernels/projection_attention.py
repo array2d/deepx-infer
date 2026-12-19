@@ -75,10 +75,15 @@ sources.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800")
 with target:
     sources.extend(tilelang.lower(tensor_core_projection(tile), target=target).kernel_source for tile in (8, 16, 32))
 sources.append("#endif")
-sources.extend([mixing_launches, expert_launches, launch_attention, launch_draft])
+sources.extend([expert_launches, mixing_launches, launch_attention, launch_draft])
 for suffix, dtype in [("", "float"), ("_signed8", "unsigned char"), ("_float16_e8m7", "unsigned short")]:
     sources.append(f"""
 extern "C" int project{suffix}_stream(const {dtype}* weight, const float* vector, float* result, int rows, int columns, int batch, cudaStream_t stream) {{
+    if (recording.graph) {{
+        if (batch == 1) return submit(projection{suffix}_1_kernel, rows, 32, 0, result, vector, weight, columns, rows);
+        if (batch == 8) return submit(projection{suffix}_8_kernel, rows, 32, 0, result, vector, weight, columns, rows);
+        return submit(projection{suffix}_4_kernel, dim3(rows, (batch + 3) / 4), 32, 0, result, vector, weight, batch, columns, rows);
+    }}
     if (batch == 1) projection{suffix}_1_kernel<<<rows, 32, 0, stream>>>(result, vector, weight, columns, rows);
     else if (batch == 8) projection{suffix}_8_kernel<<<rows, 32, 0, stream>>>(result, vector, weight, columns, rows);
     else projection{suffix}_4_kernel<<<dim3(rows, (batch + 3) / 4), 32, 0, stream>>>(result, vector, weight, batch, columns, rows);

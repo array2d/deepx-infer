@@ -3,7 +3,7 @@ use crate::{
     nn::modules::linear::{float8::project_grouped_float8, project},
     storage::{
         DeviceMapping,
-        cuda_memory::{self, Completion, DeviceBuffer, check},
+        cuda_memory::{self, DeviceBuffer, check},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -39,7 +39,6 @@ unsafe extern "C" {
 
 pub(super) struct ExpertWorkspace {
     device: i32,
-    ready: Completion,
     records: DeviceBuffer<u64>,
     indices: DeviceBuffer<i32>,
     pub(super) endpoints: DeviceBuffer<u64>,
@@ -57,7 +56,6 @@ impl ExpertWorkspace {
         let assignments = batch * ACTIVE;
         Ok(Self {
             device,
-            ready: Completion::new()?,
             records: DeviceBuffer::new((assignments + 1) * 3)?,
             indices: DeviceBuffer::new(assignments)?,
             endpoints: DeviceBuffer::new(batch * 8 * 2)?,
@@ -100,14 +98,6 @@ impl ExpertWorkspace {
             )
         })?;
         Ok(&self.sum)
-    }
-
-    pub(super) fn complete(&self) -> Result<()> {
-        self.ready.record()
-    }
-
-    pub(super) fn wait(&self) -> Result<()> {
-        self.ready.wait()
     }
 
     fn activate(&mut self, count: usize, shared: bool) -> Result<()> {

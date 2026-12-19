@@ -6,6 +6,8 @@ pub(crate) type Stream = *mut c_void;
 pub(crate) type Handle = *mut c_void;
 
 unsafe extern "C" {
+    fn record_kernels(graph: Handle, previous: Handle);
+    fn last_kernel() -> Handle;
     fn cudaGraphAddEmptyNode(
         node: *mut Handle,
         graph: Handle,
@@ -39,23 +41,12 @@ impl Graph {
         Ok(Self(executable))
     }
 
-    pub(crate) fn join(graph: Handle, dependencies: &[Handle]) -> Result<Handle> {
-        let mut barrier = null_mut();
-        check(unsafe {
-            cudaGraphAddEmptyNode(
-                &mut barrier,
-                graph,
-                dependencies.as_ptr(),
-                dependencies.len(),
-            )
-        })?;
-        Ok(barrier)
-    }
-
-    pub(crate) fn define(nodes: impl FnOnce(Handle) -> Result<()>) -> Result<Self> {
+    pub(crate) fn define(nodes: impl FnOnce(&Recording) -> Result<()>) -> Result<Self> {
         Self::instantiate(|graph| {
             check(unsafe { cudaGraphCreate(graph, 0) })?;
-            nodes(*graph)
+            let recording = Recording { graph: *graph };
+            recording.resume(null_mut());
+            nodes(&recording)
         })
     }
 
@@ -83,5 +74,39 @@ impl Drop for Graph {
         unsafe {
             cudaGraphExecDestroy(self.0);
         }
+    }
+}
+
+pub(crate) struct Recording {
+    pub(crate) graph: Handle,
+}
+
+impl Recording {
+    pub(crate) fn last(&self) -> Handle {
+        unsafe { last_kernel() }
+    }
+
+    pub(crate) fn resume(&self, node: Handle) {
+        unsafe { record_kernels(self.graph, node) }
+    }
+
+    pub(crate) fn join(&self, dependencies: &[Handle]) -> Result<()> {
+        let mut barrier = null_mut();
+        check(unsafe {
+            cudaGraphAddEmptyNode(
+                &mut barrier,
+                self.graph,
+                dependencies.as_ptr(),
+                dependencies.len(),
+            )
+        })?;
+        self.resume(barrier);
+        Ok(())
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        unsafe { record_kernels(null_mut(), null_mut()) }
     }
 }

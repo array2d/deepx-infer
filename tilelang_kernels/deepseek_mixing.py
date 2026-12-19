@@ -160,19 +160,15 @@ mixing_functions = [collapse_streams, mix_coefficients, expand_streams, inject_e
 mixing_launches = """
 extern "C" int collapse_streams(const float* embedding, float* hidden, const float* coefficients, const int* indices,
                               float* output, int batch, int rows, int first, int select_rows) {
-    collapse_streams_kernel<<<dim3(20, rows), 256>>>(coefficients, embedding, hidden, indices, output, batch, first, select_rows);
-    return cudaGetLastError();
+    return submit(collapse_streams_kernel, dim3(20, rows), 256, 0, coefficients, embedding, hidden, indices, output, batch, first, select_rows);
 }
 extern "C" int mix_coefficients(const float* hidden, float* coefficients, const float* parameters, int batch) {
-    mix_coefficients_kernel<<<batch, 128, 4 * sizeof(float)>>>(coefficients, hidden, parameters, batch);
-    return cudaGetLastError();
+    return submit(mix_coefficients_kernel, batch, 128, 4 * sizeof(float), coefficients, hidden, parameters, batch);
 }
 extern "C" int expand_streams(float* hidden, const float* coefficients, const float* update, int batch) {
-    expand_streams_kernel<<<dim3(20, batch), 256>>>(coefficients, hidden, update, batch);
-    return cudaGetLastError();
+    return submit(expand_streams_kernel, dim3(20, batch), 256, 0, coefficients, hidden, update, batch);
 }
 extern "C" int inject_engram(float* hidden, const float* projection, const float* weights, int batch) {
-    inject_engram_kernel<<<dim3(4, batch), 128, 3072 * sizeof(float)>>>(hidden, projection, weights, batch);
-    return cudaGetLastError();
+    return submit(inject_engram_kernel, dim3(4, batch), 128, 3072 * sizeof(float), hidden, projection, weights, batch);
 }
 """
