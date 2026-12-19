@@ -64,8 +64,38 @@ def projection(dtype, tile):
     return multiply.with_attr("global_symbol", f"{name}_{tile}")
 
 
+def vocabulary_projection(tile):
+    blocks = language.dynamic("blocks")
+
+    @language.prim_func
+    def predict(
+        vector: language.Tensor((blocks, tile, 5120), "float32"),
+        result: language.Tensor((blocks, tile, 129280), "float32"),
+        weight: language.Tensor((129280, 5120), "float32"),
+    ):
+        with language.Kernel(129280 // 4, blocks, threads=128) as (stripe, block):
+            thread = language.get_thread_binding()
+            row = stripe * 4 + thread // 32
+            lane = thread % 32
+            total = language.alloc_local((tile,), "float32")
+            for index in language.unroll(tile):
+                total[index] = 0.0
+            for group in language.unroll(160, annotations={"pragma_unroll_factor": 4}):
+                column = group * 32 + lane
+                value = weight[row, column]
+                for index in language.unroll(tile):
+                    total[index] += value * vector[block, index, column]
+            for index in language.unroll(tile):
+                total[index] = language.warp_reduce_sum(total[index])
+                if lane == 0:
+                    result[block, index, row] = total[index]
+
+    return predict.with_attr("global_symbol", f"vocabulary_projection_{tile}")
+
+
 widths = (64, 128, 256)
 projections = [projection(dtype, tile) for dtype in ("float32", "uint8", "uint16") for tile in (1, 4, 8)]
+projections.extend(vocabulary_projection(tile) for tile in (8, 9))
 sources = [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
     for function in [convolution, attention(128, True), *projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, gather_projection, project_pair, pool_projection, cache_shared, index_scores, normalize_projection, rotate_heads, history_attention(False), history_attention(True), *mixing_functions, *expert_functions]
@@ -92,6 +122,21 @@ extern "C" int project{suffix}_stream(const {dtype}* weight, const float* vector
 extern "C" int project{suffix}(const {dtype}* weight, const float* vector, float* result, int rows, int columns, int batch) {{
     return project{suffix}_stream(weight, vector, result, rows, columns, batch, nullptr);
 }}
+""")
+
+sources.append("""
+extern "C" int project_vocabulary(const float* weight, const float* vector, float* result, int batch) {
+    int blocks = batch > 8 ? eight_row_blocks(batch) : 0;
+    if (blocks) {
+        int status = submit(vocabulary_projection_8_kernel, dim3(32320, blocks), 128, 0, result, vector, weight, blocks);
+        if (status || blocks * 8 == batch) return status;
+        batch -= blocks * 8;
+        result += blocks * 8 * 129280;
+        vector += blocks * 8 * 5120;
+    }
+    if (batch == 9) return submit(vocabulary_projection_9_kernel, 32320, 128, 0, result, vector, weight, 1);
+    return project(weight, vector, result, 129280, 5120, batch);
+}
 """)
 
 for width in widths:

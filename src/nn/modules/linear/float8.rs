@@ -100,7 +100,7 @@ fn probe(device: i32) -> Result<(String, i32)> {
         );
         Ok(())
     };
-    for batch in 1..=8 {
+    for batch in 1..=9 {
         verify(batch, 0)?;
     }
     if capability >= 80 {
@@ -318,7 +318,7 @@ fn publish(store: &mut Store, measured: Vec<(String, i32)>) -> Result<Vec<String
             &format!("{device}/compute/capability"),
             &serde_json::to_vec(&capability)?,
         )?;
-        store.write(&tiles(&identity, "float32/e8m23"), b"[1,2,3,4,5,6,7,8]")?;
+        store.write(&tiles(&identity, "float32/e8m23"), b"[1,2,3,4,5,6,7,8,9]")?;
         let verified: &[i32] = if capability >= 80 { &TILES } else { &[] };
         store.write(
             &tiles(&identity, "float16/e8m7"),
@@ -398,7 +398,7 @@ pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<Plan> {
         if plan.minimum == 8 {
             b"[1,2,3,4,5,6,7]"
         } else {
-            b"[1,2,3,4,5,6,7,8]"
+            b"[1,2,3,4,5,6,7,8,9]"
         },
     )?;
     Ok(plan)

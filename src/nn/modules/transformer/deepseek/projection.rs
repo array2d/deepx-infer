@@ -27,6 +27,15 @@ use std::collections::BTreeMap;
 pub(super) const VOCABULARY: usize = 129280;
 pub(super) const SOURCES: [usize; 4] = [2, 8, 14, 20];
 
+unsafe extern "C" {
+    fn project_vocabulary(
+        weight: *const f32,
+        input: *const f32,
+        output: *mut f32,
+        batch: i32,
+    ) -> i32;
+}
+
 struct Matrix {
     rows: usize,
     columns: usize,
@@ -262,6 +271,15 @@ impl Projections {
                     self.plan
                         .kernel(matrix.rows, columns, matrix.groups, batch)
                         .0,
+                )
+            })?;
+        } else if name == "head" {
+            check(unsafe {
+                project_vocabulary(
+                    mapping.address(),
+                    input.address,
+                    output.address,
+                    batch as i32,
                 )
             })?;
         } else {

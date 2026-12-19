@@ -289,7 +289,7 @@ def dispatch_experts(
 
 narrow_projections = [projection_float8(tile, 1, unroll).with_attr("global_symbol", f"project_narrow_{tile}")
                       for tile, unroll in [(1, 32), (4, 16), (8, 32)]]
-expert_functions = [*[projection_float8(tile) for tile in range(1, 9)], *narrow_projections, routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, gated_activation, route_experts, dispatch_experts, distribute_experts, combine_experts]
+expert_functions = [*[projection_float8(tile) for tile in range(1, 10)], *narrow_projections, routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, gated_activation, route_experts, dispatch_experts, distribute_experts, combine_experts]
 
 
 expert_launches = """
@@ -338,14 +338,17 @@ extern "C" int append_quantization(KernelChain* chain, const float* source, floa
     void* arguments[] = {&result, &source, &columns};
     return chain->append(reinterpret_cast<const void*>(quantize_activation_kernel), dim3(columns / 32), 32, arguments);
 }
+static int eight_row_blocks(int batch) {
+    return batch / 8 - (batch > 8 && batch % 8 == 1);
+}
 extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch, int partitions, int minimum, int narrow) {
     if (narrow && (minimum || (narrow != 1 && narrow != 4 && narrow != 8) || batch % narrow)) return cudaErrorInvalidValue;
     int row_blocks = rows / groups / 32;
     int column_blocks = columns / 32;
-    const void* kernels[] = {""" + ", ".join(f"reinterpret_cast<const void*>(project_grouped_float8_{tile}_kernel)" for tile in range(1, 9)) + """};
+    const void* kernels[] = {""" + ", ".join(f"reinterpret_cast<const void*>(project_grouped_float8_{tile}_kernel)" for tile in range(1, 10)) + """};
     for (int start = 0; start < batch;) {
         int remaining = batch - start;
-        int tile = remaining < 8 ? remaining : 8;
+        int tile = remaining <= 9 ? remaining : 8;
         unsigned shared = 0;
         const void* kernel = kernels[tile - 1];
         if (narrow) {
@@ -363,7 +366,7 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
             shared = (32 + tile) * 32 * sizeof(bfloat16_t);
         }
 #endif
-        int blocks = remaining / tile;
+        int blocks = !shared && tile == 8 ? eight_row_blocks(remaining) : remaining / tile;
         auto* destination = output + start * rows * partitions;
         auto* vector = input + start * columns * groups;
         void* arguments[] = {&destination, &scale, &vector, &weight, &blocks, &column_blocks, &groups, &partitions, &row_blocks};
