@@ -1,8 +1,12 @@
+import argparse
 import ctypes
+import json
 from pathlib import Path
+from statistics import median
 
 import numpy
 import torch
+from deepseek_float8 import measure
 
 
 def inverse_norm(values):
@@ -85,9 +89,46 @@ def dispatch(library, routes):
             assert torch.equal(pairs, expected_pairs)
 
 
-def routing(library, batch):
+def router(library):
     route = library.route_experts
     route.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_float]
+    return route
+
+
+def compare_routing(libraries, batch):
+    functions = list(map(router, libraries))
+    logits = torch.randn(batch, 384, device="cuda") * 15
+    bias = torch.randn(384, device="cuda")
+    outputs = torch.full((2, batch + 2, 6, 2), torch.nan, device="cuda")
+    arguments = [(logits.data_ptr(), bias.data_ptr(), output[1].data_ptr(), batch, 1.5) for output in outputs]
+
+    def launch(index):
+        assert functions[index](*arguments[index]) == 0
+
+    def verify():
+        launch(0)
+        launch(1)
+        assert outputs[:, [0, -1]].isnan().all() and outputs[:, 1:-1].isfinite().all()
+        assert torch.equal(outputs[0, 1:-1], outputs[1, 1:-1])
+
+    verify()
+    samples = [[], []]
+    for turn in range(8):
+        for index in (turn % 2, 1 - turn % 2):
+            samples[index].append(measure(lambda: launch(index), 150))
+    before, after = map(median, samples)
+    bias.zero_()
+    for winners in ([31, 63, 95, 127, 159, 191], [0, 31, 32, 47, 48, 63, 64, 383], [378, 379, 380, 381, 382, 383]):
+        logits.fill_(-20)
+        logits[:, winners] = 5
+        verify()
+        expected = torch.tensor(winners[:6], device="cuda")
+        assert torch.equal(outputs[1, 1:-1, :, 0], expected.expand(batch, 6))
+    print(json.dumps(dict(batch=batch, baseline_ms=before, candidate_ms=after, speedup=before / after)), flush=True)
+
+
+def routing(library, batch):
+    route = router(library)
     logits = torch.randn(batch, 384, device="cuda") * 15
     logits[0].fill_(-3)
     output = torch.empty(batch, 6, 2, device="cuda")
@@ -162,9 +203,18 @@ def check(library, batch):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("assertions required")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--baseline", type=Path)
+    arguments = parser.parse_args()
     torch.manual_seed(975)
     library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
     for size in [1, 2, 5, 8, 9, 32]:
         check(library, size)
         routing(library, size)
         print("mixing and routing passed", size, flush=True)
+    if arguments.baseline:
+        baseline = ctypes.CDLL(str(arguments.baseline.resolve()))
+        for size in (1, 4, 8, 9, 16, 24, 32):
+            compare_routing((baseline, library), size)

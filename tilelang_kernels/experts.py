@@ -120,57 +120,60 @@ def route_experts(
     result: language.Tensor((batch, 6, 2), "float32"),
     scale: language.float32,
 ):
-    with language.Kernel(batch, threads=32) as sample:
-        lane = language.get_thread_binding()
-        scores = language.alloc_local((12,), "float32")
-        priorities = language.alloc_local((12,), "float32")
-        chosen = language.alloc_local((6,), "int32")
-        selected = language.alloc_local((6,), "float32")
-        for group in language.unroll(12):
-            expert = group * 32 + lane
-            value = logits[sample, expert]
-            correction = language.call_extern("float32", "log1pf", language.exp(-language.abs(value)))
-            scores[group] = language.sqrt(language.max(value, 0.0) + correction)
-            priority = scores[group] + bias[expert]
-            invalid = language.isnan(priority) or language.isinf(priority) or language.isinf(value)
-            if invalid:
-                scores[group] = language.infinity("float32")
-            priorities[group] = language.if_then_else(invalid, language.infinity("float32"), priority)
-        for pick in language.serial(6):
-            best = language.alloc_local((1,), "float32")
-            best[0] = priorities[0]
-            for group in language.unroll(11):
-                best[0] = language.max(best[0], priorities[group + 1])
-            peak = language.warp_reduce_max(best[0])
-            candidate = language.alloc_local((1,), "int32")
-            candidate[0] = 384
+    with language.Kernel(batch, threads=384) as sample:
+        expert = language.get_thread_binding()
+        scores = language.alloc_shared((384,), "float32")
+        biased = language.alloc_shared((384,), "float32")
+        ordered = language.alloc_shared((6,), "float32")
+        value = logits[sample, expert]
+        correction = language.call_extern("float32", "log1pf", language.exp(-language.abs(value)))
+        score = language.sqrt(language.max(value, 0.0) + correction)
+        priority = score + bias[expert]
+        invalid = language.isnan(priority) or language.isinf(priority) or language.isinf(value)
+        scores[expert] = language.Select(invalid, language.infinity("float32"), score)
+        biased[expert] = language.Select(invalid, language.infinity("float32"), priority)
+        language.sync_threads()
+        if expert < 32:
+            lane = expert
+            priorities = language.alloc_local((12,), "float32")
+            chosen = language.alloc_local((1,), "int32")
+            chosen[0] = 0
             for group in language.unroll(12):
-                if priorities[group] == peak:
-                    candidate[0] = language.min(candidate[0], group * 32 + lane)
-            winner = language.warp_reduce_min(candidate[0])
-            chosen[pick] = winner
-            weight = language.alloc_local((1,), "float32")
-            weight[0] = 0.0
+                priorities[group] = biased[group * 32 + lane]
+            for pick in language.serial(6):
+                best = language.alloc_local((1,), "float32")
+                best[0] = language.max(priorities[0], priorities[1])
+                for group in language.unroll(5):
+                    best[0] = language.max(best[0], language.max(priorities[group * 2 + 2], priorities[group * 2 + 3]))
+                peak = language.warp_reduce_max(best[0])
+                candidate = language.alloc_local((1,), "int32")
+                candidate[0] = 384
+                for group in language.unroll(12):
+                    if priorities[group] == peak:
+                        candidate[0] = language.min(candidate[0], group * 32 + lane)
+                winner = language.warp_reduce_min(candidate[0])
+                for group in language.unroll(12):
+                    if group * 32 + lane == winner:
+                        chosen[0] |= 1 << group
+                        priorities[group] = -language.infinity("float32")
+            count = language.alloc_local((1,), "int32")
+            count[0] = 0
+            lower = (language.uint32(1) << lane) - language.uint32(1)
             for group in language.unroll(12):
-                if group * 32 + lane == winner:
-                    weight[0] = scores[group]
-                    priorities[group] = -language.infinity("float32")
-            selected[pick] = language.warp_reduce_sum(weight[0])
-        if lane == 0:
-            ordered = language.alloc_local((6,), "float32")
-            for pick in language.unroll(6):
-                rank = language.alloc_local((1,), "int32")
-                rank[0] = 0
-                for other in language.unroll(6):
-                    rank[0] += language.Cast("int32", chosen[other] < chosen[pick])
-                result[sample, rank[0], 0] = language.Cast("float32", chosen[pick])
-                ordered[rank[0]] = selected[pick]
-            total = language.alloc_local((1,), "float32")
-            total[0] = 0.0
-            for pick in language.unroll(6):
-                total[0] += ordered[pick]
-            for pick in language.unroll(6):
-                result[sample, pick, 1] = ordered[pick] / (total[0] + 1.0e-20) * scale
+                selected = (chosen[0] & (1 << group)) != 0
+                members = language.Cast("uint32", language.ballot_sync(selected))
+                if selected:
+                    rank = count[0] + language.call_extern("int32", "__popc", members & lower)
+                    result[sample, rank, 0] = language.Cast("float32", group * 32 + lane)
+                    ordered[rank] = scores[group * 32 + lane]
+                count[0] += language.call_extern("int32", "__popc", members)
+            language.sync_warp()
+            if lane < 6:
+                total = language.alloc_local((1,), "float32")
+                total[0] = 0.0
+                for pick in language.unroll(6):
+                    total[0] += ordered[pick]
+                result[sample, lane, 1] = ordered[lane] / (total[0] + 1.0e-20) * scale
 
 
 partitions = language.dynamic("partitions")
@@ -329,7 +332,7 @@ extern "C" int dispatch_experts(const float* routes, const uint64_t* addresses, 
     return submit(dispatch_experts_kernel, partitions, 32, 0, addresses, routes, statistics, batch, experts, layer, partitions, stride);
 }
 extern "C" int route_experts(const float* logits, const float* bias, float* result, int batch, float scale) {
-    return submit(route_experts_kernel, batch, 32, 0, bias, logits, result, batch, scale);
+    return submit(route_experts_kernel, batch, 384, (2 * 384 + 6) * sizeof(float), bias, logits, result, batch, scale);
 }
 extern "C" int quantize_vector(const float* source, float* result, int columns) {
     return submit(quantize_activation_kernel, columns / 32, 32, 0, result, source, columns);
