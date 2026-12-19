@@ -414,20 +414,12 @@ def history_cache(indexed):
     return cache_shared.with_attr("global_symbol", "cache_indexed" if indexed else "cache_shared")
 
 
-@language.macro
-def read_history(history, sample, start, count, rows):
-    thread = language.get_thread_binding()
-    row = thread // 32
-    if row < count:
-        values = language.make_tensor_from_addr(history[sample, start + row + 1], (512,), "float32")
-        for index in language.unroll(16):
-            channel = index * 32 + thread % 32
-            rows[row, channel] = values[channel]
-    language.sync_threads()
-
-
 def history_attention(grouped):
     group = 8 if grouped else 1
+    tile = 16 if grouped else 8
+    warps_per_head = tile // group
+    channels = 16 // warps_per_head
+    stripes = 64 // tile
 
     @language.prim_func
     def attend(
@@ -436,65 +428,77 @@ def history_attention(grouped):
         sink: language.Tensor((heads,), "float32"),
         result: language.Tensor((batch, heads, 512), "float32"),
     ):
-        with language.Kernel(heads // group, batch, threads=group * 32) as (shard, sample):
+        with language.Kernel(heads // group, batch, threads=tile * 32) as (shard, sample):
             length = language.Cast("int32", history[sample, 0])
             thread = language.get_thread_binding()
-            head = shard * group + thread // 32
+            warp = thread // 32
+            owner = warp // warps_per_head
+            head = shard * group + owner
+            start = warp % warps_per_head * channels * 32
             lane = thread % 32
-            if grouped:
-                rows = language.alloc_shared((8, 512), "float32")
+            rows = language.alloc_shared((tile, 512), "float32")
+            scores = language.alloc_shared((group, 64), "float32")
+            keys = language.alloc_local((stripes, 16), "float32")
             maximum = language.alloc_local((1,), "float32")
             denominator = language.alloc_local((1,), "float32")
-            scores = language.alloc_local((64,), "float32")
-            output = language.alloc_local((16,), "float32")
+            output = language.alloc_local((channels,), "float32")
             maximum[0] = -1.0e30
             denominator[0] = 0.0
-            for index in language.unroll(16):
+            for index in language.unroll(channels):
                 output[index] = 0.0
             for block in language.serial(language.ceildiv(length, 64)):
+                for index in language.unroll(channels):
+                    channel = start + index * 32 + lane
+                    rows[owner, channel] = query[sample, head, channel]
+                count = language.min(length - block * 64, 64)
+                for stripe in language.unroll(stripes):
+                    row = stripe * tile + warp
+                    if row < count:
+                        values = language.make_tensor_from_addr(history[sample, block * 64 + row + 1], (512,), "float32")
+                        for index in language.unroll(16):
+                            keys[stripe, index] = values[index * 32 + lane]
+                    else:
+                        for index in language.unroll(16):
+                            keys[stripe, index] = 0.0
+                language.sync_threads()
+                for target in language.serial(group):
+                    total = language.alloc_local((stripes,), "float32")
+                    for stripe in language.unroll(stripes):
+                        total[stripe] = 0.0
+                    for index in language.unroll(16):
+                        value = rows[target, index * 32 + lane]
+                        for stripe in language.unroll(stripes):
+                            total[stripe] += value * keys[stripe, index]
+                    for stripe in language.unroll(stripes):
+                        score = language.warp_reduce_sum(total[stripe]) * (512 ** -0.5)
+                        if lane == 0:
+                            row = stripe * tile + warp
+                            scores[target, row] = language.Select(row < count, score, -language.infinity("float32"))
+                language.sync_threads()
                 previous = language.alloc_local((1,), "float32")
                 previous[0] = maximum[0]
-                count = language.min(length - block * 64, 64)
-                for tile in language.serial(language.ceildiv(count, 8) if grouped else 1):
-                    valid = language.min(count - tile * 8, 8) if grouped else count
-                    if grouped:
-                        read_history(history, sample, block * 64 + tile * 8, valid, rows)
-                    for slot in language.serial(valid):
-                        row = tile * 8 + slot
-                        if not grouped:
-                            values = language.make_tensor_from_addr(history[sample, block * 64 + row + 1], (512,), "float32")
-                        total = language.alloc_local((1,), "float32")
-                        total[0] = 0.0
-                        for index in language.unroll(16):
-                            channel = index * 32 + lane
-                            total[0] += query[sample, head, channel] * (rows[slot, channel] if grouped else values[channel])
-                        scores[row] = language.warp_reduce_sum(total[0]) * (512 ** -0.5)
-                        maximum[0] = language.max(maximum[0], scores[row])
-                    if grouped:
-                        language.sync_threads()
+                peak = language.max(scores[owner, lane], scores[owner, lane + 32])
+                maximum[0] = language.max(maximum[0], language.warp_reduce_max(peak))
                 factor = language.exp(previous[0] - maximum[0])
                 denominator[0] *= factor
-                for index in language.unroll(16):
+                for index in language.unroll(channels):
                     output[index] *= factor
-                for tile in language.serial(language.ceildiv(count, 8) if grouped else 1):
-                    valid = language.min(count - tile * 8, 8) if grouped else count
-                    if grouped:
-                        read_history(history, sample, block * 64 + tile * 8, valid, rows)
-                    for slot in language.serial(valid):
-                        row = tile * 8 + slot
-                        if not grouped:
-                            values = language.make_tensor_from_addr(history[sample, block * 64 + row + 1], (512,), "float32")
-                        probability = language.exp(scores[row] - maximum[0])
-                        denominator[0] += probability
-                        coefficient = language.Cast("float32", language.Cast("bfloat16", probability))
+                for stripe in language.unroll(stripes):
+                    if stripe * tile < count:
                         for index in language.unroll(16):
-                            channel = index * 32 + lane
-                            output[index] += coefficient * (rows[slot, channel] if grouped else values[channel])
-                    if grouped:
+                            rows[warp, index * 32 + lane] = keys[stripe, index]
+                        language.sync_threads()
+                        for slot in language.serial(language.min(count - stripe * tile, tile)):
+                            row = stripe * tile + slot
+                            probability = language.exp(scores[owner, row] - maximum[0])
+                            denominator[0] += probability
+                            coefficient = language.Cast("float32", language.Cast("bfloat16", probability))
+                            for index in language.unroll(channels):
+                                output[index] += coefficient * rows[slot, start + index * 32 + lane]
                         language.sync_threads()
             denominator[0] += language.exp(sink[head] - maximum[0])
-            for index in language.unroll(16):
-                result[sample, head, index * 32 + lane] = language.Cast("float32", language.Cast("bfloat16", output[index] / denominator[0]))
+            for index in language.unroll(channels):
+                result[sample, head, start + index * 32 + lane] = language.Cast("float32", language.Cast("bfloat16", output[index] / denominator[0]))
 
     return attend.with_attr("global_symbol", "shared_attention" if grouped else "direct_attention")
 
@@ -578,8 +582,9 @@ extern "C" int cache_shared(const uint64_t* records, const float* keys, const fl
     if (selected) return submit(cache_indexed_kernel, batch, 256, 0, compressed, history, keys, records, selected, batch, layer, ratio, source, write_compressed);
     return submit(cache_shared_kernel, batch, 256, 0, compressed, history, keys, records, batch, layer, ratio, source, write_compressed);
 }
+static constexpr unsigned shared_attention_bytes = (16 * 512 + 8 * 64) * sizeof(float);
 extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int batch) {
-    return submit(shared_attention_kernel, dim3(8, batch), 256, 8 * 512 * sizeof(float), history, query, result, sink, batch, 64);
+    return submit(shared_attention_kernel, dim3(8, batch), 512, shared_attention_bytes, history, query, result, sink, batch, 64);
 }
 extern "C" int append_rotation(KernelChain* chain, float* queries, const float* rotations, const uint64_t* records,
                                int batch, int heads, float direction) {
@@ -590,8 +595,8 @@ extern "C" int append_rotation(KernelChain* chain, float* queries, const float* 
 extern "C" int append_attention(KernelChain* chain, const float* query, const uint64_t* history, const float* sink,
                                 float* result, int batch, int heads, int grouped) {
     void* arguments[] = {&history, &query, &result, &sink, &batch, &heads};
-    if (!grouped) return chain->append(reinterpret_cast<const void*>(direct_attention_kernel), dim3(heads, batch), 32, arguments);
-    return chain->append(reinterpret_cast<const void*>(shared_attention_kernel), dim3(heads / 8, batch), 256, arguments, 8 * 512 * sizeof(float));
+    if (!grouped) return chain->append(reinterpret_cast<const void*>(direct_attention_kernel), dim3(heads, batch), 256, arguments, (8 * 512 + 64) * sizeof(float));
+    return chain->append(reinterpret_cast<const void*>(shared_attention_kernel), dim3(heads / 8, batch), 512, arguments, shared_attention_bytes);
 }
 extern "C" int append_gather(KernelChain* chain, const float* source, const uint64_t* destinations,
                              int batch, int partitions, int rank, int width) {
