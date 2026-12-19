@@ -11,18 +11,18 @@ pub struct DecodingActivity {
     pub model_accepted_tokens: usize,
 }
 
-pub(super) fn prefill_end(
+pub(super) fn prefill_demand(
     position: usize,
     history: &[u32],
     prior: &[u32],
     configuration: &super::configuration::Configuration,
 ) -> usize {
+    let pending = history.len() - position;
     let reserve_anchor = configuration.speculative_tokens > 0
-        && position + configuration.prefill_chunk >= history.len()
-        && position + 1 < history.len()
+        && pending <= configuration.prefill_chunk
         && prior.len() > history.len()
         && prior.starts_with(history);
-    (position + configuration.prefill_chunk).min(history.len() - usize::from(reserve_anchor))
+    (pending - usize::from(reserve_anchor)).min(configuration.prefill_chunk)
 }
 
 pub fn propose<'a>(
@@ -68,10 +68,11 @@ mod tests {
         };
         let prior = [1, 2, 3, 4, 5, 6, 7, 8];
         let history = &prior[..6];
-        assert_eq!(prefill_end(0, history, &prior, &configuration), 4);
-        assert_eq!(prefill_end(4, history, &prior, &configuration), 5);
-        assert_eq!(prefill_end(5, history, &prior, &configuration), 6);
-        assert_eq!(prefill_end(4, history, &[], &configuration), 6);
+        assert_eq!(prefill_demand(0, history, &prior, &configuration), 4);
+        assert_eq!(prefill_demand(4, history, &[], &configuration), 2);
+        let mut requests = [prefill_demand(4, history, &prior, &configuration), 8];
+        super::super::distribute(&mut requests, 6);
+        assert_eq!(requests, [1, 5]);
     }
 
     #[test]

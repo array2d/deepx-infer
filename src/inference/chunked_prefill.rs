@@ -1,0 +1,149 @@
+use super::*;
+
+fn prepare(engine: &mut Engine, name: &str, length: usize, chunk: usize) -> Result<Prompt> {
+    let mut configuration = engine.configuration()?;
+    configuration.maximum_requests = 2;
+    configuration.maximum_batch_tokens = 32;
+    configuration.prefill_chunk = chunk;
+    configuration.maximum_new_tokens = 16;
+    configuration.speculative_tokens = 0;
+    configuration.reuse_prompt = false;
+    ensure!(
+        configuration.temperature == 0.0 && configuration.repetition_penalty == 1.0,
+        "greedy benchmark required"
+    );
+    let render = |padding: usize| {
+        let message = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": format!("hello{}\n从 11 开始连续列出一百个整数，用逗号分隔。", " hello".repeat(padding))
+        }))?;
+        engine.plan.template.render(&[message], &configuration)
+    };
+    let base = engine
+        .tokenizer
+        .encode(render(0)?, false)
+        .map_err(anyhow::Error::from_boxed)?
+        .len();
+    let text = render(
+        length
+            .checked_sub(base)
+            .context("chat template exceeds benchmark length")?,
+    )?;
+    let prompt = engine.prepare(name, &text, configuration)?;
+    ensure!(
+        prompt.prompt_tokens == length && prompt.cached == 0,
+        "expected {length} fresh tokens, got {} with {} cached",
+        prompt.prompt_tokens,
+        prompt.cached
+    );
+    Ok(prompt)
+}
+
+fn prefill(engine: &mut Engine, prompt: &mut Prompt) -> Result<f64> {
+    let length = prompt.prompt_tokens;
+    let chunk = prompt.configuration.prefill_chunk;
+    let started = Instant::now();
+    for step in 1..=length.div_ceil(chunk) {
+        engine.step(std::slice::from_mut(prompt))?;
+        let position = (chunk * step).min(length);
+        ensure!(
+            prompt.session.position() == position
+                && prompt.first_sample.is_some() == (position == length),
+            "invalid prefill at {length}/{chunk} step {step}"
+        );
+    }
+    Ok(started.elapsed().as_secs_f64())
+}
+
+fn measure(
+    engine: &mut Engine,
+    name: &str,
+    length: usize,
+    chunk: usize,
+    trial: usize,
+    reference: &mut Vec<u32>,
+) -> Result<bool> {
+    let mut prompt = prepare(engine, name, length, chunk)?;
+    let started = prompt.started;
+    let mut intervals = Vec::with_capacity(prompt.configuration.maximum_new_tokens - 1);
+    let seconds = prefill(engine, &mut prompt)?;
+    let mut previous = Instant::now();
+    while !prompt.done() {
+        engine.step(std::slice::from_mut(&mut prompt))?;
+        let now = Instant::now();
+        intervals.push((now - previous).as_secs_f64());
+        previous = now;
+    }
+    let generation = engine.finish(prompt)?;
+    let elapsed = started.elapsed().as_secs_f64();
+    if reference.is_empty() {
+        reference.clone_from(&generation.tokens);
+    }
+    let matches = generation.tokens == *reference && generation.tokens.len() == 16;
+    let report = serde_json::json!({
+        "prompt_tokens": length, "chunk": chunk, "trial": trial, "warmup": trial == 0,
+        "prefill_steps": length.div_ceil(chunk), "prefill_seconds": seconds,
+        "prefill_tokens_per_second": length as f64 / seconds,
+        "first_token_seconds": generation.first_token_seconds, "inter_token_seconds": intervals,
+        "decode_tokens_per_second": generation.decode_tokens_per_second,
+        "tokens_per_second": generation.tokens.len() as f64 / elapsed,
+        "tokens": generation.tokens, "matches": matches
+    });
+    println!("chunked-prefill {report}");
+    Ok(matches)
+}
+
+fn mixed(engine: &mut Engine, names: &[String; 2], references: &[Vec<u32>; 2]) -> Result<()> {
+    let mut decoder = prepare(engine, &names[1], 496, 32)?;
+    prefill(engine, &mut decoder)?;
+    let mut prompts = [prepare(engine, &names[0], 129, 32)?, decoder];
+    for (index, position) in [31, 62, 93, 124, 129].into_iter().enumerate() {
+        ensure!(!prompts[1].done(), "early stop during mixed batch");
+        engine.step(&mut prompts)?;
+        ensure!(
+            prompts[0].session.position() == position
+                && prompts[1].session.position() == 497 + index,
+            "mixed batch dropped a token at step {index}"
+        );
+    }
+    for (prompt, reference) in prompts.into_iter().zip(references) {
+        let generation = engine.generate(prompt, |_| Ok(()))?;
+        ensure!(
+            generation.tokens == *reference,
+            "mixed batch mismatch for {} tokens: {:?} vs {reference:?}",
+            generation.prompt_tokens,
+            generation.tokens
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated benchmark on a published model"]
+fn throughput() -> Result<()> {
+    let path = std::env::var("INKSTONE_BENCHMARK_STORE")?;
+    let mut engine = Engine::load(Store::open(std::path::Path::new(&path))?)?;
+    let run = rand::random::<u64>();
+    let names = [format!("prefill-{run}"), format!("decode-{run}")];
+    let mut references = [Vec::new(), Vec::new()];
+    let mut mismatches = 0;
+    for (length, reference) in [129usize, 496].into_iter().zip(&mut references) {
+        for chunk in [1, 4, 8, 16, 32] {
+            for trial in 0..4 {
+                let result = measure(&mut engine, &names[0], length, chunk, trial, reference);
+                engine.release(&names[0])?;
+                mismatches += usize::from(!result?);
+            }
+        }
+    }
+    let result = mixed(&mut engine, &names, &references);
+    for name in &names {
+        engine.release(name)?;
+    }
+    result?;
+    ensure!(
+        mismatches == 0,
+        "{mismatches} chunked prefill token mismatches"
+    );
+    Ok(())
+}

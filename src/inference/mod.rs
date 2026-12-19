@@ -1,4 +1,6 @@
 pub mod chat;
+#[cfg(test)]
+mod chunked_prefill;
 pub mod configuration;
 mod sampling;
 mod speculation;
@@ -60,13 +62,18 @@ impl Prompt {
     }
 
     fn demand(&self) -> usize {
-        let pending = self.history.len() - self.session.position();
-        if pending == 1 {
+        let position = self.session.position();
+        if position + 1 == self.history.len() {
             let remaining =
                 self.configuration.maximum_new_tokens - (self.history.len() - self.prompt_tokens);
             remaining.min(1 + self.configuration.speculative_tokens)
         } else {
-            pending.min(self.configuration.prefill_chunk)
+            speculation::prefill_demand(
+                position,
+                &self.history,
+                self.session.prior_tokens(),
+                &self.configuration,
+            )
         }
     }
 
@@ -74,13 +81,7 @@ impl Prompt {
         self.activity.iterations += 1;
         self.activity.peak_batch_requests = self.activity.peak_batch_requests.max(batch);
         let position = self.session.position();
-        let end = speculation::prefill_end(
-            position,
-            &self.history,
-            self.session.prior_tokens(),
-            &self.configuration,
-        )
-        .min(position + allowance);
+        let end = (position + allowance).min(self.history.len());
         let mut tokens = self.history[position..end].to_vec();
         let score_from = tokens.len() - usize::from(end == self.history.len());
         let mut draft_limit = 0;
