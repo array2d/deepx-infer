@@ -17,7 +17,14 @@ use anyhow::{Result, ensure};
 use half::bf16 as Float16E8M7;
 
 pub(super) fn round(value: f32) -> f32 {
-    Float16E8M7::from_f32(value).to_f32()
+    let bits = value.to_bits();
+    let nearest = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+    let rounded = if value.is_nan() {
+        bits | 0x0040_0000
+    } else {
+        nearest
+    };
+    f32::from_bits(rounded & 0xffff_0000)
 }
 
 fn inverse_norm(input: &[f32]) -> f32 {
@@ -86,7 +93,7 @@ impl Mix {
         }
     }
 
-    fn expand(&self, residual: &mut [f32], output: &[f32]) {
+    fn expand(&self, residual: &mut [f32; 4 * WIDTH], output: &[f32; WIDTH]) {
         for (index, value) in output.iter().enumerate() {
             let previous: [f32; 4] = std::array::from_fn(|copy| residual[copy * WIDTH + index]);
             for copy in 0..4 {
@@ -99,16 +106,14 @@ impl Mix {
     }
 }
 
-fn collapse(hidden: &[f32], coefficients: [f32; 4]) -> Vec<f32> {
-    (0..WIDTH)
-        .map(|index| {
-            round(
-                (0..4)
-                    .map(|copy| hidden[copy * WIDTH + index] * coefficients[copy])
-                    .sum(),
-            )
-        })
-        .collect()
+fn collapse(hidden: &[f32; 4 * WIDTH], coefficients: [f32; 4], output: &mut [f32; WIDTH]) {
+    for (index, value) in output.iter_mut().enumerate() {
+        *value = round(
+            (0..4)
+                .map(|copy| hidden[copy * WIDTH + index] * coefficients[copy])
+                .sum(),
+        );
+    }
 }
 
 fn inject(hidden: &mut [f32], projection: &[f32], weights: &[f32]) {
@@ -207,6 +212,8 @@ impl TransformerDecoder for Decoder {
             }
         }
         self.attention.prepare(blocks)?;
+        let mut inputs = vec![0.; rows.len() * WIDTH];
+        let mut coefficients = Vec::with_capacity(rows.len());
         let mut previous = vec![[1., 0., 0., 0.]; rows.len()];
         for layer in 0..LAYERS {
             if let Ok(index) = engram::LAYERS.binary_search(&layer) {
@@ -246,14 +253,14 @@ impl TransformerDecoder for Decoder {
                     store.weight_page(&format!("deepseek/{root}_base"), 0)?,
                 );
                 let gain = vector(store, &format!("layers/{layer}/{name}_norm/weight"), WIDTH)?;
-                let mut inputs = Vec::with_capacity(rows.len() * WIDTH);
-                let mut coefficients = Vec::with_capacity(rows.len());
-                for ((stream, values), before) in hidden
+                coefficients.clear();
+                for (((stream, values), before), input) in hidden
                     .as_chunks::<{ 4 * WIDTH }>()
                     .0
                     .iter()
                     .zip(mixes.as_chunks_mut::<24>().0)
                     .zip(&mut previous)
+                    .zip(inputs.as_chunks_mut::<WIDTH>().0)
                 {
                     measure!("mix_input");
                     let normalization = inverse_norm(stream);
@@ -261,9 +268,8 @@ impl TransformerDecoder for Decoder {
                         *value *= normalization;
                     }
                     let mix = Mix::new(values, &scale, &base);
-                    let mut input = collapse(stream, *before);
-                    normalize(&mut input, &gain);
-                    inputs.extend(input);
+                    collapse(stream, *before, input);
+                    normalize(input, &gain);
                     *before = mix.next;
                     coefficients.push(mix);
                 }
@@ -286,14 +292,14 @@ impl TransformerDecoder for Decoder {
                     .0
                     .iter_mut()
                     .zip(outputs.as_chunks::<WIDTH>().0)
-                    .zip(coefficients)
+                    .zip(&coefficients)
                 {
                     measure!("mix_output");
                     mix.expand(stream, output);
                 }
             }
         }
-        let mut selected = Vec::new();
+        let mut selected = inputs.as_chunks_mut::<WIDTH>().0.iter_mut();
         let gain = vector(store, "norm/weight", WIDTH)?;
         let mut streams = hidden.as_chunks::<{ 4 * WIDTH }>().0.iter().zip(previous);
         for block in blocks {
@@ -301,17 +307,19 @@ impl TransformerDecoder for Decoder {
             for index in 0..block.tokens.len() {
                 let (stream, before) = streams.next().unwrap();
                 if index >= block.score_from {
-                    let mut output = collapse(stream, before);
-                    normalize(&mut output, &gain);
-                    selected.extend(output);
+                    let output = selected.next().unwrap();
+                    collapse(stream, before, output);
+                    normalize(output, &gain);
                 }
             }
         }
-        if selected.is_empty() {
-            return Ok(selected);
+        let count = rows.len() - selected.len();
+        if count == 0 {
+            return Ok(Vec::new());
         }
         measure!("head");
-        self.projections.forward(work, "head", &selected)
+        self.projections
+            .forward(work, "head", &inputs[..count * WIDTH])
     }
 }
 
@@ -319,15 +327,30 @@ impl TransformerDecoder for Decoder {
 mod tests {
     use super::*;
     #[test]
+    fn rounding_matches_float16_e8m7_at_every_boundary() {
+        for upper in 0..=u16::MAX {
+            for lower in [0, 1, 0x7fff, 0x8000, 0x8001, 0xffff] {
+                let value = f32::from_bits((u32::from(upper) << 16) | lower);
+                assert_eq!(
+                    round(value).to_bits(),
+                    Float16E8M7::from_f32(value).to_f32().to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stream_mixing_matches_four_channel_reference() {
         let values: Vec<_> = (0..24).map(|index| (index as f32).sin()).collect();
         let base: Vec<_> = (0..24).map(|index| (index as f32).cos()).collect();
         let mix = Mix::new(&values, &[0.4, 0.2, 1.5], &base);
-        let mut hidden = vec![0.; 4 * WIDTH];
+        let mut hidden = [0.; 4 * WIDTH];
         for (copy, value) in [1., -2., 3., -4.].into_iter().enumerate() {
             hidden[copy * WIDTH] = value;
         }
-        assert_eq!(collapse(&hidden, [1., 0., 0., 0.])[0], 1.);
+        let mut collapsed = [0.; WIDTH];
+        collapse(&hidden, [1., 0., 0., 0.], &mut collapsed);
+        assert_eq!(collapsed[0], 1.);
         for (value, expected) in mix
             .next
             .iter()
@@ -335,7 +358,7 @@ mod tests {
         {
             assert!((value - expected).abs() < 1e-6);
         }
-        mix.expand(&mut hidden, &vec![0.5; WIDTH]);
+        mix.expand(&mut hidden, &[0.5; WIDTH]);
         assert_eq!(
             [0, 1, 2, 3].map(|copy| hidden[copy * WIDTH]),
             [-0.9375, -1.3125, -0.21582031, 2.71875]
