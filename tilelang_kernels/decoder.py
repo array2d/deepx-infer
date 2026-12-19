@@ -7,58 +7,63 @@ groups = language.dynamic("groups")
 page_rows = 128
 
 
-@language.prim_func
-def residual_normalization(
-    hidden: language.Tensor((batch, columns), "float32"),
-    residual: language.Tensor((batch, columns), "float32"),
-    weight: language.Tensor((columns,), "float32"),
-    records: language.Tensor((batch, 3), "uint64"),
-    output: language.Tensor((batch, columns), "float32"),
-    epsilon: language.float32,
-    accumulate: language.int32,
-    select_rows: language.int32,
-):
-    with language.Kernel(batch, threads=32) as sample:
-        lane = language.get_thread_binding()
-        destination = language.if_then_else(select_rows != 0, language.Cast("int32", records[sample, 2]), sample)
-        if destination >= 0:
-            total = language.alloc_local((1,), "float32")
-            total[0] = 0.0
-            for block in language.serial(language.ceildiv(columns, 32)):
-                column = block * 32 + lane
-                if column < columns:
-                    if accumulate != 0:
-                        hidden[sample, column] += residual[sample, column]
-                    value = hidden[sample, column]
-                    total[0] += value * value
-            factor = 1.0 / language.sqrt(language.warp_reduce_sum(total[0]) / columns + epsilon)
-            for block in language.serial(language.ceildiv(columns, 32)):
-                column = block * 32 + lane
-                if column < columns:
-                    output[destination, column] = hidden[sample, column] * factor * weight[column]
+def residual_normalization(dtype):
+    @language.prim_func
+    def apply(
+        hidden: language.Tensor((batch, columns), "float32"),
+        residual: language.Tensor((batch, columns), "float32"),
+        weight: language.Tensor((columns,), "float32"),
+        records: language.Tensor((batch, 3), "uint64"),
+        output: language.Tensor((batch, columns), dtype),
+        epsilon: language.float32,
+        accumulate: language.int32,
+        select_rows: language.int32,
+    ):
+        with language.Kernel(batch, threads=32) as sample:
+            lane = language.get_thread_binding()
+            destination = language.if_then_else(select_rows != 0, language.Cast("int32", records[sample, 2]), sample)
+            if destination >= 0:
+                total = language.alloc_local((1,), "float32")
+                total[0] = 0.0
+                for block in language.serial(language.ceildiv(columns, 32)):
+                    column = block * 32 + lane
+                    if column < columns:
+                        if accumulate != 0:
+                            hidden[sample, column] += residual[sample, column]
+                        value = hidden[sample, column]
+                        total[0] += value * value
+                factor = 1.0 / language.sqrt(language.warp_reduce_sum(total[0]) / columns + epsilon)
+                for block in language.serial(language.ceildiv(columns, 32)):
+                    column = block * 32 + lane
+                    if column < columns:
+                        output[destination, column] = hidden[sample, column] * factor * weight[column]
+    return apply.with_attr("global_symbol", f"residual_normalization_{dtype}")
 
 
-@language.prim_func
-def silu_multiply(
-    gate: language.Tensor((columns,), "float32"),
-    up: language.Tensor((columns,), "float32"),
-):
-    with language.Kernel(language.ceildiv(columns, 256), threads=256) as block:
-        index = block * 256 + language.get_thread_binding()
-        if index < columns:
-            value = gate[index]
-            gate[index] = value * (1.0 / (1.0 + language.exp(-value))) * up[index]
+def silu_multiply(dtype):
+    @language.prim_func
+    def apply(
+        gate: language.Tensor((columns,), dtype),
+        up: language.Tensor((columns,), dtype),
+    ):
+        with language.Kernel(language.ceildiv(columns, 256), threads=256) as block:
+            index = block * 256 + language.get_thread_binding()
+            if index < columns:
+                value = language.Cast("float32", gate[index])
+                gate[index] = value * (1.0 / (1.0 + language.exp(-value))) * language.Cast("float32", up[index])
+    return apply.with_attr("global_symbol", f"silu_multiply_{dtype}")
 
 
-def prepare_heads(width):
+def prepare_heads(width, dtype):
+    element_bytes = 2 if dtype == "float16" else 4
     half = width // 2
     coefficients = language.dynamic("coefficients")
 
     @language.prim_func
     def prepare(
-        query: language.Tensor((batch, heads, width), "float32"),
-        key: language.Tensor((batch, groups, width), "float32"),
-        value: language.Tensor((batch, groups, width), "float32"),
+        query: language.Tensor((batch, heads, width), dtype),
+        key: language.Tensor((batch, groups, width), dtype),
+        value: language.Tensor((batch, groups, width), dtype),
         weight: language.Tensor((coefficients,), "float32"),
         rotations: language.Tensor((batch, half, 2), "float32"),
         records: language.Tensor((batch, 3), "uint64"),
@@ -90,8 +95,8 @@ def prepare_heads(width):
                     channels[index] += weight[head * width + index * 32 + lane]
             position = language.Cast("int32", records[sample, 1])
             table = language.make_tensor_from_addr(records[sample, 0], (position // page_rows + 1,), "uint64")
-            address = table[position // page_rows] + language.Cast("uint64", layer) * (page_rows * 2 * width * 4) * language.Cast("uint64", groups)
-            history = language.make_tensor_from_addr(address, (page_rows, 2, groups, width), "float32")
+            address = table[position // page_rows] + language.Cast("uint64", layer) * (page_rows * 2 * width * element_bytes) * language.Cast("uint64", groups)
+            history = language.make_tensor_from_addr(address, (page_rows, 2, groups, width), dtype)
             row = position % page_rows
             for index in language.unroll(half // 32):
                 column = index * 32 + lane
@@ -114,23 +119,25 @@ def prepare_heads(width):
                             history[row, 1, group, channel] = value[sample, group, channel] + weight[(head + groups) * width + channel]
                         else:
                             history[row, 1, group, channel] = value[sample, group, channel]
-    return prepare.with_attr("global_symbol", f"prepare_heads{width}")
+    return prepare.with_attr("global_symbol", f"prepare_heads{width}_{dtype}")
 
 
-def attention(width, draft=False):
+def attention(width, dtype, draft=False):
+
+    element_bytes = 2 if dtype == "float16" else 4
 
     @language.prim_func
     def attend(
-        query: language.Tensor((batch, heads, width), "float32"),
+        query: language.Tensor((batch, heads, width), dtype),
         records: language.Tensor((batch, 3), "uint64"),
-        result: language.Tensor((batch, heads, width), "float32"),
+        result: language.Tensor((batch, heads, width), dtype),
         groups: language.int32,
         layer: language.int32,
     ):
         with language.Kernel(heads, batch, threads=32) as (head, sample):
             length = language.Cast("int32", records[sample, 1]) + 1
             table = language.make_tensor_from_addr(records[sample, 0], (language.ceildiv(length, page_rows),), "uint64")
-            offset = language.Cast("uint64", layer) * (page_rows * 2 * width * 4) * language.Cast("uint64", groups)
+            offset = language.Cast("uint64", layer) * (page_rows * 2 * width * element_bytes) * language.Cast("uint64", groups)
             lane = language.get_thread_binding()
             group = language.truncdiv(head, language.truncdiv(heads, groups))
             maximum = language.alloc_local((1,), "float32")
@@ -145,22 +152,87 @@ def attention(width, draft=False):
             for absolute in language.serial(start, length):
                 position = absolute % (17 * page_rows) if draft else absolute
                 history = language.make_tensor_from_addr(
-                    table[language.truncdiv(position, page_rows)] + offset, (page_rows, 2, groups, width), "float32"
+                    table[language.truncdiv(position, page_rows)] + offset, (page_rows, 2, groups, width), dtype
                 )
                 row = language.truncmod(position, page_rows)
                 score[0] = 0.0
                 for index in language.unroll(width // 32):
                     channel = index * 32 + lane
-                    score[0] += query[sample, head, channel] * history[row, 0, group, channel]
+                    score[0] += language.Cast("float32", query[sample, head, channel]) * language.Cast("float32", history[row, 0, group, channel])
                 score[0] = language.warp_reduce_sum(score[0]) * (width ** -0.5)
                 peak = language.max(maximum[0], score[0])
                 previous = language.exp(maximum[0] - peak)
                 current = language.exp(score[0] - peak)
                 denominator[0] = previous * denominator[0] + current
                 for index in language.unroll(width // 32):
-                    output[index] = previous * output[index] + current * history[row, 1, group, index * 32 + lane]
+                    output[index] = previous * output[index] + current * language.Cast("float32", history[row, 1, group, index * 32 + lane])
                 maximum[0] = peak
             for index in language.unroll(width // 32):
                 result[sample, head, index * 32 + lane] = output[index] / denominator[0]
 
-    return attend.with_attr("global_symbol", "draft_attention" if draft else f"attention{width}")
+    return attend.with_attr("global_symbol", "draft_attention" if draft else f"attention{width}_{dtype}")
+
+
+def flash_attention():
+    tiles = language.dynamic("tiles")
+
+    @language.prim_func
+    def attend(
+        query: language.Tensor((batch, heads, 128), "float16"),
+        records: language.Tensor((batch, 3), "uint64"),
+        spans: language.Tensor((tiles, 2), "int32"),
+        result: language.Tensor((batch, heads, 128), "float16"),
+        groups: language.int32,
+        layer: language.int32,
+    ):
+        with language.Kernel(heads, tiles, threads=32) as (head, tile):
+            first = spans[tile, 0]
+            count = spans[tile, 1]
+            start = language.Cast("int32", records[first, 1])
+            length = start + count
+            table = language.make_tensor_from_addr(records[first, 0], (language.ceildiv(length, page_rows),), "uint64")
+            offset = language.Cast("uint64", layer) * (page_rows * 2 * 128 * 2) * language.Cast("uint64", groups)
+            group = head // (heads // groups)
+            queries = language.alloc_shared((16, 128), "float16")
+            keys = language.alloc_shared((32, 128), "float16")
+            values = language.alloc_shared((32, 128), "float16")
+            scores = language.alloc_fragment((16, 32), "float32")
+            probabilities = language.alloc_fragment((16, 32), "float16")
+            output = language.alloc_fragment((16, 128), "float32")
+            maximum = language.alloc_fragment((16,), "float32")
+            previous = language.alloc_fragment((16,), "float32")
+            denominator = language.alloc_fragment((16,), "float32")
+            partial = language.alloc_fragment((16,), "float32")
+            language.fill(maximum, -language.infinity("float32"))
+            language.clear(denominator)
+            language.clear(output)
+            for row, column in language.Parallel(16, 128):
+                queries[row, column] = language.if_then_else(row < count, query[first + row, head, column], language.float16(0))
+            for block in language.serial(language.ceildiv(length, 32)):
+                history = language.make_tensor_from_addr(table[block // 4] + offset, (page_rows, 2, groups, 128), "float16")
+                for row, column in language.Parallel(32, 128):
+                    position = block % 4 * 32 + row
+                    keys[row, column] = language.if_then_else(block * 32 + row < length, history[position, 0, group, column], language.float16(0))
+                    values[row, column] = language.if_then_else(block * 32 + row < length, history[position, 1, group, column], language.float16(0))
+                language.clear(scores)
+                language.gemm(queries, keys, scores, transpose_B=True)
+                for row, column in language.Parallel(16, 32):
+                    scores[row, column] = language.if_then_else(block * 32 + column <= start + row, scores[row, column] * (128 ** -0.5), -language.infinity("float32"))
+                language.copy(maximum, previous)
+                language.reduce_max(scores, maximum, dim=1, clear=False)
+                for row in language.Parallel(16):
+                    previous[row] = language.exp(previous[row] - maximum[row])
+                for row, column in language.Parallel(16, 32):
+                    scores[row, column] = language.exp(scores[row, column] - maximum[row])
+                language.reduce_sum(scores, partial, dim=1)
+                for row in language.Parallel(16):
+                    denominator[row] = denominator[row] * previous[row] + partial[row]
+                for row, column in language.Parallel(16, 128):
+                    output[row, column] *= previous[row]
+                language.copy(scores, probabilities)
+                language.gemm(probabilities, values, output)
+            for row, column in language.Parallel(16, 128):
+                if row < count:
+                    result[first + row, head, column] = language.Cast("float16", output[row, column] / denominator[row])
+
+    return attend.with_attr("global_symbol", "flash_attention")

@@ -161,9 +161,9 @@ impl Layer {
             .forward_device(source, &mut buffers.value, batch, null_mut())?;
         check(unsafe {
             prepare_heads(
-                buffers.query.address,
-                buffers.key.address,
-                buffers.value.address,
+                buffers.query.address.cast(),
+                buffers.key.address.cast(),
+                buffers.value.address.cast(),
                 self.decoder.coefficients.address,
                 buffers.rotations.address,
                 buffers.state.records.address,
@@ -174,6 +174,7 @@ impl Layer {
                 index.try_into()?,
                 256,
                 1e-6,
+                0,
                 0,
                 null_mut(),
             )
@@ -199,7 +200,7 @@ impl Layer {
         self.cache(buffers, Some(scratch), index)?;
         check(unsafe {
             attend_draft(
-                buffers.query.address,
+                buffers.query.address.cast(),
                 records.address,
                 buffers.attended.address,
                 index.try_into()?,
@@ -222,9 +223,10 @@ impl Layer {
             .forward_device(scratch, &mut buffers.up, BLOCK, null_mut())?;
         check(unsafe {
             silu_multiply(
-                buffers.gate.address,
-                buffers.up.address,
+                buffers.gate.address.cast(),
+                buffers.up.address.cast(),
                 (BLOCK * 12288) as i32,
+                0,
                 null_mut(),
             )
         })?;
@@ -301,12 +303,18 @@ impl Draft {
         })
     }
 
-    pub(super) fn update(
-        &self,
-        buffers: &mut Buffers,
+    pub(super) fn update<T>(
+        &mut self,
+        target: &mut Buffers<T>,
         blocks: &mut [TokenBlock<'_>],
+        parameters: &Target,
     ) -> Result<()> {
-        let batch = buffers.state.batch;
+        let batch = target.state.batch;
+        if batch > self.buffers.capacity {
+            self.buffers = Buffers::new(parameters, batch)?;
+        }
+        let buffers = &mut self.buffers;
+        buffers.state.batch = batch;
         let mut records = Vec::with_capacity(batch * 3);
         for block in blocks {
             let position = block.session.position();
@@ -324,7 +332,7 @@ impl Draft {
         }
         buffers.state.records.upload(0, &records)?;
         self.projection.forward_device(
-            buffers.features.as_ref().unwrap(),
+            target.features.as_ref().unwrap(),
             &mut buffers.state.hidden,
             batch,
             null_mut(),
@@ -335,9 +343,14 @@ impl Draft {
                 .forward(&mut buffers.state, false, false, null_mut());
         std::mem::swap(&mut buffers.state.normalized, &mut buffers.attended);
         result?;
-        for (index, layer) in self.layers.iter().enumerate() {
-            layer.cache(buffers, None, index)?;
-        }
+        std::mem::swap(&mut buffers.rotations, &mut target.rotations);
+        let cached = self
+            .layers
+            .iter()
+            .enumerate()
+            .try_for_each(|(index, layer)| layer.cache(buffers, None, index));
+        std::mem::swap(&mut buffers.rotations, &mut target.rotations);
+        cached?;
         Ok(())
     }
 
@@ -364,6 +377,7 @@ impl Draft {
             records.extend(record(history, position + offset));
         }
         let buffers = &mut self.buffers;
+        buffers.state.batch = BLOCK;
         buffers.state.hidden.upload(0, &embeddings)?;
         buffers.state.records.upload(0, &records)?;
         buffers.rotations.upload(0, &rotations)?;

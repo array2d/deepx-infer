@@ -2,6 +2,7 @@ from pathlib import Path
 import re
 import tilelang
 from float8 import tensor_core_projection
+from quantization import quantized8_tensor_core
 import tilelang.language as language
 from deepseek_attention import gather_projection, project_pair, pool_projection, history_cache, score_index_history, select_index_rows, normalize_projection, rotation, normalize_index_keys, encode_index_keys, encode_index_queries, history_attention, launch_attention
 from deepseek_mixing import mixing_functions, mixing_launches
@@ -9,13 +10,13 @@ from experts import expert_functions, expert_launches
 
 from dspark import dspark_functions, dspark_launches
 from dflash2 import convolution, launch_draft
-from decoder import attention, silu_multiply, page_rows, prepare_heads, residual_normalization
+from decoder import attention, flash_attention, silu_multiply, page_rows, prepare_heads, residual_normalization
 
 rows = language.dynamic("rows")
 columns = language.dynamic("columns")
 
 
-def projection(dtype, tile):
+def projection(dtype, tile, activation="float32", output="float32"):
     quantized = dtype == "uint8"
     batch = tile if tile in (1, 8) else language.dynamic("batch")
     shape = (rows, columns // 32, 34) if quantized else (rows, columns)
@@ -29,8 +30,8 @@ def projection(dtype, tile):
 
     @language.prim_func
     def multiply(
-        vector: language.Tensor((batch, columns), "float32"),
-        result: language.Tensor((batch, rows), "float32"),
+        vector: language.Tensor((batch, columns), activation),
+        result: language.Tensor((batch, rows), output),
         weight: language.Tensor(shape, dtype),
     ):
         with language.Kernel(rows, language.ceildiv(batch, tile), threads=32) as (row, first):
@@ -54,7 +55,7 @@ def projection(dtype, tile):
                     for index in language.unroll(tile):
                         sample = first * tile + index
                         if sample < batch:
-                            total[index] += value * vector[sample, column]
+                            total[index] += value * language.Cast("float32", vector[sample, column])
             for index in language.unroll(tile):
                 sample = first * tile + index
                 total[index] = language.warp_reduce_sum(total[index])
@@ -62,6 +63,8 @@ def projection(dtype, tile):
                     result[sample, row] = total[index]
 
     name = {"uint8": "projection_signed8", "uint16": "projection_float16_e8m7", "float32": "projection"}[dtype]
+    if activation == "float16":
+        name = f"quantized8_scalar_{output}"
     return multiply.with_attr("global_symbol", f"{name}_{tile}")
 
 
@@ -130,10 +133,18 @@ def vocabulary_projection(tile):
 widths = (64, 128, 256)
 projections = [projection(dtype, tile) for dtype in ("float32", "uint8", "uint16") for tile in (1, 4, 8)]
 projections.extend(vocabulary_projection(tile) for tile in (8, 9))
+formats = ("float32", "float16")
+projections.extend(projection("uint8", tile, "float16", output) for output in formats for tile in (1, 4))
+decoder_functions = [function(width, dtype) for dtype in formats for width in widths for function in (attention, prepare_heads)]
+decoder_functions.extend(function(dtype) for dtype in formats for function in (residual_normalization, silu_multiply))
 sources = [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
-    for function in [convolution, greedy_tokens, attention(128, True), *projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, gather_projection, project_pair, pool_projection, history_cache(False), history_cache(True), score_index_history, select_index_rows, normalize_projection, rotation(512), rotation(128), normalize_index_keys, encode_index_keys, encode_index_queries, history_attention(False), history_attention(True), *mixing_functions, *expert_functions, *dspark_functions]
+    for function in [convolution, greedy_tokens, attention(128, "float32", True), *projections, *decoder_functions, gather_projection, project_pair, pool_projection, history_cache(False), history_cache(True), score_index_history, select_index_rows, normalize_projection, rotation(512), rotation(128), normalize_index_keys, encode_index_keys, encode_index_queries, history_attention(False), history_attention(True), *mixing_functions, *expert_functions, *dspark_functions]
 ]
+target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_75"})
+with target:
+    sources.append(tilelang.lower(flash_attention(), target=target).kernel_source)
+    sources.extend(tilelang.lower(quantized8_tensor_core(output), target=target).kernel_source for output in formats)
 target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
 sources.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800")
 with target:
@@ -159,6 +170,10 @@ extern "C" int project{suffix}(const {dtype}* weight, const float* vector, float
 """)
 
 sources.append("""
+extern "C" int flash_attention(const half_t* query, const uint64_t* records, half_t* result, const int* spans, int batch, int groups, int heads, int layer, int tiles, cudaStream_t stream) {
+    flash_attention_kernel<<<dim3(heads, tiles), 32, 20480, stream>>>(query, records, result, spans, batch, groups, heads, layer, tiles);
+    return cudaGetLastError();
+}
 extern "C" int select_greedy_tokens(const float* logits, uint32_t* tokens, int scored, int vocabulary) {
     return submit(greedy_tokens_kernel, scored, 256, 8 * sizeof(uint64_t), logits, tokens, scored, vocabulary);
 }
@@ -176,30 +191,44 @@ extern "C" int project_vocabulary(const float* weight, const float* vector, floa
 }
 """)
 
-for width in widths:
+for dtype, scalar in [("float32", "float"), ("float16", "half_t")]:
     sources.append(f"""
-extern "C" int attend{width}(const float* query, const uint64_t* records, float* result, int heads, int groups, int layer, int batch, cudaStream_t stream) {{
-    attention{width}_kernel<<<dim3(heads, batch), 32, 0, stream>>>(query, records, result, batch, groups, heads, layer);
+extern "C" int project_quantized8_{dtype}(const unsigned char* weight, const half_t* input, {scalar}* result, int rows, int columns, int batch, cudaStream_t stream) {{
+    if (batch >= 8 && rows % 64 == 0) {{
+        quantized8_tensor_core_{dtype}_kernel<<<dim3(rows / 64, (batch + 15) / 16), 128, 5120, stream>>>(input, result, weight, batch, columns, rows);
+    }} else if (batch == 1) {{
+        quantized8_scalar_{dtype}_1_kernel<<<rows, 32, 0, stream>>>(result, input, weight, columns, rows);
+    }} else {{
+        quantized8_scalar_{dtype}_4_kernel<<<dim3(rows, (batch + 3) / 4), 32, 0, stream>>>(result, input, weight, batch, columns, rows);
+    }}
+    return cudaGetLastError();
+}}
+""")
+    for width in widths:
+        sources.append(f"""
+extern "C" int attend{width}_{dtype}(const void* query, const uint64_t* records, void* result, int heads, int groups, int layer, int batch, cudaStream_t stream) {{
+    attention{width}_{dtype}_kernel<<<dim3(heads, batch), 32, 0, stream>>>((const {scalar}*)query, records, ({scalar}*)result, batch, groups, heads, layer);
     return cudaGetLastError();
 }}
 """)
 
-cases = "\n".join(f"case {width}: return attend{width};" for width in widths)
+cases = "\n".join(f"case {width}: return half_precision ? attend{width}_float16 : attend{width}_float32;" for width in widths)
 prepare = "\n".join(f"""case {width}:
-    prepare_heads{width}_kernel<<<dim3(heads + groups, batch), 32, 0, stream>>>(key, query, records, rotations, value, weight, batch, bias, coefficients, epsilon, groups, heads, layer);
+    if (half_precision) prepare_heads{width}_float16_kernel<<<dim3(heads + groups, batch), 32, 0, stream>>>((const half_t*)key, (half_t*)query, records, rotations, (const half_t*)value, weight, batch, bias, coefficients, epsilon, groups, heads, layer);
+    else prepare_heads{width}_float32_kernel<<<dim3(heads + groups, batch), 32, 0, stream>>>((const float*)key, (float*)query, records, rotations, (const float*)value, weight, batch, bias, coefficients, epsilon, groups, heads, layer);
     break;""" for width in widths)
 sources.append(f"""
-using Attention = int (*)(const float*, const uint64_t*, float*, int, int, int, int, cudaStream_t);
-extern "C" Attention resolve_paged_attention(int width, int page_rows) {{
+using Attention = int (*)(const void*, const uint64_t*, void*, int, int, int, int, cudaStream_t);
+extern "C" Attention resolve_paged_attention(int width, int page_rows, int half_precision) {{
     if (page_rows != {page_rows}) return nullptr;
     switch (width) {{
         {cases}
         default: return nullptr;
     }}
 }}
-extern "C" int prepare_heads(float* query, const float* key, const float* value, const float* weight,
+extern "C" int prepare_heads(void* query, const void* key, const void* value, const float* weight,
     const float* rotations, const uint64_t* records, int batch, int heads, int groups, int width,
-    int layer, int coefficients, float epsilon, int bias, cudaStream_t stream) {{
+    int layer, int coefficients, float epsilon, int bias, int half_precision, cudaStream_t stream) {{
     switch (width) {{
         {prepare}
         default: return cudaErrorInvalidValue;
@@ -207,12 +236,14 @@ extern "C" int prepare_heads(float* query, const float* key, const float* value,
     return cudaGetLastError();
 }}
 extern "C" int residual_normalization(float* hidden, const float* residual, const float* weight, const uint64_t* records,
-    float* output, int batch, int columns, float epsilon, int accumulate, int select_rows, cudaStream_t stream) {{
-    residual_normalization_kernel<<<batch, 32, 0, stream>>>(hidden, output, records, residual, weight, accumulate, batch, columns, epsilon, select_rows);
+    void* output, int batch, int columns, float epsilon, int accumulate, int select_rows, int half_precision, cudaStream_t stream) {{
+    if (half_precision) residual_normalization_float16_kernel<<<batch, 32, 0, stream>>>(hidden, (half_t*)output, records, residual, weight, accumulate, batch, columns, epsilon, select_rows);
+    else residual_normalization_float32_kernel<<<batch, 32, 0, stream>>>(hidden, (float*)output, records, residual, weight, accumulate, batch, columns, epsilon, select_rows);
     return cudaGetLastError();
 }}
-extern "C" int silu_multiply(float* gate, const float* up, int columns, cudaStream_t stream) {{
-    silu_multiply_kernel<<<(columns + 255) / 256, 256, 0, stream>>>(gate, up, columns);
+extern "C" int silu_multiply(void* gate, const void* up, int columns, int half_precision, cudaStream_t stream) {{
+    if (half_precision) silu_multiply_float16_kernel<<<(columns + 255) / 256, 256, 0, stream>>>((half_t*)gate, (const half_t*)up, columns);
+    else silu_multiply_float32_kernel<<<(columns + 255) / 256, 256, 0, stream>>>((float*)gate, (const float*)up, columns);
     return cudaGetLastError();
 }}
 """)

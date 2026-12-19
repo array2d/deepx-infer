@@ -8,12 +8,24 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
+
+pub(crate) trait Activation {
+    const HALF: i32;
+}
+
+impl Activation for f32 {
+    const HALF: i32 = 0;
+}
+
+impl Activation for half::f16 {
+    const HALF: i32 = 1;
+}
 
 type Attention = unsafe extern "C" fn(
-    *const f32,
+    *const c_void,
     *const u64,
-    *mut f32,
+    *mut c_void,
     c_int,
     c_int,
     c_int,
@@ -21,11 +33,15 @@ type Attention = unsafe extern "C" fn(
     Stream,
 ) -> c_int;
 unsafe extern "C" {
-    fn resolve_paged_attention(width: c_int, page_rows: c_int) -> Option<Attention>;
+    fn resolve_paged_attention(
+        width: c_int,
+        page_rows: c_int,
+        half_precision: c_int,
+    ) -> Option<Attention>;
 }
 
-pub fn attention_kernel(width: usize) -> Result<Attention> {
-    unsafe { resolve_paged_attention(width.try_into()?, PAGE_ROWS.try_into()?) }
+pub(crate) fn attention_kernel<T: Activation>(width: usize) -> Result<Attention> {
+    unsafe { resolve_paged_attention(width.try_into()?, PAGE_ROWS.try_into()?, T::HALF) }
         .with_context(|| format!("unsupported attention width {width}"))
 }
 
@@ -82,7 +98,7 @@ impl MultiheadAttention {
     pub fn new(width: usize) -> Result<Self> {
         Ok(Self {
             width,
-            kernel: attention_kernel(width)?,
+            kernel: attention_kernel::<f32>(width)?,
         })
     }
 
@@ -112,9 +128,9 @@ impl MultiheadAttention {
             .upload(0, &[history.table(), (length - 1) as u64, 0])?;
         check(unsafe {
             (self.kernel)(
-                work.input.address,
+                work.input.address.cast(),
                 work.record.address,
-                work.output.address,
+                work.output.address.cast(),
                 heads.try_into()?,
                 groups.try_into()?,
                 layer.try_into()?,

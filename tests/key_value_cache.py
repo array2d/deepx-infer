@@ -14,7 +14,7 @@ binary = Path("target/release/deepx-infer")
 parameters = json.loads((arguments.model / "config.json").read_text())
 layers = parameters["num_hidden_layers"]
 head_width = parameters["head_dim"]
-row_bytes = 2 * parameters["num_key_value_heads"] * head_width * 4
+row_bytes = 2 * parameters["num_key_value_heads"] * head_width * (2 if parameters["model_type"] == "qwen3" else 4)
 prompt = " hello" * 130 + " world"
 divergence = " hello" * 128 + " there world"
 

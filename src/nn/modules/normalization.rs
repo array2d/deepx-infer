@@ -1,3 +1,4 @@
+use super::activation::Activation;
 use crate::storage::{
     cuda_graph::Stream,
     cuda_memory::{DeviceBuffer, check},
@@ -10,12 +11,13 @@ unsafe extern "C" {
         residual: *const f32,
         weight: *const f32,
         records: *const u64,
-        output: *mut f32,
+        output: *mut std::ffi::c_void,
         batch: i32,
         columns: i32,
         epsilon: f32,
         accumulate: i32,
         select_rows: i32,
+        half_precision: i32,
         stream: Stream,
     ) -> i32;
 }
@@ -35,9 +37,9 @@ impl RMSNorm {
         })
     }
 
-    pub(crate) fn forward(
+    pub(crate) fn forward<T: Activation>(
         &self,
-        state: &mut Residual,
+        state: &mut Residual<T>,
         accumulate: bool,
         select_rows: bool,
         stream: Stream,
@@ -48,22 +50,23 @@ impl RMSNorm {
                 state.update.address,
                 self.weight.address,
                 state.records.address,
-                state.normalized.address,
+                state.normalized.address.cast(),
                 state.batch.try_into()?,
                 self.weight.size.try_into()?,
                 self.epsilon,
                 accumulate.into(),
                 select_rows.into(),
+                T::HALF,
                 stream,
             )
         })
     }
 }
 
-pub(crate) struct Residual {
+pub(crate) struct Residual<T> {
     pub hidden: DeviceBuffer,
     pub update: DeviceBuffer,
-    pub normalized: DeviceBuffer,
+    pub normalized: DeviceBuffer<T>,
     pub records: DeviceBuffer<u64>,
     pub batch: usize,
 }

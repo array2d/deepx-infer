@@ -118,9 +118,7 @@ impl Architecture {
         }
         Ok(match self {
             Self::DeepSeekV41 => Box::new(deepseek::text::Decoder::with_context(store, context)?),
-            Self::DenseQwen(parameters) => {
-                Box::new(dense_qwen::DenseQwen::load(store, weights, parameters)?)
-            }
+            Self::DenseQwen(parameters) => parameters.load(store, weights)?,
             Self::Qwen4(parameters) => parameters,
         })
     }

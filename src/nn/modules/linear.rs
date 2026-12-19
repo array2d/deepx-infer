@@ -1,4 +1,5 @@
 pub mod float8;
+use super::activation::Activation;
 use crate::{
     nn::Workspace,
     storage::{
@@ -32,6 +33,24 @@ unsafe extern "C" {
     fn project_float16_e8m7_stream(
         weight: *const u16,
         vector: *const f32,
+        result: *mut f32,
+        rows: i32,
+        columns: i32,
+        batch: i32,
+        stream: Stream,
+    ) -> i32;
+    fn project_quantized8_float16(
+        weight: *const u8,
+        input: *const u16,
+        result: *mut u16,
+        rows: i32,
+        columns: i32,
+        batch: i32,
+        stream: Stream,
+    ) -> i32;
+    fn project_quantized8_float32(
+        weight: *const u8,
+        input: *const u16,
         result: *mut f32,
         rows: i32,
         columns: i32,
@@ -122,10 +141,10 @@ impl Linear {
         work.output.download(batch * rows)
     }
 
-    pub(crate) fn forward_device(
+    pub(crate) fn forward_device<Input: Activation, Output: Activation>(
         &self,
-        input: &DeviceBuffer,
-        output: &mut DeviceBuffer,
+        input: &DeviceBuffer<Input>,
+        output: &mut DeviceBuffer<Output>,
         batch: usize,
         stream: Stream,
     ) -> Result<()> {
@@ -137,12 +156,42 @@ impl Linear {
         let rows = self.rows as i32;
         let columns = self.columns as i32;
         let batch = batch.try_into()?;
+        if Input::HALF != 0 {
+            ensure!(
+                matches!(self.format, ProjectionFormat::Quantized8),
+                "float16/e5m10 activation requires Q8_0"
+            );
+            return check(unsafe {
+                if Output::HALF != 0 {
+                    project_quantized8_float16(
+                        weight,
+                        input.address.cast(),
+                        output.address.cast(),
+                        rows,
+                        columns,
+                        batch,
+                        stream,
+                    )
+                } else {
+                    project_quantized8_float32(
+                        weight,
+                        input.address.cast(),
+                        output.address.cast(),
+                        rows,
+                        columns,
+                        batch,
+                        stream,
+                    )
+                }
+            });
+        }
+        assert_eq!(Output::HALF, 0);
         check(unsafe {
             match self.format {
                 ProjectionFormat::Float32E8M23 => project_stream(
                     weight.cast(),
-                    input.address,
-                    output.address,
+                    input.address.cast(),
+                    output.address.cast(),
                     rows,
                     columns,
                     batch,
@@ -150,8 +199,8 @@ impl Linear {
                 ),
                 ProjectionFormat::Float16E8M7 => project_float16_e8m7_stream(
                     weight.cast(),
-                    input.address,
-                    output.address,
+                    input.address.cast(),
+                    output.address.cast(),
                     rows,
                     columns,
                     batch,
@@ -159,8 +208,8 @@ impl Linear {
                 ),
                 ProjectionFormat::Quantized8 => project_signed8_stream(
                     weight,
-                    input.address,
-                    output.address,
+                    input.address.cast(),
+                    output.address.cast(),
                     rows,
                     columns,
                     batch,

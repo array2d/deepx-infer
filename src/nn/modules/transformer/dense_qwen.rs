@@ -6,7 +6,10 @@ use super::{
 use crate::{
     nn::{
         Embedding, Linear, RMSNorm, Workspace,
-        modules::{activation::attention_kernel, normalization::Residual},
+        modules::{
+            activation::{Activation, attention_kernel},
+            normalization::Residual,
+        },
     },
     storage::{
         Store,
@@ -50,6 +53,19 @@ pub struct Parameters {
 }
 
 impl Parameters {
+    pub(super) fn load(
+        self,
+        store: &mut Store,
+        weights: &Weights,
+    ) -> Result<Box<dyn TransformerDecoder>> {
+        Ok(match self.attention {
+            Attention::Bias => Box::new(DenseQwen::<f32>::load(store, weights, self)?),
+            Attention::HeadNormalization => {
+                Box::new(DenseQwen::<half::f16>::load(store, weights, self)?)
+            }
+        })
+    }
+
     fn rotate(&self, position: usize, rotations: &mut Vec<f32>) {
         for frequency in &self.rotation_frequencies {
             let (sine, cosine) = (position as f64 * frequency).sin_cos();
@@ -96,7 +112,7 @@ impl Parameters {
         if let Some(draft) = &self.draft {
             draft.validate(source, self)?;
         }
-        attention_kernel(self.head_width())?;
+        attention_kernel::<f32>(self.head_width())?;
         let hidden = self.hidden_size;
         source.require("model.embed_tokens.weight", hidden, self.vocabulary_size)?;
         if !self.tie_word_embeddings {
@@ -165,7 +181,7 @@ fn matrix(matrices: &mut BTreeMap<String, Linear>, name: &str) -> Result<Linear>
         .with_context(|| format!("missing projection {key}"))
 }
 
-impl TransformerDecoder for DenseQwen {
+impl<T: Activation> TransformerDecoder for DenseQwen<T> {
     fn plan(&self) -> Plan {
         let parameters = &self.parameters;
         Plan {
@@ -175,7 +191,7 @@ impl TransformerDecoder for DenseQwen {
             stops: vec![parameters.end_token, parameters.beginning_token],
             layout: Layout {
                 layers: parameters.hidden_layers,
-                stride: parameters.cache_width() * 2,
+                stride: parameters.cache_width() * 2 * size_of::<T>() / size_of::<f32>(),
                 restoration: Restoration::CommonPrefix,
             },
             template: parameters.template,
@@ -219,8 +235,19 @@ impl TransformerDecoder for DenseQwen {
         let mut embeddings = Vec::with_capacity(batch * parameters.hidden_size);
         let mut rotations = Vec::with_capacity(batch * parameters.head_width());
         let mut records = Vec::with_capacity(batch * 3);
+        let tiled = T::HALF != 0
+            && parameters.head_width() == 128
+            && blocks.iter().any(|block| block.tokens.len() >= 8);
+        let mut spans = Vec::new();
         let mut scores = 0;
         for block in blocks.iter() {
+            if tiled {
+                let mut start = records.len() / 3;
+                for tile in block.tokens.chunks(16) {
+                    spans.push([start as i32, tile.len() as i32]);
+                    start += tile.len();
+                }
+            }
             for (index, &token) in block.tokens.iter().enumerate() {
                 embeddings.extend(self.embedding.forward(store, weights, token as usize)?);
                 let position = block.session.position() + index;
@@ -237,22 +264,27 @@ impl TransformerDecoder for DenseQwen {
         buffers.state.hidden.upload(0, &embeddings)?;
         buffers.state.records.upload(0, &records)?;
         buffers.rotations.upload(0, &rotations)?;
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.graphs.entry(batch) {
+        if tiled {
+            buffers.spans.upload(0, &spans)?;
+        }
+        let tiles = spans.len();
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.graphs.entry((batch, tiles))
+        {
             entry.insert(Graph::capture(|stream| {
                 for (index, layer) in self.layers.iter().enumerate() {
-                    layer.forward(buffers, parameters, index, stream)?;
+                    layer.forward(buffers, parameters, index, tiles, stream)?;
                 }
                 self.normalization
                     .forward(&mut buffers.state, true, true, stream)
             })?);
         }
-        self.graphs[&batch].launch()?;
-        if let Some(draft) = &self.draft
+        self.graphs[&(batch, tiles)].launch()?;
+        if let Some(draft) = &mut self.draft
             && blocks
                 .iter()
                 .any(|block| block.configuration.speculative_tokens > 0)
         {
-            draft.update(buffers, blocks)?;
+            draft.update(buffers, blocks, parameters)?;
         }
         let greedy = greedy_batch(blocks);
         for block in blocks {
@@ -285,10 +317,22 @@ impl TransformerDecoder for DenseQwen {
 }
 
 unsafe extern "C" {
+    fn flash_attention(
+        query: *const u16,
+        records: *const u64,
+        result: *mut u16,
+        spans: *const [i32; 2],
+        batch: i32,
+        groups: i32,
+        heads: i32,
+        layer: i32,
+        tiles: i32,
+        stream: Stream,
+    ) -> i32;
     fn prepare_heads(
-        query: *mut f32,
-        key: *const f32,
-        value: *const f32,
+        query: *mut std::ffi::c_void,
+        key: *const std::ffi::c_void,
+        value: *const std::ffi::c_void,
         weight: *const f32,
         rotations: *const f32,
         records: *const u64,
@@ -300,44 +344,55 @@ unsafe extern "C" {
         coefficients: i32,
         epsilon: f32,
         bias: i32,
+        half_precision: i32,
         stream: Stream,
     ) -> i32;
-    fn silu_multiply(gate: *mut f32, up: *const f32, columns: i32, stream: Stream) -> i32;
+    fn silu_multiply(
+        gate: *mut std::ffi::c_void,
+        up: *const std::ffi::c_void,
+        columns: i32,
+        half_precision: i32,
+        stream: Stream,
+    ) -> i32;
 }
 
-struct Buffers {
+struct Buffers<T = f32> {
     capacity: usize,
     tokens: DeviceBuffer<u32>,
+    spans: DeviceBuffer<[i32; 2]>,
     features: Option<DeviceBuffer>,
-    state: Residual,
+    state: Residual<T>,
     rotations: DeviceBuffer,
-    query: DeviceBuffer,
-    key: DeviceBuffer,
-    value: DeviceBuffer,
-    attended: DeviceBuffer,
-    gate: DeviceBuffer,
-    up: DeviceBuffer,
+    query: DeviceBuffer<T>,
+    key: DeviceBuffer<T>,
+    value: DeviceBuffer<T>,
+    attended: DeviceBuffer<T>,
+    gate: DeviceBuffer<T>,
+    up: DeviceBuffer<T>,
 }
 
-impl Buffers {
+impl<T> Buffers<T> {
     fn new(parameters: &Parameters, capacity: usize) -> Result<Self> {
-        let allocate = |columns| DeviceBuffer::new(columns * capacity);
+        let allocate = |columns| DeviceBuffer::<T>::new(columns * capacity);
         Ok(Self {
             capacity,
             tokens: DeviceBuffer::mapped(capacity)?,
+            spans: DeviceBuffer::new(capacity)?,
             features: parameters
                 .draft
                 .as_ref()
-                .map(|draft| allocate(draft.layers.len() * parameters.hidden_size))
+                .map(|draft| {
+                    DeviceBuffer::new(capacity * draft.layers.len() * parameters.hidden_size)
+                })
                 .transpose()?,
             state: Residual {
-                hidden: allocate(parameters.hidden_size)?,
-                update: allocate(parameters.hidden_size)?,
+                hidden: DeviceBuffer::new(capacity * parameters.hidden_size)?,
+                update: DeviceBuffer::new(capacity * parameters.hidden_size)?,
                 normalized: allocate(parameters.hidden_size)?,
                 records: DeviceBuffer::new(3 * capacity)?,
                 batch: capacity,
             },
-            rotations: allocate(parameters.head_width())?,
+            rotations: DeviceBuffer::new(capacity * parameters.head_width())?,
             query: allocate(parameters.query_width())?,
             key: allocate(parameters.cache_width())?,
             value: allocate(parameters.cache_width())?,
@@ -400,11 +455,12 @@ impl TransformerDecoderLayer {
         })
     }
 
-    fn forward(
+    fn forward<T: Activation>(
         &self,
-        buffers: &mut Buffers,
+        buffers: &mut Buffers<T>,
         parameters: &Parameters,
         index: usize,
+        tiles: usize,
         stream: Stream,
     ) -> Result<()> {
         let state = &mut buffers.state;
@@ -435,9 +491,9 @@ impl TransformerDecoderLayer {
         let layer = index.try_into()?;
         check(unsafe {
             prepare_heads(
-                buffers.query.address,
-                buffers.key.address,
-                buffers.value.address,
+                buffers.query.address.cast(),
+                buffers.key.address.cast(),
+                buffers.value.address.cast(),
                 self.coefficients.address,
                 buffers.rotations.address,
                 state.records.address,
@@ -449,20 +505,36 @@ impl TransformerDecoderLayer {
                 self.coefficients.size.try_into()?,
                 parameters.normalization_epsilon,
                 matches!(parameters.attention, Attention::Bias).into(),
+                T::HALF,
                 stream,
             )
         })?;
         check(unsafe {
-            attention_kernel(width)?(
-                buffers.query.address,
-                state.records.address,
-                buffers.attended.address,
-                heads,
-                groups,
-                layer,
-                batch.try_into()?,
-                stream,
-            )
+            if tiles != 0 {
+                flash_attention(
+                    buffers.query.address.cast(),
+                    state.records.address,
+                    buffers.attended.address.cast(),
+                    buffers.spans.address,
+                    batch.try_into()?,
+                    groups,
+                    heads,
+                    layer,
+                    tiles.try_into()?,
+                    stream,
+                )
+            } else {
+                attention_kernel::<T>(width)?(
+                    buffers.query.address.cast(),
+                    state.records.address,
+                    buffers.attended.address.cast(),
+                    heads,
+                    groups,
+                    layer,
+                    batch.try_into()?,
+                    stream,
+                )
+            }
         })?;
         self.output
             .forward_device(&buffers.attended, &mut state.update, batch, stream)?;
@@ -474,9 +546,10 @@ impl TransformerDecoderLayer {
             .forward_device(&state.normalized, &mut buffers.up, batch, stream)?;
         check(unsafe {
             silu_multiply(
-                buffers.gate.address,
-                buffers.up.address,
+                buffers.gate.address.cast(),
+                buffers.up.address.cast(),
                 (batch * parameters.intermediate_size).try_into()?,
+                T::HALF,
                 stream,
             )
         })?;
@@ -485,10 +558,10 @@ impl TransformerDecoderLayer {
     }
 }
 
-pub(super) struct DenseQwen {
+struct DenseQwen<T> {
     draft: Option<dflash2::Draft>,
-    graphs: BTreeMap<usize, Graph>,
-    buffers: Buffers,
+    graphs: BTreeMap<(usize, usize), Graph>,
+    buffers: Buffers<T>,
     embedding: Embedding,
     parameters: Parameters,
     layers: Vec<TransformerDecoderLayer>,
@@ -496,7 +569,7 @@ pub(super) struct DenseQwen {
     output: Linear,
 }
 
-impl DenseQwen {
+impl<T> DenseQwen<T> {
     pub(super) fn load(
         store: &mut Store,
         weights: &Weights,
