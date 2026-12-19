@@ -39,26 +39,40 @@ def routed_projection(down):
     @language.prim_func
     def routed(
         records: language.Tensor((assignments + 1, 3), "uint64"),
-        vector: language.Tensor((batch, inputs), "float32" if down else "bfloat16"),
+        vector: language.Tensor((assignments if down else batch, inputs), "float32" if down else "bfloat16"),
         result: language.Tensor((assignments, outputs), "float32"),
         part: language.int32,
     ):
-        with language.Kernel(outputs, threads=32) as row:
-            lane = language.get_thread_binding()
-            for item in language.serial(language.Cast("int32", records[0, 0])):
-                address = records[item + 1, 0] + language.Cast("uint64", part) * stride
-                weight = language.make_tensor_from_addr(address, (outputs, inputs // 2), "uint8")
-                scale = language.make_tensor_from_addr(address + inputs * outputs // 2, (outputs, inputs // 32), "uint8")
-                sample = item if down else language.Cast("int32", records[item + 1, 1])
-                total = language.alloc_local((1,), "float32")
-                total[0] = 0.0
-                for group in language.unroll(inputs // 32, annotations={"pragma_unroll_factor": 8}):
-                    column = group * 32 + lane
-                    value = decode_float4_e2m1(weight[row, column // 2], lane, scale[row, group])
-                    total[0] += value * language.Cast("float32", vector[sample, column])
-                total[0] = language.warp_reduce_sum(total[0])
-                if lane == 0:
-                    result[item, row] = language.Cast("float32", language.Cast("bfloat16", total[0]))
+        with language.Kernel(outputs // 4, assignments, threads=128) as (block, item):
+            thread = language.get_thread_binding()
+            row = block * 4 + thread // 32
+            lane = thread % 32
+            count = language.Cast("int32", records[0, 0])
+            if item < count:
+                paired = language.Cast("int32", records[item + 1, 2] >> 32)
+                if paired != item + 1:
+                    address = records[item + 1, 0] + language.Cast("uint64", part) * stride
+                    weight = language.make_tensor_from_addr(address, (outputs, inputs // 2), "uint8")
+                    scale = language.make_tensor_from_addr(address + inputs * outputs // 2, (outputs, inputs // 32), "uint8")
+                    sample = item if down else language.Cast("int32", records[item + 1, 1])
+                    peer = paired - 1 if down else language.Cast("int32", records[language.max(1, paired), 1])
+                    total = language.alloc_local((2,), "float32")
+                    total[0] = 0.0
+                    total[1] = 0.0
+                    decoded = language.alloc_local((1,), "float32")
+                    for group in language.serial(inputs // 32):
+                        column = group * 32 + lane
+                        decoded[0] = decode_float4_e2m1(weight[row, column // 2], lane, scale[row, group])
+                        total[0] += decoded[0] * language.Cast("float32", vector[sample, column])
+                        if paired > 0:
+                            total[1] += decoded[0] * language.Cast("float32", vector[peer, column])
+                    total[0] = language.warp_reduce_sum(total[0])
+                    if paired > 0:
+                        total[1] = language.warp_reduce_sum(total[1])
+                    if lane == 0:
+                        result[item, row] = language.Cast("float32", language.Cast("bfloat16", total[0]))
+                        if paired > 0:
+                            result[paired - 1, row] = language.Cast("float32", language.Cast("bfloat16", total[1]))
 
     return routed.with_attr("global_symbol", "routed_down" if down else "routed_input")
 
@@ -249,12 +263,20 @@ def dispatch_experts(
             active = language.Cast("uint32", language.ballot_sync(assigned))
             prefix = active & ((language.uint32(1) << lane) - language.uint32(1))
             item = total[0] + language.call_extern("int32", "__popc", prefix)
+            matches = language.call_extern("uint32", "__match_any_sync", language.uint32(4294967295), expert) & active
+            lower = (language.uint32(1) << lane) - language.uint32(1)
+            second = language.call_extern("int32", "__popc", matches & lower) % 2
+            later = matches & ~(lower | (language.uint32(1) << lane))
+            neighbor = language.call_extern("int32", "__ffs", later)
+            partner = language.call_extern("int32", "__shfl_sync", language.uint32(4294967295), item + 1, language.max(0, neighbor - 1))
+            paired = language.if_then_else(second != 0, item + 1, language.if_then_else(neighbor == 0, 0, partner))
             if slot < batch * 6:
                 indices[slot] = language.if_then_else(assigned, item, -1)
             if assigned:
                 records[item + 1, 0] = addresses[rank, layer] + language.Cast("uint64", expert) * stride
                 records[item + 1, 1] = language.Cast("uint64", slot // 6)
-                records[item + 1, 2] = language.Cast("uint64", language.reinterpret("uint32", coefficient))
+                records[item + 1, 2] = ((language.Cast("uint64", paired) << 32)
+                                         | language.Cast("uint64", language.reinterpret("uint32", coefficient)))
             if language.isinf(coefficient) or language.isnan(coefficient):
                 invalid[0] = 1
             total[0] += language.call_extern("int32", "__popc", active)
@@ -354,8 +376,8 @@ extern "C" int project_grouped_float8(const unsigned char* weight, const unsigne
     return append_grouped(&chain, weight, scale, input, output, rows, columns, groups, batch, 1, minimum);
 }
 extern "C" int project_routed(const uint64_t* records, const void* input, float* output, int part, int assignments, int batch) {
-    if (part == 1) routed_down_kernel<<<5120, 32>>>(records, output, static_cast<const float*>(input), assignments, batch, part);
-    else routed_input_kernel<<<2304, 32>>>(records, output, static_cast<const bfloat16_t*>(input), assignments, batch, part);
+    if (part == 1) routed_down_kernel<<<dim3(1280, assignments), 128>>>(records, output, static_cast<const float*>(input), assignments, part);
+    else routed_input_kernel<<<dim3(576, assignments), 128>>>(records, output, static_cast<const bfloat16_t*>(input), assignments, batch, part);
     return cudaGetLastError();
 }
 extern "C" int gate_expert(const float* gate, const float* up, const uint64_t* records, float* result, int assignments, int shared) {

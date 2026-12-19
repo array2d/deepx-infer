@@ -71,7 +71,18 @@ def dispatch(library, routes):
             rows = records[rank, 1:len(selected) + 1]
             assert torch.equal(rows[:, 0], addresses[rank, 39] + slots[selected, 0].long() % experts * stride)
             assert torch.equal(rows[:, 1], selected // 6)
-            assert torch.equal(rows[:, 2], slots[selected, 1].contiguous().view(torch.int32).long())
+            assert torch.equal(rows[:, 2] & 0xffffffff, slots[selected, 1].contiguous().view(torch.int32).long())
+            pairs = rows[:, 2] >> 32
+            pending = {}
+            expected_pairs = torch.zeros_like(pairs)
+            for item, (slot, expert) in enumerate(zip(selected.tolist(), rows[:, 0].tolist())):
+                key = (slot // 32, expert)
+                if key in pending:
+                    expected_pairs[pending.pop(key)] = item + 1
+                    expected_pairs[item] = item + 1
+                else:
+                    pending[key] = item
+            assert torch.equal(pairs, expected_pairs)
 
 
 def routing(library, batch):
