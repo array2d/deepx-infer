@@ -7,23 +7,7 @@ from quantization import decode_float4_e2m1
 batch = language.dynamic("batch")
 heads = language.dynamic("heads")
 width = language.dynamic("width")
-
-
-@language.macro
-def index_score(packed, row, query, weights, sample, lane):
-    key = language.alloc_local((4,), "float32")
-    for part in language.unroll(4):
-        key[part] = decode_float4_e2m1(packed[row, part * 16 + lane // 2],
-                                        lane, packed[row, 64 + part])
-    score = language.alloc_local((1,), "float32")
-    score[0] = 0.0
-    for head in language.serial(32):
-        product = language.alloc_local((1,), "float32")
-        product[0] = 0.0
-        for part in language.unroll(4):
-            product[0] += query[sample, head, part * 32 + lane] * key[part]
-        score[0] += weights[sample, head] * language.max(0.0, language.warp_reduce_sum(product[0]))
-    return language.Cast("float32", language.Cast("bfloat16", score[0]))
+index_stripes = 2048
 
 
 @language.macro
@@ -44,39 +28,81 @@ def score_index_history(
     peaks: language.int32,
     groups: language.int32,
 ):
-    with language.Kernel(groups, batch, threads=256) as (block, sample):
+    with language.Kernel(language.min(language.ceildiv(groups, 4), index_stripes), batch, threads=128) as (stripe, sample):
         thread = language.get_thread_binding()
+        lane = thread % 8
         visible = language.truncdiv(language.Cast("int32", records[sample, 1]) + 1, ratio)
         limit = language.if_then_else(source == 3, 2048, 512)
         restricted = visible > limit * 8
-        values = language.alloc_shared((8,), "float32")
-        if visible > 512 and (peaks == 0 or restricted) and block * 8 < visible:
-            group = language.if_then_else(peaks == 0 and restricted, candidates[sample, block], block)
-            row = group * 8 + thread // 32
-            if row < visible:
-                address = segment_address(records, sample, 130, source, row)
+        count = language.min(groups, language.ceildiv(visible, 8))
+        first = stripe * 4 + thread // 32
+        if visible > 512 and (peaks == 0 or restricted) and first < count:
+            for block in language.serial(first, count, index_stripes * 4):
+                group = language.alloc_local((1,), "int32")
+                group[0] = language.if_then_else(peaks == 0 and restricted, candidates[sample, block], block)
+                address = segment_address(records, sample, 130, source, group[0] * 8)
                 table = language.make_tensor_from_addr(address, (32768, 68), "uint8")
-                value = index_score(table, row % 32768, queries, weights, sample, thread % 32)
-                if thread % 32 == 0:
-                    if peaks != 0:
-                        values[thread // 32] = value
-                    else:
-                        scores[sample, block * 8 + thread // 32] = value
-            if peaks != 0:
-                language.sync_threads()
-                if thread < 32:
-                    item = language.if_then_else(thread < language.min(8, visible - block * 8),
-                                                 values[thread % 8], -language.infinity("float32"))
-                    peak = language.warp_reduce_max(item)
-                    if thread == 0:
+                keys = language.alloc_local((2, 4, 4), "float32")
+                scores_by_row = language.alloc_local((2,), "float32")
+                for row in language.unroll(2):
+                    index = language.min(group[0] * 8 + row * 4 + thread % 32 // 8, visible - 1) % 32768
+                    for part in language.unroll(4):
+                        for piece in language.unroll(4):
+                            channel = piece * 8 + lane
+                            keys[row, part, piece] = decode_float4_e2m1(
+                                table[index, part * 16 + channel // 2], channel, table[index, 64 + part])
+                    scores_by_row[row] = 0.0
+                for head in language.serial(32):
+                    products = language.alloc_local((2, 4), "float32")
+                    for row in language.unroll(2):
+                        for piece in language.unroll(4):
+                            products[row, piece] = 0.0
+                    for part in language.unroll(4):
+                        for piece in language.unroll(4):
+                            query = queries[sample, head, part * 32 + piece * 8 + lane]
+                            for row in language.unroll(2):
+                                products[row, piece] += query * keys[row, part, piece]
+                    for row in language.unroll(2):
+                        total = language.alloc_local((1,), "float32")
+                        total[0] = ((products[row, 0] + products[row, 2])
+                                    + (products[row, 1] + products[row, 3]))
+                        for stage in language.unroll(3):
+                            total[0] += language.shfl_xor(total[0], 4 >> stage, 32)
+                        scores_by_row[row] += weights[sample, head] * language.max(0.0, total[0])
+                for row in language.unroll(2):
+                    scores_by_row[row] = language.Cast("float32", language.Cast("bfloat16", scores_by_row[row]))
+                if peaks != 0:
+                    peak = language.warp_reduce_max(language.max(scores_by_row[0], scores_by_row[1]))
+                    if thread % 32 == 0:
                         scores[sample, block] = language.if_then_else(
                             source == 3 and (block + 1) * 8 >= visible, language.infinity("float32"), peak)
+                elif lane == 0:
+                    for row in language.unroll(2):
+                        slot = row * 4 + thread % 32 // 8
+                        if group[0] * 8 + slot < visible:
+                            scores[sample, block * 8 + slot] = scores_by_row[row]
 
 
 @language.macro
 def score_order(value):
-    bits = language.if_then_else(value == 0.0, 0, language.reinterpret("int32", value) >> 16)
+    bits = language.Select(value == 0.0, 0, language.reinterpret("int32", value) >> 16)
     return (bits ^ ((bits >> 31) & 32767)) + 32768
+
+
+@language.macro
+def preceding_count(value, thread, buckets):
+    total = language.alloc_local((1,), "int32")
+    total[0] = value
+    for step in language.unroll(5):
+        earlier = language.shfl_up(total[0], 1 << step)
+        total[0] += language.Select(thread % 32 >= 1 << step, earlier, 0)
+    if thread % 32 == 31:
+        buckets[256 + thread // 32] = total[0]
+    language.sync_threads()
+    for warp in language.unroll(7):
+        if thread // 32 > warp:
+            total[0] += buckets[256 + warp]
+    return total[0] - value
 
 
 @language.prim_func
@@ -99,7 +125,7 @@ def select_index_rows(
             last = language.if_then_else(peaks == 0 and restricted, candidates[sample, limit - 1], available - 1)
             missing = language.if_then_else(last == available - 1, available * 8 - visible, 0)
             count = language.if_then_else(peaks != 0, available, language.min(available, limit) * 8 - missing)
-            buckets = language.alloc_shared((256,), "int32")
+            buckets = language.alloc_shared((264,), "int32")
             state = language.alloc_shared((2,), "int32")
             if thread == 0:
                 state[0] = 0
@@ -114,16 +140,13 @@ def select_index_rows(
                         if pass_number == 0 or order >> 8 == state[0] >> 8:
                             language.atomic_add(buckets[(order >> ((1 - pass_number) * 8)) & 255], 1)
                 language.sync_threads()
-                if thread == 0:
-                    remaining = language.alloc_local((1,), "int32")
-                    remaining[0] = state[1]
-                    for digit in language.serial(256):
-                        if remaining[0] > 0:
-                            size = buckets[255 - digit]
-                            if remaining[0] <= size:
-                                state[0] += (255 - digit) << ((1 - pass_number) * 8)
-                                state[1] = remaining[0]
-                            remaining[0] -= size
+                required = language.alloc_local((1,), "int32")
+                required[0] = state[1]
+                size = buckets[255 - thread]
+                skipped = preceding_count(size, thread, buckets)
+                if skipped < required[0] and required[0] <= skipped + size:
+                    state[0] += (255 - thread) << ((1 - pass_number) * 8)
+                    state[1] = required[0] - skipped
                 language.sync_threads()
             start = language.truncdiv(count * thread, 256)
             end = language.truncdiv(count * (thread + 1), 256)
@@ -131,26 +154,13 @@ def select_index_rows(
             totals[0] = 0
             for slot in language.serial(start, end):
                 order = score_order(scores[sample, slot])
-                totals[0] += language.if_then_else(order > state[0], 65536, language.Cast("int32", order == state[0]))
-            buckets[thread] = totals[0]
-            language.sync_threads()
-            if thread == 0:
-                prefix = language.alloc_local((1,), "int32")
-                ties = language.alloc_local((1,), "int32")
-                prefix[0] = 0
-                ties[0] = state[1]
-                for group in language.serial(256):
-                    size = language.alloc_local((1,), "int32")
-                    size[0] = buckets[group]
-                    buckets[group] = (prefix[0] << 16) | ties[0]
-                    kept = language.min(ties[0], size[0] & 65535)
-                    prefix[0] += (size[0] >> 16) + kept
-                    ties[0] -= kept
-            language.sync_threads()
+                totals[0] += language.Select(order > state[0], 1 << 18, language.Cast("int32", order == state[0]))
+            prefix = preceding_count(totals[0], thread, buckets)
+            ties = prefix & ((1 << 18) - 1)
             rank = language.alloc_local((1,), "int32")
             allowance = language.alloc_local((1,), "int32")
-            rank[0] = buckets[thread] >> 16
-            allowance[0] = buckets[thread] & 65535
+            rank[0] = (prefix >> 18) + language.min(ties, state[1])
+            allowance[0] = state[1] - ties
             for slot in language.serial(start, end):
                 order = score_order(scores[sample, slot])
                 if order > state[0] or (order == state[0] and allowance[0] > 0):
@@ -550,9 +560,9 @@ extern "C" int select_index_history(const uint64_t* records, const float* querie
     int limit = source == 3 ? 2048 : 512;
     for (int peaks = write_candidates && blocks > limit; peaks >= 0; --peaks) {
         int groups = peaks ? blocks : std::min(blocks, limit);
-        int status = submit(score_index_history_kernel, dim3(groups, batch), 256, 8 * sizeof(float), candidates, queries, records, scores, weights, batch, groups, peaks, ratio, source);
+        int status = submit(score_index_history_kernel, dim3(std::min((groups + 3) / 4, %d), batch), 128, 0, candidates, queries, records, scores, weights, batch, groups, peaks, ratio, source);
         if (status) return status;
-        status = submit(select_index_rows_kernel, batch, 256, 258 * sizeof(int), candidates, records, scores, selected, batch, peaks, ratio, source);
+        status = submit(select_index_rows_kernel, batch, 256, 266 * sizeof(int), candidates, records, scores, selected, batch, peaks, ratio, source);
         if (status) return status;
     }
     return 0;
@@ -588,4 +598,4 @@ extern "C" int append_gather(KernelChain* chain, const float* source, const uint
     void* arguments[] = {&destinations, &source, &batch, &partitions, &rank, &width};
     return chain->append(reinterpret_cast<const void*>(gather_projection_kernel), dim3(width / 32, batch), 32, arguments);
 }
-"""
+""" % index_stripes

@@ -192,6 +192,14 @@ def segments(library):
             last = 32767 + (total // ratio - 1) // 32768
             assert torch.equal(memory[last], quantized_compression(compressed)[0])
     print("segmented index comparisons passed", len(lengths) * 8)
+    weights.zero_()
+    select(records, query, weights, scores, candidates, selected, batch, 1, 3, 1, total)
+    for sample, length in enumerate(lengths):
+        assert torch.equal(selected[sample], torch.arange(512, device="cuda"))
+        if length > 16384:
+            assert torch.equal(candidates[sample, :-1], torch.arange(2047, device="cuda"))
+            assert candidates[sample, -1] == (length - 1) // 8
+    print("stable index ties passed", len(lengths))
 
 
 if __name__ == "__main__":
