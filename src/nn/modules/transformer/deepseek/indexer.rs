@@ -18,7 +18,7 @@ unsafe extern "C" {
         offset: i32,
         source: i32,
     ) -> i32;
-    fn select_index_history(
+    pub(crate) fn select_index_history(
         records: *const u64,
         queries: *const f32,
         weights: *const f32,

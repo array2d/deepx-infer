@@ -21,37 +21,48 @@ def reference(query, history, sink):
 
 
 def verify_index(library):
-    score = library.index_scores
-    score.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 4
+    from deepseek_indexer import kernel
+    select = kernel(library, "select_index_history", 6, 5)
     values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda")
     codes = torch.randint(16, (65536, 128), dtype=torch.uint8, device="cuda")
     scales = torch.randint(124, 131, (65536, 4), dtype=torch.uint8, device="cuda")
     packed = torch.cat((codes[:, ::2] | (codes[:, 1::2] << 4), scales), dim=1)
     keys = values[(codes & 7).long()] * torch.where(codes < 8, 1., -1.)
     keys *= torch.exp2(scales.float() - 127).repeat_interleave(32, 1)
-    table = torch.tensor([part.data_ptr() for part in packed.chunk(2)], dtype=torch.int64, device="cuda")
-    blocks = torch.arange(0, 8192, 4, device="cuda", dtype=torch.int32)
+    table = torch.zeros(258, dtype=torch.int64, device="cuda")
+    for source in (0, 3):
+        start = 130 + source * 32
+        table[start], table[start + 1] = packed.data_ptr(), packed[32768].data_ptr()
     query = torch.randint(-3, 4, (32, 128), device="cuda").float()
     weights = torch.randint(-4, 5, (32,), device="cuda").float()
     expected = ((keys @ query.T).relu() @ weights).bfloat16().float()
-    cases = [(False, count) for count in (1, 511, 512, 513, 32767, 32768, 32769, 65536)]
-    cases.extend((True, count) for count in (1, 7, 8, 9, 16377, 16384))
-    for restricted, count in cases:
-        output = torch.full((count + 1,), torch.nan, device="cuda")
-        assert score(table.data_ptr(), query.data_ptr(), weights.data_ptr(), blocks.data_ptr(),
-                     output.data_ptr(), count, len(table), int(restricted), 0) == 0
-        reference = expected.view(-1, 8)[blocks].flatten() if restricted else expected
-        torch.testing.assert_close(output[:count], reference[:count], rtol=0, atol=0)
-        assert output[count].isnan()
-    for _, count in cases:
-        size = (count + 7) // 8
-        output = torch.full((size + 1,), torch.nan, device="cuda")
-        assert score(table.data_ptr(), query.data_ptr(), weights.data_ptr(), blocks.data_ptr(),
-                     output.data_ptr(), count, len(table), 0, 1) == 0
-        padded = torch.nn.functional.pad(expected[:count], (0, size * 8 - count), value=-torch.inf)
-        torch.testing.assert_close(output[:size], padded.view(-1, 8).amax(-1), rtol=0, atol=0)
-        assert output[size].isnan()
-    print(2 * len(cases), "sparse index cases passed")
+    counts = [1, 511, 512, 513, 4095, 4096, 4097, 16383, 16384, 16385, 32767, 32768, 32769, 65536]
+    for source, ratio, limit in [(0, 2, 512), (3, 1, 2048)]:
+        for count in counts:
+            length = count * ratio
+            record = torch.tensor([table.data_ptr(), length - 1], dtype=torch.int64, device="cuda")
+            scores = torch.full((131072,), torch.nan, device="cuda")
+            candidates = torch.full((2048,), -1, dtype=torch.int32, device="cuda")
+            selected = torch.full((512,), -1, dtype=torch.int32, device="cuda")
+            select(record, query, weights, scores, candidates, selected, 1, ratio, source, 1, length)
+            if count <= 512:
+                assert scores.isnan().all() and (selected == -1).all()
+                continue
+            reference = expected[:count]
+            rows = reference.argsort(descending=True, stable=True)[:512].sort().values
+            assert torch.equal(selected, rows)
+            if count > limit * 8:
+                padded = torch.nn.functional.pad(reference, (0, -count % 8), value=-torch.inf)
+                peaks = padded.view(-1, 8).amax(1)
+                if source == 3:
+                    peaks[-1] = torch.inf
+                blocks = peaks.argsort(descending=True, stable=True)[:limit].sort().values
+                assert torch.equal(candidates[:limit], blocks)
+                slots = (blocks[:, None] * 8 + torch.arange(8, device="cuda")).flatten()
+                reference = reference[slots[slots < count]]
+            torch.testing.assert_close(scores[:len(reference)], reference, rtol=0, atol=0)
+            assert scores[max(len(reference), (count + 7) // 8):].isnan().all()
+    print(2 * len(counts), "sparse index cases passed")
 
 
 def verify_projections(library):

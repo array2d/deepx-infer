@@ -5,8 +5,10 @@ mod computation;
 pub mod engram;
 pub mod execution;
 pub mod experts;
-pub mod index;
+pub(crate) mod index;
 mod indexer;
+#[cfg(test)]
+pub(crate) use {attention::cache_shared, indexer::select_index_history};
 pub mod loader;
 mod mixing;
 mod parallel;

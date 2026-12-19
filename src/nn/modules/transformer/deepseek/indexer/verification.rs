@@ -1,6 +1,9 @@
 use super::super::{
     attention::{rotate, rotations},
-    index::{self, Query},
+    index::{
+        self,
+        reference::{Query, encode_key, strongest},
+    },
     projection::decode,
     structure::Tensor,
     text::normalize,
@@ -117,7 +120,7 @@ fn verify(store: &mut Store, device: i32) -> Result<()> {
                     (source * extent + position / ratio as usize) * index::KEY_BYTES,
                     &mut packed,
                 )?;
-                let reference = index::encode_key(&key);
+                let reference = encode_key(&key);
                 ensure!(packed == reference, "packed key at {layer}/{position}");
             }
             let visible = (position + 1) / ratio as usize;
@@ -128,7 +131,7 @@ fn verify(store: &mut Store, device: i32) -> Result<()> {
                     "nonfinite scores at {layer}/{position}"
                 );
                 let selected = indexer.selected.download(index::SELECTED_ROWS)?;
-                let expected = index::strongest(&scores, index::SELECTED_ROWS);
+                let expected = strongest(&scores, index::SELECTED_ROWS);
                 ensure!(
                     selected.iter().map(|&row| row as usize).eq(expected),
                     "selection at {layer}/{position}"

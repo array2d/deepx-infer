@@ -316,6 +316,9 @@ impl IndexedHistory {
 }
 
 #[cfg(test)]
+mod verification;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::session::{Session, fork, release};

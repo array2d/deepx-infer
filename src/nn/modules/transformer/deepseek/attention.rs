@@ -37,7 +37,7 @@ unsafe extern "C" {
         batch: i32,
         source: i32,
     ) -> i32;
-    fn cache_shared(
+    pub(crate) fn cache_shared(
         records: *const u64,
         keys: *const f32,
         compressed: *const f32,

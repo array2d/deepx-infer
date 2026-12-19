@@ -5,10 +5,8 @@ from experts import quantized_lane
 from quantization import decode_float4_e2m1
 
 batch = language.dynamic("batch")
-outputs = language.dynamic("outputs")
 heads = language.dynamic("heads")
 width = language.dynamic("width")
-segments = language.dynamic("segments")
 
 
 @language.macro
@@ -163,42 +161,6 @@ def select_index_rows(
                             restricted, candidates[sample, slot // 8] * 8 + slot % 8, slot)
                     rank[0] += 1
                     allowance[0] -= language.Cast("int32", order == state[0])
-
-
-@language.prim_func
-def index_scores(
-    table: language.Tensor((segments,), "uint64"),
-    query: language.Tensor((32, 128), "float32"),
-    weights: language.Tensor((32,), "float32"),
-    blocks: language.Tensor((2048,), "int32"),
-    scores: language.Tensor((outputs,), "float32"),
-    rows: language.int32,
-    restricted: language.int32,
-    reduce_blocks: language.int32,
-):
-    with language.Kernel(language.ceildiv(rows, 8), threads=256) as block:
-        thread = language.get_thread_binding()
-        lane = thread % 32
-        values = language.alloc_shared((8,), "float32")
-        slot = block * 8 + thread // 32
-        if slot < rows:
-            row = language.if_then_else(restricted != 0, blocks[block] * 8 + thread // 32, slot)
-            segment = language.make_tensor_from_addr(table[row // 32768], (32768, 68), "uint8")
-            value = index_score(segment, row % 32768, language.view(query, (1, 32, 128)), language.view(weights, (1, 32)), 0, lane)
-            if lane == 0:
-                if reduce_blocks != 0:
-                    values[thread // 32] = language.if_then_else(
-                        language.isnan(value) or language.isinf(value), language.infinity("float32"), value)
-                else:
-                    scores[slot] = value
-        if reduce_blocks != 0:
-            language.sync_threads()
-            if thread < 32:
-                value = language.if_then_else(thread < language.min(8, rows - block * 8),
-                                              values[thread % 8], -language.infinity("float32"))
-                peak = language.warp_reduce_max(value)
-                if thread == 0:
-                    scores[block] = peak
 
 
 @language.prim_func
@@ -594,10 +556,6 @@ extern "C" int select_index_history(const uint64_t* records, const float* querie
         if (status) return status;
     }
     return 0;
-}
-extern "C" int index_scores(const uint64_t* table, const float* query, const float* weights, const int* blocks, float* scores, int rows, int segments, int restricted, int reduce_blocks) {
-    const int groups = (rows + 7) / 8;
-    return submit(index_scores_kernel, groups, 256, 8 * sizeof(float), blocks, query, scores, table, weights, reduce_blocks ? groups : rows, reduce_blocks, restricted, rows, segments);
 }
 extern "C" int project_pair(const float* inputs, const float* weights, const float* gates, const uint64_t* pairs,
                             const uint64_t* records, int batch, int source) {
