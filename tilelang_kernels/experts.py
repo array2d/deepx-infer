@@ -86,10 +86,10 @@ def routed_projection(down):
                 magnitude = code & 7
                 value = language.if_then_else(magnitude < 2, language.Cast("float32", magnitude) * 0.5,
                                               language.reinterpret("float32", (magnitude + 252) << 22))
-                signed = language.if_then_else(code < 8, value, -value)
+                decoded_weight = language.if_then_else(code < 8, value, -value)
                 exponent = language.Cast("int32", scale[row, group])
                 factor = language.reinterpret("float32", language.max(exponent << 23, 4194304))
-                total[0] += signed * factor * vector[sample, column]
+                total[0] += decoded_weight * factor * vector[sample, column]
             total[0] = language.warp_reduce_sum(total[0])
             if lane == 0:
                 result[item, row] = language.Cast("float32", language.Cast("bfloat16", total[0]))
