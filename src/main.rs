@@ -10,6 +10,10 @@ use std::{env, path::Path};
 fn main() -> Result<()> {
     let arguments: Vec<_> = env::args().skip(1).collect();
     match arguments.as_slice() {
+        [command, path] if command == "record-projection-benchmark" => {
+            let data = std::io::read_to_string(std::io::stdin())?;
+            float8::record_benchmark(&mut Store::open(Path::new(path))?, data.as_bytes())
+        }
         [command, path] if command == "kernel-plan" => {
             let plan = float8::snapshot(&mut Store::open(Path::new(path))?)?;
             println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -127,7 +131,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | kernel-plan STORE | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] (PROMPT | --stdin) | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
+            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | record-projection-benchmark STORE | kernel-plan STORE | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] (PROMPT | --stdin) | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
         ),
     }
 }

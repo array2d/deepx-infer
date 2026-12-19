@@ -42,7 +42,7 @@ def compare(baseline, tensor):
     return results
 
 
-def run(store, directory):
+def run(store, directory, calibrate):
     directory.mkdir()
 
     def configuration():
@@ -57,8 +57,9 @@ def run(store, directory):
     command = ["cargo", "test", "--release", "--locked", "--lib", "inference::tests::fixed_batch_throughput",
                "--", "--ignored", "--exact", "--nocapture"]
     runs = []
+    placements = []
     try:
-        for minimum in (0, "auto"):
+        for minimum in (0, 8):
             configure(minimum)
             output = directory / f"minimum-{minimum}.log"
             with output.open("xb") as stream:
@@ -69,19 +70,23 @@ def run(store, directory):
             plan = json.loads(subprocess.check_output([binary, "kernel-plan", store]))
             output.with_suffix(".json").write_text(json.dumps(plan, indent=2))
             devices = plan["/execution/devices"]
-            assert len(set(devices)) == len(devices) == 8
+            placements.append(devices)
+            assert len(set(devices)) == len(devices) == 8 and devices == placements[0]
             for identity in devices:
                 root = f"/device/cuda/{identity}"
                 assert plan[f"{root}/compute/capability"] == 80
                 assert plan[f"{root}/kernels/projections/float8/e4m3/float16/e8m7"] == [8, 16, 32]
             graph = "/execution/graphs/projections/float8/e4m3"
             assert plan[f"{graph}/accumulator"] == "float32/e8m23"
-            assert plan[f"{graph}/multiply/float16/e8m7"] == ([8, 16, 32] if minimum == "auto" else [])
+            assert plan[f"{graph}/multiply/float16/e8m7"] == ([8, 16, 32] if minimum == 8 else [])
             runs.append(read_trials(output))
+        summary = compare(*runs)
+        (directory / "summary.json").write_text(json.dumps(summary, indent=2))
+        if calibrate:
+            subprocess.run([binary, "record-projection-benchmark", store], check=True,
+                           input=json.dumps(dict(devices=devices, trials=summary)), text=True)
     finally:
         configure(original[threshold])
-    summary = compare(*runs)
-    (directory / "summary.json").write_text(json.dumps(summary, indent=2))
     for row in summary:
         print(json.dumps(row), flush=True)
     assert not any(row["token_differences"] for row in summary), "generated token mismatch"
@@ -93,5 +98,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("store", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--calibrate", action="store_true")
     arguments = parser.parse_args()
-    run(arguments.store, arguments.directory)
+    run(arguments.store, arguments.directory, arguments.calibrate)

@@ -22,6 +22,7 @@ unsafe extern "C" {
 pub const MINIMUM: &str = "/inference/device/projections/float8/e4m3/tensor_core/minimum_batch";
 const DEVICES: &str = "/execution/devices";
 const GRAPH: &str = "/execution/graphs/projections/float8/e4m3";
+const BENCHMARK: &str = "/execution/benchmarks/projections/float8/e4m3/float16/e8m7";
 const TILES: [i32; 3] = [8, 16, 32];
 
 fn parse(value: &str) -> Result<Option<i32>> {
@@ -103,8 +104,48 @@ fn tiles(identity: &str, format: &str) -> String {
     format!("/device/cuda/{identity}/kernels/projections/float8/e4m3/{format}")
 }
 
-fn select(minimum: Option<i32>, available: bool) -> Result<i32> {
-    let threshold = minimum.unwrap_or(if available { 8 } else { 0 });
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Trial {
+    batch: usize,
+    token_differences: usize,
+    decode_speedup: f64,
+    speedup: f64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Benchmark {
+    devices: Vec<String>,
+    trials: Vec<Trial>,
+}
+
+impl Benchmark {
+    fn qualifies(&self, devices: &[String]) -> bool {
+        self.devices == devices
+            && self
+                .trials
+                .iter()
+                .map(|trial| trial.batch)
+                .eq([1, 4, 8, 9, 16, 24, 32])
+            && self.trials.iter().all(|trial| {
+                trial.token_differences == 0
+                    && (trial.batch < 8 || (trial.speedup > 1.0 && trial.decode_speedup > 1.0))
+            })
+    }
+}
+
+pub fn record_benchmark(store: &mut Store, data: &[u8]) -> Result<()> {
+    let benchmark: Benchmark = serde_json::from_slice(data)?;
+    let _guard = store.lock("inference")?;
+    let devices: Vec<String> = serde_json::from_slice(store.read(DEVICES)?)?;
+    ensure!(
+        benchmark.devices == devices && requested(store)? == Some(8),
+        "benchmark must match the active devices and explicit batch 8 threshold"
+    );
+    store.write(BENCHMARK, &serde_json::to_vec(&benchmark)?)
+}
+
+fn select(minimum: Option<i32>, available: bool, qualified: bool) -> Result<i32> {
+    let threshold = minimum.unwrap_or(if available && qualified { 8 } else { 0 });
     ensure!(
         threshold == 0 || available,
         "Float16 E8M7 tensor cores required on every participating device"
@@ -154,7 +195,13 @@ pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<i32> {
             serde_json::from_slice(store.read(&tiles(identity, "float16/e8m7"))?)?;
         available &= verified == TILES;
     }
-    let minimum = select(requested(store)?, available)?;
+    let qualified = store.contains(BENCHMARK)?
+        && serde_json::from_slice::<Benchmark>(store.read(BENCHMARK)?)?.qualifies(&identities);
+    let minimum = select(requested(store)?, available, qualified)?;
+    store.write(
+        &format!("{GRAPH}/tensor_core/qualified"),
+        &serde_json::to_vec(&qualified)?,
+    )?;
     let selected: Vec<i32> = TILES
         .into_iter()
         .filter(|&tile| minimum > 0 && tile >= minimum)
@@ -194,6 +241,7 @@ pub fn snapshot(store: &mut Store) -> Result<Value> {
     if has_graph {
         for key in [
             "accumulator",
+            "tensor_core/qualified",
             "multiply/float16/e8m7",
             "multiply/float32/e8m23",
         ] {
@@ -208,12 +256,13 @@ mod tests {
     use super::*;
     #[test]
     fn tensor_cores_require_all_devices() -> Result<()> {
-        assert_eq!(select(None, true)?, 8);
-        assert_eq!(select(None, false)?, 0);
-        assert_eq!(select(Some(0), true)?, 0);
+        assert_eq!(select(None, true, false)?, 0);
+        assert_eq!(select(None, true, true)?, 8);
+        assert_eq!(select(None, false, true)?, 0);
+        assert_eq!(select(Some(0), true, true)?, 0);
         for tile in TILES {
-            assert_eq!(select(Some(tile), true)?, tile);
-            assert!(select(Some(tile), false).is_err());
+            assert_eq!(select(Some(tile), true, false)?, tile);
+            assert!(select(Some(tile), false, true).is_err());
         }
         Ok(())
     }
@@ -230,7 +279,33 @@ mod tests {
         let active = bind(&mut store, &[0])?;
         let capability = cuda_memory::compute_capability(0)?;
         let identity = cuda_memory::identity(0)?;
-        assert_eq!(active, if capability >= 80 { 8 } else { 0 });
+        assert_eq!(active, 0);
+        let mut benchmark = Benchmark {
+            devices: vec![identity.clone()],
+            trials: [1, 4, 8, 9, 16, 24, 32]
+                .into_iter()
+                .map(|batch| Trial {
+                    batch,
+                    token_differences: 0,
+                    speedup: 1.1,
+                    decode_speedup: 1.1,
+                })
+                .collect(),
+        };
+        assert!(!benchmark.qualifies(&["other".into()]));
+        benchmark.trials[4].token_differences = 16;
+        assert!(!benchmark.qualifies(&benchmark.devices));
+        benchmark.trials[4].token_differences = 0;
+        benchmark.trials[2].decode_speedup = 0.88;
+        assert!(!benchmark.qualifies(&benchmark.devices));
+        benchmark.trials[2].decode_speedup = 1.1;
+        configure(&mut store, "8")?;
+        record_benchmark(&mut store, &serde_json::to_vec(&benchmark)?)?;
+        configure(&mut store, "auto")?;
+        assert_eq!(
+            bind(&mut store, &[0])?,
+            if capability >= 80 { 8 } else { 0 }
+        );
         drop(store);
         let mut reopened = Store::open(directory.path())?;
         let plan = snapshot(&mut reopened)?;
