@@ -1,6 +1,6 @@
 use super::{PLACEMENT, READY, computation::ExpertWorkspace};
 use crate::{
-    storage::cuda_memory,
+    storage::cuda_memory::{self, DeviceBuffer},
     storage::{DeviceMapping, Store},
 };
 use anyhow::{Context, Result, ensure};
@@ -229,22 +229,38 @@ impl Experts {
     }
 
     pub(super) fn select(&mut self, layer: usize, input: &[f32]) -> Result<Vec<Route>> {
-        measure!("route");
-        let bias = self.biases.get(&layer).context("unloaded layer")?;
         ensure!(
             !input.is_empty() && input.len().is_multiple_of(WIDTH),
-            "router shape"
+            "router input shape"
         );
-        let batch = input.len() / WIDTH;
+        cuda_memory::select(self.primary())?;
+        let mut values = DeviceBuffer::new(input.len())?;
+        values.upload(
+            0,
+            &input
+                .iter()
+                .copied()
+                .map(super::text::round)
+                .collect::<Vec<_>>(),
+        )?;
+        self.select_device(layer, &values, input.len() / WIDTH)
+    }
+
+    pub(super) fn select_device(
+        &mut self,
+        layer: usize,
+        input: &DeviceBuffer,
+        batch: usize,
+    ) -> Result<Vec<Route>> {
+        measure!("route");
+        let bias = self.biases.get(&layer).context("unloaded layer")?;
         for worker in &mut self.workers {
             worker.work.reserve(batch)?;
         }
         let primary = &mut self.workers[0];
-        let input: Vec<_> = input
-            .iter()
-            .map(|&value| Float16E8M7::from_f32(value).to_f32())
-            .collect();
-        let mut scores = primary.work.scores(&primary.weights[&layer], &input)?;
+        let mut scores = primary
+            .work
+            .scores(&primary.weights[&layer], input, batch)?;
         let mut routes = Vec::with_capacity(batch * ACTIVE);
         for row in scores.as_chunks_mut::<COUNT>().0 {
             routes.extend(route(row, bias, self.scale)?);
@@ -252,7 +268,11 @@ impl Experts {
         Ok(routes)
     }
 
-    pub(super) fn forward(&mut self, layer: usize, routes: &[Route]) -> Result<Vec<f32>> {
+    pub(super) fn forward_device(
+        &mut self,
+        layer: usize,
+        routes: &[Route],
+    ) -> Result<&DeviceBuffer> {
         measure!("expert_execution");
         ensure!(
             !routes.is_empty() && routes.len().is_multiple_of(ACTIVE),
@@ -307,7 +327,13 @@ impl Experts {
         {
             primary.work.merge(&peer.work, batch)?;
         }
-        let mut output = primary.work.output(batch)?;
+        Ok(&primary.work.sum)
+    }
+
+    pub(super) fn forward(&mut self, layer: usize, routes: &[Route]) -> Result<Vec<f32>> {
+        let mut output = self
+            .forward_device(layer, routes)?
+            .download(routes.len() / ACTIVE * WIDTH)?;
         for value in &mut output {
             *value = Float16E8M7::from_f32(*value).to_f32();
         }

@@ -51,7 +51,7 @@ pub(super) struct ExpertWorkspace {
     hidden: DeviceBuffer,
     activated: DeviceBuffer,
     partial: DeviceBuffer,
-    sum: DeviceBuffer,
+    pub(super) sum: DeviceBuffer,
 }
 
 impl ExpertWorkspace {
@@ -80,18 +80,22 @@ impl ExpertWorkspace {
         Ok(())
     }
 
-    pub(super) fn scores(&mut self, weights: &DeviceMapping, input: &[f32]) -> Result<Vec<f32>> {
+    pub(super) fn scores(
+        &mut self,
+        weights: &DeviceMapping,
+        input: &DeviceBuffer,
+        batch: usize,
+    ) -> Result<Vec<f32>> {
         cuda_memory::select(self.device)?;
-        let batch = input.len() / WIDTH;
+        ensure!(batch * WIDTH <= input.size, "router input length");
         let offset = weights
             .elements()
             .checked_sub(WIDTH * COUNT)
             .context("router weights")?;
-        self.partial.upload(0, input)?;
         check(unsafe {
             project(
                 weights.address().add(offset),
-                self.partial.address,
+                input.address,
                 self.sum.address,
                 COUNT as i32,
                 WIDTH as i32,
@@ -100,9 +104,9 @@ impl ExpertWorkspace {
         })?;
         check(unsafe {
             quantize_vector(
-                self.partial.address,
+                input.address,
                 self.input.address,
-                input.len().try_into()?,
+                (batch * WIDTH).try_into()?,
             )
         })?;
         self.sum.download(batch * COUNT)
@@ -247,9 +251,5 @@ impl ExpertWorkspace {
                 shared.into(),
             )
         })
-    }
-
-    pub(super) fn output(&self, batch: usize) -> Result<Vec<f32>> {
-        self.sum.download(batch * WIDTH)
     }
 }

@@ -1,0 +1,91 @@
+import ctypes
+from pathlib import Path
+
+import numpy
+import torch
+
+
+def inverse_norm(values):
+    squares = values.square().cpu().numpy()
+    total = numpy.add.accumulate(squares, axis=-1)[..., -1:]
+    return torch.from_numpy(total / values.size(-1) + 1e-20).sqrt().reciprocal().cuda()
+
+
+def collapse(hidden, coefficients):
+    values = hidden * coefficients[:, :4, None]
+    return (values[:, 0] + values[:, 1] + values[:, 2] + values[:, 3]).bfloat16().float()
+
+
+def coefficients_for(hidden, projection, parameters):
+    projection = projection * inverse_norm(hidden.flatten(1))
+    gates = projection[:, :8].view(-1, 2, 4) * parameters[None, :2, None] + parameters[3:11].view(2, 4)
+    gates = gates.sigmoid()
+    weights = projection[:, 8:] * parameters[2] + parameters[11:]
+    weights = weights.view(-1, 4, 4).softmax(-1) + 1e-6
+    for step in range(20):
+        if step:
+            weights = weights / (weights.sum(2, keepdim=True) + 1e-6)
+        weights = weights / (weights.sum(1, keepdim=True) + 1e-6)
+    return torch.cat((gates[:, 0] + 1e-6, gates[:, 1] * 2, weights.flatten(1)), dim=1)
+
+
+def check(library, batch):
+    def random(*shape):
+        return torch.randn(batch, *shape, device="cuda").bfloat16().float()
+
+    def launch(function, tensors, *numbers):
+        function.argtypes = [ctypes.c_void_p] * len(tensors) + [ctypes.c_int] * len(numbers)
+        assert function(*(item.data_ptr() for item in tensors), *numbers) == 0
+
+    hidden = random(4, 5120)
+    address = hidden.data_ptr()
+    coefficients = random(24)
+    parameters = torch.randn(27, device="cuda")
+    indices = torch.arange(batch - 1, -1, -2, dtype=torch.int32, device="cuda")
+    output = torch.empty(batch, 5120, device="cuda")
+    launch(library.collapse_streams, [hidden, coefficients, indices, output], batch, batch, 1, 0)
+    assert torch.equal(output, hidden[:, 0])
+    for _ in range(4):
+        projection = random(24)
+        coefficients.copy_(projection)
+        expected = coefficients_for(hidden, projection, parameters)
+        launch(library.mix_coefficients, [hidden, coefficients, parameters], batch)
+        torch.testing.assert_close(coefficients, expected, rtol=5e-6, atol=5e-7)
+        update = torch.randn_like(output)
+        weights = coefficients[:, 8:].view(batch, 4, 4)
+        previous = hidden.clone()
+        expected = torch.zeros_like(hidden)
+        for stream in range(4):
+            expected += previous[:, stream, None, :] * weights[:, stream, :, None]
+        expected += coefficients[:, 4:8, None] * update.bfloat16().float()[:, None, :]
+        launch(library.expand_streams, [hidden, coefficients, update], batch)
+        assert hidden.data_ptr() == address
+        assert torch.equal(hidden, expected.bfloat16().float())
+        expected = collapse(hidden, coefficients)
+        launch(library.collapse_streams, [hidden, coefficients, indices, output], batch, batch, 0, 0)
+        assert torch.equal(output, expected)
+        gain = random(5120)[0]
+        expected = (expected * inverse_norm(expected) * gain).bfloat16().float()
+        launch(library.normalize_projection, [output, gain], batch, 5120)
+        assert torch.equal(output, expected)
+    output.fill_(torch.nan)
+    launch(library.collapse_streams, [hidden, coefficients, indices, output], batch, len(indices), 0, 1)
+    assert torch.equal(output[:len(indices)], collapse(hidden, coefficients)[indices])
+    assert output[len(indices):].isnan().all()
+    projection = random(5, 5120)
+    gate = random(4, 5120)[0]
+    keys = projection[:, :4]
+    dot = numpy.add.accumulate((hidden * gate * keys).cpu().numpy(), axis=-1)[..., -1:]
+    score = torch.from_numpy(dot).cuda() * (inverse_norm(hidden) * inverse_norm(keys)) * (5120 ** -0.5)
+    gate_values = score.abs().clamp_min(1e-6).sqrt().copysign(score).sigmoid()
+    expected = (hidden + gate_values * projection[:, 4:]).bfloat16().float()
+    launch(library.inject_engram, [hidden, projection, gate], batch)
+    torch.testing.assert_close(hidden, expected, rtol=0.008, atol=1e-5)
+
+
+if __name__ == "__main__":
+    torch.manual_seed(975)
+    library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
+    for size in [1, 2, 5, 8, 9, 32]:
+        check(library, size)
+        print("mixing passed", size, flush=True)

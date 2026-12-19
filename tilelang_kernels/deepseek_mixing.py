@@ -1,0 +1,172 @@
+import tilelang.language as language
+
+batch = language.dynamic("batch")
+
+
+@language.macro
+def product(left: language.float32, right: language.float32) -> language.float32:
+    return language.call_extern("float32", "__fmul_rn", left, right)
+
+
+@language.macro
+def rounded(value: language.float32) -> language.float32:
+    return language.Cast("float32", language.Cast("bfloat16", value))
+
+
+@language.prim_func
+def collapse_streams(
+    hidden: language.Tensor((batch, 4, 5120), "float32"),
+    coefficients: language.Tensor((batch, 24), "float32"),
+    indices: language.Tensor((batch,), "int32"),
+    output: language.Tensor((batch, 5120), "float32"),
+    first: language.int32,
+    select_rows: language.int32,
+):
+    with language.Kernel(20, batch, threads=256) as (block, row):
+        column = block * 256 + language.get_thread_binding()
+        sample = language.if_then_else(select_rows != 0, indices[row], row)
+        total = language.alloc_local((1,), "float32")
+        total[0] = 0.0
+        if first != 0:
+            total[0] = hidden[sample, 0, column]
+        else:
+            for stream in language.unroll(4):
+                total[0] += product(hidden[sample, stream, column], coefficients[sample, stream])
+        output[row, column] = rounded(total[0])
+
+
+@language.prim_func
+def mix_coefficients(
+    hidden: language.Tensor((batch, 20480), "float32"),
+    coefficients: language.Tensor((batch, 24), "float32"),
+    parameters: language.Tensor((27,), "float32"),
+):
+    with language.Kernel(batch, threads=128) as sample:
+        lane = language.get_thread_binding()
+        squares = language.alloc_shared((5120,), "float32")
+        total = language.alloc_local((1,), "float32")
+        total[0] = 0.0
+        for stream in language.serial(4):
+            for part in language.serial(40):
+                column = part * 128 + lane
+                value = hidden[sample, stream * 5120 + column]
+                squares[column] = value * value
+            language.sync_threads()
+            if lane == 0:
+                for group in language.serial(320):
+                    for index in language.unroll(16):
+                        total[0] += squares[group * 16 + index]
+            language.sync_threads()
+        if lane == 0:
+            scale = 1.0 / language.sqrt(total[0] / 20480.0 + 1.0e-20)
+            matrix = language.alloc_local((4, 4), "float32")
+            for index in language.unroll(8):
+                value = product(coefficients[sample, index], scale)
+                gate = product(value, parameters[index // 4]) + parameters[index + 3]
+                coefficients[sample, index] = (1.0 / (1.0 + language.exp(-gate)) + 1.0e-6
+                                               if index < 4 else 2.0 / (1.0 + language.exp(-gate)))
+            for row in language.unroll(4):
+                for column in language.unroll(4):
+                    index = 8 + row * 4 + column
+                    value = product(coefficients[sample, index], scale)
+                    matrix[row, column] = product(value, parameters[2]) + parameters[3 + index]
+                peak = language.max(language.max(matrix[row, 0], matrix[row, 1]),
+                                    language.max(matrix[row, 2], matrix[row, 3]))
+                for column in language.unroll(4):
+                    matrix[row, column] = language.exp(matrix[row, column] - peak)
+            for iteration in language.serial(20):
+                for row in language.unroll(4):
+                    denominator = matrix[row, 0] + matrix[row, 1] + matrix[row, 2] + matrix[row, 3]
+                    for column in language.unroll(4):
+                        matrix[row, column] = language.if_then_else(
+                            iteration == 0, matrix[row, column] / denominator + 1.0e-6,
+                            matrix[row, column] / (denominator + 1.0e-6))
+                for column in language.unroll(4):
+                    denominator = matrix[0, column] + matrix[1, column] + matrix[2, column] + matrix[3, column] + 1.0e-6
+                    for row in language.unroll(4):
+                        matrix[row, column] /= denominator
+            for row in language.unroll(4):
+                for column in language.unroll(4):
+                    coefficients[sample, 8 + row * 4 + column] = matrix[row, column]
+
+
+@language.prim_func
+def expand_streams(
+    hidden: language.Tensor((batch, 4, 5120), "float32"),
+    coefficients: language.Tensor((batch, 24), "float32"),
+    update: language.Tensor((batch, 5120), "float32"),
+):
+    with language.Kernel(20, batch, threads=256) as (block, sample):
+        column = block * 256 + language.get_thread_binding()
+        previous = language.alloc_local((4,), "float32")
+        for source in language.unroll(4):
+            previous[source] = hidden[sample, source, column]
+        for stream in language.unroll(4):
+            total = language.alloc_local((1,), "float32")
+            total[0] = 0.0
+            for source in language.unroll(4):
+                total[0] += product(coefficients[sample, 8 + source * 4 + stream], previous[source])
+            delta = product(coefficients[sample, 4 + stream], rounded(update[sample, column]))
+            hidden[sample, stream, column] = rounded(delta + total[0])
+
+
+@language.prim_func
+def inject_engram(
+    hidden: language.Tensor((batch, 4, 5120), "float32"),
+    projection: language.Tensor((batch, 5, 5120), "float32"),
+    weights: language.Tensor((4, 5120), "float32"),
+):
+    with language.Kernel(4, batch, threads=128) as (stream, sample):
+        lane = language.get_thread_binding()
+        sums = language.alloc_local((3,), "float32")
+        partial = language.alloc_shared((3, 1024), "float32")
+        for index in language.unroll(3):
+            sums[index] = 0.0
+        for section in language.serial(5):
+            for part in language.unroll(8):
+                slot = part * 128 + lane
+                column = 1024 * section + slot
+                value = hidden[sample, stream, column]
+                key = projection[sample, stream, column]
+                partial[0, slot] = value * value
+                partial[1, slot] = key * key
+                partial[2, slot] = value * weights[stream, column] * key
+            language.sync_threads()
+            if lane == 0:
+                for group in language.serial(128):
+                    for offset in language.unroll(8):
+                        for index in language.unroll(3):
+                            sums[index] += partial[index, group * 8 + offset]
+            language.sync_threads()
+        if lane == 0:
+            scale = (1.0 / language.sqrt(sums[0] / 5120.0 + 1.0e-20)) * (1.0 / language.sqrt(sums[1] / 5120.0 + 1.0e-20))
+            dot = sums[2] * scale * (5120 ** -0.5)
+            score = language.sqrt(language.max(language.abs(dot), 1.0e-6))
+            partial[0, 0] = 1.0 / (1.0 + language.exp(language.if_then_else(dot < 0, score, -score)))
+        language.sync_threads()
+        for part in language.serial(40):
+            column = part * 128 + lane
+            delta = product(partial[0, 0], projection[sample, 4, column])
+            hidden[sample, stream, column] = rounded(hidden[sample, stream, column] + delta)
+
+
+mixing_functions = [collapse_streams, mix_coefficients, expand_streams, inject_engram]
+mixing_launches = """
+extern "C" int collapse_streams(const float* hidden, const float* coefficients, const int* indices,
+                              float* output, int batch, int rows, int first, int select_rows) {
+    collapse_streams_kernel<<<dim3(20, rows), 256>>>(coefficients, hidden, indices, output, batch, first, select_rows);
+    return cudaGetLastError();
+}
+extern "C" int mix_coefficients(const float* hidden, float* coefficients, const float* parameters, int batch) {
+    mix_coefficients_kernel<<<batch, 128, 5120 * sizeof(float)>>>(coefficients, hidden, parameters, batch);
+    return cudaGetLastError();
+}
+extern "C" int expand_streams(float* hidden, const float* coefficients, const float* update, int batch) {
+    expand_streams_kernel<<<dim3(20, batch), 256>>>(coefficients, hidden, update, batch);
+    return cudaGetLastError();
+}
+extern "C" int inject_engram(float* hidden, const float* projection, const float* weights, int batch) {
+    inject_engram_kernel<<<dim3(4, batch), 128, 3072 * sizeof(float)>>>(hidden, projection, weights, batch);
+    return cudaGetLastError();
+}
+"""

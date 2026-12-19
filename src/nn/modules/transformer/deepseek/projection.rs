@@ -198,12 +198,8 @@ impl Projections {
         Ok(Self(projections))
     }
 
-    pub(super) fn forward(
-        &self,
-        work: &mut Workspace,
-        name: &str,
-        input: &[f32],
-    ) -> Result<Vec<f32>> {
+    #[cfg(test)]
+    fn forward(&self, work: &mut Workspace, name: &str, input: &[f32]) -> Result<Vec<f32>> {
         let matrix = &self.0[name].0;
         let extent = input
             .len()

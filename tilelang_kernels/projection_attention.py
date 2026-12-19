@@ -3,6 +3,7 @@ import re
 import tilelang
 import tilelang.language as language
 from deepseek_attention import cache_shared, index_scores, normalize_projection, rotate_heads, shared_attention, launch_attention
+from deepseek_mixing import mixing_functions, mixing_launches
 from experts import expert_functions, expert_launches
 
 from dflash2 import convolution, launch_draft
@@ -66,9 +67,9 @@ widths = (64, 128, 256)
 projections = [projection(dtype, tile) for dtype in ("float32", "uint8", "uint16") for tile in (1, 4, 8)]
 sources = [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
-    for function in [convolution, attention(128, True), *projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, cache_shared, index_scores, normalize_projection, rotate_heads, shared_attention, *expert_functions]
+    for function in [convolution, attention(128, True), *projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, cache_shared, index_scores, normalize_projection, rotate_heads, shared_attention, *mixing_functions, *expert_functions]
 ]
-sources.extend([expert_launches, launch_attention, launch_draft])
+sources.extend([mixing_launches, expert_launches, launch_attention, launch_draft])
 for suffix, dtype in [("", "float"), ("_signed8", "unsigned char"), ("_float16_e8m7", "unsigned short")]:
     sources.append(f"""
 extern "C" int project{suffix}_stream(const {dtype}* weight, const float* vector, float* result, int rows, int columns, int batch, cudaStream_t stream) {{

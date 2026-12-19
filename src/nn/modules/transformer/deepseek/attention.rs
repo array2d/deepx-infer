@@ -31,7 +31,12 @@ unsafe extern "C" {
         source: i32,
         write_compressed: i32,
     ) -> i32;
-    fn normalize_projection(values: *mut f32, gain: *const f32, batch: i32, width: i32) -> i32;
+    pub(super) fn normalize_projection(
+        values: *mut f32,
+        gain: *const f32,
+        batch: i32,
+        width: i32,
+    ) -> i32;
     fn rotate_heads(
         values: *mut f32,
         rotations: *const f32,
@@ -219,11 +224,11 @@ impl Attention {
         blocks: &mut [TokenBlock<'_>],
         projections: &Projections,
         layer: usize,
-        input: &[f32],
-    ) -> Result<Vec<f32>> {
+        batch: usize,
+    ) -> Result<()> {
         measure!("attention");
         let root = format!("layers/{layer}/attn");
-        let batch = input.len() / WIDTH;
+        let elements = batch * WIDTH;
         let count = batch.try_into()?;
         let rotations = self
             .rotations
@@ -239,10 +244,17 @@ impl Attention {
         let ratio = if layer < 20 { 2 } else { 1 };
         let compressed = if write_compressed {
             let path = format!("{root}/compressor");
-            let mut rows = projections.forward(work, &format!("{path}/wkv"), input)?;
-            let scores = (ratio == 2)
-                .then(|| projections.forward(work, &format!("{path}/wgate"), input))
-                .transpose()?;
+            let mut project = |name: &str| -> Result<Vec<f32>> {
+                let length = projections.project(
+                    &format!("{path}/{name}"),
+                    &work.input,
+                    &mut work.output,
+                    elements,
+                )?;
+                work.output.download(length)
+            };
+            let mut rows = project("wkv")?;
+            let scores = (ratio == 2).then(|| project("wgate")).transpose()?;
             let gain = vector(store, &format!("{path}/norm/weight"), HEAD)?;
             let mut pairs = rows.as_chunks_mut::<HEAD>().0.iter_mut().enumerate();
             for block in blocks.iter_mut() {
@@ -258,21 +270,18 @@ impl Attention {
         } else {
             None
         };
-        let extent = batch * 64 * HEAD;
-        work.reserve(extent, extent)?;
-        work.input.upload(0, input)?;
-        quantize(work, input.len())?;
+        quantize(work, elements)?;
         let keys = projections.project(
             &format!("{root}/wkv"),
             &work.input,
             &mut self.keys,
-            input.len(),
+            elements,
         )?;
         let latent = projections.project(
             &format!("{root}/wq_a"),
             &work.input,
             &mut work.output,
-            input.len(),
+            elements,
         )?;
         check(unsafe {
             normalize_projection(
@@ -331,8 +340,8 @@ impl Attention {
             std::mem::swap(&mut work.input, &mut work.output);
         }
         let length = projections.forward_device(work, &format!("{root}/wo_a"), length)?;
-        let length = projections.forward_device(work, &format!("{root}/wo_b"), length)?;
-        work.input.download(length)
+        projections.forward_device(work, &format!("{root}/wo_b"), length)?;
+        Ok(())
     }
 }
 

@@ -64,7 +64,7 @@ def normalize_projection(
 ):
     with language.Kernel(batch, threads=128) as sample:
         lane = language.get_thread_binding()
-        squares = language.alloc_shared((1280,), "float32")
+        squares = language.alloc_shared((width,), "float32")
         for part in language.serial(width // 128):
             column = part * 128 + lane
             value = values[sample, column]
@@ -192,7 +192,7 @@ def shared_attention(
 
 launch_attention = """
 extern "C" int normalize_projection(float* values, const float* gain, int batch, int width) {
-    normalize_projection_kernel<<<batch, 128, 1280 * sizeof(float)>>>(gain, values, batch, width);
+    normalize_projection_kernel<<<batch, 128, width * sizeof(float)>>>(gain, values, batch, width);
     return cudaGetLastError();
 }
 extern "C" int rotate_heads(float* queries, const float* rotations, int batch, int heads, float direction) {
