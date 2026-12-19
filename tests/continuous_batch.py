@@ -16,7 +16,7 @@ from uuid import uuid4
 from deepseek_batch_profile import verify_transfers
 
 
-binary = Path("target/release/inkstone")
+binary = Path("target/release/deepx-infer")
 questions = [
     "Write the numbers 1 to 100, separated by commas.",
     "请用三句话解释为什么月亮有圆缺。",

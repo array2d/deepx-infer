@@ -1,11 +1,11 @@
 use anyhow::Result;
-use inkstone::inference::{
+use deepx_infer::inference::{
     Engine,
     configuration::{Configuration, InferenceStore},
 };
-use inkstone::nn::linear::float8;
-use inkstone::storage::{Store, session};
-use inkstone::{nn::modules::transformer::deepseek, service};
+use deepx_infer::nn::linear::float8;
+use deepx_infer::storage::{Store, session};
+use deepx_infer::{nn::modules::transformer::deepseek, service};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::{env, path::Path};

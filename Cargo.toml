@@ -1,8 +1,8 @@
 [package]
-name = "inkstone"
+name = "deepx-infer"
 version = "0.1.0"
 edition = "2024"
-default-run = "inkstone"
+default-run = "deepx-infer"
 license = "MIT"
 
 [lib]

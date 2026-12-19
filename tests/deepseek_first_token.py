@@ -111,7 +111,7 @@ if __name__ == "__main__":
     parser.add_argument("store", type=Path)
     arguments = parser.parse_args()
     result = json.loads(subprocess.check_output([
-        "target/release/inkstone", "generate", arguments.store, "first-token", "1", "<｜begin▁of▁sentence｜>"
+        "target/release/deepx-infer", "generate", arguments.store, "first-token", "1", "<｜begin▁of▁sentence｜>"
     ]))
     print(json.dumps(result, ensure_ascii=False), flush=True)
     assert result["prompt_tokens"] == 1 and result["cached"] == 0

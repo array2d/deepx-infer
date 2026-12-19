@@ -9,7 +9,7 @@ import sys
 
 threshold = "/inference/device/projections/float8/e4m3/tensor_core/minimum_batch"
 batches = (1, 4, 8, 9, 16, 24, 32)
-binary = Path("target/release/inkstone")
+binary = Path("target/release/deepx-infer")
 
 
 def read_trials(path):
@@ -94,7 +94,7 @@ def run(store, directory, calibrate, trial):
             configure(minimum)
             output = directory / f"minimum-{minimum}.log"
             with output.open("xb") as stream:
-                result = subprocess.run(command, env={**os.environ, "INKSTONE_BENCHMARK_STORE": str(store)},
+                result = subprocess.run(command, env={**os.environ, "DEEPX_INFER_BENCHMARK_STORE": str(store)},
                                         stdout=stream, stderr=subprocess.STDOUT)
             output.with_suffix(".exit").write_text(str(result.returncode))
             result.check_returncode()

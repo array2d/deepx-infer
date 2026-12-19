@@ -57,7 +57,7 @@ inference = arguments.model / "inference"
 sys.path.insert(0, str(inference))
 from engram import EngramLayout, NgramHashState
 
-binary = Path("target/release/inkstone")
+binary = Path("target/release/deepx-infer")
 tokenizer = arguments.model / "tokenizer.json"
 vocabulary = Vocabulary(tokenizer)
 configuration = json.loads((inference / "config.json").read_text())

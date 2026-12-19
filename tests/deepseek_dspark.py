@@ -139,7 +139,7 @@ def verify(source):
                 subprocess.run(["cargo", "test", "--release", "--locked", "--lib",
                                 "nn::modules::transformer::deepseek::dspark::history::synthetic_checkpoint",
                                 "--", "--ignored", "--exact", "--nocapture"],
-                               env=dict(os.environ, INKSTONE_BENCHMARK_STORE=str(store)), check=True)
+                               env=dict(os.environ, DEEPX_INFER_BENCHMARK_STORE=str(store)), check=True)
             finally:
                 owner.terminate()
                 owner.wait(timeout=30)

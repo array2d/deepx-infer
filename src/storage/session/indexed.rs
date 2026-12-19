@@ -434,7 +434,7 @@ mod tests {
     fn sealed_segments_survive_fork_and_owner_exit() -> Result<()> {
         let length = SEGMENT_ROWS * 2;
         let tokens = vec![3; length + 1];
-        if let Some(path) = std::env::var_os("INKSTONE_SEGMENT_READER") {
+        if let Some(path) = std::env::var_os("DEEPX_INFER_SEGMENT_READER") {
             let mut reader = Store::open(std::path::Path::new(&path))?;
             let mut copy = Session::start(&mut reader, "copy", &tokens, length + 2, LAYOUT, true)?;
             assert_eq!(copy.position(), length);
@@ -455,7 +455,7 @@ mod tests {
                 }
             }
             copy.commit(&mut reader)?;
-            if std::env::var_os("INKSTONE_OWNER_LIVE").is_some() {
+            if std::env::var_os("DEEPX_INFER_OWNER_LIVE").is_some() {
                 assert_eq!(hits, 10);
             }
             return Ok(());
@@ -529,9 +529,9 @@ mod tests {
                     "storage::session::indexed::tests::sealed_segments_survive_fork_and_owner_exit",
                     "--nocapture",
                 ])
-                .env("INKSTONE_SEGMENT_READER", directory.path());
+                .env("DEEPX_INFER_SEGMENT_READER", directory.path());
             if live {
-                command.env("INKSTONE_OWNER_LIVE", "1");
+                command.env("DEEPX_INFER_OWNER_LIVE", "1");
             }
             ensure!(command.status()?.success(), "segment reader failed");
             Ok(())

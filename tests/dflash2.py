@@ -47,7 +47,7 @@ def kernels():
 
 
 def verify(store):
-    binary = "target/release/inkstone"
+    binary = "target/release/deepx-infer"
     prompt = "<|im_start|>user\n用中文简要解释为什么月亮有圆缺。<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     def configure(name, value):
         subprocess.run([binary, "configure", store, "/inference/decoding/" + name, str(value)], check=True)

@@ -221,6 +221,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepx-infer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "half",
+ "memmap2",
+ "rand",
+ "regex-automata",
+ "regex-syntax",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tiny_http",
+ "tokenizers",
+]
+
+[[package]]
 name = "derive_builder"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -363,26 +383,6 @@ name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
-
-[[package]]
-name = "inkstone"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "half",
- "memmap2",
- "rand",
- "regex-automata",
- "regex-syntax",
- "safetensors",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tiny_http",
- "tokenizers",
-]
 
 [[package]]
 name = "itertools"

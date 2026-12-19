@@ -10,7 +10,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("model", type=Path)
 parser.add_argument("--loader", default="qwen3")
 arguments = parser.parse_args()
-binary = Path("target/release/inkstone")
+binary = Path("target/release/deepx-infer")
 prompt = ", ".join(str(number) for number in range(1, 44)) + ","
 rates = []
 

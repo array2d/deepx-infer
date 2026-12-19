@@ -107,7 +107,7 @@ fn compare(
 }
 
 fn engine() -> Result<Engine> {
-    let directory = std::env::var("INKSTONE_BENCHMARK_STORE")?;
+    let directory = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
     Engine::load(Store::open(Path::new(&directory))?)
 }
 

@@ -198,7 +198,7 @@ struct Publication {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn inkstone_model_load(
+unsafe extern "C" fn deepx_infer_model_load(
     request: *const c_char,
     response: *mut *const c_char,
 ) -> *mut Publication {
@@ -220,6 +220,6 @@ unsafe extern "C" fn inkstone_model_load(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn inkstone_model_close(publication: *mut Publication) {
+unsafe extern "C" fn deepx_infer_model_close(publication: *mut Publication) {
     drop(unsafe { Box::from_raw(publication) });
 }

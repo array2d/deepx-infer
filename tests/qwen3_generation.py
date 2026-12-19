@@ -48,7 +48,7 @@ def verify():
                 [dict(role="user", content=question)], tokenize=False, enable_thinking=False, add_generation_prompt=True
             )
             result = json.loads(subprocess.check_output([
-                "target/release/inkstone", "generate", store, str(index), "16", prompt
+                "target/release/deepx-infer", "generate", store, str(index), "16", prompt
             ]))
             tokens = tokenizer.encode(prompt, add_special_tokens=False)
             assert len(tokens) == result["prompt_tokens"]

@@ -10,7 +10,7 @@ parser.add_argument("tokenizer", type=Path)
 parser.add_argument("first_header", type=Path)
 parser.add_argument("second_header", type=Path)
 arguments = parser.parse_args()
-binary = Path("target/release/inkstone")
+binary = Path("target/release/deepx-infer")
 shards = [
     (arguments.first_header, 11_006_560, 24_719_106_144),
     (arguments.second_header, 192, 11_520_258_240),

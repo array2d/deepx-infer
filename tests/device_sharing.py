@@ -13,7 +13,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("model", type=Path)
 parser.add_argument("--loader", default="qwen3")
 arguments = parser.parse_args()
-binary = Path("target/release/inkstone")
+binary = Path("target/release/deepx-infer")
 
 
 def free_memory():

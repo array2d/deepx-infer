@@ -86,7 +86,7 @@ def verify():
     parser.add_argument("--share", action="store_true")
     arguments = parser.parse_args()
     index = json.loads((arguments.model / "model.safetensors.index.json").read_text())["weight_map"]
-    command = ["target/release/inkstone", "deepseek-experts", arguments.store]
+    command = ["target/release/deepx-infer", "deepseek-experts", arguments.store]
     if not arguments.resident:
         assert len(arguments.layers) == 1
         command.append(str(arguments.layers[0]))

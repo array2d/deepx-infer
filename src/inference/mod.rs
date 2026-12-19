@@ -370,7 +370,7 @@ mod tests {
     #[test]
     #[ignore = "requires an isolated benchmark on a published model"]
     fn fixed_batch_throughput() -> Result<()> {
-        let path = std::env::var("INKSTONE_BENCHMARK_STORE")?;
+        let path = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
         let mut engine = Engine::load(Store::open(std::path::Path::new(&path))?)?;
         let run = rand::random::<u64>();
         for batch in [1, 4, 8, 9, 16, 24, 32] {

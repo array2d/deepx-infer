@@ -16,7 +16,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("model", type=Path)
 parser.add_argument("--port", type=int, default=18087)
 arguments = parser.parse_args()
-binary = Path("target/release/inkstone")
+binary = Path("target/release/deepx-infer")
 tokenizer = AutoTokenizer.from_pretrained(arguments.model, local_files_only=True)
 reference = AutoModelForCausalLM.from_pretrained(
     arguments.model, local_files_only=True, torch_dtype=torch.float32, attn_implementation="eager"

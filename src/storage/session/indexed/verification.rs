@@ -16,7 +16,7 @@ use std::{env, path::Path, process::Command};
 const CONTEXT: usize = SEGMENT_ROWS * SEGMENTS;
 const HEADS: usize = 64;
 const REQUESTS: usize = 8;
-const DIRECTORY: &str = "INKSTONE_LONG_CONTEXT_TEST_DIRECTORY";
+const DIRECTORY: &str = "DEEPX_INFER_LONG_CONTEXT_TEST_DIRECTORY";
 
 unsafe extern "C" {
     fn attend_shared(
