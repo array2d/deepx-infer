@@ -21,7 +21,7 @@ def reference(query, history, sink):
 
 def verify_index(library):
     score = library.index_scores
-    score.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3
+    score.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 4
     values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda")
     codes = torch.randint(16, (65536, 128), dtype=torch.uint8, device="cuda")
     scales = torch.randint(124, 131, (65536, 4), dtype=torch.uint8, device="cuda")
@@ -38,11 +38,19 @@ def verify_index(library):
     for restricted, count in cases:
         output = torch.full((count + 1,), torch.nan, device="cuda")
         assert score(table.data_ptr(), query.data_ptr(), weights.data_ptr(), blocks.data_ptr(),
-                     output.data_ptr(), count, len(table), int(restricted)) == 0
+                     output.data_ptr(), count, len(table), int(restricted), 0) == 0
         reference = expected.view(-1, 8)[blocks].flatten() if restricted else expected
         torch.testing.assert_close(output[:count], reference[:count], rtol=0, atol=0)
         assert output[count].isnan()
-    print(len(cases), "sparse index cases passed")
+    for _, count in cases:
+        size = (count + 7) // 8
+        output = torch.full((size + 1,), torch.nan, device="cuda")
+        assert score(table.data_ptr(), query.data_ptr(), weights.data_ptr(), blocks.data_ptr(),
+                     output.data_ptr(), count, len(table), 0, 1) == 0
+        padded = torch.nn.functional.pad(expected[:count], (0, size * 8 - count), value=-torch.inf)
+        torch.testing.assert_close(output[:size], padded.view(-1, 8).amax(-1), rtol=0, atol=0)
+        assert output[size].isnan()
+    print(2 * len(cases), "sparse index cases passed")
 
 
 def verify_projections(library):

@@ -22,16 +22,18 @@ unsafe extern "C" {
         rows: i32,
         segments: i32,
         restricted: i32,
+        reduce_blocks: i32,
     ) -> i32;
 }
 
 fn quantize(row: &[f32; WIDTH]) -> impl Iterator<Item = (u8, [u8; 32])> {
     row.as_chunks::<32>().0.iter().map(|group| {
+        assert!(group.iter().all(|value| value.is_finite()));
         let maximum = group
             .iter()
             .map(|value| value.abs())
             .fold(6.0 * f32::MIN_POSITIVE, f32::max);
-        let exponent = ((maximum / 6.0).to_bits() - 1) / (1 << 23) + 1;
+        let exponent = (maximum / 6.0).to_bits().div_ceil(1 << 23);
         let scale = f32::from_bits(exponent << 23);
         let codes = group.map(|value| {
             let magnitude = value.abs() / scale;
@@ -85,6 +87,12 @@ impl Query {
     }
 }
 
+enum Search {
+    Rows,
+    Peaks,
+    Candidates,
+}
+
 pub struct Index {
     segments: Vec<DeviceMapping>,
     table: DeviceBuffer<u64>,
@@ -96,7 +104,7 @@ pub struct Index {
 
 pub struct Candidates<'a> {
     index: &'a mut Index,
-    blocks: Vec<i32>,
+    blocks: Vec<usize>,
     rows: usize,
 }
 
@@ -115,16 +123,9 @@ fn strongest(scores: &[f32], count: usize) -> Vec<usize> {
     positions
 }
 
-fn candidate_blocks(scores: &[f32]) -> Vec<i32> {
-    let mut peaks: Vec<_> = scores
-        .chunks(BLOCK_ROWS)
-        .map(|block| block.iter().copied().reduce(f32::max).unwrap())
-        .collect();
+fn candidate_blocks(mut peaks: Vec<f32>) -> Vec<usize> {
     *peaks.last_mut().unwrap() = f32::INFINITY;
     strongest(&peaks, BLOCKS)
-        .into_iter()
-        .map(|block| block as i32)
-        .collect()
 }
 
 impl Index {
@@ -140,7 +141,9 @@ impl Index {
         let mut table = DeviceBuffer::new(segments.len())?;
         table.upload(0, &addresses)?;
         Ok(Self {
-            scores: DeviceBuffer::new(SEGMENT_ROWS * segments.len())?,
+            scores: DeviceBuffer::new(
+                (SEGMENT_ROWS / BLOCK_ROWS * segments.len()).max(BLOCKS * BLOCK_ROWS),
+            )?,
             segments,
             table,
             query: DeviceBuffer::new(HEADS * WIDTH)?,
@@ -149,11 +152,18 @@ impl Index {
         })
     }
 
-    fn score(&mut self, rows: usize, query: &Query, restricted: bool) -> Result<Vec<f32>> {
+    fn score(&mut self, rows: usize, query: &Query, search: Search) -> Result<Vec<f32>> {
         ensure!(
-            (1..=self.scores.size).contains(&rows),
+            (1..=self.segments.len() * SEGMENT_ROWS).contains(&rows),
             "invalid index length {rows}"
         );
+        let reduce = matches!(search, Search::Peaks);
+        let count = if reduce {
+            rows.div_ceil(BLOCK_ROWS)
+        } else {
+            rows
+        };
+        assert!(count <= self.scores.size);
         self.query.upload(0, query.heads.as_flattened())?;
         self.weights.upload(0, &query.weights)?;
         check(unsafe {
@@ -165,10 +175,11 @@ impl Index {
                 self.scores.address,
                 rows.try_into()?,
                 self.segments.len().try_into()?,
-                restricted.into(),
+                matches!(search, Search::Candidates).into(),
+                reduce.into(),
             )
         })?;
-        let scores = self.scores.download(rows)?;
+        let scores = self.scores.download(count)?;
         ensure!(
             scores.iter().all(|score| score.is_finite()),
             "non-finite index score"
@@ -176,11 +187,40 @@ impl Index {
         Ok(scores)
     }
 
+    fn restrict(&mut self, visible: usize, blocks: Vec<usize>) -> Result<Candidates<'_>> {
+        let end = (blocks.last().unwrap() + 1) * BLOCK_ROWS;
+        let rows = blocks.len() * BLOCK_ROWS - end.saturating_sub(visible);
+        self.blocks.upload(
+            0,
+            &blocks.iter().map(|&block| block as i32).collect::<Vec<_>>(),
+        )?;
+        Ok(Candidates {
+            index: self,
+            blocks,
+            rows,
+        })
+    }
+
+    fn search(&mut self, visible: usize, query: &Query) -> Result<(Vec<usize>, Vec<f32>)> {
+        if visible <= SELECTED_ROWS * BLOCK_ROWS {
+            let scores = self.score(visible, query, Search::Rows)?;
+            let peaks = scores
+                .chunks(BLOCK_ROWS)
+                .map(|block| block.iter().copied().reduce(f32::max).unwrap())
+                .collect();
+            return Ok((strongest(&scores, SELECTED_ROWS), peaks));
+        }
+        let peaks = self.score(visible, query, Search::Peaks)?;
+        let blocks = strongest(&peaks, SELECTED_ROWS);
+        let rows = self.restrict(visible, blocks)?.select(query)?;
+        Ok((rows, peaks))
+    }
+
     pub fn select(&mut self, visible: usize, query: &Query) -> Result<Vec<usize>> {
-        Ok(strongest(
-            &self.score(visible, query, false)?,
-            SELECTED_ROWS,
-        ))
+        if visible <= SELECTED_ROWS {
+            return Ok((0..visible).collect());
+        }
+        Ok(self.search(visible, query)?.0)
     }
 
     pub fn shortlist(
@@ -188,27 +228,17 @@ impl Index {
         visible: usize,
         query: &Query,
     ) -> Result<(Vec<usize>, Candidates<'_>)> {
-        let scores = self.score(visible, query, false)?;
-        let blocks = candidate_blocks(&scores);
-        let rows = blocks.len() * BLOCK_ROWS - (visible.next_multiple_of(BLOCK_ROWS) - visible);
-        self.blocks.upload(0, &blocks)?;
-        Ok((
-            strongest(&scores, SELECTED_ROWS),
-            Candidates {
-                index: self,
-                blocks,
-                rows,
-            },
-        ))
+        let (selected, peaks) = self.search(visible, query)?;
+        Ok((selected, self.restrict(visible, candidate_blocks(peaks))?))
     }
 }
 
 impl Candidates<'_> {
     pub fn select(&mut self, query: &Query) -> Result<Vec<usize>> {
-        let scores = self.index.score(self.rows, query, true)?;
+        let scores = self.index.score(self.rows, query, Search::Candidates)?;
         Ok(strongest(&scores, SELECTED_ROWS)
             .into_iter()
-            .map(|slot| self.blocks[slot / BLOCK_ROWS] as usize * BLOCK_ROWS + slot % BLOCK_ROWS)
+            .map(|slot| self.blocks[slot / BLOCK_ROWS] * BLOCK_ROWS + slot % BLOCK_ROWS)
             .collect())
     }
 }
@@ -245,11 +275,15 @@ mod tests {
             assert_eq!(rows.last(), Some(&(length - 1)));
         }
         for length in [16383, 16384, 16385, 16392] {
-            let blocks = candidate_blocks(&scores[..length]);
+            let peaks = scores[..length]
+                .chunks(BLOCK_ROWS)
+                .map(|block| block.iter().copied().reduce(f32::max).unwrap())
+                .collect();
+            let blocks = candidate_blocks(peaks);
             assert_eq!(blocks.len(), BLOCKS);
-            assert_eq!(blocks[BLOCKS - 1], ((length - 1) / BLOCK_ROWS) as i32);
-            assert!(blocks.contains(&(BLOCKS as i32 - 1)));
-            assert_eq!(blocks.contains(&(BLOCKS as i32 - 2)), length <= 16384);
+            assert_eq!(blocks[BLOCKS - 1], (length - 1) / BLOCK_ROWS);
+            assert!(blocks.contains(&(BLOCKS - 1)));
+            assert_eq!(blocks.contains(&(BLOCKS - 2)), length <= 16384);
         }
     }
 }

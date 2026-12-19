@@ -158,6 +158,8 @@ fn verify(store: &mut Store) -> Result<()> {
         1024,
         1025,
         1026,
+        4097,
+        8194,
         16383,
         16384,
         16385,
@@ -251,6 +253,52 @@ fn verify(store: &mut Store) -> Result<()> {
             println!("source={source} layer={layer} lengths={lengths:?} matched");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn exact_ties_and_causal_cutoffs() -> Result<()> {
+    let packed = |value| {
+        let mut key = [0.; 128];
+        key[0] = value;
+        encode_key(&key)
+    };
+    let mut data = vec![packed(1.); SEGMENT];
+    data[4096] = packed(4.);
+    data[4097] = packed(6.);
+    data[16384] = packed(-2.);
+    data[16385] = packed(-16.);
+    let mut segment = DeviceMapping::allocate_bytes(data.len() * KEY_BYTES)?;
+    segment.upload_bytes(0, data.as_flattened())?;
+    let mut index = Index::new(vec![segment])?;
+    let positive = Query::new([[1.; 128]; 32], [1.; 32]);
+    let negative = Query::new([[-1.; 128]; 32], [1.; 32]);
+    assert!(index.select(0, &positive)?.is_empty());
+    for visible in [511, 512, 513, 4095, 4096] {
+        assert!(
+            index
+                .select(visible, &positive)?
+                .into_iter()
+                .eq(0..visible.min(512))
+        );
+    }
+    for visible in [4097, 4098, 16384, 16385] {
+        let selected = index.select(visible, &positive)?;
+        let end = visible.min(4098);
+        assert!(
+            selected
+                .into_iter()
+                .eq((0..(512 + 4096 - end)).chain(4096..end))
+        );
+    }
+    let (_, mut candidates) = index.shortlist(16385, &positive)?;
+    assert!(
+        candidates
+            .select(&negative)?
+            .into_iter()
+            .eq((0..511).chain([16384]))
+    );
+    assert!(index.select(SEGMENT + 1, &positive).is_err());
     Ok(())
 }
 

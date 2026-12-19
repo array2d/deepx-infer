@@ -3,7 +3,7 @@ from decoder import page_rows
 from quantization import decode_float4_e2m1
 
 batch = language.dynamic("batch")
-rows = language.dynamic("rows")
+outputs = language.dynamic("outputs")
 segments = language.dynamic("segments")
 
 
@@ -13,12 +13,15 @@ def index_scores(
     query: language.Tensor((32, 128), "float32"),
     weights: language.Tensor((32,), "float32"),
     blocks: language.Tensor((2048,), "int32"),
-    scores: language.Tensor((rows,), "float32"),
+    scores: language.Tensor((outputs,), "float32"),
+    rows: language.int32,
     restricted: language.int32,
+    reduce_blocks: language.int32,
 ):
     with language.Kernel(language.ceildiv(rows, 8), threads=256) as block:
         thread = language.get_thread_binding()
         lane = thread % 32
+        values = language.alloc_shared((8,), "float32")
         slot = block * 8 + thread // 32
         if slot < rows:
             row = language.if_then_else(restricted != 0, blocks[block] * 8 + thread // 32, slot)
@@ -36,7 +39,20 @@ def index_scores(
                     product[0] += query[head, part * 32 + lane] * key[part]
                 score[0] += weights[head] * language.max(0.0, language.warp_reduce_sum(product[0]))
             if lane == 0:
-                scores[slot] = language.Cast("float32", language.Cast("bfloat16", score[0]))
+                value = language.Cast("float32", language.Cast("bfloat16", score[0]))
+                if reduce_blocks != 0:
+                    values[thread // 32] = language.if_then_else(
+                        language.isnan(value) or language.isinf(value), language.infinity("float32"), value)
+                else:
+                    scores[slot] = value
+        if reduce_blocks != 0:
+            language.sync_threads()
+            if thread < 32:
+                value = language.if_then_else(thread < language.min(8, rows - block * 8),
+                                              values[thread % 8], -language.infinity("float32"))
+                peak = language.warp_reduce_max(value)
+                if thread == 0:
+                    scores[block] = peak
 
 
 @language.prim_func
@@ -122,8 +138,9 @@ def shared_attention(
 
 
 launch_attention = """
-extern "C" int index_scores(const uint64_t* table, const float* query, const float* weights, const int* blocks, float* scores, int rows, int segments, int restricted) {
-    index_scores_kernel<<<(rows + 7) / 8, 256>>>(blocks, query, scores, table, weights, restricted, rows, segments);
+extern "C" int index_scores(const uint64_t* table, const float* query, const float* weights, const int* blocks, float* scores, int rows, int segments, int restricted, int reduce_blocks) {
+    const int groups = (rows + 7) / 8;
+    index_scores_kernel<<<groups, 256, 8 * sizeof(float)>>>(blocks, query, scores, table, weights, reduce_blocks ? groups : rows, reduce_blocks, restricted, rows, segments);
     return cudaGetLastError();
 }
 extern "C" int cache_shared(const uint64_t* records, const float* keys, const float* compressed, uint64_t* history, int batch, int layer, int ratio, int source, int write_compressed) {
