@@ -10,11 +10,12 @@ def projection_float8(tile):
     groups = language.dynamic("groups")
     column_blocks = language.dynamic("column_blocks")
     row_blocks = language.dynamic("row_blocks")
+    partitions = language.dynamic("partitions")
 
     @language.prim_func
     def quantized(
         vector: language.Tensor((blocks, tile, groups, column_blocks, 32), "float32"),
-        result: language.Tensor((blocks, tile, groups, row_blocks, 32), "float32"),
+        result: language.Tensor((blocks, tile, partitions, groups, row_blocks, 32), "float32"),
         weight: language.Tensor((groups, row_blocks, 32, column_blocks, 32), "uint8"),
         scale: language.Tensor((groups, row_blocks, column_blocks), "uint8"),
     ):
@@ -40,7 +41,7 @@ def projection_float8(tile):
             for index in language.unroll(tile):
                 total[index] = language.warp_reduce_sum(total[index])
                 if lane == 0:
-                    result[block, index, group, row, offset] = language.Cast("float32", language.Cast("bfloat16", total[index]))
+                    result[block, index, 0, group, row, offset] = language.Cast("float32", language.Cast("bfloat16", total[index]))
 
     return quantized.with_attr("global_symbol", f"project_grouped_float8_{tile}")
 
@@ -339,22 +340,46 @@ extern "C" int quantize_vector(const float* source, float* result, int columns) 
     quantize_activation_kernel<<<columns / 32, 32>>>(result, source, columns);
     return cudaGetLastError();
 }
-extern "C" int project_grouped(const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch) {
+struct KernelChain {
+    cudaGraph_t graph;
+    cudaGraphNode_t previous;
+
+    cudaError_t append(const void* function, dim3 grid, int threads, void** arguments) {
+        if (!graph) return cudaLaunchKernel(function, grid, dim3(threads), arguments, 0, nullptr);
+        cudaKernelNodeParams parameters{};
+        parameters.func = const_cast<void*>(function);
+        parameters.gridDim = grid;
+        parameters.blockDim = dim3(threads);
+        parameters.kernelParams = arguments;
+        auto dependency = previous;
+        return cudaGraphAddKernelNode(&previous, graph, dependency ? &dependency : nullptr, dependency ? 1 : 0, &parameters);
+    }
+};
+extern "C" int append_quantization(KernelChain* chain, const float* source, float* result, int columns) {
+    void* arguments[] = {&result, &source, &columns};
+    return chain->append(reinterpret_cast<const void*>(quantize_activation_kernel), dim3(columns / 32), 32, arguments);
+}
+extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch, int partitions) {
     const int stripes = rows / groups / 4;
     int row_blocks = stripes / 8;
     int column_blocks = columns / 32;
     const void* kernels[] = {""" + ", ".join(f"reinterpret_cast<const void*>(project_grouped_float8_{tile}_kernel)" for tile in range(1, 9)) + """};
-    while (batch) {
-        int tile = batch < 8 ? batch : 8;
-        int blocks = batch / tile;
-        void* arguments[] = {&output, &scale, &input, &weight, &blocks, &column_blocks, &groups, &row_blocks};
-        auto status = cudaLaunchKernel(kernels[tile - 1], dim3(stripes, blocks, groups), dim3(128), arguments, 0, nullptr);
+    for (int start = 0; start < batch;) {
+        int remaining = batch - start;
+        int tile = remaining < 8 ? remaining : 8;
+        int blocks = remaining / tile;
+        auto* destination = output + start * rows * partitions;
+        auto* vector = input + start * columns * groups;
+        void* arguments[] = {&destination, &scale, &vector, &weight, &blocks, &column_blocks, &groups, &partitions, &row_blocks};
+        auto status = chain->append(kernels[tile - 1], dim3(stripes, blocks, groups), 128, arguments);
         if (status != cudaSuccess) return status;
-        output += blocks * tile * rows;
-        input += blocks * tile * columns * groups;
-        batch -= blocks * tile;
+        start += blocks * tile;
     }
     return cudaSuccess;
+}
+extern "C" int project_grouped(const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch) {
+    KernelChain chain{};
+    return append_grouped(&chain, weight, scale, input, output, rows, columns, groups, batch, 1);
 }
 extern "C" int project_routed(const uint64_t* records, const void* input, float* output, int part, int assignments, int batch) {
     if (part == 1) routed_down_kernel<<<5120, 32>>>(records, output, static_cast<const float*>(input), assignments, batch, part);

@@ -40,16 +40,18 @@ def main():
     rows = commands.add_parser("engram-rows")
     rows.add_argument("tokenizer", type=Path)
     rows.add_argument("tokens", type=json.loads)
+    commands.add_parser("attention").add_argument("store", type=Path)
     resident = commands.add_parser("resident")
     resident.add_argument("store", type=Path)
     resident.add_argument("layer", type=int, nargs="?")
     arguments = parser.parse_args()
     match arguments.command:
-        case "resident":
+        case "resident" | "attention":
             shutdown = {signal.SIGINT, signal.SIGTERM}
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
             signal.pthread_sigmask(signal.SIG_BLOCK, shutdown)
-            with publication("resident", store=arguments.store, layer=arguments.layer) as result:
+            fields = vars(arguments).copy()
+            with publication(fields.pop("command"), **fields) as result:
                 print(json.dumps(result), flush=True)
                 signal.sigwait(shutdown)
             return

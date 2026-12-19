@@ -59,6 +59,9 @@ enum Request {
         tokenizer: PathBuf,
         tokens: Vec<u32>,
     },
+    Attention {
+        store: PathBuf,
+    },
     Resident {
         store: PathBuf,
         layer: Option<usize>,
@@ -155,6 +158,11 @@ impl Request {
                     serde_json::to_value(deepseek::engram::rows(&mapping, &tokens)?)?,
                     None,
                 ));
+            }
+            Self::Attention { store } => {
+                let mut store = Store::open(&store)?;
+                let report = deepseek::loader::attention(&mut store)?;
+                return Ok((report, Some(store)));
             }
             Self::Resident { store, layer } => {
                 let mut store = Store::open(&store)?;

@@ -1,5 +1,5 @@
 use super::Store;
-use crate::storage::cuda_memory::{initialize, upload};
+use crate::storage::cuda_memory::{current_device, initialize, select, synchronize, upload};
 use anyhow::{Result, ensure};
 use std::{
     ffi::{CString, c_char, c_int, c_void},
@@ -13,6 +13,12 @@ struct Mapping {
 }
 
 unsafe extern "C" {
+    fn share_device_mapping(
+        address: *const f32,
+        bytes: usize,
+        peers: *const i32,
+        count: i32,
+    ) -> i32;
     fn kvspaceDeviceAllocate(length: u64, mapping: *mut *mut Mapping) -> c_int;
     fn kvspaceDevicePublish(
         store: *mut c_void,
@@ -29,7 +35,7 @@ unsafe extern "C" {
     fn kvspaceDeviceClose(mapping: *mut Mapping) -> c_int;
 }
 
-pub struct DeviceMapping(NonNull<Mapping>);
+pub struct DeviceMapping(NonNull<Mapping>, i32);
 
 impl DeviceMapping {
     pub fn allocate(elements: usize) -> Result<Self> {
@@ -37,14 +43,14 @@ impl DeviceMapping {
     }
 
     pub fn allocate_bytes(bytes: usize) -> Result<Self> {
-        initialize()?;
+        let device = initialize()?;
         let mut mapping = ptr::null_mut();
         let status = unsafe { kvspaceDeviceAllocate(bytes as u64, &mut mapping) };
         ensure!(
             status == 0,
             "allocate {bytes} device bytes returned {status}"
         );
-        Ok(Self(NonNull::new(mapping).unwrap()))
+        Ok(Self(NonNull::new(mapping).unwrap(), device))
     }
 
     pub fn address(&self) -> *mut f32 {
@@ -57,6 +63,27 @@ impl DeviceMapping {
 
     pub fn bytes(&self) -> usize {
         unsafe { self.0.as_ref().length as usize }
+    }
+
+    pub(crate) fn share(&self, peers: &[i32]) -> Result<()> {
+        if peers.is_empty() {
+            return Ok(());
+        }
+        assert!(peers.len() <= 8);
+        synchronize()?;
+        let status = unsafe {
+            share_device_mapping(
+                self.address(),
+                self.bytes(),
+                peers.as_ptr(),
+                peers.len().try_into()?,
+            )
+        };
+        ensure!(
+            status == 0,
+            "map device memory on {peers:?} returned {status}"
+        );
+        Ok(())
     }
 
     pub fn upload(&mut self, offset: usize, values: &[f32]) -> Result<()> {
@@ -92,7 +119,10 @@ impl DeviceMapping {
 
 impl Drop for DeviceMapping {
     fn drop(&mut self) {
+        let previous = current_device().expect("current CUDA device");
+        select(self.1).expect("select mapping device");
         let status = unsafe { kvspaceDeviceClose(self.0.as_ptr()) };
+        select(previous).expect("restore CUDA device");
         if status != 0 {
             eprintln!("close device mapping returned {status}");
         }
@@ -105,14 +135,14 @@ impl Store {
     }
 
     pub fn open_device_bytes(&mut self, key: &str, bytes: usize) -> Result<Option<DeviceMapping>> {
-        initialize()?;
+        let device = initialize()?;
         let name = CString::new(key)?;
         let mut mapping = ptr::null_mut();
         let status =
             unsafe { kvspaceDeviceOpen(self.handle.as_ptr(), name.as_ptr(), &mut mapping) };
         match status {
             0 => {
-                let mapping = DeviceMapping(NonNull::new(mapping).unwrap());
+                let mapping = DeviceMapping(NonNull::new(mapping).unwrap(), device);
                 ensure!(
                     unsafe { mapping.0.as_ref().length } == bytes as u64,
                     "invalid device length for {key}"

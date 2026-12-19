@@ -31,6 +31,7 @@ pub fn attention_kernel(width: usize) -> Result<Attention> {
 
 pub struct DeviceHistory {
     pub pages: Vec<DeviceMapping>,
+    readers: std::cell::OnceCell<Vec<i32>>,
     addresses: DeviceBuffer<u64>,
     pub(crate) layers: usize,
     stride: usize,
@@ -43,10 +44,23 @@ impl DeviceHistory {
         addresses.upload(0, &pointers)?;
         Ok(Self {
             pages,
+            readers: std::cell::OnceCell::new(),
             addresses,
             layers,
             stride,
         })
+    }
+
+    pub(crate) fn share(&self, peers: &[i32]) -> Result<()> {
+        if let Some(readers) = self.readers.get() {
+            assert_eq!(readers, peers);
+            return Ok(());
+        }
+        for page in &self.pages {
+            page.share(peers)?;
+        }
+        self.readers.set(peers.to_vec()).unwrap();
+        Ok(())
     }
 
     pub(crate) fn table(&self) -> u64 {

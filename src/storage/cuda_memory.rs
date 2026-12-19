@@ -5,6 +5,7 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn cudaGetDevice(device: *mut c_int) -> c_int;
     fn cudaSetDevice(device: c_int) -> c_int;
     fn cudaDeviceGetPCIBusId(identity: *mut c_char, length: c_int, device: c_int) -> c_int;
     fn cudaDeviceCanAccessPeer(available: *mut c_int, device: c_int, peer: c_int) -> c_int;
@@ -83,8 +84,40 @@ pub fn connect(devices: &[i32]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn initialize() -> Result<()> {
-    check(unsafe { cudaFree(ptr::null_mut()) })
+pub(crate) fn current_device() -> Result<i32> {
+    let mut device = 0;
+    check(unsafe { cudaGetDevice(&mut device) })?;
+    Ok(device)
+}
+
+pub(crate) fn initialize() -> Result<i32> {
+    check(unsafe { cudaFree(ptr::null_mut()) })?;
+    current_device()
+}
+
+pub(crate) fn synchronize() -> Result<()> {
+    check(unsafe { cudaStreamSynchronize(ptr::null_mut()) })
+}
+
+pub(crate) fn copy_shard(
+    destination: &super::DeviceMapping,
+    offset: usize,
+    source: &[(*const u8, usize)],
+) -> Result<()> {
+    let mut cursor = offset;
+    for &(address, bytes) in source {
+        assert!(cursor + bytes <= destination.bytes());
+        check(unsafe {
+            cudaMemcpy(
+                destination.address().cast::<u8>().add(cursor).cast(),
+                address.cast(),
+                bytes,
+                3,
+            )
+        })?;
+        cursor += bytes;
+    }
+    synchronize()
 }
 
 pub(crate) unsafe fn upload<T>(destination: *mut T, source: &[T]) -> Result<()> {
@@ -168,7 +201,7 @@ impl<T: bytemuck::Pod> DeviceBuffer<T> {
     pub(crate) fn host_mut(&mut self, length: usize) -> Result<&mut [T]> {
         assert!(length <= self.size);
         let host = self.host.unwrap();
-        check(unsafe { cudaStreamSynchronize(ptr::null_mut()) })?;
+        synchronize()?;
         Ok(unsafe { std::slice::from_raw_parts_mut(host.as_ptr(), length) })
     }
 }

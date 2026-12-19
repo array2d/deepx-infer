@@ -6,6 +6,12 @@ pub(crate) type Stream = *mut c_void;
 pub(crate) type Handle = *mut c_void;
 
 unsafe extern "C" {
+    fn cudaGraphAddEmptyNode(
+        node: *mut Handle,
+        graph: Handle,
+        dependencies: *const Handle,
+        count: usize,
+    ) -> i32;
     fn cudaGraphCreate(graph: *mut Handle, flags: u32) -> i32;
     fn cudaStreamCreateWithFlags(stream: *mut Stream, flags: u32) -> i32;
     fn cudaStreamBeginCapture(stream: Stream, mode: i32) -> i32;
@@ -31,6 +37,19 @@ impl Graph {
         }
         result?;
         Ok(Self(executable))
+    }
+
+    pub(crate) fn join(graph: Handle, dependencies: &[Handle]) -> Result<Handle> {
+        let mut barrier = null_mut();
+        check(unsafe {
+            cudaGraphAddEmptyNode(
+                &mut barrier,
+                graph,
+                dependencies.as_ptr(),
+                dependencies.len(),
+            )
+        })?;
+        Ok(barrier)
     }
 
     pub(crate) fn define(nodes: impl FnOnce(Handle) -> Result<()>) -> Result<Self> {

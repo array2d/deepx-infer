@@ -185,6 +185,13 @@ pub struct Experts {
 }
 
 impl Experts {
+    pub(super) fn devices(&self) -> Vec<i32> {
+        self.workers
+            .iter()
+            .map(|worker| worker.partition.device)
+            .collect()
+    }
+
     pub(super) fn primary(&self) -> i32 {
         self.workers[0].partition.device
     }

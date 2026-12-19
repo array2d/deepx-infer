@@ -89,7 +89,7 @@ impl Decoder {
         }
         Ok(Self {
             projections,
-            attention: Attention::new(store)?,
+            attention: Attention::new(store, experts.devices())?,
             streams: Streams::load(store)?,
             memory,
             inputs: DeviceBuffer::mapped(6144 * engram::LAYERS.len())?,
@@ -135,7 +135,7 @@ impl TransformerDecoder for Decoder {
         if logits > self.logits.size {
             self.logits = DeviceBuffer::mapped(logits)?;
         }
-        let extent = batch * 64 * 512;
+        let extent = batch * 5 * WIDTH;
         work.reserve(extent, extent)?;
         let elements = batch * 6144;
         let length = elements * engram::LAYERS.len();
@@ -204,8 +204,7 @@ impl TransformerDecoder for Decoder {
                 }
                 let output = if branch == 0 {
                     self.attention
-                        .forward(work, &self.projections, layer, batch)?;
-                    &work.input
+                        .forward(work, &self.projections, layer, batch)?
                 } else {
                     measure!("experts");
                     self.experts.select_device(layer, batch)?;

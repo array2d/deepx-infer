@@ -215,12 +215,12 @@ def cache_shared(
 
 @language.prim_func
 def shared_attention(
-    query: language.Tensor((batch, 64, 512), "float32"),
+    query: language.Tensor((batch, heads, 512), "float32"),
     history: language.Tensor((batch, 641), "uint64"),
-    sink: language.Tensor((64,), "float32"),
-    result: language.Tensor((batch, 64, 512), "float32"),
+    sink: language.Tensor((heads,), "float32"),
+    result: language.Tensor((batch, heads, 512), "float32"),
 ):
-    with language.Kernel(64, batch, threads=32) as (head, sample):
+    with language.Kernel(heads, batch, threads=32) as (head, sample):
         length = language.Cast("int32", history[sample, 0])
         lane = language.get_thread_binding()
         maximum = language.alloc_local((1,), "float32")
@@ -260,7 +260,44 @@ def shared_attention(
             result[sample, head, index * 32 + lane] = language.Cast("float32", language.Cast("bfloat16", output[index] / denominator[0]))
 
 
+partitions = language.dynamic("partitions")
+
+
+@language.prim_func
+def gather_projection(
+    source: language.Tensor((batch, width), "float32"),
+    destinations: language.Tensor((partitions,), "uint64"),
+    rank: language.int32,
+):
+    with language.Kernel(width // 32, batch, threads=32) as (group, sample):
+        column = group * 32 + language.get_thread_binding()
+        value = quantized_lane(source[sample, column])
+        for target in language.serial(partitions):
+            destination = language.make_tensor_from_addr(destinations[target], (batch, partitions, width), "float32")
+            destination[sample, rank, column] = value
+
+
 launch_attention = """
+#include <cuda.h>
+extern "C" int share_device_mapping(const void* address, size_t bytes, const int* peers, int count) {
+    CUmemAllocationProp properties{};
+    properties.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    properties.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    properties.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+    auto status = cuCtxGetDevice(&properties.location.id);
+    if (status != CUDA_SUCCESS) return status;
+    size_t granularity;
+    status = cuMemGetAllocationGranularity(&granularity, &properties, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+    if (status != CUDA_SUCCESS) return status;
+    CUmemAccessDesc access[8]{};
+    for (int index = 0; index < count; ++index) {
+        access[index].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access[index].location.id = peers[index];
+        access[index].flags = CU_MEM_ACCESS_FLAGS_PROT_READ;
+    }
+    size_t capacity = (bytes + granularity - 1) / granularity * granularity;
+    return cuMemSetAccess(reinterpret_cast<CUdeviceptr>(address), capacity, access, count);
+}
 extern "C" int normalize_projection(float* values, const float* gain, int batch, int width) {
     normalize_projection_kernel<<<batch, 128, width * sizeof(float)>>>(gain, values, batch, width);
     return cudaGetLastError();
@@ -288,7 +325,23 @@ extern "C" int cache_shared(const uint64_t* records, const float* keys, const fl
     return cudaGetLastError();
 }
 extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int batch) {
-    shared_attention_kernel<<<dim3(64, batch), 32>>>(history, query, result, sink, batch);
+    shared_attention_kernel<<<dim3(64, batch), 32>>>(history, query, result, sink, batch, 64);
     return cudaGetLastError();
+}
+extern "C" int append_rotation(KernelChain* chain, float* queries, const float* rotations, const uint64_t* records,
+                               int batch, int heads, float direction) {
+    int offset = 0;
+    void* arguments[] = {&queries, &records, &rotations, &batch, &direction, &heads, &offset};
+    return chain->append(reinterpret_cast<const void*>(rotate_heads_kernel), dim3(heads, batch), 32, arguments);
+}
+extern "C" int append_attention(KernelChain* chain, const float* query, const uint64_t* history, const float* sink,
+                                float* result, int batch, int heads) {
+    void* arguments[] = {&history, &query, &result, &sink, &batch, &heads};
+    return chain->append(reinterpret_cast<const void*>(shared_attention_kernel), dim3(heads, batch), 32, arguments);
+}
+extern "C" int append_gather(KernelChain* chain, const float* source, const uint64_t* destinations,
+                             int batch, int partitions, int rank, int width) {
+    void* arguments[] = {&destinations, &source, &batch, &partitions, &rank, &width};
+    return chain->append(reinterpret_cast<const void*>(gather_projection_kernel), dim3(width / 32, batch), 32, arguments);
 }
 """

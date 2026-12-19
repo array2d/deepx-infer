@@ -1,5 +1,6 @@
 use super::{
     experts::{COUNT, INTERMEDIATE, WIDTH, partitions},
+    parallel,
     structure::Tensor,
 };
 use crate::{
@@ -140,5 +141,23 @@ pub fn resident(store: &mut Store, only: Option<usize>) -> Result<serde_json::Va
     } else {
         0
     };
-    Ok(serde_json::json!({"devices":report,"projection_bytes":projection_bytes}))
+    let attention_bytes = if projection_bytes > 0 {
+        let placement: Vec<_> = devices.iter().map(|part| part.device).collect();
+        cuda_memory::connect(&placement)?;
+        parallel::publish(store, &placement, layers.len())?
+    } else {
+        0
+    };
+    Ok(
+        serde_json::json!({"devices":report,"projection_bytes":projection_bytes,"attention_bytes":attention_bytes}),
+    )
+}
+
+pub fn attention(store: &mut Store) -> Result<serde_json::Value> {
+    let (partitions, layers) = partitions(store, None)?;
+    let devices: Vec<_> = partitions.iter().map(|part| part.device).collect();
+    let _guard = store.lock("device-weights")?;
+    cuda_memory::connect(&devices)?;
+    let bytes = parallel::publish(store, &devices, layers.len())?;
+    Ok(serde_json::json!({"devices":devices,"attention_bytes":bytes}))
 }

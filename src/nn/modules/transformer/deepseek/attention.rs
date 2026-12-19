@@ -3,6 +3,7 @@ use super::super::{TokenBlock, Workspace};
 use super::text::{normalize, round};
 use super::{
     experts::{LAYERS, WIDTH},
+    parallel::{Inputs, ParallelAttention},
     projection::{Projections, SOURCES, quantize},
     text::vector,
 };
@@ -13,9 +14,9 @@ use crate::storage::{
 use anyhow::Result;
 
 pub(super) const CONTEXT: usize = 512;
-const HEAD: usize = 512;
+pub(super) const HEAD: usize = 512;
 pub(super) const PAIRED_WIDTH: usize = (SOURCES.len() - 1) * 2 * HEAD;
-const LATENT: usize = 1280;
+pub(super) const LATENT: usize = 1280;
 const HISTORY: usize = 1 + 128 + super::index::SELECTED_ROWS;
 
 unsafe extern "C" {
@@ -61,13 +62,6 @@ unsafe extern "C" {
         direction: f32,
         offset: i32,
     ) -> i32;
-    fn attend_shared(
-        query: *const f32,
-        history: *const u64,
-        sink: *const f32,
-        result: *mut f32,
-        batch: i32,
-    ) -> i32;
 }
 
 fn rotations(position: usize, compressed: bool) -> [f32; 64] {
@@ -107,6 +101,7 @@ fn rotate(row: &mut [f32], pairs: &[f32; 64]) {
 }
 
 pub(super) struct Attention {
+    parallel: ParallelAttention,
     sink: DeviceBuffer,
     records: DeviceBuffer<u64>,
     query_gain: DeviceBuffer,
@@ -120,7 +115,7 @@ pub(super) struct Attention {
 }
 
 impl Attention {
-    pub(super) fn new(store: &mut Store) -> Result<Self> {
+    pub(super) fn new(store: &mut Store, devices: Vec<i32>) -> Result<Self> {
         let mut sink = DeviceBuffer::new(LAYERS * 64)?;
         let mut query_gain = DeviceBuffer::new(LAYERS * LATENT)?;
         let mut key_gain = DeviceBuffer::new(LAYERS * HEAD)?;
@@ -152,6 +147,7 @@ impl Attention {
         let mut rotations = DeviceBuffer::new(CONTEXT * 128)?;
         rotations.upload(0, angles.as_flattened())?;
         Ok(Self {
+            parallel: ParallelAttention::load(store, devices, LAYERS)?,
             sink,
             records: DeviceBuffer::mapped(2)?,
             query_gain,
@@ -167,6 +163,7 @@ impl Attention {
 
     pub(super) fn prepare(&mut self, blocks: &[TokenBlock<'_>]) -> Result<()> {
         let batch = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
+        self.parallel.reserve(batch)?;
         if batch * HISTORY > self.addresses.size {
             self.addresses = DeviceBuffer::new(batch * HISTORY)?;
             self.records = DeviceBuffer::mapped(batch * 2)?;
@@ -183,6 +180,7 @@ impl Attention {
                 block.positions().end <= CONTEXT,
                 "attention position outside rotation table"
             );
+            block.session.history.share(&self.parallel.devices[1..])?;
             let table = block.session.history.table();
             for position in block.positions() {
                 *rows.next().unwrap() = [table, position as u64];
@@ -198,7 +196,7 @@ impl Attention {
         projections: &Projections,
         layer: usize,
         batch: usize,
-    ) -> Result<()> {
+    ) -> Result<&DeviceBuffer> {
         measure!("attention");
         let root = format!("layers/{layer}/attn");
         let elements = batch * WIDTH;
@@ -274,10 +272,10 @@ impl Attention {
             &mut self.keys,
             elements,
         )?;
-        let latent = projections.project(
+        projections.project(
             &format!("{root}/wq_a"),
             &work.input,
-            &mut work.output,
+            &mut self.parallel.latent,
             elements,
         )?;
         check(unsafe {
@@ -315,54 +313,24 @@ impl Attention {
                 )
             })?;
         }
-        std::mem::swap(&mut work.input, &mut work.output);
         check(unsafe {
             normalize_projection(
-                work.input.address,
+                self.parallel.latent.address,
                 self.query_gain.address.add(layer * LATENT),
                 count,
                 LATENT as i32,
             )
         })?;
-        let length = projections.forward_device(work, &format!("{root}/wq_b"), latent)?;
-        {
-            measure!("attention_batch");
-            check(unsafe {
-                rotate_heads(
-                    work.input.address,
-                    rotations,
-                    self.records.address,
-                    count,
-                    64,
-                    1.0,
-                    0,
-                )
-            })?;
-            check(unsafe {
-                attend_shared(
-                    work.input.address,
-                    self.addresses.address,
-                    self.sink.address.add(layer * 64),
-                    work.output.address,
-                    count,
-                )
-            })?;
-            check(unsafe {
-                rotate_heads(
-                    work.output.address,
-                    rotations,
-                    self.records.address,
-                    count,
-                    64,
-                    -1.0,
-                    0,
-                )
-            })?;
-            std::mem::swap(&mut work.input, &mut work.output);
-        }
-        let length = projections.forward_device(work, &format!("{root}/wo_a"), length)?;
-        projections.forward_device(work, &format!("{root}/wo_b"), length)?;
-        Ok(())
+        self.parallel.forward(Inputs {
+            projections,
+            layer,
+            batch: count,
+            rotations,
+            records: self.records.address,
+            history: self.addresses.address,
+            sink: self.sink.address.wrapping_add(layer * 64),
+        })?;
+        Ok(&self.parallel.output)
     }
 }
 

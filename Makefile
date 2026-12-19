@@ -21,7 +21,7 @@ target/libinference.so: tilelang_kernels/projection_attention.py tilelang_kernel
 	mkdir -p target
 	$(PYTHON) $<
 	root=$$($(PYTHON) -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("tilelang").origin).parent)') && \
-	$(CUDA_HOME)/bin/nvcc --shared --cudart shared -Xcompiler -fPIC -arch=native -O3 -std=c++17 -I$$root/src -I$$root/3rdparty/cutlass/include target/inference.cu -o $@
+	$(CUDA_HOME)/bin/nvcc --shared --cudart shared -Xcompiler -fPIC -arch=native -O3 -std=c++17 -I$$root/src -I$$root/3rdparty/cutlass/include target/inference.cu -l:libcuda.so.1 -o $@
 
 test: target/libinference.so $(KVSPACE_LIBRARY)/libkvspace.so.2
 	cargo test --locked --release

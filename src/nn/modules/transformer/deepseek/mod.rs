@@ -6,6 +6,7 @@ pub mod experts;
 pub mod index;
 pub mod loader;
 mod mixing;
+mod parallel;
 mod projection;
 pub mod structure;
 pub(super) mod text;

@@ -63,6 +63,20 @@ def verify_transfers(step):
         assert measurements["dispatch_metadata_write"]["bytes"] > 0
 
 
+def attention_logical_bytes(positions, partitions):
+    remote = partitions - 1
+    remote_heads = 64 * remote // partitions
+    layers = 40 * positions
+    rows = sum(40 * min(length, 128) + 18 * (length // 2) + 20 * length
+               for length in range(1, positions + 1))
+    return dict(latent_read=layers * remote * 1280 * 4,
+                history_read=rows * remote_heads * 2 * 512 * 4,
+                rotation_read=layers * remote_heads * 2 * 64 * 4,
+                sink_read=layers * remote_heads * 4,
+                gather_write=layers * remote * 8192 * 4,
+                output_write=layers * remote * 5120 * 4 // partitions)
+
+
 def communication(steps):
     transfers = summarize(steps)["transfer_bytes"]
     partitions = steps[0]["inclusive"]["routed_experts"]["calls"] // 40
@@ -70,7 +84,8 @@ def communication(steps):
     mesh = transfers["dispatch_stripe_write"] + transfers["combine_stripe_read"]
     per_owner = transfers["combine_stripe_read"] // (partitions - 1) if partitions > 1 else 0
     primary = stripes + per_owner + per_owner // 2
-    return dict(primary_tensor_bytes=primary, other_peer_tensor_bytes=stripes + mesh - primary,
+    return dict(attention_logical_bytes=attention_logical_bytes(sum(step["positions"] for step in steps), partitions),
+                primary_tensor_bytes=primary, other_peer_tensor_bytes=stripes + mesh - primary,
                 all_tensor_bytes=stripes + mesh, previous_primary_tensor_bytes=2 * per_owner * partitions,
                 primary_metadata_bytes=transfers["dispatch_metadata_write"])
 

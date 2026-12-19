@@ -2,6 +2,7 @@ use super::{
     computation::quantize_vector,
     engram,
     experts::{LAYERS, WIDTH},
+    parallel,
     structure::Tensor,
 };
 use crate::{
@@ -56,13 +57,10 @@ fn layout() -> BTreeMap<String, Matrix> {
     insert("head".into(), VOCABULARY, WIDTH, 1, Dtype::BF16);
     for layer in 0..LAYERS {
         let root = format!("layers/{layer}");
-        for (name, rows, columns, groups) in [
-            ("wq_a", 1280, WIDTH, 1),
-            ("wq_b", 32768, 1280, 1),
-            ("wkv", 512, WIDTH, 1),
-            ("wo_a", 8192, 4096, 8),
-            ("wo_b", WIDTH, 8192, 1),
-        ] {
+        for (name, rows, columns, groups) in [("wq_a", 1280, WIDTH, 1), ("wkv", 512, WIDTH, 1)]
+            .into_iter()
+            .chain(parallel::MATRICES)
+        {
             insert(
                 format!("{root}/attn/{name}"),
                 rows,
@@ -206,22 +204,18 @@ impl Projections {
             .max(input.len() / (matrix.groups * matrix.columns) * matrix.rows);
         work.reserve(extent, extent)?;
         work.input.upload(0, input)?;
-        let length = self.forward_device(work, name, input.len())?;
-        work.input.download(length)
+        if matrix.dtype == Dtype::F8_E4M3 {
+            quantize(work, input.len())?;
+        }
+        let length = self.project(name, &work.input, &mut work.output, input.len())?;
+        work.output.download(length)
     }
 
-    pub(super) fn forward_device(
-        &self,
-        work: &mut Workspace,
-        name: &str,
-        elements: usize,
-    ) -> Result<usize> {
-        if self.0[name].0.dtype == Dtype::F8_E4M3 {
-            quantize(work, elements)?;
-        }
-        let length = self.project(name, &work.input, &mut work.output, elements)?;
-        std::mem::swap(&mut work.input, &mut work.output);
-        Ok(length)
+    pub(super) fn attention_weight(&self, layer: usize, name: &str) -> *const u8 {
+        self.0[&format!("layers/{layer}/attn/{name}")]
+            .1
+            .address()
+            .cast()
     }
 
     pub(super) fn compressor_weight(&self, name: &str) -> *const f32 {
@@ -297,6 +291,110 @@ pub(super) fn quantize(work: &mut Workspace, size: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn verify_parallel_attention(devices: &[i32]) -> Result<()> {
+        use super::parallel::{Inputs, ParallelAttention};
+        cuda_memory::select(0)?;
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let identity = cuda_memory::identity(0)?;
+        let mut projections = Projections(BTreeMap::new());
+        for (name, rows, columns, groups) in parallel::MATRICES {
+            let path = format!("layers/0/attn/{name}");
+            let matrix = Matrix {
+                rows,
+                columns,
+                groups,
+                dtype: Dtype::F8_E4M3,
+            };
+            let mut mapping = DeviceMapping::allocate_bytes(matrix.bytes())?;
+            let mut weight = vec![0u8; rows * columns];
+            for row in 0..rows {
+                weight[row * columns + (row * 71 + row / 64) % columns] = 56 + (row % 8) as u8;
+            }
+            mapping.upload_bytes(0, &weight)?;
+            let scale: Vec<_> = (0..rows * columns / 1024)
+                .map(|index| 124 + (index % 5) as u8)
+                .collect();
+            mapping.upload_bytes(rows * columns, &scale)?;
+            mapping.publish(&store, &format!("/device/deepseek/{identity}/{path}"))?;
+            projections.0.insert(path, (matrix, mapping));
+        }
+        let mut readers = devices.to_vec();
+        readers.dedup();
+        let mut page = DeviceMapping::allocate(128 * 512)?;
+        let values: Vec<_> = (0..128 * 512)
+            .map(|i| ((i * 37 % 157) as f32 - 78.) / 64.)
+            .collect();
+        page.upload(0, &values)?;
+        page.share(&readers)?;
+        let mut history = DeviceBuffer::new(9 * 641)?;
+        let mut addresses = vec![0u64; 9 * 641];
+        for sample in 0..9 {
+            let count = 61 + sample;
+            addresses[sample * 641] = count as u64;
+            for row in 0..count {
+                addresses[sample * 641 + 1 + row] = page.address().wrapping_add(row * 512) as u64;
+            }
+        }
+        history.upload(0, &addresses)?;
+        let mut records = DeviceBuffer::new(9 * 2)?;
+        records.upload(0, &(0..9).flat_map(|i| [0u64, i]).collect::<Vec<_>>())?;
+        let mut rotations = DeviceBuffer::new(512 * 64)?;
+        rotations.upload(0, &[0.6, 0.8].repeat(512 * 32))?;
+        let mut sink = DeviceBuffer::new(64)?;
+        sink.upload(0, &(0..64).map(|i| i as f32 / 16.).collect::<Vec<_>>())?;
+        let size = parallel::publish(&mut store, devices, 1)?;
+        assert_eq!(size, 117555200 / devices.len() * (devices.len() - 1));
+        let mut single = ParallelAttention::load(&mut store, vec![0], 1)?;
+        let mut parallel = ParallelAttention::load(&mut store, devices.to_vec(), 1)?;
+        for (step, batch) in [1, 4, 5, 9, 1, 8, 9].into_iter().enumerate() {
+            let latent: Vec<_> = (0..batch * 1280)
+                .map(|i| ((i * 11 + step * 17) % 47) as f32 / 32. - 0.7)
+                .collect();
+            let evaluate = |worker: &mut ParallelAttention| -> Result<Vec<f32>> {
+                worker.reserve(batch)?;
+                worker.latent.upload(0, &latent)?;
+                worker.forward(Inputs {
+                    projections: &projections,
+                    layer: 0,
+                    batch: batch as i32,
+                    rotations: rotations.address,
+                    records: records.address,
+                    history: history.address,
+                    sink: sink.address,
+                })?;
+                worker.output.download(batch * WIDTH)
+            };
+            let reference = evaluate(&mut single)?;
+            let result = evaluate(&mut parallel)?;
+            assert!(reference.iter().all(|x| x.is_finite()) && reference.iter().any(|x| *x != 0.));
+            assert!(
+                reference == result,
+                "parallel mismatch, batch {batch}, first difference {:?}",
+                reference.iter().zip(&result).position(|(a, b)| a != b)
+            );
+        }
+        drop(parallel);
+        cuda_memory::select(0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_attention_matches_full_heads() -> Result<()> {
+        for count in [2, 4, 8] {
+            verify_parallel_attention(&vec![0; count])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires eight CUDA devices with all-to-all peer access"]
+    fn eight_devices_match_full_attention() -> Result<()> {
+        let devices = [0, 1, 2, 3, 4, 5, 6, 7];
+        cuda_memory::connect(&devices)?;
+        verify_parallel_attention(&devices)
+    }
+
     #[test]
     fn scaled_groups_share_one_mapping() -> Result<()> {
         let directory = tempfile::tempdir()?;
