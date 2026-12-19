@@ -68,6 +68,22 @@ impl TokenBlock<'_> {
     }
 }
 
+unsafe extern "C" {
+    pub(crate) fn select_greedy_tokens(
+        logits: *const f32,
+        tokens: *mut u32,
+        scored: i32,
+        vocabulary: i32,
+    ) -> i32;
+}
+
+pub(crate) fn greedy_batch(blocks: &[TokenBlock<'_>]) -> bool {
+    blocks
+        .iter()
+        .filter(|block| block.score_from < block.tokens.len())
+        .all(|block| block.configuration.greedy())
+}
+
 pub enum Logits<'a> {
     Owned(Vec<f32>),
     Mapped(&'a mut [f32]),

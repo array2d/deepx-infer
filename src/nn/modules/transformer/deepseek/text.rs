@@ -1,5 +1,6 @@
 use super::super::{
-    Logits, Plan, TokenBlock, TransformerDecoder, Weights, Workspace, chat::Template,
+    Logits, Plan, TokenBlock, TransformerDecoder, Weights, Workspace, chat::Template, greedy_batch,
+    select_greedy_tokens,
 };
 use super::{
     Engram,
@@ -67,7 +68,6 @@ pub(super) fn vector(store: &mut Store, path: &str, length: usize) -> Result<Vec
 
 unsafe extern "C" {
     fn set_reduction_order(ordered: i32);
-    pub(super) fn select_greedy_tokens(logits: *const f32, tokens: *mut u32, scored: i32) -> i32;
 }
 
 pub struct Decoder {
@@ -234,7 +234,12 @@ impl Decoder {
                 .project("head", &work.input, output, scored * WIDTH)?;
             if greedy {
                 check(unsafe {
-                    select_greedy_tokens(output.address, self.tokens.address, scored.try_into()?)
+                    select_greedy_tokens(
+                        output.address,
+                        self.tokens.address,
+                        scored.try_into()?,
+                        VOCABULARY as i32,
+                    )
                 })?;
             }
         }
@@ -293,11 +298,7 @@ impl TransformerDecoder for Decoder {
         self.attention.prepare(blocks)?;
         let scored = self.streams.begin(store, weights, blocks)?;
         let logits = scored * VOCABULARY;
-        let greedy = scored > 0
-            && blocks
-                .iter()
-                .filter(|block| block.score_from < block.tokens.len())
-                .all(|block| block.configuration.greedy());
+        let greedy = scored > 0 && greedy_batch(blocks);
         let extent = batch * 5 * WIDTH;
         if greedy {
             if scored > self.tokens.size {
@@ -401,7 +402,14 @@ mod tests {
         let mut input = DeviceBuffer::new(scores.len())?;
         let mut tokens = DeviceBuffer::mapped(batch)?;
         let graph = Graph::define(|_| {
-            check(unsafe { select_greedy_tokens(input.address, tokens.address, batch as i32) })
+            check(unsafe {
+                select_greedy_tokens(
+                    input.address,
+                    tokens.address,
+                    batch as i32,
+                    VOCABULARY as i32,
+                )
+            })
         })?;
         for turn in 0..3 {
             for (index, row) in scores

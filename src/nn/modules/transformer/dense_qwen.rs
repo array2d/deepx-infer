@@ -1,5 +1,8 @@
 mod dflash2;
-use super::{DraftRequest, Logits, Plan, TokenBlock, TransformerDecoder, chat::Template};
+use super::{
+    DraftRequest, Logits, Plan, TokenBlock, TransformerDecoder, chat::Template, greedy_batch,
+    select_greedy_tokens,
+};
 use crate::{
     nn::{
         Embedding, Linear, RMSNorm, Workspace,
@@ -251,6 +254,7 @@ impl TransformerDecoder for DenseQwen {
         {
             draft.update(buffers, blocks)?;
         }
+        let greedy = greedy_batch(blocks);
         for block in blocks {
             block.session.advance_device(block.tokens);
         }
@@ -265,6 +269,17 @@ impl TransformerDecoder for DenseQwen {
             scores,
             std::ptr::null_mut(),
         )?;
+        if greedy {
+            check(unsafe {
+                select_greedy_tokens(
+                    work.output.address,
+                    buffers.tokens.address,
+                    scores.try_into()?,
+                    parameters.vocabulary_size.try_into()?,
+                )
+            })?;
+            return Ok(Logits::Greedy(buffers.tokens.host_mut(scores)?));
+        }
         work.output.download(length).map(Logits::Owned)
     }
 }
@@ -292,6 +307,7 @@ unsafe extern "C" {
 
 struct Buffers {
     capacity: usize,
+    tokens: DeviceBuffer<u32>,
     features: Option<DeviceBuffer>,
     state: Residual,
     rotations: DeviceBuffer,
@@ -308,6 +324,7 @@ impl Buffers {
         let allocate = |columns| DeviceBuffer::new(columns * capacity);
         Ok(Self {
             capacity,
+            tokens: DeviceBuffer::mapped(capacity)?,
             features: parameters
                 .draft
                 .as_ref()

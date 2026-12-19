@@ -2,14 +2,13 @@ mod history;
 mod loader;
 pub use loader::publish;
 
-use super::super::{DraftRequest, TokenBlock};
+use super::super::{DraftRequest, TokenBlock, select_greedy_tokens};
 use super::{
     attention::{HEAD, LATENT, normalize_projection, rotate_heads, rotations},
     computation::{ExpertWorkspace, quantize_vector},
     experts::{INTERMEDIATE, WIDTH},
     mixing::Streams,
     projection::{Projections, VOCABULARY},
-    text::select_greedy_tokens,
 };
 use crate::{
     nn::linear::float8::Plan,
@@ -386,7 +385,12 @@ impl Batch {
             let previous = self.tokens.address.wrapping_add(position * requests);
             check(unsafe { markov_bias(embedding, markov, logits, previous, requests as i32) })?;
             check(unsafe {
-                select_greedy_tokens(logits, previous.add(requests), requests as i32)
+                select_greedy_tokens(
+                    logits,
+                    previous.add(requests),
+                    requests as i32,
+                    VOCABULARY as i32,
+                )
             })?;
         }
         check(unsafe {

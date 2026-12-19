@@ -98,7 +98,7 @@ def kernels(checkpoint, requests):
         head = (torch.randn_like(embedding) / 16).bfloat16().float()
         projection = (torch.randn(5376, device="cuda") / 64).bfloat16().float()
     markov = kernel(library, "markov_bias", 4, 1)
-    greedy = kernel(library, "select_greedy_tokens", 2, 1)
+    greedy = kernel(library, "select_greedy_tokens", 2, 2)
     confidence = kernel(library, "draft_confidence", 5, 1)
     tokens = torch.zeros((6, requests), device="cuda", dtype=torch.int32)
     tokens[0] = 128799 - torch.arange(requests, device="cuda")
@@ -108,7 +108,7 @@ def kernels(checkpoint, requests):
         previous = tokens[index]
         expected[index] += embedding[previous] @ head.T
         markov(embedding, head, logits[index], previous, requests)
-        greedy(logits[index], tokens[index + 1], requests)
+        greedy(logits[index], tokens[index + 1], requests, logits.shape[-1])
         assert torch.equal(tokens[index + 1], expected[index].argmax(1))
     torch.testing.assert_close(logits, expected, atol=2e-4, rtol=2e-5)
     output = torch.empty((requests, 5, 2), dtype=torch.int32, device="cuda")
