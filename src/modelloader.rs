@@ -62,6 +62,11 @@ enum Request {
     Attention {
         store: PathBuf,
     },
+    #[serde(rename = "dspark")]
+    DSpark {
+        store: PathBuf,
+        directory: PathBuf,
+    },
     Indexer {
         store: PathBuf,
     },
@@ -165,6 +170,11 @@ impl Request {
             Self::Attention { store } => {
                 let mut store = Store::open(&store)?;
                 let report = deepseek::loader::attention(&mut store)?;
+                return Ok((report, Some(store)));
+            }
+            Self::DSpark { store, directory } => {
+                let mut store = Store::open(&store)?;
+                let report = deepseek::dspark::publish(&mut store, &directory)?;
                 return Ok((report, Some(store)));
             }
             Self::Indexer { store } => {

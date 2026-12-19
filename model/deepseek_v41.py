@@ -35,7 +35,7 @@ def load(store, directory, complete=True):
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("text", "experts", "engram"):
+    for name in ("text", "experts", "engram", "dspark"):
         model = commands.add_parser(name)
         model.add_argument("store", type=Path)
         model.add_argument("directory", type=Path)
@@ -49,7 +49,16 @@ def main():
     resident.add_argument("layer", type=int, nargs="?")
     arguments = parser.parse_args()
     match arguments.command:
-        case "resident" | "attention" | "indexer":
+        case "resident" | "attention" | "indexer" | "dspark":
+            if arguments.command == "dspark":
+                parameters = json.loads((arguments.directory / "config.json").read_text())["text_config"]
+                expected = dict(num_nextn_predict_layers=3, dspark_block_size=5, dspark_noise_token_id=128799,
+                                dspark_target_layer_ids=[37, 38, 39], dspark_markov_rank=256,
+                                dspark_n_routed_experts=128, dspark_num_experts_per_tok=3,
+                                sliding_window=128, vocab_size=129280)
+                for key, value in expected.items():
+                    if parameters[key] != value:
+                        raise ValueError(f"unsupported DSpark configuration {key}")
             shutdown = {signal.SIGINT, signal.SIGTERM}
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
             signal.pthread_sigmask(signal.SIG_BLOCK, shutdown)

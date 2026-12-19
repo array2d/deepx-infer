@@ -2,6 +2,7 @@ mod attention;
 pub(crate) use attention::{HEAD, PAIRED_WIDTH};
 pub(crate) use projection::SOURCES;
 mod computation;
+pub mod dspark;
 pub mod engram;
 pub mod execution;
 pub mod experts;
