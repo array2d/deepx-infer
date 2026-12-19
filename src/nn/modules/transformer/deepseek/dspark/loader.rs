@@ -158,8 +158,13 @@ pub fn publish(store: &mut Store, directory: &Path) -> Result<serde_json::Value>
             "invalid DSpark tensor {name}"
         );
     }
-    cuda_memory::select(0)?;
-    let key = key(0)?;
+    let device = if store.contains(super::super::READY)? {
+        super::super::experts::partitions(store, None)?.0[0].device
+    } else {
+        cuda_memory::current_device()?
+    };
+    cuda_memory::select(device)?;
+    let key = key(device)?;
     let _guard = store.lock("device-weights")?;
     ensure!(
         store.open_device_bytes(&key, layout.bytes)?.is_none(),

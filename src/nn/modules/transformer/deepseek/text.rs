@@ -272,7 +272,6 @@ impl TransformerDecoder for Decoder {
         weights: &Weights,
         request: super::super::DraftRequest<'_>,
     ) -> Result<usize> {
-        measure!("draft");
         self.draft
             .as_mut()
             .unwrap()

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod verification;
 use super::{Prompt, configuration::PROPOSAL_LIMIT};
 use crate::nn::modules::transformer::{DraftRequest, TokenBlock};
 use crate::storage::session::Session;
@@ -112,6 +114,7 @@ impl Prompt {
                 candidates[..draft.len()].copy_from_slice(draft);
                 verification.scores += draft.len();
             } else if let Some(history) = &self.draft_history {
+                measure!("draft");
                 let count = propose_model(DraftRequest {
                     history,
                     anchor: known[0],
