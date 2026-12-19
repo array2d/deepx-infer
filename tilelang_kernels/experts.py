@@ -35,7 +35,6 @@ batch = language.dynamic("batch")
 def routed_projection(down):
     inputs, outputs = (2304, 5120) if down else (5120, 2304)
     stride = inputs * outputs * 17 // 32
-    unroll = 4 if down else 16
 
     @language.prim_func
     def routed(
@@ -61,7 +60,7 @@ def routed_projection(down):
                     total[0] = 0.0
                     total[1] = 0.0
                     decoded = language.alloc_local((1,), "float32")
-                    for group in language.unroll(inputs // 32, annotations={"pragma_unroll_factor": unroll}):
+                    for group in language.unroll(inputs // 32, annotations={"pragma_unroll_factor": 4}):
                         column = group * 32 + lane
                         decoded[0] = decode_float4_e2m1(weight[row, column // 2], lane, scale[row, group])
                         total[0] += decoded[0] * language.Cast("float32", vector[sample, column])
