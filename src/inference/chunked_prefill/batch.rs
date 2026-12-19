@@ -4,7 +4,7 @@ use crate::storage::{cuda_memory::synchronize, session::fork};
 const SIZES: &[usize] = &[1, 4, 8, 16, 32];
 const STEPS: usize = 24;
 
-fn with_forks(
+pub(super) fn with_forks(
     engine: &mut Engine,
     source: &str,
     count: usize,

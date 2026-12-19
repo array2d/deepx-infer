@@ -347,6 +347,63 @@ fn run_segmented(
     Ok((result, fork))
 }
 
+fn last_position(
+    engine: &mut Engine,
+    branch: &str,
+    fork: usize,
+    mut input: Vec<u32>,
+    mut configuration: Configuration,
+) -> Result<()> {
+    let context = configuration.maximum_context_tokens;
+    input.extend_from_within(..configuration.maximum_new_tokens - 1);
+    ensure!(input.len() + 1 == context, "incorrect last position");
+    batch::with_forks(engine, branch, 2, |engine, names| {
+        let name = &names[0];
+        configuration.maximum_new_tokens = 2;
+        let overflow = engine.prepare_tokens(name, &input, configuration.clone(), Instant::now());
+        ensure!(
+            overflow.is_err_and(|error| error.to_string() == "invalid prompt or context length"),
+            "unexpected overflow result"
+        );
+        configuration.maximum_new_tokens = 1;
+        let mut requests = names
+            .iter()
+            .zip([32, 1])
+            .map(|(name, chunk)| {
+                configuration.prefill_chunk = chunk;
+                let prompt =
+                    engine.prepare_tokens(name, &input, configuration.clone(), Instant::now())?;
+                ensure!(
+                    prompt.cached == fork,
+                    "expected fork {fork}, restored {} before chunk {chunk}",
+                    prompt.cached
+                );
+                Ok(prompt)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for prompt in &mut requests {
+            while !prompt.done() {
+                engine.step(std::slice::from_mut(prompt))?;
+            }
+            ensure!(
+                prompt.history.len() == context,
+                "incorrect generation length"
+            );
+        }
+        let last = requests[0].history[context - 1];
+        ensure!(
+            requests[1].history[context - 1] == last,
+            "last token mismatch at {context}"
+        );
+        println!(
+            "context-limit input={} generated=1 token={last} rejected={}",
+            input.len(),
+            context + 1
+        );
+        Ok(())
+    })
+}
+
 fn segmented_generation(
     engine: &mut Engine,
     context: usize,
@@ -356,6 +413,7 @@ fn segmented_generation(
     let branch = format!("{name}-continuous");
     let (text, mut configuration) = retrieval(engine, context)?;
     let prompt = engine.prepare(&name, &text, configuration.clone())?;
+    let input = prompt.history.clone();
     let generation = run_segmented(engine, &name, &branch, prompt);
     engine.release(&name)?;
     let compared = generation.and_then(|(result, fork)| {
@@ -363,6 +421,7 @@ fn segmented_generation(
         if measure_batches {
             batch::measure(engine, &branch, fork, &text, configuration.clone(), &result)?;
         }
+        last_position(engine, &branch, fork, input, configuration.clone())?;
         let continuous = engine.prepare(&branch, &text, configuration)?;
         ensure!(
             continuous.cached == fork,
