@@ -342,6 +342,7 @@ static int eight_row_blocks(int batch) {
     return batch / 8 - (batch > 8 && batch % 8 == 1);
 }
 extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch, int partitions, int minimum, int narrow) {
+    if (columns % 256) return cudaErrorInvalidValue;
     if (narrow && (minimum || (narrow != 1 && narrow != 4 && narrow != 8) || batch % narrow)) return cudaErrorInvalidValue;
     int row_blocks = rows / groups / 32;
     int column_blocks = columns / 32;

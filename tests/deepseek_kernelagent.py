@@ -46,7 +46,7 @@ def forward(vector, weight, scale):
     compiled()(vector.view(batch // {tile}, {tile}, 1, columns // 32, 32),
                result.view(batch // {tile}, {tile}, 1, 1, rows // 32, 32),
                weight.view(1, rows // 32, 32, columns // 32, 32),
-               scale.view(1, rows // 32, columns // 32))
+               scale.view(torch.uint64).view(1, rows // 32, columns // 256))
     return result
 """
 

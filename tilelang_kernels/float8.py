@@ -5,9 +5,9 @@ import tilelang.language as language
 def decode(encoded: language.uint8, scale: language.uint8) -> language.float32:
     code = language.Cast("int32", encoded)
     magnitude = code & 127
-    bits = language.Select(magnitude < 8,
-                           language.reinterpret("int32", language.Cast("float32", magnitude) * (1.0 / 512.0)),
-                           (magnitude + 960) << 20)
+    normal = (magnitude + 960) << 20
+    subnormal = language.reinterpret("float32", normal) * 2.0 - (1.0 / 64.0)
+    bits = language.Select(magnitude < 8, language.reinterpret("int32", subnormal), normal)
     value = language.reinterpret("float32", bits | ((code & 128) << 24))
     exponent = language.Cast("int32", scale)
     return value * language.reinterpret("float32", language.max(exponent << 23, 4194304))
@@ -26,7 +26,7 @@ def projection_float8(tile, warps=4, unroll=8):
         vector: language.Tensor((blocks, tile, groups, column_blocks, 32), "float32"),
         result: language.Tensor((blocks, tile, partitions, groups, row_blocks, 32), "float32"),
         weight: language.Tensor((groups, row_blocks, 32, column_blocks, 32), "uint8"),
-        scale: language.Tensor((groups, row_blocks, column_blocks), "uint8"),
+        scales: language.Tensor((groups, row_blocks, column_blocks // 8), "uint64"),
     ):
         with language.Kernel(row_blocks * stripes, blocks, groups, threads=warps * 32) as (stripe, block, group):
             thread = language.get_thread_binding()
@@ -36,10 +36,14 @@ def projection_float8(tile, warps=4, unroll=8):
             total = language.alloc_local((tile,), "float32")
             for index in language.unroll(tile):
                 total[index] = 0.0
-            for column in language.unroll(column_blocks, annotations={"pragma_unroll_factor": unroll}):
-                decoded = decode(weight[group, row, offset, column, lane], scale[group, row, column])
-                for index in language.unroll(tile):
-                    total[index] += decoded * vector[block, index, group, column, lane]
+            for pack in language.unroll(column_blocks // 8, annotations={"pragma_unroll_factor": unroll // 8}):
+                exponents = scales[group, row, pack]
+                for position in language.unroll(8):
+                    column = pack * 8 + position
+                    exponent = language.Cast("uint8", exponents >> (position * 8))
+                    decoded = decode(weight[group, row, offset, column, lane], exponent)
+                    for index in language.unroll(tile):
+                        total[index] += decoded * vector[block, index, group, column, lane]
             for index in language.unroll(tile):
                 total[index] = language.warp_reduce_sum(total[index])
                 if lane == 0:

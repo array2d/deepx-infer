@@ -63,16 +63,17 @@ pub fn policy(store: &mut Store) -> Result<Value> {
 fn probe(device: i32) -> Result<(String, i32)> {
     cuda_memory::select(device)?;
     let capability = cuda_memory::compute_capability(device)?;
-    let mut weight = DeviceBuffer::<u8>::new(1024)?;
-    let mut scale = DeviceBuffer::<u8>::new(1)?;
-    let mut vector = DeviceBuffer::new(1024)?;
+    const COLUMNS: usize = 256;
+    let mut weight = DeviceBuffer::<u8>::new(32 * COLUMNS)?;
+    let mut scale = DeviceBuffer::<u8>::new(COLUMNS / 32)?;
+    let mut vector = DeviceBuffer::new(32 * COLUMNS)?;
     let mut output = DeviceBuffer::new(1024)?;
-    weight.upload(0, &[56; 1024])?;
-    scale.upload(0, &[127])?;
+    weight.upload(0, &[56; 32 * COLUMNS])?;
+    scale.upload(0, &[127; COLUMNS / 32])?;
     vector.upload(
         0,
         &(1..=32)
-            .flat_map(|sample| [sample as f32; 32])
+            .flat_map(|sample| [sample as f32; COLUMNS])
             .collect::<Vec<_>>(),
     )?;
     let mut verify = |batch: i32, minimum: i32| -> Result<()> {
@@ -84,7 +85,7 @@ fn probe(device: i32) -> Result<(String, i32)> {
                 vector.address,
                 output.address,
                 32,
-                32,
+                COLUMNS as i32,
                 1,
                 batch,
                 minimum,
@@ -95,7 +96,7 @@ fn probe(device: i32) -> Result<(String, i32)> {
             values
                 .iter()
                 .enumerate()
-                .all(|(index, &value)| value == (32 * (1 + index / 32)) as f32),
+                .all(|(index, &value)| value == (COLUMNS * (1 + index / 32)) as f32),
             "Float8 projection failed on device {device}, batch {batch}, minimum {minimum}"
         );
         Ok(())

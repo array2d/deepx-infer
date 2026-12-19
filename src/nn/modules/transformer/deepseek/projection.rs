@@ -448,13 +448,23 @@ mod tests {
         let name = "layers/1/engram/wkv";
         let matrix = Matrix {
             rows: 64,
-            columns: 32,
+            columns: 256,
             groups: 2,
             dtype: Dtype::F8_E4M3,
         };
         for (part, dtype, shape, data) in [
-            ("weight", Dtype::F8_E4M3, vec![64, 32], vec![56u8; 2048]),
-            ("scale", Dtype::F8_E8M0, vec![2, 1], vec![127, 128]),
+            (
+                "weight",
+                Dtype::F8_E4M3,
+                vec![64, 256],
+                vec![56u8; 64 * 256],
+            ),
+            (
+                "scale",
+                Dtype::F8_E8M0,
+                vec![2, 8],
+                [vec![127; 8], vec![128; 8]].concat(),
+            ),
         ] {
             let tensor = Tensor {
                 shard: String::new(),
@@ -478,19 +488,19 @@ mod tests {
             matrices: BTreeMap::from([(name.to_string(), (matrix, mapping))]),
             plan: Plan::default(),
         };
-        let mut input = [1.0; 64];
-        input[32..].fill(-2.0);
+        let mut input = [1.0; 512];
+        input[256..].fill(-2.0);
         let output = projections.forward(&mut Workspace::new(64)?, name, &input)?;
-        assert_eq!(output[..32], [32.; 32]);
-        assert_eq!(output[32..], [-128.; 32]);
+        assert_eq!(output[..32], [256.; 32]);
+        assert_eq!(output[32..], [-1024.; 32]);
         let batch: Vec<_> = [1., 2., 4., 8., 16.]
             .into_iter()
             .flat_map(|factor| input.map(|value| value * factor))
             .collect();
         let result = projections.forward(&mut Workspace::new(64)?, name, &batch)?;
         for (row, factor) in result.as_chunks::<64>().0.iter().zip([1., 2., 4., 8., 16.]) {
-            assert_eq!(row[..32], [32. * factor; 32]);
-            assert_eq!(row[32..], [-128. * factor; 32]);
+            assert_eq!(row[..32], [256. * factor; 32]);
+            assert_eq!(row[32..], [-1024. * factor; 32]);
         }
         Ok(())
     }

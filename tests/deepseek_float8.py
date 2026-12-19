@@ -46,7 +46,8 @@ def compare(libraries, batch):
         weight[(weight & 127) == 127] = 126
         scale = torch.randint(115, 130, (rows // 32, columns // 32), device="cuda", dtype=torch.uint8)
         vector = torch.randn(batch, columns * groups, device="cuda").bfloat16().float()
-        outputs = [torch.full((batch, rows), torch.nan, device="cuda") for _ in libraries]
+        buffers = torch.full((2, batch + 2, rows), torch.nan, device="cuda")
+        outputs = buffers[:, 1:-1]
 
         def launch(index):
             assert libraries[index](weight.data_ptr(), scale.data_ptr(), vector.data_ptr(), outputs[index].data_ptr(),
@@ -54,6 +55,7 @@ def compare(libraries, batch):
 
         launch(0)
         launch(1)
+        assert buffers[:, [0, -1]].isnan().all() and outputs.isfinite().all()
         torch.testing.assert_close(*outputs, atol=0, rtol=0)
         samples = [[], []]
         for rotation in range(6):
@@ -105,6 +107,6 @@ if __name__ == "__main__":
     torch.manual_seed(1320)
     library = Path("target/libinference.so")
     libraries = [load(path, 0) for path in (arguments.baseline, library)]
-    for batch in (8, 9, 10, 16, 17, 24, 25, 32):
+    for batch in (1, 4, 8, 9, 10, 16, 17, 24, 25, 32):
         compare(libraries, batch)
     compare_vocabulary(arguments.baseline, library)
