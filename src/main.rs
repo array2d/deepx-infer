@@ -26,6 +26,7 @@ fn main() -> Result<()> {
                 Some((
                     deepseek::experts::placement(store.read(deepseek::PLACEMENT)?)?,
                     float8::policy(&mut store)?,
+                    deepseek::reduction_order(&mut store)?,
                 ))
             } else {
                 None
@@ -35,8 +36,9 @@ fn main() -> Result<()> {
             } else {
                 serde_json::to_value(InferenceStore::open(store)?.load()?)?
             };
-            if let Some((devices, minimum)) = placement {
+            if let Some((devices, minimum, reduction)) = placement {
                 settings[float8::MINIMUM] = minimum;
+                settings[deepseek::REDUCTION_ORDER] = serde_json::json!(reduction);
                 settings[deepseek::PLACEMENT] = serde_json::json!(devices);
             }
             println!("{}", serde_json::to_string_pretty(&settings)?);
@@ -44,8 +46,10 @@ fn main() -> Result<()> {
         }
         [command, path, key, value] if command == "configure" => {
             let mut store = Store::open(Path::new(path))?;
-            if matches!(key.as_str(), deepseek::PLACEMENT | float8::MINIMUM)
-                && store.contains(deepseek::READY)?
+            if matches!(
+                key.as_str(),
+                deepseek::PLACEMENT | deepseek::REDUCTION_ORDER | float8::MINIMUM
+            ) && store.contains(deepseek::READY)?
             {
                 return deepseek::configure(&mut store, key, value);
             }

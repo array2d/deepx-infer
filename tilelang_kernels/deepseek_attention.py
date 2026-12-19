@@ -63,10 +63,11 @@ def index_scores(
 def normalize_projection(
     values: language.Tensor((batch, width), "float32"),
     gain: language.Tensor((width,), "float32"),
+    ordered: language.int32,
 ):
     with language.Kernel(batch, threads=128) as sample:
         lane = language.get_thread_binding()
-        total = squared_norm(values, sample, width)
+        total = squared_norm(values, sample, width, ordered != 0)
         mean = language.call_extern("float32", "__fdiv_rn", total, language.Cast("float32", width))
         root = language.call_extern("float32", "__fsqrt_rn", mean + 1.0e-20)
         factor = language.call_extern("float32", "__fdiv_rn", language.float32(1.0), root)
@@ -289,7 +290,7 @@ extern "C" int share_device_mapping(const void* address, size_t bytes, const int
     return cuMemSetAccess(reinterpret_cast<CUdeviceptr>(address), capacity, access, count);
 }
 extern "C" int normalize_projection(float* values, const float* gain, int batch, int width) {
-    return submit(normalize_projection_kernel, batch, 128, 4 * sizeof(float), gain, values, batch, width);
+    return submit(normalize_projection_kernel, batch, 128, reduction_storage(), gain, values, batch, ordered_reduction, width);
 }
 extern "C" int rotate_heads(float* queries, const float* rotations, const uint64_t* records, int batch, int heads, float direction, int offset) {
     return submit(rotate_heads_kernel, dim3(heads, batch), 32, 0, queries, records, rotations, batch, direction, heads, offset);

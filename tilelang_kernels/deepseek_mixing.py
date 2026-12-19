@@ -39,19 +39,38 @@ def collapse_streams(
 
 
 @language.macro
-def squared_norm(values, sample, width):
+def squared_norm(values, sample, width, ordered):
     lane = language.get_thread_binding()
-    partial = language.alloc_local((1,), "float32")
-    sums = language.alloc_shared((4,), "float32")
-    partial[0] = 0.0
-    for block in language.serial(width // 128):
-        value = values[sample, block * 128 + lane]
-        partial[0] += product(value, value)
-    subtotal = language.warp_reduce_sum(partial[0])
-    if lane % 32 == 0:
-        sums[lane // 32] = subtotal
-    language.sync_threads()
-    return (sums[0] + sums[1]) + (sums[2] + sums[3])
+    total = language.alloc_local((1,), "float32")
+    sums = language.alloc_shared((5120,), "float32")
+    total[0] = 0.0
+    if ordered:
+        for section in language.serial(language.ceildiv(width, 5120)):
+            length = language.min(width - section * 5120, 5120)
+            for part in language.serial(length // 128):
+                index = part * 128 + lane
+                value = values[sample, section * 5120 + index]
+                sums[index] = product(value, value)
+            language.sync_threads()
+            if lane == 0:
+                for group in language.serial(length // 16):
+                    for part in language.unroll(16):
+                        total[0] += sums[group * 16 + part]
+            language.sync_threads()
+        if lane == 0:
+            sums[0] = total[0]
+        language.sync_threads()
+        total[0] = sums[0]
+    else:
+        for block in language.serial(width // 128):
+            value = values[sample, block * 128 + lane]
+            total[0] += product(value, value)
+        subtotal = language.warp_reduce_sum(total[0])
+        if lane % 32 == 0:
+            sums[lane // 32] = subtotal
+        language.sync_threads()
+        total[0] = (sums[0] + sums[1]) + (sums[2] + sums[3])
+    return total[0]
 
 
 @language.prim_func
@@ -59,10 +78,11 @@ def mix_coefficients(
     hidden: language.Tensor((batch, 20480), "float32"),
     coefficients: language.Tensor((batch, 24), "float32"),
     parameters: language.Tensor((27,), "float32"),
+    ordered: language.int32,
 ):
     with language.Kernel(batch, threads=128) as sample:
         lane = language.get_thread_binding()
-        total = squared_norm(hidden, sample, 20480)
+        total = squared_norm(hidden, sample, 20480, ordered != 0)
         if lane == 0:
             scale = 1.0 / language.sqrt(total / 20480.0 + 1.0e-20)
             matrix = language.alloc_local((4, 4), "float32")
@@ -163,7 +183,7 @@ extern "C" int collapse_streams(const float* embedding, float* hidden, const flo
     return submit(collapse_streams_kernel, dim3(20, rows), 256, 0, coefficients, embedding, hidden, indices, output, batch, first, select_rows);
 }
 extern "C" int mix_coefficients(const float* hidden, float* coefficients, const float* parameters, int batch) {
-    return submit(mix_coefficients_kernel, batch, 128, 4 * sizeof(float), coefficients, hidden, parameters, batch);
+    return submit(mix_coefficients_kernel, batch, 128, reduction_storage(), coefficients, hidden, parameters, batch, ordered_reduction);
 }
 extern "C" int expand_streams(float* hidden, const float* coefficients, const float* update, int batch) {
     return submit(expand_streams_kernel, dim3(20, batch), 256, 0, coefficients, hidden, update, batch);

@@ -22,9 +22,29 @@ use std::path::Path;
 
 pub const READY: &str = "/model/deepseek/ready";
 pub const PLACEMENT: &str = "/inference/device/expert_placement";
+pub const REDUCTION_ORDER: &str = "/inference/device/reductions/float32/e8m23/order";
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReductionOrder {
+    Ordered,
+    Parallel,
+}
+
+pub fn reduction_order(store: &mut Store) -> Result<ReductionOrder> {
+    if !store.contains(REDUCTION_ORDER)? {
+        store.write(REDUCTION_ORDER, br#""ordered""#)?;
+    }
+    Ok(serde_json::from_slice(store.read(REDUCTION_ORDER)?)?)
+}
+
 pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
     let _guard = store.lock("inference")?;
     match path {
+        REDUCTION_ORDER => {
+            let order: ReductionOrder = serde_json::from_value(value.into())?;
+            store.write(path, &serde_json::to_vec(&order)?)
+        }
         PLACEMENT => store.write(
             path,
             &serde_json::to_vec(&experts::placement(value.as_bytes())?)?,

@@ -64,7 +64,12 @@ pub(super) fn vector(store: &mut Store, path: &str, length: usize) -> Result<Vec
     Ok(decode(data))
 }
 
+unsafe extern "C" {
+    fn set_reduction_order(ordered: i32);
+}
+
 pub struct Decoder {
+    reduction: super::ReductionOrder,
     graphs: std::collections::BTreeMap<(usize, usize), Graph>,
     workspace: [usize; 2],
     projections: Projections,
@@ -102,7 +107,17 @@ impl Decoder {
             )?;
             gates.push(gate);
         }
+        let reduction = {
+            let _guard = store.lock("inference")?;
+            let order = super::reduction_order(store)?;
+            store.write(
+                "/execution/graphs/reductions/float32/e8m23/order",
+                &serde_json::to_vec(&order)?,
+            )?;
+            order
+        };
         Ok(Self {
+            reduction,
             graphs: std::collections::BTreeMap::new(),
             workspace: [0; 2],
             projections,
@@ -123,6 +138,9 @@ impl Decoder {
         batch: usize,
         scored: usize,
     ) -> Result<()> {
+        unsafe {
+            set_reduction_order(matches!(self.reduction, super::ReductionOrder::Ordered).into())
+        };
         let elements = batch * 6144;
         for layer in 0..LAYERS {
             if let Ok(index) = engram::LAYERS.binary_search(&layer) {

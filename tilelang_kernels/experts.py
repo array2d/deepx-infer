@@ -309,8 +309,12 @@ struct KernelChain {
 };
 
 static thread_local KernelChain recording{};
+static thread_local int ordered_reduction;
+extern "C" void set_reduction_order(int ordered) { ordered_reduction = ordered; }
+static unsigned reduction_storage() { return (ordered_reduction ? 5120 : 4) * sizeof(float); }
 extern "C" void record_kernels(cudaGraph_t graph, cudaGraphNode_t previous) {
     recording = {graph, previous};
+    if (!graph) ordered_reduction = 0;
 }
 extern "C" cudaGraphNode_t last_kernel() { return recording.previous; }
 template<typename Kernel, typename... Values>
