@@ -4,6 +4,7 @@ use super::{
     select_greedy_tokens,
 };
 use crate::{
+    inference::DeviceSampling,
     nn::{
         Embedding, Linear, RMSNorm, Workspace,
         modules::{
@@ -217,13 +218,13 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
         Ok(())
     }
 
-    fn forward(
-        &mut self,
+    fn forward<'a>(
+        &'a mut self,
         store: &mut Store,
         weights: &Weights,
-        work: &mut Workspace,
+        work: &'a mut Workspace,
         blocks: &mut [TokenBlock<'_>],
-    ) -> Result<Logits<'_>> {
+    ) -> Result<Logits<'a>> {
         let parameters = &self.parameters;
         let batch = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
         if batch > self.buffers.capacity {
@@ -293,8 +294,7 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
         if scores == 0 {
             return Ok(Logits::Owned(Vec::new()));
         }
-        let length = scores * parameters.vocabulary_size;
-        work.reserve(0, length)?;
+        work.reserve(0, scores * parameters.vocabulary_size)?;
         self.output.forward_device(
             &buffers.state.normalized,
             &mut work.output,
@@ -312,7 +312,14 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
             })?;
             return Ok(Logits::Greedy(buffers.tokens.host_mut(scores)?));
         }
-        work.output.download(length).map(Logits::Owned)
+        if self.sampling.is_none() {
+            self.sampling = Some(DeviceSampling::new(parameters.vocabulary_size)?);
+        }
+        Ok(Logits::Device(
+            self.sampling.as_mut().unwrap(),
+            &mut work.output,
+            scores,
+        ))
     }
 }
 
@@ -560,6 +567,7 @@ impl TransformerDecoderLayer {
 
 struct DenseQwen<T> {
     draft: Option<dflash2::Draft>,
+    sampling: Option<DeviceSampling>,
     graphs: BTreeMap<(usize, usize), Graph>,
     buffers: Buffers<T>,
     embedding: Embedding,
@@ -598,6 +606,7 @@ impl<T> DenseQwen<T> {
         };
         let output = matrix(&mut matrices, name)?;
         Ok(Self {
+            sampling: None,
             draft: parameters
                 .draft
                 .as_ref()

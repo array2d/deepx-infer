@@ -4,6 +4,7 @@ mod chunked_prefill;
 pub mod configuration;
 mod grammar;
 mod sampling;
+pub use sampling::DeviceSampling;
 mod speculation;
 use crate::{
     catalog::Catalog,
@@ -279,6 +280,7 @@ impl Engine {
         let vocabulary = self.plan.vocabulary;
         ensure!(
             match &logits {
+                Logits::Device(_, _, rows) => *rows == expected,
                 Logits::Owned(values) => values.len() == vocabulary * expected,
                 Logits::Mapped(values) => values.len() == vocabulary * expected,
                 Logits::Greedy(tokens) => tokens.len() == expected,

@@ -86,6 +86,11 @@ pub(crate) fn greedy_batch(blocks: &[TokenBlock<'_>]) -> bool {
 
 pub enum Logits<'a> {
     Owned(Vec<f32>),
+    Device(
+        &'a mut crate::inference::DeviceSampling,
+        &'a mut crate::storage::cuda_memory::DeviceBuffer,
+        usize,
+    ),
     Mapped(&'a mut [f32]),
     Greedy(&'a [u32]),
 }
@@ -97,13 +102,13 @@ pub trait TransformerDecoder {
         anyhow::bail!("draft history requires a proposal model")
     }
 
-    fn forward(
-        &mut self,
+    fn forward<'a>(
+        &'a mut self,
         store: &mut Store,
         weights: &Weights,
-        work: &mut Workspace,
+        work: &'a mut Workspace,
         blocks: &mut [TokenBlock<'_>],
-    ) -> Result<Logits<'_>>;
+    ) -> Result<Logits<'a>>;
 }
 
 impl Architecture {

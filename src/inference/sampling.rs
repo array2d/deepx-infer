@@ -1,5 +1,7 @@
+mod device;
 use crate::nn::modules::transformer::Logits;
 use anyhow::{Result, ensure};
+pub use device::DeviceSampling;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use super::{configuration::Configuration, grammar::Grammar};
@@ -56,6 +58,7 @@ impl Sampler {
     ) -> Result<u32> {
         let row = index * vocabulary..(index + 1) * vocabulary;
         match output {
+            Logits::Device(device, logits, _) => device.draw(self, logits, index),
             Logits::Owned(values) => self.draw(&mut values[row]),
             Logits::Mapped(values) => self.draw(&mut values[row]),
             Logits::Greedy(tokens) => {
@@ -79,6 +82,11 @@ impl Sampler {
             }
         }
         let token = self.select(logits)?;
+        self.accept(token);
+        Ok(token)
+    }
+
+    fn accept(&mut self, token: u32) {
         if self.repetition_penalty != 1.0
             || self.presence_penalty != 0.0
             || self.frequency_penalty != 0.0
@@ -88,7 +96,6 @@ impl Sampler {
         if let Some(grammar) = &mut self.grammar {
             grammar.advance(token);
         }
-        Ok(token)
     }
 
     fn select(&mut self, logits: &[f32]) -> Result<u32> {

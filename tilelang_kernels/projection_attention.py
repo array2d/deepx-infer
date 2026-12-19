@@ -3,6 +3,7 @@ import re
 import tilelang
 from float8 import tensor_core_projection
 from quantization import quantized8_tensor_core
+from sampling import sampling_functions, sampling_headers, sampling_launches
 import tilelang.language as language
 from deepseek_attention import gather_projection, project_pair, pool_projection, history_cache, score_index_history, select_index_rows, normalize_projection, rotation, normalize_index_keys, encode_index_keys, encode_index_queries, history_attention, launch_attention
 from deepseek_mixing import mixing_functions, mixing_launches
@@ -137,9 +138,9 @@ formats = ("float32", "float16")
 projections.extend(projection("uint8", tile, "float16", output) for output in formats for tile in (1, 4))
 decoder_functions = [function(width, dtype) for dtype in formats for width in widths for function in (attention, prepare_heads)]
 decoder_functions.extend(function(dtype) for dtype in formats for function in (residual_normalization, silu_multiply))
-sources = [
+sources = [sampling_headers] + [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
-    for function in [convolution, greedy_tokens, attention(128, "float32", True), *projections, *decoder_functions, gather_projection, project_pair, pool_projection, history_cache(False), history_cache(True), score_index_history, select_index_rows, normalize_projection, rotation(512), rotation(128), normalize_index_keys, encode_index_keys, encode_index_queries, history_attention(False), history_attention(True), *mixing_functions, *expert_functions, *dspark_functions]
+    for function in [convolution, greedy_tokens, *sampling_functions, attention(128, "float32", True), *projections, *decoder_functions, gather_projection, project_pair, pool_projection, history_cache(False), history_cache(True), score_index_history, select_index_rows, normalize_projection, rotation(512), rotation(128), normalize_index_keys, encode_index_keys, encode_index_queries, history_attention(False), history_attention(True), *mixing_functions, *expert_functions, *dspark_functions]
 ]
 target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_75"})
 with target:
@@ -150,7 +151,7 @@ sources.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800")
 with target:
     sources.extend(tilelang.lower(tensor_core_projection(tile), target=target).kernel_source for tile in (8, 16, 32))
 sources.append("#endif")
-sources.extend([expert_launches, mixing_launches, launch_attention, launch_draft, dspark_launches])
+sources.extend([expert_launches, mixing_launches, launch_attention, launch_draft, dspark_launches, sampling_launches])
 for suffix, dtype in [("", "float"), ("_signed8", "unsigned char"), ("_float16_e8m7", "unsigned short")]:
     sources.append(f"""
 extern "C" int project{suffix}_stream(const {dtype}* weight, const float* vector, float* result, int rows, int columns, int batch, cudaStream_t stream) {{
