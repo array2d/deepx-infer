@@ -18,10 +18,10 @@ dimensions = [
 ]
 
 
-def load(path):
-    project = ctypes.CDLL(str(path.resolve())).project_grouped
-    project.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 4
-    return project
+def load(path, minimum):
+    project = ctypes.CDLL(str(path.resolve())).project_grouped_float8
+    project.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5
+    return lambda *arguments: project(*arguments, minimum)
 
 
 def measure(launch, count):
@@ -69,6 +69,8 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     arguments = parser.parse_args()
     torch.manual_seed(1320)
-    libraries = [load(arguments.baseline), load(Path("target/libinference.so"))]
+    baseline = ctypes.CDLL(str(arguments.baseline.resolve())).project_grouped
+    baseline.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 4
+    libraries = [baseline, load(Path("target/libinference.so"), 0)]
     for batch in (1, 3, 4, 5, 8, 9):
         compare(libraries, batch)

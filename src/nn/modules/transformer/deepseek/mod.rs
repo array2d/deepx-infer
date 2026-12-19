@@ -15,7 +15,7 @@ use crate::{
     storage::Store,
     weight::{Source, Weights},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use half::bf16 as Float16E8M7;
 use safetensors::Dtype;
 use std::path::Path;
@@ -24,9 +24,14 @@ pub const READY: &str = "/model/deepseek/ready";
 pub const PLACEMENT: &str = "/inference/device/expert_placement";
 pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
     let _guard = store.lock("inference")?;
-    ensure!(path == PLACEMENT, "unknown DeepSeek setting {path}");
-    let devices = experts::placement(value.as_bytes())?;
-    store.write(path, &serde_json::to_vec(&devices)?)
+    match path {
+        PLACEMENT => store.write(
+            path,
+            &serde_json::to_vec(&experts::placement(value.as_bytes())?)?,
+        ),
+        crate::nn::linear::float8::MINIMUM => crate::nn::linear::float8::configure(store, value),
+        _ => anyhow::bail!("unknown DeepSeek setting {path}"),
+    }
 }
 
 pub const CATALOG: &str = "/model/engram/weights";

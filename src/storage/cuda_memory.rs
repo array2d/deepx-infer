@@ -5,6 +5,7 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn cudaDeviceGetAttribute(value: *mut c_int, attribute: c_int, device: c_int) -> c_int;
     fn cudaGetDevice(device: *mut c_int) -> c_int;
     fn cudaSetDevice(device: c_int) -> c_int;
     fn cudaDeviceGetPCIBusId(identity: *mut c_char, length: c_int, device: c_int) -> c_int;
@@ -56,6 +57,16 @@ pub(crate) fn check(status: c_int) -> Result<()> {
 
 pub fn select(device: i32) -> Result<()> {
     check(unsafe { cudaSetDevice(device) })
+}
+
+pub(crate) fn compute_capability(device: i32) -> Result<i32> {
+    const MAJOR: i32 = 75;
+    const MINOR: i32 = 76;
+    let mut major = 0;
+    let mut minor = 0;
+    check(unsafe { cudaDeviceGetAttribute(&mut major, MAJOR, device) })?;
+    check(unsafe { cudaDeviceGetAttribute(&mut minor, MINOR, device) })?;
+    Ok(major * 10 + minor)
 }
 
 pub fn identity(device: i32) -> Result<String> {

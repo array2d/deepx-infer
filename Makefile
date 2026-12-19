@@ -17,11 +17,11 @@ $(KVSPACE_SOURCE)/build-library/libkvspace.so.2:
 	cmake -S "$(KVSPACE_SOURCE)" -B "$(KVSPACE_SOURCE)/build-library" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 	cmake --build "$(KVSPACE_SOURCE)/build-library" --target kvspace -j
 
-target/libinference.so: tilelang_kernels/projection_attention.py tilelang_kernels/decoder.py tilelang_kernels/dflash2.py tilelang_kernels/experts.py tilelang_kernels/deepseek_attention.py tilelang_kernels/quantization.py tilelang_kernels/deepseek_mixing.py
+target/libinference.so: tilelang_kernels/projection_attention.py tilelang_kernels/decoder.py tilelang_kernels/dflash2.py tilelang_kernels/experts.py tilelang_kernels/float8.py tilelang_kernels/deepseek_attention.py tilelang_kernels/quantization.py tilelang_kernels/deepseek_mixing.py
 	mkdir -p target
 	$(PYTHON) $<
 	root=$$($(PYTHON) -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("tilelang").origin).parent)') && \
-	$(CUDA_HOME)/bin/nvcc --shared --cudart shared -Xcompiler -fPIC -arch=native -O3 -std=c++17 -I$$root/src -I$$root/3rdparty/cutlass/include target/inference.cu -l:libcuda.so.1 -o $@
+	$(CUDA_HOME)/bin/nvcc --shared --cudart shared -Xcompiler -fPIC -arch=native -gencode arch=compute_80,code=sm_80 -O3 -std=c++17 -I$$root/src -I$$root/3rdparty/cutlass/include target/inference.cu -l:libcuda.so.1 -o $@
 
 test: target/libinference.so $(KVSPACE_LIBRARY)/libkvspace.so.2
 	cargo test --locked --release

@@ -399,6 +399,80 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires an isolated benchmark on a published model"]
+    fn fixed_batch_throughput() -> Result<()> {
+        let path = std::env::var("INKSTONE_BENCHMARK_STORE")?;
+        let mut engine = Engine::load(Store::open(std::path::Path::new(&path))?)?;
+        let run = rand::random::<u64>();
+        for batch in [1, 4, 8, 9, 16, 24, 32] {
+            for trial in 0..4 {
+                let names: Vec<_> = (0..batch)
+                    .map(|index| format!("throughput-{run}-{batch}-{trial}-{index}"))
+                    .collect();
+                let result = fixed_batch(&mut engine, &names, trial);
+                for name in &names {
+                    engine.release(name)?;
+                }
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fixed_batch(engine: &mut Engine, names: &[String], trial: usize) -> Result<()> {
+        let batch = names.len();
+        let mut prompts = Vec::new();
+        for (index, name) in names.iter().enumerate() {
+            let mut configuration = engine.configuration()?;
+            configuration.maximum_requests = batch;
+            configuration.maximum_batch_tokens = batch;
+            configuration.prefill_chunk = 1;
+            configuration.maximum_new_tokens = 16;
+            configuration.speculative_tokens = 0;
+            configuration.reuse_prompt = false;
+            ensure!(
+                configuration.temperature == 0.0 && configuration.repetition_penalty == 1.0,
+                "greedy benchmark required"
+            );
+            let message = serde_json::from_value(serde_json::json!({
+                "role":"user",
+                "content":format!("从 {} 开始连续列出一百个整数，用逗号分隔。",11 + index)
+            }))?;
+            prompts.push(engine.chat(name, &[message], configuration)?);
+        }
+        let length = prompts[0].prompt_tokens;
+        ensure!(
+            prompts
+                .iter()
+                .all(|p| p.cached == 0 && p.prompt_tokens == length),
+            "expected equal fresh prompts"
+        );
+        let start = Instant::now();
+        for _ in 0..length {
+            engine.step(&mut prompts)?;
+        }
+        let first = Instant::now();
+        for _ in 1..16 {
+            ensure!(prompts.iter().all(|p| !p.done()), "unexpected early stop");
+            engine.step(&mut prompts)?;
+        }
+        let end = Instant::now();
+        let tokens = prompts
+            .into_iter()
+            .map(|mut p| p.history.split_off(length))
+            .collect::<Vec<_>>();
+        ensure!(tokens.iter().all(|row| row.len() == 16), "incomplete batch");
+        let report = serde_json::json!({
+            "batch":batch, "trial":trial, "tokens":tokens, "prompt_tokens":length,
+            "first_seconds":(first-start).as_secs_f64(),
+            "decode_tokens_per_second": (batch*15) as f64 / (end-first).as_secs_f64(),
+            "tokens_per_second": (batch*16) as f64 / (end-start).as_secs_f64()
+        });
+        println!("batch-throughput {report}");
+        Ok(())
+    }
+
+    #[test]
     fn mixed_batches_reserve_decode_and_share_prefill_capacity() {
         for (mut requests, budget, expected) in [
             ([32, 1, 32, 1], 8, [3, 1, 3, 1]),

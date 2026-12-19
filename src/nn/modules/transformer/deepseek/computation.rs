@@ -1,9 +1,6 @@
-use super::{
-    experts::{ACTIVE, COUNT, INTERMEDIATE, WIDTH},
-    projection::project_grouped,
-};
+use super::experts::{ACTIVE, COUNT, INTERMEDIATE, WIDTH};
 use crate::{
-    nn::modules::linear::project,
+    nn::modules::linear::{float8::project_grouped_float8, project},
     storage::{
         DeviceMapping,
         cuda_memory::{self, Completion, DeviceBuffer, check},
@@ -131,6 +128,7 @@ impl ExpertWorkspace {
         weights: &DeviceMapping,
         offset: usize,
         batch: usize,
+        tensor_core_minimum: i32,
     ) -> Result<()> {
         measure!("shared_expert");
         let elements = WIDTH * INTERMEDIATE;
@@ -150,7 +148,7 @@ impl ExpertWorkspace {
                 .wrapping_add(offset + part * stride);
             let scale = weight.wrapping_add(elements);
             check(unsafe {
-                project_grouped(
+                project_grouped_float8(
                     weight,
                     scale,
                     input.address,
@@ -159,6 +157,7 @@ impl ExpertWorkspace {
                     columns as i32,
                     1,
                     batch as i32,
+                    tensor_core_minimum,
                 )
             })
         };

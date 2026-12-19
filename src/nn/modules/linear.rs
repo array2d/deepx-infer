@@ -1,3 +1,4 @@
+pub mod float8;
 use crate::{
     nn::Workspace,
     storage::{

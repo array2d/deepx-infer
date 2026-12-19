@@ -1,49 +1,9 @@
 import tilelang.language as language
 from quantization import decode_float4_e2m1
+from float8 import projection_float8
 
 rows = language.dynamic("rows")
 columns = language.dynamic("columns")
-
-
-def projection_float8(tile):
-    blocks = language.dynamic("blocks")
-    groups = language.dynamic("groups")
-    column_blocks = language.dynamic("column_blocks")
-    row_blocks = language.dynamic("row_blocks")
-    partitions = language.dynamic("partitions")
-
-    @language.prim_func
-    def quantized(
-        vector: language.Tensor((blocks, tile, groups, column_blocks, 32), "float32"),
-        result: language.Tensor((blocks, tile, partitions, groups, row_blocks, 32), "float32"),
-        weight: language.Tensor((groups, row_blocks, 32, column_blocks, 32), "uint8"),
-        scale: language.Tensor((groups, row_blocks, column_blocks), "uint8"),
-    ):
-        with language.Kernel(row_blocks * 8, blocks, groups, threads=128) as (stripe, block, group):
-            thread = language.get_thread_binding()
-            lane = thread % 32
-            row = stripe // 8
-            offset = stripe % 8 * 4 + thread // 32
-            total = language.alloc_local((tile,), "float32")
-            for index in language.unroll(tile):
-                total[index] = 0.0
-            for column in language.unroll(column_blocks, annotations={"pragma_unroll_factor": 8}):
-                code = language.Cast("int32", weight[group, row, offset, column, lane])
-                magnitude = code & 127
-                bits = language.Select(magnitude < 8,
-                                       language.reinterpret("int32", language.Cast("float32", magnitude) * (1.0 / 512.0)),
-                                       (magnitude + 960) << 20)
-                value = language.reinterpret("float32", bits | ((code & 128) << 24))
-                exponent = language.Cast("int32", scale[group, row, column])
-                decoded = value * language.reinterpret("float32", language.max(exponent << 23, 4194304))
-                for index in language.unroll(tile):
-                    total[index] += decoded * vector[block, index, group, column, lane]
-            for index in language.unroll(tile):
-                total[index] = language.warp_reduce_sum(total[index])
-                if lane == 0:
-                    result[block, index, 0, group, row, offset] = language.Cast("float32", language.Cast("bfloat16", total[index]))
-
-    return quantized.with_attr("global_symbol", f"project_grouped_float8_{tile}")
 
 
 @language.macro
@@ -344,12 +304,13 @@ struct KernelChain {
     cudaGraph_t graph;
     cudaGraphNode_t previous;
 
-    cudaError_t append(const void* function, dim3 grid, int threads, void** arguments) {
-        if (!graph) return cudaLaunchKernel(function, grid, dim3(threads), arguments, 0, nullptr);
+    cudaError_t append(const void* function, dim3 grid, int threads, void** arguments, unsigned shared = 0) {
+        if (!graph) return cudaLaunchKernel(function, grid, dim3(threads), arguments, shared, nullptr);
         cudaKernelNodeParams parameters{};
         parameters.func = const_cast<void*>(function);
         parameters.gridDim = grid;
         parameters.blockDim = dim3(threads);
+        parameters.sharedMemBytes = shared;
         parameters.kernelParams = arguments;
         auto dependency = previous;
         return cudaGraphAddKernelNode(&previous, graph, dependency ? &dependency : nullptr, dependency ? 1 : 0, &parameters);
@@ -359,7 +320,7 @@ extern "C" int append_quantization(KernelChain* chain, const float* source, floa
     void* arguments[] = {&result, &source, &columns};
     return chain->append(reinterpret_cast<const void*>(quantize_activation_kernel), dim3(columns / 32), 32, arguments);
 }
-extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch, int partitions) {
+extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch, int partitions, int minimum) {
     const int stripes = rows / groups / 4;
     int row_blocks = stripes / 8;
     int column_blocks = columns / 32;
@@ -367,19 +328,30 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
     for (int start = 0; start < batch;) {
         int remaining = batch - start;
         int tile = remaining < 8 ? remaining : 8;
+        unsigned shared = 0;
+        const void* kernel = kernels[tile - 1];
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+        if (minimum && remaining >= minimum) {
+            tile = remaining >= 32 ? 32 : remaining >= 16 ? 16 : 8;
+            kernel = tile == 32 ? reinterpret_cast<const void*>(project_float8_tensor_core_32_kernel)
+                   : tile == 16 ? reinterpret_cast<const void*>(project_float8_tensor_core_16_kernel)
+                                : reinterpret_cast<const void*>(project_float8_tensor_core_8_kernel);
+            shared = (32 + tile) * 32 * sizeof(bfloat16_t);
+        }
+#endif
         int blocks = remaining / tile;
         auto* destination = output + start * rows * partitions;
         auto* vector = input + start * columns * groups;
         void* arguments[] = {&destination, &scale, &vector, &weight, &blocks, &column_blocks, &groups, &partitions, &row_blocks};
-        auto status = chain->append(kernels[tile - 1], dim3(stripes, blocks, groups), 128, arguments);
+        auto status = chain->append(kernel, dim3(shared ? row_blocks : stripes, blocks, groups), shared ? 64 : 128, arguments, shared);
         if (status != cudaSuccess) return status;
         start += blocks * tile;
     }
     return cudaSuccess;
 }
-extern "C" int project_grouped(const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch) {
+extern "C" int project_grouped_float8(const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch, int minimum) {
     KernelChain chain{};
-    return append_grouped(&chain, weight, scale, input, output, rows, columns, groups, batch, 1);
+    return append_grouped(&chain, weight, scale, input, output, rows, columns, groups, batch, 1, minimum);
 }
 extern "C" int project_routed(const uint64_t* records, const void* input, float* output, int part, int assignments, int batch) {
     if (part == 1) routed_down_kernel<<<5120, 32>>>(records, output, static_cast<const float*>(input), assignments, batch, part);

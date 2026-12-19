@@ -6,7 +6,10 @@ use super::{
     structure::Tensor,
 };
 use crate::{
-    nn::{Workspace, modules::linear::project},
+    nn::{
+        Workspace,
+        modules::linear::{float8::project_grouped_float8, project},
+    },
     storage::{
         DeviceMapping, Store,
         cuda_memory::{self, DeviceBuffer, check},
@@ -17,19 +20,6 @@ use anyhow::{Context, Result, ensure};
 use half::bf16 as Float16E8M7;
 use safetensors::Dtype;
 use std::collections::BTreeMap;
-
-unsafe extern "C" {
-    pub(super) fn project_grouped(
-        weight: *const u8,
-        scale: *const u8,
-        input: *const f32,
-        output: *mut f32,
-        rows: i32,
-        columns: i32,
-        groups: i32,
-        batch: i32,
-    ) -> i32;
-}
 
 pub(super) const VOCABULARY: usize = 129280;
 pub(super) const SOURCES: [usize; 4] = [2, 8, 14, 20];
@@ -164,7 +154,10 @@ impl Matrix {
     }
 }
 
-pub(super) struct Projections(BTreeMap<String, (Matrix, DeviceMapping)>);
+pub(super) struct Projections {
+    matrices: BTreeMap<String, (Matrix, DeviceMapping)>,
+    pub(super) tensor_core_minimum: i32,
+}
 
 impl Projections {
     pub(super) fn resident(store: &mut Store, device: i32) -> Result<usize> {
@@ -181,7 +174,7 @@ impl Projections {
         Ok(total)
     }
 
-    pub(super) fn load(store: &mut Store, device: i32) -> Result<Self> {
+    pub(super) fn load(store: &mut Store, device: i32, tensor_core_minimum: i32) -> Result<Self> {
         cuda_memory::select(device)?;
         let identity = cuda_memory::identity(device)?;
         let _guard = store.lock("device-weights")?;
@@ -193,12 +186,15 @@ impl Projections {
                 .with_context(|| format!("missing {key}"))?;
             projections.insert(name, (matrix, mapping));
         }
-        Ok(Self(projections))
+        Ok(Self {
+            matrices: projections,
+            tensor_core_minimum,
+        })
     }
 
     #[cfg(test)]
     fn forward(&self, work: &mut Workspace, name: &str, input: &[f32]) -> Result<Vec<f32>> {
-        let matrix = &self.0[name].0;
+        let matrix = &self.matrices[name].0;
         let extent = input
             .len()
             .max(input.len() / (matrix.groups * matrix.columns) * matrix.rows);
@@ -212,14 +208,14 @@ impl Projections {
     }
 
     pub(super) fn attention_weight(&self, layer: usize, name: &str) -> *const u8 {
-        self.0[&format!("layers/{layer}/attn/{name}")]
+        self.matrices[&format!("layers/{layer}/attn/{name}")]
             .1
             .address()
             .cast()
     }
 
     pub(super) fn compressor_weight(&self, name: &str) -> *const f32 {
-        let (matrix, weights) = &self.0[name];
+        let (matrix, weights) = &self.matrices[name];
         assert_eq!(
             (matrix.dtype, matrix.rows, matrix.columns),
             (Dtype::BF16, 512, WIDTH)
@@ -235,7 +231,7 @@ impl Projections {
         elements: usize,
     ) -> Result<usize> {
         measure!("projection");
-        let (matrix, mapping) = &self.0[name];
+        let (matrix, mapping) = &self.matrices[name];
         let columns = matrix.columns;
         let batch = elements / (matrix.groups * columns);
         let length = matrix.rows * batch;
@@ -251,7 +247,7 @@ impl Projections {
             let scale = weight.wrapping_add(columns * matrix.rows);
             check(unsafe {
                 measure!("grouped_projection");
-                project_grouped(
+                project_grouped_float8(
                     weight,
                     scale,
                     input.address,
@@ -260,6 +256,7 @@ impl Projections {
                     columns as i32,
                     matrix.groups as i32,
                     batch as i32,
+                    self.tensor_core_minimum,
                 )
             })?;
         } else {
@@ -291,13 +288,16 @@ pub(super) fn quantize(work: &mut Workspace, size: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn verify_parallel_attention(devices: &[i32]) -> Result<()> {
+    fn verify_parallel_attention(devices: &[i32], tensor_core_minimum: i32) -> Result<()> {
         use super::parallel::{Inputs, ParallelAttention};
         cuda_memory::select(0)?;
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
         let identity = cuda_memory::identity(0)?;
-        let mut projections = Projections(BTreeMap::new());
+        let mut projections = Projections {
+            matrices: BTreeMap::new(),
+            tensor_core_minimum,
+        };
         for (name, rows, columns, groups) in parallel::MATRICES {
             let path = format!("layers/0/attn/{name}");
             let matrix = Matrix {
@@ -317,7 +317,7 @@ mod tests {
                 .collect();
             mapping.upload_bytes(rows * columns, &scale)?;
             mapping.publish(&store, &format!("/device/deepseek/{identity}/{path}"))?;
-            projections.0.insert(path, (matrix, mapping));
+            projections.matrices.insert(path, (matrix, mapping));
         }
         let mut readers = devices.to_vec();
         readers.dedup();
@@ -327,9 +327,9 @@ mod tests {
             .collect();
         page.upload(0, &values)?;
         page.share(&readers)?;
-        let mut history = DeviceBuffer::new(9 * 641)?;
-        let mut addresses = vec![0u64; 9 * 641];
-        for sample in 0..9 {
+        let mut history = DeviceBuffer::new(32 * 641)?;
+        let mut addresses = vec![0u64; 32 * 641];
+        for sample in 0..32 {
             let count = 61 + sample;
             addresses[sample * 641] = count as u64;
             for row in 0..count {
@@ -337,8 +337,8 @@ mod tests {
             }
         }
         history.upload(0, &addresses)?;
-        let mut records = DeviceBuffer::new(9 * 2)?;
-        records.upload(0, &(0..9).flat_map(|i| [0u64, i]).collect::<Vec<_>>())?;
+        let mut records = DeviceBuffer::new(32 * 2)?;
+        records.upload(0, &(0..32).flat_map(|i| [0u64, i]).collect::<Vec<_>>())?;
         let mut rotations = DeviceBuffer::new(512 * 64)?;
         rotations.upload(0, &[0.6, 0.8].repeat(512 * 32))?;
         let mut sink = DeviceBuffer::new(64)?;
@@ -347,7 +347,10 @@ mod tests {
         assert_eq!(size, 117555200 / devices.len() * (devices.len() - 1));
         let mut single = ParallelAttention::load(&mut store, vec![0], 1)?;
         let mut parallel = ParallelAttention::load(&mut store, devices.to_vec(), 1)?;
-        for (step, batch) in [1, 4, 5, 9, 1, 8, 9].into_iter().enumerate() {
+        for (step, batch) in [1, 4, 5, 9, 1, 8, 9, 16, 24, 32, 17, 32]
+            .into_iter()
+            .enumerate()
+        {
             let latent: Vec<_> = (0..batch * 1280)
                 .map(|i| ((i * 11 + step * 17) % 47) as f32 / 32. - 0.7)
                 .collect();
@@ -382,7 +385,7 @@ mod tests {
     #[test]
     fn partitioned_attention_matches_full_heads() -> Result<()> {
         for count in [2, 4, 8] {
-            verify_parallel_attention(&vec![0; count])?;
+            verify_parallel_attention(&vec![0; count], 0)?;
         }
         Ok(())
     }
@@ -392,7 +395,15 @@ mod tests {
     fn eight_devices_match_full_attention() -> Result<()> {
         let devices = [0, 1, 2, 3, 4, 5, 6, 7];
         cuda_memory::connect(&devices)?;
-        verify_parallel_attention(&devices)
+        verify_parallel_attention(&devices, 0)
+    }
+
+    #[test]
+    #[ignore = "requires eight CUDA devices with Float16 E8M7 tensor cores"]
+    fn eight_tensor_core_devices_match_full_attention() -> Result<()> {
+        let devices = [0, 1, 2, 3, 4, 5, 6, 7];
+        cuda_memory::connect(&devices)?;
+        verify_parallel_attention(&devices, 8)
     }
 
     #[test]
@@ -428,7 +439,10 @@ mod tests {
         }
         let mut mapping = DeviceMapping::allocate_bytes(matrix.bytes())?;
         matrix.upload(&mut store, name, &mut mapping)?;
-        let projections = Projections(BTreeMap::from([(name.to_string(), (matrix, mapping))]));
+        let projections = Projections {
+            matrices: BTreeMap::from([(name.to_string(), (matrix, mapping))]),
+            tensor_core_minimum: 0,
+        };
         let mut input = [1.0; 64];
         input[32..].fill(-2.0);
         let output = projections.forward(&mut Workspace::new(64)?, name, &input)?;

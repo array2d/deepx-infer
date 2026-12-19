@@ -1,6 +1,7 @@
 from pathlib import Path
 import re
 import tilelang
+from float8 import tensor_core_projection
 import tilelang.language as language
 from deepseek_attention import gather_projection, project_pair, pool_projection, cache_shared, index_scores, normalize_projection, rotate_heads, shared_attention, launch_attention
 from deepseek_mixing import mixing_functions, mixing_launches
@@ -69,6 +70,11 @@ sources = [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
     for function in [convolution, attention(128, True), *projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, gather_projection, project_pair, pool_projection, cache_shared, index_scores, normalize_projection, rotate_heads, shared_attention, *mixing_functions, *expert_functions]
 ]
+target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+sources.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800")
+with target:
+    sources.extend(tilelang.lower(tensor_core_projection(tile), target=target).kernel_source for tile in (8, 16, 32))
+sources.append("#endif")
 sources.extend([mixing_launches, expert_launches, launch_attention, launch_draft])
 for suffix, dtype in [("", "float"), ("_signed8", "unsigned char"), ("_float16_e8m7", "unsigned short")]:
     sources.append(f"""

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use inkstone::inference::{Engine, configuration::InferenceStore};
+use inkstone::nn::linear::float8;
 use inkstone::storage::{Store, session};
 use inkstone::{nn::modules::transformer::deepseek, service};
 use sha2::{Digest, Sha256};
@@ -9,13 +10,19 @@ use std::{env, path::Path};
 fn main() -> Result<()> {
     let arguments: Vec<_> = env::args().skip(1).collect();
     match arguments.as_slice() {
+        [command, path] if command == "kernel-plan" => {
+            let plan = float8::snapshot(&mut Store::open(Path::new(path))?)?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            Ok(())
+        }
         [command, path] if command == "configuration" => {
             let mut store = Store::open(Path::new(path))?;
             let placement = if store.contains(deepseek::READY)? {
                 let _guard = store.lock("inference")?;
-                Some(deepseek::experts::placement(
-                    store.read(deepseek::PLACEMENT)?,
-                )?)
+                Some((
+                    deepseek::experts::placement(store.read(deepseek::PLACEMENT)?)?,
+                    float8::policy(&mut store)?,
+                ))
             } else {
                 None
             };
@@ -24,7 +31,8 @@ fn main() -> Result<()> {
             } else {
                 serde_json::to_value(InferenceStore::open(store)?.load()?)?
             };
-            if let Some(devices) = placement {
+            if let Some((devices, minimum)) = placement {
+                settings[float8::MINIMUM] = minimum;
                 settings[deepseek::PLACEMENT] = serde_json::json!(devices);
             }
             println!("{}", serde_json::to_string_pretty(&settings)?);
@@ -32,7 +40,9 @@ fn main() -> Result<()> {
         }
         [command, path, key, value] if command == "configure" => {
             let mut store = Store::open(Path::new(path))?;
-            if key == deepseek::PLACEMENT && store.contains(deepseek::READY)? {
+            if matches!(key.as_str(), deepseek::PLACEMENT | float8::MINIMUM)
+                && store.contains(deepseek::READY)?
+            {
                 return deepseek::configure(&mut store, key, value);
             }
             InferenceStore::open(store)?.set(key, value)
@@ -117,7 +127,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] (PROMPT | --stdin) | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
+            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | kernel-plan STORE | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] (PROMPT | --stdin) | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
         ),
     }
 }

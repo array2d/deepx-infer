@@ -72,6 +72,9 @@ pub trait TransformerDecoder {
 
 impl Architecture {
     pub fn load(self, store: &mut Store, weights: &Weights) -> Result<Box<dyn TransformerDecoder>> {
+        if !matches!(self, Self::DeepSeekV41) {
+            super::linear::float8::detect_current(store)?;
+        }
         Ok(match self {
             Self::DeepSeekV41 => Box::new(deepseek::text::Decoder::load(store)?),
             Self::DenseQwen(parameters) => {

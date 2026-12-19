@@ -122,6 +122,7 @@ unsafe extern "C" {
         groups: i32,
         batch: i32,
         partitions: i32,
+        tensor_core_minimum: i32,
     ) -> i32;
     fn append_rotation(
         chain: &mut Chain,
@@ -228,6 +229,7 @@ impl Worker {
                 groups.div_ceil(self.count) as i32,
                 input.batch,
                 partitions as i32,
+                input.projections.tensor_core_minimum,
             )
         })
     }

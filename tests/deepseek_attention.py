@@ -54,8 +54,8 @@ def verify_index(library):
 
 
 def verify_projections(library):
-    project = library.project_grouped
-    project.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 4
+    project = library.project_grouped_float8
+    project.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5
     quantize = library.quantize_vector
     quantize.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
     for groups in (1, 8):
@@ -69,11 +69,11 @@ def verify_projections(library):
             assert quantize(source.data_ptr(), inputs.data_ptr(), source.numel()) == 0
             output = torch.empty(batch, rows, device="cuda")
             assert project(weight.data_ptr(), scale.data_ptr(), inputs.data_ptr(), output.data_ptr(),
-                           rows, columns, groups, batch) == 0
+                           rows, columns, groups, batch, 0) == 0
             individual = torch.empty_like(output)
             for row in range(batch):
                 assert project(weight.data_ptr(), scale.data_ptr(), inputs[row].data_ptr(), individual[row].data_ptr(),
-                               rows, columns, groups, 1) == 0
+                               rows, columns, groups, 1, 0) == 0
             torch.testing.assert_close(output, individual, rtol=0, atol=0)
             expected = torch.einsum("bgc,grc->bgr", inputs, matrix.view(groups, -1, columns)).reshape(batch, rows)
             torch.testing.assert_close(output, expected.bfloat16().float(), rtol=0.008, atol=0.001)

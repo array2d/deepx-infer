@@ -66,7 +66,7 @@ impl Decoder {
     pub fn load(store: &mut Store) -> Result<Self> {
         let memory = Engram::load(store)?;
         let experts = Experts::load(store, None)?;
-        let projections = Projections::load(store, experts.primary())?;
+        let projections = Projections::load(store, experts.primary(), experts.tensor_core_minimum)?;
         let mut gates = Vec::new();
         for layer in engram::LAYERS {
             let root = format!("layers/{layer}/engram/gate");
