@@ -8,7 +8,7 @@ use crate::{
     nn::{Workspace, modules::linear::project},
     storage::{
         DeviceMapping, Store,
-        cuda_memory::{self, check},
+        cuda_memory::{self, DeviceBuffer, check},
     },
     weight::PAGE_BYTES,
 };
@@ -204,20 +204,50 @@ impl Projections {
         name: &str,
         input: &[f32],
     ) -> Result<Vec<f32>> {
+        let matrix = &self.0[name].0;
+        let extent = input
+            .len()
+            .max(input.len() / (matrix.groups * matrix.columns) * matrix.rows);
+        work.reserve(extent, extent)?;
+        work.input.upload(0, input)?;
+        let length = self.forward_device(work, name, input.len())?;
+        work.input.download(length)
+    }
+
+    pub(super) fn forward_device(
+        &self,
+        work: &mut Workspace,
+        name: &str,
+        elements: usize,
+    ) -> Result<usize> {
+        if self.0[name].0.dtype == Dtype::F8_E4M3 {
+            quantize(work, elements)?;
+        }
+        let length = self.project(name, &work.input, &mut work.output, elements)?;
+        std::mem::swap(&mut work.input, &mut work.output);
+        Ok(length)
+    }
+
+    pub(super) fn project(
+        &self,
+        name: &str,
+        input: &DeviceBuffer,
+        output: &mut DeviceBuffer,
+        elements: usize,
+    ) -> Result<usize> {
         measure!("projection");
         let (matrix, mapping) = &self.0[name];
         let columns = matrix.columns;
-        let rows = matrix.rows / matrix.groups;
-        let batch = input.len() / (matrix.groups * columns);
+        let batch = elements / (matrix.groups * columns);
+        let length = matrix.rows * batch;
         ensure!(
-            batch > 0 && input.len() == batch * matrix.groups * columns,
+            batch > 0
+                && elements == batch * matrix.groups * columns
+                && elements <= input.size
+                && length <= output.size,
             "projection shape {name}"
         );
-        let extent = input.len().max(matrix.rows * batch);
-        work.reserve(extent, extent)?;
-        work.input.upload(0, input)?;
         if matrix.dtype == Dtype::F8_E4M3 {
-            quantize(work, input.len())?;
             let weight = mapping.address().cast::<u8>();
             let scale = weight.wrapping_add(columns * matrix.rows);
             check(unsafe {
@@ -225,8 +255,8 @@ impl Projections {
                 project_grouped(
                     weight,
                     scale,
-                    work.input.address,
-                    work.output.address,
+                    input.address,
+                    output.address,
                     matrix.rows as i32,
                     columns as i32,
                     matrix.groups as i32,
@@ -237,21 +267,21 @@ impl Projections {
             check(unsafe {
                 project(
                     mapping.address(),
-                    work.input.address,
-                    work.output.address,
-                    rows as i32,
+                    input.address,
+                    output.address,
+                    matrix.rows as i32,
                     columns as i32,
                     batch as i32,
                 )
             })?;
         }
-        work.output.download(matrix.rows * batch)
+        Ok(length)
     }
 }
 
 pub(super) fn quantize(work: &mut Workspace, size: usize) -> Result<()> {
     ensure!(
-        size.is_multiple_of(32) && size <= work.output.size,
+        size.is_multiple_of(32) && size <= work.input.size && size <= work.output.size,
         "quantization layout"
     );
     check(unsafe { quantize_vector(work.input.address, work.output.address, size as i32) })?;

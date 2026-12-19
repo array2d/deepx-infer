@@ -1,5 +1,6 @@
 use super::super::{TokenBlock, Workspace};
 use super::{
+    computation::quantize_vector,
     experts::{LAYERS, WIDTH},
     projection::{Projections, SOURCES, quantize},
     text::{normalize, round, vector},
@@ -15,6 +16,7 @@ use crate::{
 use anyhow::Result;
 
 const HEAD: usize = 512;
+const LATENT: usize = 1280;
 const HISTORY: usize = 1 + 128 + super::index::SELECTED_ROWS;
 
 unsafe extern "C" {
@@ -29,6 +31,14 @@ unsafe extern "C" {
         source: i32,
         write_compressed: i32,
     ) -> i32;
+    fn normalize_projection(values: *mut f32, gain: *const f32, batch: i32, width: i32) -> i32;
+    fn rotate_heads(
+        values: *mut f32,
+        rotations: *const f32,
+        batch: i32,
+        heads: i32,
+        direction: f32,
+    ) -> i32;
     fn attend_shared(
         query: *const f32,
         history: *const u64,
@@ -38,12 +48,13 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-fn rotate(values: &mut [f32], position: usize, compressed: bool, inverse: bool) {
+fn rotations(position: usize, compressed: bool) -> [f32; 64] {
     let base: f32 = if compressed { 160000.0 } else { 10000.0 };
     let correction =
         |rotations: f32| 32.0 * (65536.0 / (rotations * std::f32::consts::TAU)).ln() / base.ln();
     let low = correction(32.0).floor();
     let high = correction(1.0).ceil();
+    let mut pairs = [0.; 64];
     for index in 0..32 {
         let mut frequency = base.powf(-(index as f32) / 32.0);
         if compressed {
@@ -51,13 +62,24 @@ fn rotate(values: &mut [f32], position: usize, compressed: bool, inverse: bool) 
             frequency = frequency / 16.0 * ramp + frequency * (1.0 - ramp);
         }
         let (sine, cosine) = (position as f32 * frequency).sin_cos();
-        let sine = if inverse { -sine } else { sine };
-        for head in values.as_chunks_mut::<HEAD>().0 {
-            let offset = HEAD - 64 + index * 2;
-            let (left, right) = (head[offset], head[offset + 1]);
-            head[offset] = round(left * cosine - right * sine);
-            head[offset + 1] = round(left * sine + right * cosine);
-        }
+        pairs[index * 2] = sine;
+        pairs[index * 2 + 1] = cosine;
+    }
+    pairs
+}
+
+fn rotate(row: &mut [f32], pairs: &[f32; 64]) {
+    for (values, &[sine, cosine]) in row[HEAD - 64..]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(pairs.as_chunks::<2>().0)
+    {
+        let [left, right] = *values;
+        *values = [
+            round(left * cosine - right * sine),
+            round(left * sine + right * cosine),
+        ];
     }
 }
 
@@ -117,7 +139,7 @@ fn compress(
         *value = round(*value);
     }
     normalize(row, gain);
-    rotate(row, start, true, false);
+    rotate(row, &rotations(start, true));
     quantize_compressed(row);
     Ok(())
 }
@@ -125,20 +147,39 @@ fn compress(
 pub(super) struct Attention {
     sink: DeviceBuffer,
     records: DeviceBuffer<u64>,
+    query_gain: DeviceBuffer,
+    key_gain: DeviceBuffer,
+    keys: DeviceBuffer,
+    rotations: DeviceBuffer,
     addresses: DeviceBuffer<u64>,
 }
 
 impl Attention {
     pub(super) fn new(store: &mut Store) -> Result<Self> {
         let mut sink = DeviceBuffer::new(LAYERS * 64)?;
+        let mut query_gain = DeviceBuffer::new(LAYERS * LATENT)?;
+        let mut key_gain = DeviceBuffer::new(LAYERS * HEAD)?;
         for layer in 0..LAYERS {
             let data = store.weight_page(&format!("deepseek/layers/{layer}/attn/attn_sink"), 0)?;
             anyhow::ensure!(data.len() == 64 * 4, "attention sink length");
             sink.upload(layer * 64, bytemuck::cast_slice(data))?;
+            let root = format!("layers/{layer}/attn");
+            query_gain.upload(
+                layer * LATENT,
+                &vector(store, &format!("{root}/q_norm/weight"), LATENT)?,
+            )?;
+            key_gain.upload(
+                layer * HEAD,
+                &vector(store, &format!("{root}/kv_norm/weight"), HEAD)?,
+            )?;
         }
         Ok(Self {
             sink,
             records: DeviceBuffer::new(2)?,
+            query_gain,
+            key_gain,
+            keys: DeviceBuffer::new(HEAD)?,
+            rotations: DeviceBuffer::new(128)?,
             addresses: DeviceBuffer::new(HISTORY)?,
         })
     }
@@ -156,7 +197,18 @@ impl Attention {
         if records.len() * HISTORY > self.addresses.size {
             self.addresses = DeviceBuffer::new(records.len() * HISTORY)?;
             self.records = DeviceBuffer::new(records.len() * 2)?;
+            self.keys = DeviceBuffer::new(records.len() * HEAD)?;
+            self.rotations = DeviceBuffer::new(records.len() * 128)?;
         }
+        let pairs: Vec<_> = [false, true]
+            .into_iter()
+            .flat_map(|compressed| {
+                records
+                    .iter()
+                    .map(move |record| rotations(record[1] as usize, compressed))
+            })
+            .collect();
+        self.rotations.upload(0, pairs.as_flattened())?;
         self.records.upload(0, records.as_flattened())
     }
 
@@ -171,26 +223,12 @@ impl Attention {
     ) -> Result<Vec<f32>> {
         measure!("attention");
         let root = format!("layers/{layer}/attn");
-        let mut latent = projections.forward(work, &format!("{root}/wq_a"), input)?;
-        let gain = vector(store, &format!("{root}/q_norm/weight"), 1280)?;
-        for row in latent.as_chunks_mut::<1280>().0 {
-            normalize(row, &gain);
-        }
-        let mut queries = projections.forward(work, &format!("{root}/wq_b"), &latent)?;
-        let mut keys = projections.forward(work, &format!("{root}/wkv"), input)?;
-        let gain = vector(store, &format!("{root}/kv_norm/weight"), HEAD)?;
         let batch = input.len() / WIDTH;
-        for ((row, query), position) in keys
-            .as_chunks_mut::<HEAD>()
-            .0
-            .iter_mut()
-            .zip(queries.as_chunks_mut::<{ 64 * HEAD }>().0)
-            .zip(blocks.iter().flat_map(TokenBlock::positions))
-        {
-            normalize(row, &gain);
-            rotate(row, position, layer >= 2, false);
-            rotate(query, position, layer >= 2, false);
-        }
+        let count = batch.try_into()?;
+        let rotations = self
+            .rotations
+            .address
+            .wrapping_add(usize::from(layer >= 2) * batch * 64);
         let sources = SOURCES.partition_point(|&first| first <= layer);
         let source = if sources == 0 {
             0
@@ -220,20 +258,46 @@ impl Attention {
         } else {
             None
         };
+        let extent = batch * 64 * HEAD;
+        work.reserve(extent, extent)?;
+        work.input.upload(0, input)?;
+        quantize(work, input.len())?;
+        let keys = projections.project(
+            &format!("{root}/wkv"),
+            &work.input,
+            &mut self.keys,
+            input.len(),
+        )?;
+        let latent = projections.project(
+            &format!("{root}/wq_a"),
+            &work.input,
+            &mut work.output,
+            input.len(),
+        )?;
+        check(unsafe {
+            normalize_projection(
+                self.keys.address,
+                self.key_gain.address.add(layer * HEAD),
+                count,
+                HEAD as i32,
+            )
+        })?;
+        check(unsafe { rotate_heads(self.keys.address, rotations, count, 1, 1.0) })?;
         {
             measure!("cache_batch");
-            work.input.upload(0, &keys)?;
-            quantize(work, keys.len())?;
+            check(unsafe {
+                quantize_vector(self.keys.address, work.input.address, keys.try_into()?)
+            })?;
             if let Some(rows) = compressed {
-                work.output.upload(0, &rows)?;
+                self.keys.upload(0, &rows)?;
             }
             check(unsafe {
                 cache_shared(
                     self.records.address,
                     work.input.address,
-                    work.output.address,
+                    self.keys.address,
                     self.addresses.address,
-                    batch.try_into()?,
+                    count,
                     layer as i32,
                     ratio,
                     source as i32,
@@ -241,30 +305,34 @@ impl Attention {
                 )
             })?;
         }
+        std::mem::swap(&mut work.input, &mut work.output);
+        check(unsafe {
+            normalize_projection(
+                work.input.address,
+                self.query_gain.address.add(layer * LATENT),
+                count,
+                LATENT as i32,
+            )
+        })?;
+        let length = projections.forward_device(work, &format!("{root}/wq_b"), latent)?;
         {
             measure!("attention_batch");
-            work.input.upload(0, &queries)?;
+            check(unsafe { rotate_heads(work.input.address, rotations, count, 64, 1.0) })?;
             check(unsafe {
                 attend_shared(
                     work.input.address,
                     self.addresses.address,
                     self.sink.address.add(layer * 64),
                     work.output.address,
-                    batch.try_into()?,
+                    count,
                 )
             })?;
-            queries = work.output.download(queries.len())?;
+            check(unsafe { rotate_heads(work.output.address, rotations, count, 64, -1.0) })?;
+            std::mem::swap(&mut work.input, &mut work.output);
         }
-        for (query, position) in queries
-            .as_chunks_mut::<{ 64 * HEAD }>()
-            .0
-            .iter_mut()
-            .zip(blocks.iter().flat_map(TokenBlock::positions))
-        {
-            rotate(query, position, layer >= 2, true);
-        }
-        let output = projections.forward(work, &format!("{root}/wo_a"), &queries)?;
-        projections.forward(work, &format!("{root}/wo_b"), &output)
+        let length = projections.forward_device(work, &format!("{root}/wo_a"), length)?;
+        let length = projections.forward_device(work, &format!("{root}/wo_b"), length)?;
+        work.input.download(length)
     }
 }
 
@@ -309,12 +377,65 @@ mod tests {
             for index in (0..HEAD).step_by(2) {
                 row[index] = 1.;
             }
-            rotate(&mut row, 511, compressed, false);
+            rotate(&mut row, &rotations(511, compressed));
             assert_eq!(row[446], 1.);
             for (index, pair) in [15, 18, 21].into_iter().zip(expected) {
                 assert_eq!(row[448 + 2 * index..450 + 2 * index], pair);
             }
         }
+    }
+
+    #[test]
+    fn device_projection_preparation_matches_host() -> Result<()> {
+        let positions = [0, 1, 127, 128, 511, 65536, 1048575];
+        let batch = positions.len();
+        let mut values = DeviceBuffer::new(batch * 64 * HEAD)?;
+        let mut gain = DeviceBuffer::new(LATENT)?;
+        let mut angles = DeviceBuffer::new(batch * 64)?;
+        let samples = |count| {
+            (0..count)
+                .map(|index| round((index as f32 * 0.017).sin()))
+                .collect::<Vec<_>>()
+        };
+        for width in [HEAD, LATENT] {
+            let mut input = samples(batch * width);
+            input[..width].fill(0.);
+            let weight = samples(width);
+            values.upload(0, &input)?;
+            gain.upload(0, &weight)?;
+            check(unsafe {
+                normalize_projection(values.address, gain.address, batch as i32, width as i32)
+            })?;
+            for row in input.chunks_exact_mut(width) {
+                normalize(row, &weight);
+            }
+            assert_eq!(values.download(input.len())?, input);
+        }
+        for (heads, direction) in [(1, 1.), (64, 1.), (64, -1.)] {
+            let mut input = samples(batch * heads * HEAD);
+            let mut pairs = positions.map(|position| rotations(position, heads == 64));
+            values.upload(0, &input)?;
+            angles.upload(0, pairs.as_flattened())?;
+            check(unsafe {
+                rotate_heads(
+                    values.address,
+                    angles.address,
+                    batch as i32,
+                    heads as i32,
+                    direction,
+                )
+            })?;
+            for (sample, rotations) in input.chunks_exact_mut(heads * HEAD).zip(&mut pairs) {
+                for sine in rotations.iter_mut().step_by(2) {
+                    *sine *= direction;
+                }
+                for row in sample.as_chunks_mut::<HEAD>().0 {
+                    rotate(row, rotations);
+                }
+            }
+            assert_eq!(values.download(input.len())?, input);
+        }
+        Ok(())
     }
 
     #[test]

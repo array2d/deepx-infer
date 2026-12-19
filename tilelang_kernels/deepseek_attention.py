@@ -4,6 +4,8 @@ from quantization import decode_float4_e2m1
 
 batch = language.dynamic("batch")
 outputs = language.dynamic("outputs")
+heads = language.dynamic("heads")
+width = language.dynamic("width")
 segments = language.dynamic("segments")
 
 
@@ -53,6 +55,57 @@ def index_scores(
                 peak = language.warp_reduce_max(value)
                 if thread == 0:
                     scores[block] = peak
+
+
+@language.prim_func
+def normalize_projection(
+    values: language.Tensor((batch, width), "float32"),
+    gain: language.Tensor((width,), "float32"),
+):
+    with language.Kernel(batch, threads=128) as sample:
+        lane = language.get_thread_binding()
+        squares = language.alloc_shared((1280,), "float32")
+        for part in language.serial(width // 128):
+            column = part * 128 + lane
+            value = values[sample, column]
+            squares[column] = value * value
+        language.sync_threads()
+        if lane == 0:
+            total = language.alloc_local((1,), "float32")
+            total[0] = 0.0
+            for column in language.serial(width):
+                total[0] += squares[column]
+            mean = language.call_extern("float32", "__fdiv_rn", total[0], language.Cast("float32", width))
+            root = language.call_extern("float32", "__fsqrt_rn", mean + 1.0e-20)
+            squares[0] = language.call_extern("float32", "__fdiv_rn", language.float32(1.0), root)
+        language.sync_threads()
+        for part in language.serial(width // 128):
+            column = part * 128 + lane
+            normalized = values[sample, column] * squares[0] * gain[column]
+            values[sample, column] = language.Cast("float32", language.Cast("bfloat16", normalized))
+
+
+@language.prim_func
+def rotate_heads(
+    queries: language.Tensor((batch, heads, 512), "float32"),
+    rotations: language.Tensor((batch, 32, 2), "float32"),
+    direction: language.float32,
+):
+    with language.Kernel(heads, batch, threads=32) as (head, sample):
+        lane = language.get_thread_binding()
+        channel = 448 + lane * 2
+        sine = rotations[sample, lane, 0] * direction
+        cosine = rotations[sample, lane, 1]
+        left = language.alloc_local((1,), "float32")
+        right = language.alloc_local((1,), "float32")
+        left[0] = queries[sample, head, channel]
+        right[0] = queries[sample, head, channel + 1]
+        first = (language.call_extern("float32", "__fmul_rn", left[0], cosine)
+                 - language.call_extern("float32", "__fmul_rn", right[0], sine))
+        second = (language.call_extern("float32", "__fmul_rn", left[0], sine)
+                  + language.call_extern("float32", "__fmul_rn", right[0], cosine))
+        queries[sample, head, channel] = language.Cast("float32", language.Cast("bfloat16", first))
+        queries[sample, head, channel + 1] = language.Cast("float32", language.Cast("bfloat16", second))
 
 
 @language.prim_func
@@ -138,6 +191,14 @@ def shared_attention(
 
 
 launch_attention = """
+extern "C" int normalize_projection(float* values, const float* gain, int batch, int width) {
+    normalize_projection_kernel<<<batch, 128, 1280 * sizeof(float)>>>(gain, values, batch, width);
+    return cudaGetLastError();
+}
+extern "C" int rotate_heads(float* queries, const float* rotations, int batch, int heads, float direction) {
+    rotate_heads_kernel<<<dim3(heads, batch), 32>>>(queries, rotations, batch, direction, heads);
+    return cudaGetLastError();
+}
 extern "C" int index_scores(const uint64_t* table, const float* query, const float* weights, const int* blocks, float* scores, int rows, int segments, int restricted, int reduce_blocks) {
     const int groups = (rows + 7) / 8;
     index_scores_kernel<<<groups, 256, 8 * sizeof(float)>>>(blocks, query, scores, table, weights, reduce_blocks ? groups : rows, reduce_blocks, restricted, rows, segments);
