@@ -287,7 +287,9 @@ def dispatch_experts(
             statistics[rank, 1] = samples[0]
 
 
-expert_functions = [*[projection_float8(tile) for tile in range(1, 9)], routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, gated_activation, route_experts, dispatch_experts, distribute_experts, combine_experts]
+narrow_projections = [projection_float8(tile, 1, unroll).with_attr("global_symbol", f"project_narrow_{tile}")
+                      for tile, unroll in [(1, 32), (4, 16), (8, 32)]]
+expert_functions = [*[projection_float8(tile) for tile in range(1, 9)], *narrow_projections, routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, gated_activation, route_experts, dispatch_experts, distribute_experts, combine_experts]
 
 
 expert_launches = """
@@ -336,9 +338,9 @@ extern "C" int append_quantization(KernelChain* chain, const float* source, floa
     void* arguments[] = {&result, &source, &columns};
     return chain->append(reinterpret_cast<const void*>(quantize_activation_kernel), dim3(columns / 32), 32, arguments);
 }
-extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch, int partitions, int minimum) {
-    const int stripes = rows / groups / 4;
-    int row_blocks = stripes / 8;
+extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch, int partitions, int minimum, int narrow) {
+    if (narrow && (minimum || (narrow != 1 && narrow != 4 && narrow != 8) || batch % narrow)) return cudaErrorInvalidValue;
+    int row_blocks = rows / groups / 32;
     int column_blocks = columns / 32;
     const void* kernels[] = {""" + ", ".join(f"reinterpret_cast<const void*>(project_grouped_float8_{tile}_kernel)" for tile in range(1, 9)) + """};
     for (int start = 0; start < batch;) {
@@ -346,6 +348,12 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
         int tile = remaining < 8 ? remaining : 8;
         unsigned shared = 0;
         const void* kernel = kernels[tile - 1];
+        if (narrow) {
+            tile = narrow;
+            kernel = tile == 1 ? reinterpret_cast<const void*>(project_narrow_1_kernel)
+                   : tile == 4 ? reinterpret_cast<const void*>(project_narrow_4_kernel)
+                               : reinterpret_cast<const void*>(project_narrow_8_kernel);
+        }
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
         if (minimum && remaining >= minimum) {
             tile = remaining >= 32 ? 32 : remaining >= 16 ? 16 : 8;
@@ -359,14 +367,15 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
         auto* destination = output + start * rows * partitions;
         auto* vector = input + start * columns * groups;
         void* arguments[] = {&destination, &scale, &vector, &weight, &blocks, &column_blocks, &groups, &partitions, &row_blocks};
-        auto status = chain->append(kernel, dim3(shared ? row_blocks : stripes, blocks, groups), shared ? 64 : 128, arguments, shared);
+        int warps = narrow ? 1 : 4;
+        auto status = chain->append(kernel, dim3(shared ? row_blocks : rows / groups / warps, blocks, groups), shared ? 64 : warps * 32, arguments, shared);
         if (status != cudaSuccess) return status;
         start += blocks * tile;
     }
     return cudaSuccess;
 }
 extern "C" int project_grouped_float8(const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch, int minimum) {
-    return append_grouped(&recording, weight, scale, input, output, rows, columns, groups, batch, 1, minimum);
+    return append_grouped(&recording, weight, scale, input, output, rows, columns, groups, batch, 1, minimum, 0);
 }
 extern "C" int project_routed(const uint64_t* records, const void* input, float* output, int part, int assignments, int batch) {
     if (part == 1) return submit(routed_down_kernel, dim3(1280, assignments), 128, 0, records, output, static_cast<const float*>(input), assignments, part);

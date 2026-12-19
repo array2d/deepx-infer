@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from statistics import median
 import subprocess
+import sys
 
 
 threshold = "/inference/device/projections/float8/e4m3/tensor_core/minimum_batch"
@@ -42,8 +43,38 @@ def compare(baseline, tensor):
     return results
 
 
-def run(store, directory, calibrate):
+def measurements(path, devices):
+    samples = {}
+    measured = []
+    for line in path.read_text().splitlines():
+        if not line.startswith("{"):
+            continue
+        row = json.loads(line)
+        if "device" in row:
+            measured.append(row["device"])
+            continue
+        key = tuple(row[name] for name in ("rows", "columns", "groups", "batch", "narrow_tile"))
+        group = samples.setdefault(key, {})
+        assert measured[-1] not in group
+        group[measured[-1]] = row
+    assert measured == devices and len(samples) == 59
+    results = []
+    for group in samples.values():
+        row = group[devices[0]]
+        assert list(group) == (devices if row["matrix"].endswith("_rank") else devices[:1])
+        record = {name: row[name] for name in ("rows", "columns", "groups", "batch", "narrow_tile")}
+        record["speedup"] = min(sample["speedup"] for sample in group.values())
+        record["different_elements"] = sum(sample["different_elements"] for sample in group.values())
+        results.append(record)
+    return results
+
+
+def run(store, directory, calibrate, trial):
     directory.mkdir()
+    evaluate = trial or calibrate
+
+    def record(result):
+        subprocess.run([binary, "record-projection-benchmark", store], check=True, input=json.dumps(result), text=True)
 
     def configuration():
         return json.loads(subprocess.check_output([binary, "configuration", store]))
@@ -59,7 +90,7 @@ def run(store, directory, calibrate):
     runs = []
     placements = []
     try:
-        for minimum in (0, 8):
+        for minimum in (0, "trial" if evaluate else 8):
             configure(minimum)
             output = directory / f"minimum-{minimum}.log"
             with output.open("xb") as stream:
@@ -78,13 +109,24 @@ def run(store, directory, calibrate):
                 assert plan[f"{root}/kernels/projections/float8/e4m3/float16/e8m7"] == [8, 16, 32]
             graph = "/execution/graphs/projections/float8/e4m3"
             assert plan[f"{graph}/accumulator"] == "float32/e8m23"
-            assert plan[f"{graph}/multiply/float16/e8m7"] == ([8, 16, 32] if minimum == 8 else [])
             runs.append(read_trials(output))
+            selected = plan[f"{graph}/shapes/selection"]
+            if minimum == "trial":
+                assert not plan[f"{graph}/shapes/qualified"]
+                assert all(row["different_elements"] == 0 and row["speedup"] > 1 for row in selected)
+            else:
+                assert not selected
+                assert plan[f"{graph}/multiply/float16/e8m7"] == ([8, 16, 32] if minimum == 8 else [])
+            if evaluate and minimum == 0:
+                evidence = directory / "projections.jsonl"
+                with evidence.open("xb") as stream:
+                    subprocess.run([sys.executable, Path(__file__).with_name("deepseek_tensor_core.py"),
+                                    "--calibrate", *devices], stdout=stream, check=True)
+                record(dict(devices=devices, measurements=measurements(evidence, devices), trials=[]))
         summary = compare(*runs)
         (directory / "summary.json").write_text(json.dumps(summary, indent=2))
         if calibrate:
-            subprocess.run([binary, "record-projection-benchmark", store], check=True,
-                           input=json.dumps(dict(devices=devices, trials=summary)), text=True)
+            record(summary)
     finally:
         configure(original[threshold])
     for row in summary:
@@ -98,6 +140,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("store", type=Path)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--calibrate", action="store_true")
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--trial", action="store_true")
+    policy.add_argument("--calibrate", action="store_true")
     arguments = parser.parse_args()
-    run(arguments.store, arguments.directory, arguments.calibrate)
+    run(arguments.store, arguments.directory, arguments.calibrate, arguments.trial)

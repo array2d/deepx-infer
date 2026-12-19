@@ -122,6 +122,7 @@ unsafe extern "C" {
         batch: i32,
         partitions: i32,
         tensor_core_minimum: i32,
+        narrow_tile: i32,
     ) -> i32;
     fn append_rotation(
         chain: &mut Chain,
@@ -216,6 +217,13 @@ impl Worker {
             "wo_b" => (self.count, self.rank * rows / self.count),
             _ => (1, 0),
         };
+        let rows = rows / self.count;
+        let groups = groups.div_ceil(self.count);
+        let (minimum, narrow_tile) =
+            input
+                .projections
+                .plan
+                .kernel(rows, columns, groups, input.batch as usize);
         check(unsafe {
             append_grouped(
                 chain,
@@ -223,12 +231,13 @@ impl Worker {
                 scale,
                 vector.address,
                 result.address.add(offset),
-                (rows / self.count) as i32,
+                rows as i32,
                 columns as i32,
-                groups.div_ceil(self.count) as i32,
+                groups as i32,
                 input.batch,
                 partitions as i32,
-                input.projections.tensor_core_minimum,
+                minimum,
+                narrow_tile,
             )
         })
     }

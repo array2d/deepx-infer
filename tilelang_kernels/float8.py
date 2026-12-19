@@ -13,7 +13,7 @@ def decode(encoded: language.uint8, scale: language.uint8) -> language.float32:
     return value * language.reinterpret("float32", language.max(exponent << 23, 4194304))
 
 
-def projection_float8(tile, warps=4):
+def projection_float8(tile, warps=4, unroll=8):
     stripes = 32 // warps
     blocks = language.dynamic("blocks")
     groups = language.dynamic("groups")
@@ -36,7 +36,7 @@ def projection_float8(tile, warps=4):
             total = language.alloc_local((tile,), "float32")
             for index in language.unroll(tile):
                 total[index] = 0.0
-            for column in language.unroll(column_blocks, annotations={"pragma_unroll_factor": 8}):
+            for column in language.unroll(column_blocks, annotations={"pragma_unroll_factor": unroll}):
                 decoded = decode(weight[group, row, offset, column, lane], scale[group, row, column])
                 for index in language.unroll(tile):
                     total[index] += decoded * vector[block, index, group, column, lane]

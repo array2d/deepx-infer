@@ -1,6 +1,9 @@
 use super::experts::{ACTIVE, COUNT, INTERMEDIATE, WIDTH};
 use crate::{
-    nn::modules::linear::{float8::project_grouped_float8, project},
+    nn::modules::linear::{
+        float8::{Plan, project_grouped_float8},
+        project,
+    },
     storage::{
         DeviceMapping,
         cuda_memory::{self, DeviceBuffer, check},
@@ -118,7 +121,7 @@ impl ExpertWorkspace {
         weights: &DeviceMapping,
         offset: usize,
         batch: usize,
-        tensor_core_minimum: i32,
+        plan: &Plan,
     ) -> Result<()> {
         measure!("shared_expert");
         let elements = WIDTH * INTERMEDIATE;
@@ -147,7 +150,7 @@ impl ExpertWorkspace {
                     columns as i32,
                     1,
                     batch as i32,
-                    tensor_core_minimum,
+                    plan.kernel(rows, columns, 1, batch).0,
                 )
             })
         };

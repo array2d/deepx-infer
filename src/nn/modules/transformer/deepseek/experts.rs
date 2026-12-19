@@ -1,5 +1,6 @@
 use super::{PLACEMENT, READY, computation::ExpertWorkspace};
 use crate::{
+    nn::linear::float8::Plan,
     storage::cuda_graph::{Graph, Recording},
     storage::cuda_memory::{self, DeviceBuffer},
     storage::{DeviceMapping, Store},
@@ -164,7 +165,7 @@ fn read_routes(output: &DeviceBuffer, batch: usize) -> Result<Vec<Route>> {
 }
 
 pub struct Experts {
-    pub(super) tensor_core_minimum: i32,
+    pub(super) plan: Plan,
     schedules: BTreeMap<(usize, usize), Graph>,
     computations: BTreeMap<(usize, usize), Graph>,
     pub(super) input: DeviceBuffer,
@@ -191,7 +192,7 @@ impl Experts {
     pub fn load(store: &mut Store, only: Option<usize>) -> Result<Self> {
         let (devices, layers) = partitions(store, only)?;
         let placement: Vec<_> = devices.iter().map(|part| part.device).collect();
-        let minimum = crate::nn::linear::float8::bind(store, &placement)?;
+        let plan = crate::nn::linear::float8::bind(store, &placement)?;
         let primary = devices[0].device;
         let scale = serde_json::from_slice(
             store.read("/model/deepseek/parameters/routed_scaling_factor")?,
@@ -226,19 +227,19 @@ impl Experts {
             values.upload(0, bytemuck::cast_slice(bias))?;
             biases.insert(layer, values);
         }
-        Self::new(workers, biases, scale, minimum)
+        Self::new(workers, biases, scale, plan)
     }
 
     fn new(
         workers: Vec<Worker>,
         biases: BTreeMap<usize, DeviceBuffer>,
         scale: f32,
-        tensor_core_minimum: i32,
+        plan: Plan,
     ) -> Result<Self> {
         cuda_memory::select(workers[0].partition.device)?;
         let partitions = workers.len();
         let mut experts = Self {
-            tensor_core_minimum,
+            plan,
             schedules: BTreeMap::new(),
             computations: BTreeMap::new(),
             input: DeviceBuffer::new(WIDTH)?,
@@ -393,7 +394,7 @@ impl Experts {
                     &worker.weights[&layer],
                     count * ROUTED_BYTES,
                     batch,
-                    self.tensor_core_minimum,
+                    &self.plan,
                 )?;
                 worker.work.routed(batch, true)?;
                 completed.push(recording.last());
@@ -561,7 +562,7 @@ mod tests {
             vec![test_partition(0, 0)?, test_partition(1, peer)?],
             BTreeMap::from([(0, bias)]),
             1.5,
-            0,
+            Plan::default(),
         )?;
         let mut inputs = Vec::new();
         let mut expected = Vec::new();
@@ -644,7 +645,7 @@ mod tests {
             .upload((ACTIVE * ROUTED_BYTES + SHARED_BYTES) / 4, &router)?;
         let mut bias = DeviceBuffer::new(COUNT)?;
         bias.upload(0, &[0.; COUNT])?;
-        let mut experts = Experts::new(workers, BTreeMap::from([(0, bias)]), 1., 0)?;
+        let mut experts = Experts::new(workers, BTreeMap::from([(0, bias)]), 1., Plan::default())?;
         let mut routes_seen = [false; 8];
         for batch in [8, 1, 5, 9, 8] {
             let mut inputs = vec![0.; batch * WIDTH];

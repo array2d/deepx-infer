@@ -29,7 +29,6 @@ class Projection:
 
 def candidate(tile, warps, unroll):
     source = Path("tilelang_kernels/float8.py").read_text().split("def tensor_core_projection")[0]
-    source = source.replace('"pragma_unroll_factor": 8', f'"pragma_unroll_factor": {unroll}')
     return source + f"""import tilelang
 import torch
 from functools import cache
@@ -37,7 +36,7 @@ from functools import cache
 
 @cache
 def compiled():
-    return tilelang.compile(projection_float8({tile}, {warps}))
+    return tilelang.compile(projection_float8({tile}, {warps}, {unroll}))
 
 
 def forward(vector, weight, scale):

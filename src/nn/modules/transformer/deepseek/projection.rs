@@ -8,7 +8,10 @@ use super::{
 use crate::{
     nn::{
         Workspace,
-        modules::linear::{float8::project_grouped_float8, project},
+        modules::linear::{
+            float8::{Plan, project_grouped_float8},
+            project,
+        },
     },
     storage::{
         DeviceMapping, Store,
@@ -156,7 +159,7 @@ impl Matrix {
 
 pub(super) struct Projections {
     matrices: BTreeMap<String, (Matrix, DeviceMapping)>,
-    pub(super) tensor_core_minimum: i32,
+    pub(super) plan: Plan,
 }
 
 impl Projections {
@@ -174,7 +177,7 @@ impl Projections {
         Ok(total)
     }
 
-    pub(super) fn load(store: &mut Store, device: i32, tensor_core_minimum: i32) -> Result<Self> {
+    pub(super) fn load(store: &mut Store, device: i32, plan: Plan) -> Result<Self> {
         cuda_memory::select(device)?;
         let identity = cuda_memory::identity(device)?;
         let _guard = store.lock("device-weights")?;
@@ -188,7 +191,7 @@ impl Projections {
         }
         Ok(Self {
             matrices: projections,
-            tensor_core_minimum,
+            plan,
         })
     }
 
@@ -256,7 +259,9 @@ impl Projections {
                     columns as i32,
                     matrix.groups as i32,
                     batch as i32,
-                    self.tensor_core_minimum,
+                    self.plan
+                        .kernel(matrix.rows, columns, matrix.groups, batch)
+                        .0,
                 )
             })?;
         } else {
@@ -288,7 +293,7 @@ pub(super) fn quantize(work: &mut Workspace, size: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn verify_parallel_attention(devices: &[i32], tensor_core_minimum: i32) -> Result<()> {
+    fn verify_parallel_attention(devices: &[i32], plan: Plan) -> Result<()> {
         use super::parallel::{Inputs, ParallelAttention};
         cuda_memory::select(0)?;
         let directory = tempfile::tempdir()?;
@@ -296,7 +301,7 @@ mod tests {
         let identity = cuda_memory::identity(0)?;
         let mut projections = Projections {
             matrices: BTreeMap::new(),
-            tensor_core_minimum,
+            plan,
         };
         for (name, rows, columns, groups) in parallel::MATRICES {
             let path = format!("layers/0/attn/{name}");
@@ -391,9 +396,9 @@ mod tests {
     #[test]
     fn partitioned_attention_matches_full_heads() -> Result<()> {
         for count in [2, 4, 8] {
-            verify_parallel_attention(&vec![0; count], 0)?;
+            verify_parallel_attention(&vec![0; count], Plan::default())?;
         }
-        Ok(())
+        verify_parallel_attention(&[0; 8], Plan::narrow_attention())
     }
 
     #[test]
@@ -401,7 +406,8 @@ mod tests {
     fn eight_devices_match_full_attention() -> Result<()> {
         let devices = [0, 1, 2, 3, 4, 5, 6, 7];
         cuda_memory::connect(&devices)?;
-        verify_parallel_attention(&devices, 0)
+        verify_parallel_attention(&devices, Plan::default())?;
+        verify_parallel_attention(&devices, Plan::narrow_attention())
     }
 
     #[test]
@@ -409,7 +415,7 @@ mod tests {
     fn eight_tensor_core_devices_match_full_attention() -> Result<()> {
         let devices = [0, 1, 2, 3, 4, 5, 6, 7];
         cuda_memory::connect(&devices)?;
-        verify_parallel_attention(&devices, 8)
+        verify_parallel_attention(&devices, Plan::forced(8))
     }
 
     #[test]
@@ -447,7 +453,7 @@ mod tests {
         matrix.upload(&mut store, name, &mut mapping)?;
         let projections = Projections {
             matrices: BTreeMap::from([(name.to_string(), (matrix, mapping))]),
-            tensor_core_minimum: 0,
+            plan: Plan::default(),
         };
         let mut input = [1.0; 64];
         input[32..].fill(-2.0);
