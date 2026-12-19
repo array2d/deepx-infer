@@ -36,12 +36,30 @@ def summarize(steps):
                 calls=calls, transfer_bytes=transfers)
 
 
+def verify_transfers(step):
+    positions = step["positions"]
+    scored = step["scores"]
+    measurements = step["inclusive"]
+    download = measurements.get("download", {"calls": 0, "bytes": 0})
+    assert download["calls"] == int(scored != 0)
+    assert download["bytes"] == scored * 129280 * 4
+    embeddings = positions * (4 * 5120 + 2 * 6144) * 4
+    attention = positions * (128 * 4 + 2 * 8)
+    assignments = positions * 40 * 6 * 3 * 8
+    indices = positions * measurements["routed_experts"]["calls"] * 6 * 4
+    assert measurements["upload"]["bytes"] == embeddings + attention + assignments + indices + scored * 4
+    assert measurements["mapped_write"]["bytes"] == positions * (7 * 512 + 40 * 6 * 2) * 4
+    assert measurements["mapped_read"]["bytes"] == positions * 4 * 512 * 4
+
+
 def analyze(result, steps):
     assert len(steps) == result["decoding"]["iterations"]
     assert all(step["requests"] == 1 for step in steps)
     assert sum(step["scores"] for step in steps) == len(result["tokens"])
     assert sum(step["prefill_positions"] for step in steps) == result["prompt_tokens"]
     assert sum(step["verification_positions"] for step in steps) == result["decoding"]["proposed_tokens"]
+    for step in steps:
+        verify_transfers(step)
     total = summarize(steps)
     assert total["positions"] == result["prompt_tokens"] + len(result["tokens"]) - 1
     calls = total["calls"]

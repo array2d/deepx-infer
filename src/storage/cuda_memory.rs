@@ -20,6 +20,10 @@ unsafe extern "C" {
         bytes: usize,
         stream: *mut c_void,
     ) -> c_int;
+    fn cudaHostAlloc(host: *mut *mut f32, bytes: usize, flags: u32) -> c_int;
+    fn cudaHostGetDevicePointer(device: *mut *mut f32, host: *mut f32, flags: u32) -> c_int;
+    fn cudaFreeHost(host: *mut f32) -> c_int;
+    fn cudaStreamSynchronize(stream: *mut c_void) -> c_int;
     fn cudaMalloc(address: *mut *mut f32, bytes: usize) -> c_int;
     fn cudaFree(address: *mut f32) -> c_int;
     fn cudaMemcpy2DAsync(
@@ -92,6 +96,7 @@ pub(crate) unsafe fn upload<T>(destination: *mut T, source: &[T]) -> Result<()> 
 
 pub struct DeviceBuffer<T = f32> {
     pub(crate) address: *mut T,
+    host: Option<ptr::NonNull<T>>,
     pub(crate) size: usize,
 }
 
@@ -101,6 +106,7 @@ impl<T> DeviceBuffer<T> {
         check(unsafe { cudaMalloc(&mut address, size * size_of::<T>()) })?;
         Ok(Self {
             address: address.cast(),
+            host: None,
             size,
         })
     }
@@ -115,6 +121,26 @@ impl<T> DeviceBuffer<T> {
 }
 
 impl DeviceBuffer {
+    pub(crate) fn mapped(size: usize) -> Result<Self> {
+        let mut host = ptr::null_mut();
+        check(unsafe { cudaHostAlloc(&mut host, size * size_of::<f32>(), 2) })?;
+        let mut buffer = Self {
+            address: ptr::null_mut(),
+            host: ptr::NonNull::new(host),
+            size,
+        };
+        check(unsafe { cudaHostGetDevicePointer(&mut buffer.address, host, 0) })?;
+        unsafe { host.write_bytes(0, size) };
+        Ok(buffer)
+    }
+
+    pub(crate) fn host_mut(&mut self, length: usize) -> Result<&mut [f32]> {
+        assert!(length <= self.size);
+        let host = self.host.unwrap();
+        check(unsafe { cudaStreamSynchronize(ptr::null_mut()) })?;
+        Ok(unsafe { std::slice::from_raw_parts_mut(host.as_ptr(), length) })
+    }
+
     pub(crate) fn capture_columns(
         &mut self,
         input: &Self,
@@ -178,7 +204,14 @@ impl DeviceBuffer {
 impl<T> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
         unsafe {
-            cudaFree(self.address.cast());
+            match self.host {
+                Some(host) => {
+                    cudaFreeHost(host.as_ptr().cast());
+                }
+                None => {
+                    cudaFree(self.address.cast());
+                }
+            }
         }
     }
 }

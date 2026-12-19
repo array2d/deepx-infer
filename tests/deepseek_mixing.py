@@ -29,6 +29,22 @@ def coefficients_for(hidden, projection, parameters):
     return torch.cat((gates[:, 0] + 1e-6, gates[:, 1] * 2, weights.flatten(1)), dim=1)
 
 
+def routing(library, batch):
+    route = library.route_experts
+    route.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_float]
+    logits = torch.randn(batch, 384, device="cuda") * 15
+    logits[0].fill_(-3)
+    output = torch.empty(batch, 6, 2, device="cuda")
+    for bias in (torch.randn(384, device="cuda"), torch.zeros(384, device="cuda")):
+        assert route(logits.data_ptr(), bias.data_ptr(), output.data_ptr(), batch, 1.5) == 0
+        score = (logits.clamp_min(0) + (-logits.abs()).exp().log1p()).sqrt()
+        indices = (score + bias).argsort(dim=-1, descending=True, stable=True)[:, :6].sort().values
+        assert torch.equal(output[:, :, 0], indices)
+        weights = score.gather(1, indices)
+        expected = weights / (weights.sum(1, keepdim=True) + 1e-20) * 1.5
+        torch.testing.assert_close(output[:, :, 1], expected, atol=1e-7, rtol=1e-6)
+
+
 def check(library, batch):
     def random(*shape):
         return torch.randn(batch, *shape, device="cuda").bfloat16().float()
@@ -88,4 +104,5 @@ if __name__ == "__main__":
     library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
     for size in [1, 2, 5, 8, 9, 32]:
         check(library, size)
-        print("mixing passed", size, flush=True)
+        routing(library, size)
+        print("mixing and routing passed", size, flush=True)

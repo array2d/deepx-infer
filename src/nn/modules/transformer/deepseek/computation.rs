@@ -85,7 +85,7 @@ impl ExpertWorkspace {
         weights: &DeviceMapping,
         input: &DeviceBuffer,
         batch: usize,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<&DeviceBuffer> {
         cuda_memory::select(self.device)?;
         ensure!(batch * WIDTH <= input.size, "router input length");
         let offset = weights
@@ -109,7 +109,7 @@ impl ExpertWorkspace {
                 (batch * WIDTH).try_into()?,
             )
         })?;
-        self.sum.download(batch * COUNT)
+        Ok(&self.sum)
     }
 
     pub(super) fn receive(&mut self, primary: &Self, batch: usize) -> Result<()> {

@@ -129,38 +129,61 @@ pub struct Route {
     pub coefficient: f32,
 }
 
-fn route(scores: &mut [f32], bias: &[f32], scale: f32) -> Result<Vec<Route>> {
+unsafe extern "C" {
+    fn route_experts(
+        logits: *const f32,
+        bias: *const f32,
+        result: *mut f32,
+        batch: i32,
+        scale: f32,
+    ) -> i32;
+}
+
+fn route(
+    scores: &DeviceBuffer,
+    bias: &DeviceBuffer,
+    output: &mut DeviceBuffer,
+    batch: usize,
+    scale: f32,
+) -> Result<Vec<Route>> {
+    let length = batch * ACTIVE * 2;
     ensure!(
-        scores.len() == COUNT
-            && bias.len() == COUNT
-            && scores.iter().chain(bias).all(|value| value.is_finite()),
-        "invalid router scores"
+        batch * COUNT <= scores.size && bias.size == COUNT && length <= output.size,
+        "router shape"
     );
-    for value in scores.iter_mut() {
-        *value = (value.max(0.0) + (-value.abs()).exp().ln_1p()).sqrt();
-    }
-    let mut indices: Vec<_> = (0..COUNT).collect();
-    let priority = |index: usize| scores[index] + bias[index];
-    indices.select_nth_unstable_by(ACTIVE, |&left, &right| {
-        priority(right)
-            .total_cmp(&priority(left))
-            .then(left.cmp(&right))
-    });
-    indices.truncate(ACTIVE);
-    indices.sort_unstable();
-    let total = indices.iter().map(|&index| scores[index]).sum::<f32>() + 1e-20;
-    Ok(indices
-        .into_iter()
-        .map(|expert| Route {
-            expert,
-            coefficient: scores[expert] / total * scale,
+    measure!("mapped_write", length * size_of::<f32>());
+    cuda_memory::check(unsafe {
+        route_experts(
+            scores.address,
+            bias.address,
+            output.address,
+            batch.try_into()?,
+            scale,
+        )
+    })?;
+    output
+        .host_mut(length)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[index, coefficient]| {
+            let expert = index as usize;
+            ensure!(
+                expert < COUNT && index == expert as f32 && coefficient.is_finite(),
+                "invalid expert route"
+            );
+            Ok(Route {
+                expert,
+                coefficient,
+            })
         })
-        .collect())
+        .collect()
 }
 
 pub struct Experts {
     workers: Vec<Worker>,
-    biases: BTreeMap<usize, Vec<f32>>,
+    biases: BTreeMap<usize, DeviceBuffer>,
+    routes: DeviceBuffer,
     scale: f32,
 }
 
@@ -198,19 +221,19 @@ impl Experts {
                 work,
             });
         }
+        cuda_memory::select(primary)?;
         let mut biases = BTreeMap::new();
         for layer in layers {
             let bias = store.weight_page(&format!("deepseek/layers/{layer}/ffn/gate/bias"), 0)?;
-            biases.insert(
-                layer,
-                bytemuck::try_cast_slice(bias)
-                    .map_err(|_| anyhow::anyhow!("unaligned bias"))?
-                    .to_vec(),
-            );
+            ensure!(bias.len() == COUNT * size_of::<f32>(), "router bias shape");
+            let mut values = DeviceBuffer::new(COUNT)?;
+            values.upload(0, bytemuck::cast_slice(bias))?;
+            biases.insert(layer, values);
         }
         Ok(Self {
             workers,
             biases,
+            routes: DeviceBuffer::mapped(ACTIVE * 2)?,
             scale,
         })
     }
@@ -258,14 +281,13 @@ impl Experts {
             worker.work.reserve(batch)?;
         }
         let primary = &mut self.workers[0];
-        let mut scores = primary
+        let scores = primary
             .work
             .scores(&primary.weights[&layer], input, batch)?;
-        let mut routes = Vec::with_capacity(batch * ACTIVE);
-        for row in scores.as_chunks_mut::<COUNT>().0 {
-            routes.extend(route(row, bias, self.scale)?);
+        if self.routes.size < batch * ACTIVE * 2 {
+            self.routes = DeviceBuffer::mapped(batch * ACTIVE * 2)?;
         }
-        Ok(routes)
+        route(scores, bias, &mut self.routes, batch, self.scale)
     }
 
     pub(super) fn forward_device(
@@ -396,9 +418,12 @@ mod tests {
 
     #[test]
     fn batched_experts_match_individual_positions_across_partitions() -> Result<()> {
+        let mut bias = DeviceBuffer::new(COUNT)?;
+        bias.upload(0, &[0.; COUNT])?;
         let mut experts = Experts {
             workers: vec![test_partition(0)?, test_partition(1)?],
-            biases: BTreeMap::from([(0, vec![0.; COUNT])]),
+            biases: BTreeMap::from([(0, bias)]),
+            routes: DeviceBuffer::mapped(ACTIVE * 2)?,
             scale: 1.5,
         };
         let mut inputs = Vec::new();
@@ -433,7 +458,12 @@ mod tests {
         for (index, expert) in expected.iter().enumerate() {
             bias[*expert] = index as f32 + 1.0;
         }
-        let routes = route(&mut [0.0; COUNT], &bias, 1.5)?;
+        let mut scores = DeviceBuffer::new(COUNT)?;
+        scores.upload(0, &[0.; COUNT])?;
+        let mut priorities = DeviceBuffer::new(COUNT)?;
+        priorities.upload(0, &bias)?;
+        let mut output = DeviceBuffer::mapped(ACTIVE * 2)?;
+        let routes = route(&scores, &priorities, &mut output, 1, 1.5)?;
         assert_eq!(
             routes.iter().map(|r| r.expert).collect::<Vec<_>>(),
             expected
@@ -443,6 +473,10 @@ mod tests {
                 .iter()
                 .all(|item| (item.coefficient - 0.25).abs() < 1e-6)
         );
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            scores.upload(1, &[invalid])?;
+            assert!(route(&scores, &priorities, &mut output, 1, 1.5).is_err());
+        }
         Ok(())
     }
 

@@ -155,6 +155,8 @@ pub(super) struct Attention {
     query_gain: DeviceBuffer,
     key_gain: DeviceBuffer,
     keys: DeviceBuffer,
+    compressed: DeviceBuffer,
+    gates: DeviceBuffer,
     rotations: DeviceBuffer,
     addresses: DeviceBuffer<u64>,
 }
@@ -184,6 +186,8 @@ impl Attention {
             query_gain,
             key_gain,
             keys: DeviceBuffer::new(HEAD)?,
+            compressed: DeviceBuffer::mapped(HEAD)?,
+            gates: DeviceBuffer::mapped(HEAD)?,
             rotations: DeviceBuffer::new(128)?,
             addresses: DeviceBuffer::new(HISTORY)?,
         })
@@ -203,6 +207,8 @@ impl Attention {
             self.addresses = DeviceBuffer::new(records.len() * HISTORY)?;
             self.records = DeviceBuffer::new(records.len() * 2)?;
             self.keys = DeviceBuffer::new(records.len() * HEAD)?;
+            self.compressed = DeviceBuffer::mapped(records.len() * HEAD)?;
+            self.gates = DeviceBuffer::mapped(records.len() * HEAD)?;
             self.rotations = DeviceBuffer::new(records.len() * 128)?;
         }
         let pairs: Vec<_> = [false, true]
@@ -242,19 +248,28 @@ impl Attention {
         };
         let write_compressed = SOURCES.contains(&layer);
         let ratio = if layer < 20 { 2 } else { 1 };
-        let compressed = if write_compressed {
+        if write_compressed {
             let path = format!("{root}/compressor");
-            let mut project = |name: &str| -> Result<Vec<f32>> {
-                let length = projections.project(
-                    &format!("{path}/{name}"),
+            let length = batch * HEAD;
+            measure!("mapped_write", length * size_of::<f32>() * ratio as usize);
+            projections.project(
+                &format!("{path}/wkv"),
+                &work.input,
+                &mut self.compressed,
+                elements,
+            )?;
+            let scores = if ratio == 2 {
+                projections.project(
+                    &format!("{path}/wgate"),
                     &work.input,
-                    &mut work.output,
+                    &mut self.gates,
                     elements,
                 )?;
-                work.output.download(length)
+                Some(self.gates.host_mut(length)?)
+            } else {
+                None
             };
-            let mut rows = project("wkv")?;
-            let scores = (ratio == 2).then(|| project("wgate")).transpose()?;
+            let rows = self.compressed.host_mut(length)?;
             let gain = vector(store, &format!("{path}/norm/weight"), HEAD)?;
             let mut pairs = rows.as_chunks_mut::<HEAD>().0.iter_mut().enumerate();
             for block in blocks.iter_mut() {
@@ -266,10 +281,7 @@ impl Attention {
                     compress(store, block.session, layer, position, row, score, &gain)?;
                 }
             }
-            Some(rows)
-        } else {
-            None
-        };
+        }
         quantize(work, elements)?;
         let keys = projections.project(
             &format!("{root}/wkv"),
@@ -297,14 +309,15 @@ impl Attention {
             check(unsafe {
                 quantize_vector(self.keys.address, work.input.address, keys.try_into()?)
             })?;
-            if let Some(rows) = compressed {
-                self.keys.upload(0, &rows)?;
-            }
+            measure!(
+                "mapped_read",
+                usize::from(write_compressed) * keys * size_of::<f32>()
+            );
             check(unsafe {
                 cache_shared(
                     self.records.address,
                     work.input.address,
-                    self.keys.address,
+                    self.compressed.address,
                     self.addresses.address,
                     count,
                     layer as i32,

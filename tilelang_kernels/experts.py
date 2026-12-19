@@ -135,10 +135,74 @@ def accumulate(
         result[index] += partial[index]
 
 
-expert_functions = [*[projection_float8(tile) for tile in (1, 2, 4)], routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, gated_activation, accumulate]
+@language.prim_func
+def route_experts(
+    logits: language.Tensor((batch, 384), "float32"),
+    bias: language.Tensor((384,), "float32"),
+    result: language.Tensor((batch, 6, 2), "float32"),
+    scale: language.float32,
+):
+    with language.Kernel(batch, threads=32) as sample:
+        lane = language.get_thread_binding()
+        scores = language.alloc_local((12,), "float32")
+        priorities = language.alloc_local((12,), "float32")
+        chosen = language.alloc_local((6,), "int32")
+        selected = language.alloc_local((6,), "float32")
+        for group in language.unroll(12):
+            expert = group * 32 + lane
+            value = logits[sample, expert]
+            correction = language.call_extern("float32", "log1pf", language.exp(-language.abs(value)))
+            scores[group] = language.sqrt(language.max(value, 0.0) + correction)
+            priority = scores[group] + bias[expert]
+            invalid = language.isnan(priority) or language.isinf(priority) or language.isinf(value)
+            if invalid:
+                scores[group] = language.infinity("float32")
+            priorities[group] = language.if_then_else(invalid, language.infinity("float32"), priority)
+        for pick in language.serial(6):
+            best = language.alloc_local((1,), "float32")
+            best[0] = priorities[0]
+            for group in language.unroll(11):
+                best[0] = language.max(best[0], priorities[group + 1])
+            peak = language.warp_reduce_max(best[0])
+            candidate = language.alloc_local((1,), "int32")
+            candidate[0] = 384
+            for group in language.unroll(12):
+                if priorities[group] == peak:
+                    candidate[0] = language.min(candidate[0], group * 32 + lane)
+            winner = language.warp_reduce_min(candidate[0])
+            chosen[pick] = winner
+            weight = language.alloc_local((1,), "float32")
+            weight[0] = 0.0
+            for group in language.unroll(12):
+                if group * 32 + lane == winner:
+                    weight[0] = scores[group]
+                    priorities[group] = -language.infinity("float32")
+            selected[pick] = language.warp_reduce_sum(weight[0])
+        if lane == 0:
+            ordered = language.alloc_local((6,), "float32")
+            for pick in language.unroll(6):
+                rank = language.alloc_local((1,), "int32")
+                rank[0] = 0
+                for other in language.unroll(6):
+                    rank[0] += language.Cast("int32", chosen[other] < chosen[pick])
+                result[sample, rank[0], 0] = language.Cast("float32", chosen[pick])
+                ordered[rank[0]] = selected[pick]
+            total = language.alloc_local((1,), "float32")
+            total[0] = 0.0
+            for pick in language.unroll(6):
+                total[0] += ordered[pick]
+            for pick in language.unroll(6):
+                result[sample, pick, 1] = ordered[pick] / (total[0] + 1.0e-20) * scale
+
+
+expert_functions = [*[projection_float8(tile) for tile in (1, 2, 4)], routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, gated_activation, accumulate, route_experts]
 
 
 expert_launches = """
+extern "C" int route_experts(const float* logits, const float* bias, float* result, int batch, float scale) {
+    route_experts_kernel<<<batch, 32>>>(bias, logits, result, batch, scale);
+    return cudaGetLastError();
+}
 extern "C" int quantize_vector(const float* source, float* result, int columns) {
     quantize_activation_kernel<<<columns / 32, 32>>>(result, source, columns);
     return cudaGetLastError();
