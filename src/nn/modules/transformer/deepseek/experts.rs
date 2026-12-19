@@ -251,7 +251,7 @@ impl Experts {
         serde_json::json!({"devices":devices})
     }
 
-    pub(super) fn select(&mut self, layer: usize, input: &[f32]) -> Result<Vec<Route>> {
+    pub(super) fn upload_input(&self, input: &[f32]) -> Result<DeviceBuffer> {
         ensure!(
             !input.is_empty() && input.len().is_multiple_of(WIDTH),
             "router input shape"
@@ -266,7 +266,7 @@ impl Experts {
                 .map(super::text::round)
                 .collect::<Vec<_>>(),
         )?;
-        self.select_device(layer, &values, input.len() / WIDTH)
+        Ok(values)
     }
 
     pub(super) fn select_device(
@@ -277,10 +277,8 @@ impl Experts {
     ) -> Result<Vec<Route>> {
         measure!("route");
         let bias = self.biases.get(&layer).context("unloaded layer")?;
-        for worker in &mut self.workers {
-            worker.work.reserve(batch)?;
-        }
         let primary = &mut self.workers[0];
+        primary.work.reserve(batch)?;
         let scores = primary
             .work
             .scores(&primary.weights[&layer], input, batch)?;
@@ -293,6 +291,7 @@ impl Experts {
     pub(super) fn forward_device(
         &mut self,
         layer: usize,
+        input: &DeviceBuffer,
         routes: &[Route],
     ) -> Result<&DeviceBuffer> {
         measure!("expert_execution");
@@ -301,6 +300,7 @@ impl Experts {
             "invalid routes"
         );
         let batch = routes.len() / ACTIVE;
+        ensure!(batch * WIDTH <= input.size, "expert input length");
         let mut plans: Vec<_> = self
             .workers
             .iter()
@@ -327,8 +327,12 @@ impl Experts {
         {
             measure!("peer_dispatch");
             cuda_memory::select(peer.partition.device)?;
+            peer.work.reserve(batch)?;
             peer.work.prepare(&plan.records, &plan.indices)?;
-            peer.work.receive(&primary.work, batch)?;
+            {
+                measure!("peer_input_read", batch * WIDTH * size_of::<f32>());
+                peer.work.quantize(input, batch)?;
+            }
             peer.work.routed(batch, plan.records.len(), false)?;
             peer.work.complete()?;
         }
@@ -336,6 +340,7 @@ impl Experts {
         if !local.records.is_empty() {
             primary.work.prepare(&local.records, &local.indices)?;
         }
+        primary.work.quantize(input, batch)?;
         primary
             .work
             .shared(&primary.weights[&layer], count * ROUTED_BYTES, batch)?;
@@ -352,9 +357,14 @@ impl Experts {
         Ok(&primary.work.sum)
     }
 
-    pub(super) fn forward(&mut self, layer: usize, routes: &[Route]) -> Result<Vec<f32>> {
+    pub(super) fn forward(
+        &mut self,
+        layer: usize,
+        input: &DeviceBuffer,
+        routes: &[Route],
+    ) -> Result<Vec<f32>> {
         let mut output = self
-            .forward_device(layer, routes)?
+            .forward_device(layer, input, routes)?
             .download(routes.len() / ACTIVE * WIDTH)?;
         for value in &mut output {
             *value = Float16E8M7::from_f32(*value).to_f32();
@@ -371,8 +381,8 @@ impl Experts {
 mod tests {
     use super::*;
 
-    fn test_partition(rank: usize) -> Result<Worker> {
-        let work = ExpertWorkspace::new(0, 1)?;
+    fn test_partition(rank: usize, device: i32) -> Result<Worker> {
+        let work = ExpertWorkspace::new(device, 1)?;
         let routed = ACTIVE * ROUTED_BYTES;
         let bytes = routed
             + if rank == 0 {
@@ -405,7 +415,7 @@ mod tests {
         }
         Ok(Worker {
             partition: Partition {
-                device: 0,
+                device,
                 identity: String::new(),
                 start: rank * ACTIVE,
                 count: ACTIVE,
@@ -416,14 +426,14 @@ mod tests {
         })
     }
 
-    #[test]
-    fn batched_experts_match_individual_positions_across_partitions() -> Result<()> {
+    fn expert_outputs(peer: i32) -> Result<Vec<f32>> {
+        cuda_memory::select(0)?;
         let mut bias = DeviceBuffer::new(COUNT)?;
         bias.upload(0, &[0.; COUNT])?;
         let mut experts = Experts {
-            workers: vec![test_partition(0)?, test_partition(1)?],
             biases: BTreeMap::from([(0, bias)]),
             routes: DeviceBuffer::mapped(ACTIVE * 2)?,
+            workers: vec![test_partition(0, 0)?, test_partition(1, peer)?],
             scale: 1.5,
         };
         let mut inputs = Vec::new();
@@ -431,7 +441,8 @@ mod tests {
         for value in [1., -2., -0.5, 3., -1., 2., 1.5, -4.] {
             let mut input = [value; WIDTH];
             input[1] = if value == 3. { 12. } else { 0. };
-            let routes = experts.select(0, &input)?;
+            let values = experts.upload_input(&input)?;
+            let routes = experts.select_device(0, &values, 1)?;
             if value == 3. {
                 assert_eq!(
                     routes.iter().map(|route| route.expert).collect::<Vec<_>>(),
@@ -440,14 +451,33 @@ mod tests {
             } else {
                 assert_eq!(routes[0].expert, if value > 0. { 0 } else { ACTIVE });
             }
-            expected.extend(experts.forward(0, &routes)?);
+            expected.extend(experts.forward(0, &values, &routes)?);
             inputs.extend(input);
         }
         assert!(expected.iter().all(|&value| value != 0.));
         for batch in [2, 4, 5, 8, 1] {
-            let routes = experts.select(0, &inputs[..batch * WIDTH])?;
-            assert_eq!(experts.forward(0, &routes)?, expected[..batch * WIDTH]);
+            let values = experts.upload_input(&inputs[..batch * WIDTH])?;
+            let routes = experts.select_device(0, &values, batch)?;
+            assert_eq!(
+                experts.forward(0, &values, &routes)?,
+                expected[..batch * WIDTH]
+            );
         }
+        Ok(expected)
+    }
+
+    #[test]
+    fn batched_experts_match_individual_positions_across_partitions() -> Result<()> {
+        expert_outputs(0)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires two CUDA devices with bidirectional peer access"]
+    fn peer_reads_match_local_experts() -> Result<()> {
+        let local = expert_outputs(0)?;
+        cuda_memory::connect(0, 1)?;
+        assert_eq!(expert_outputs(1)?, local);
         Ok(())
     }
 

@@ -102,19 +102,17 @@ impl ExpertWorkspace {
                 batch.try_into()?,
             )
         })?;
+        Ok(&self.sum)
+    }
+
+    pub(super) fn quantize(&mut self, input: &DeviceBuffer, batch: usize) -> Result<()> {
         check(unsafe {
             quantize_vector(
                 input.address,
                 self.input.address,
                 (batch * WIDTH).try_into()?,
             )
-        })?;
-        Ok(&self.sum)
-    }
-
-    pub(super) fn receive(&mut self, primary: &Self, batch: usize) -> Result<()> {
-        self.input
-            .copy_from_peer(self.device, &primary.input, primary.device, batch * WIDTH)
+        })
     }
 
     pub(super) fn complete(&self) -> Result<()> {
@@ -124,11 +122,10 @@ impl ExpertWorkspace {
     pub(super) fn merge(&mut self, peer: &Self, batch: usize) -> Result<()> {
         measure!("peer_merge");
         peer.ready.wait()?;
-        self.partial
-            .copy_from_peer(self.device, &peer.sum, peer.device, batch * WIDTH)?;
+        measure!("peer_sum_read", batch * WIDTH * size_of::<f32>());
         check(unsafe {
             add_vector(
-                self.partial.address,
+                peer.sum.address,
                 self.sum.address,
                 (batch * WIDTH).try_into()?,
             )

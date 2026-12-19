@@ -11,6 +11,8 @@ from time import monotonic, sleep
 import urllib.error
 import urllib.request
 
+from deepseek_batch_profile import verify_transfers
+
 
 binary = Path("target/release/inkstone")
 questions = [
@@ -118,6 +120,7 @@ def verify_mixed(profile):
         assert step["requests"] <= step["positions"] <= 8
         assert step["inclusive"]["schedule"]["calls"] == step["inclusive"]["forward"]["calls"] == 1
         if model_name == "DeepSeek-V4.1-Flash":
+            verify_transfers(step)
             for name in ("attention_batch", "cache_batch", "route", "shared_expert"):
                 assert step["inclusive"][name]["calls"] == 40
         mixed += int(step["prefill_positions"] > 0 and step["decode_positions"] > 0)

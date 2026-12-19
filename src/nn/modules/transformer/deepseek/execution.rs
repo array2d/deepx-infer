@@ -49,6 +49,10 @@ fn execute(
     store.write(&layer, &request.layer.to_ne_bytes())?;
     store.write(&counter, ENTRY.as_bytes())?;
     drop(guard);
+    let values = experts.upload_input(
+        bytemuck::try_cast_slice(store.read(&input)?)
+            .map_err(|_| anyhow::anyhow!("invalid hidden state"))?,
+    )?;
     loop {
         let path = std::str::from_utf8(store.read(&counter)?)?.to_owned();
         let instruction: Instruction = serde_json::from_slice(store.read(&path)?)?;
@@ -56,16 +60,14 @@ fn execute(
         match instruction {
             Instruction::Route { next } => {
                 ensure!(next == COMPUTE, "invalid routing target");
-                let values = bytemuck::try_cast_slice(store.read(&input)?)
-                    .map_err(|_| anyhow::anyhow!("invalid hidden state"))?;
-                let selected = experts.select(number, values)?;
+                let selected = experts.select_device(number, &values, 1)?;
                 let _guard = store.lock("expert-frames")?;
                 store.write(&routes, &serde_json::to_vec(&selected)?)?;
                 store.write(&counter, next.as_bytes())?;
             }
             Instruction::Compute => {
                 let selected: [Route; ACTIVE] = serde_json::from_slice(store.read(&routes)?)?;
-                let output = experts.forward(number, &selected)?;
+                let output = experts.forward(number, &values, &selected)?;
                 let _guard = store.lock("expert-frames")?;
                 store.write(&format!("{frame}/output"), bytemuck::cast_slice(&output))?;
                 store.write(&counter, b"return")?;

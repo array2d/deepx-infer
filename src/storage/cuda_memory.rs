@@ -12,14 +12,6 @@ unsafe extern "C" {
     fn cudaEventDestroy(event: *mut c_void) -> c_int;
     fn cudaEventRecord(event: *mut c_void, stream: *mut c_void) -> c_int;
     fn cudaStreamWaitEvent(stream: *mut c_void, event: *mut c_void, flags: u32) -> c_int;
-    fn cudaMemcpyPeerAsync(
-        destination: *mut f32,
-        destination_device: c_int,
-        source: *const f32,
-        source_device: c_int,
-        bytes: usize,
-        stream: *mut c_void,
-    ) -> c_int;
     fn cudaHostAlloc(host: *mut *mut f32, bytes: usize, flags: u32) -> c_int;
     fn cudaHostGetDevicePointer(device: *mut *mut f32, host: *mut f32, flags: u32) -> c_int;
     fn cudaFreeHost(host: *mut f32) -> c_int;
@@ -164,30 +156,6 @@ impl DeviceBuffer {
                 batch,
                 3,
                 stream,
-            )
-        })
-    }
-
-    pub(crate) fn copy_from_peer(
-        &mut self,
-        device: i32,
-        source: &Self,
-        peer: i32,
-        elements: usize,
-    ) -> Result<()> {
-        ensure!(
-            elements <= self.size && elements <= source.size,
-            "peer transfer length"
-        );
-        measure!("peer_copy", elements * 4);
-        check(unsafe {
-            cudaMemcpyPeerAsync(
-                self.address,
-                device,
-                source.address,
-                peer,
-                elements * 4,
-                ptr::null_mut(),
             )
         })
     }

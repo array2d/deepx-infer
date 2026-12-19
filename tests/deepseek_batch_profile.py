@@ -21,8 +21,6 @@ def summarize(steps):
         for name, measurement in step["inclusive"].items():
             times[name] += measurement["nanoseconds"]
             calls[name] += measurement["calls"]
-            if name == "peer_copy":
-                assert measurement["bytes"] == measurement["calls"] * step["positions"] * 5120 * 4
             if measurement["bytes"]:
                 transfers[name] += measurement["bytes"]
     elapsed = sum(step["nanoseconds"] for step in steps)
@@ -40,6 +38,11 @@ def verify_transfers(step):
     positions = step["positions"]
     scored = step["scores"]
     measurements = step["inclusive"]
+    calls = Counter({name: record["calls"] for name, record in measurements.items()})
+    assert "peer_copy" not in measurements
+    assert calls["peer_input_read"] == calls["peer_dispatch"] == calls["peer_merge"] == calls["peer_sum_read"]
+    for name in ("peer_input_read", "peer_sum_read"):
+        assert measurements.get(name, {}).get("bytes", 0) == calls[name] * positions * 5120 * 4
     download = measurements.get("download", {"calls": 0, "bytes": 0})
     assert download["calls"] == int(scored != 0)
     assert download["bytes"] == scored * 129280 * 4
@@ -66,7 +69,6 @@ def analyze(result, steps):
     assert calls["sample"] == len(result["tokens"])
     assert calls["cache_batch"] == calls["attention_batch"] == 40 * len(steps)
     assert calls["route"] == calls["shared_expert"] == 40 * len(steps)
-    assert calls["peer_copy"] == 2 * calls["peer_dispatch"] == 2 * calls["peer_merge"]
     scored = [step for step in steps if step["scores"]]
     widths = sorted({step["positions"] for step in scored})
     return dict(total=total, first_scored=summarize(scored[:1]),

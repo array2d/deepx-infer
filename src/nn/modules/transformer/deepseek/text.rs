@@ -175,7 +175,7 @@ impl TransformerDecoder for Decoder {
                 } else {
                     measure!("experts");
                     let routes = self.experts.select_device(layer, &work.input, batch)?;
-                    self.experts.forward_device(layer, &routes)?
+                    self.experts.forward_device(layer, &work.input, &routes)?
                 };
                 self.streams.expand(output)?;
             }
