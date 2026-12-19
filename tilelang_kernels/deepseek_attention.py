@@ -204,6 +204,18 @@ def cache_shared(
                 history[sample, index + 1] = table[row // page_rows] + language.Cast("uint64", offset)
 
 
+@language.macro
+def read_history(history, sample, start, count, rows):
+    thread = language.get_thread_binding()
+    row = thread // 32
+    if row < count:
+        values = language.make_tensor_from_addr(history[sample, start + row + 1], (512,), "float32")
+        for index in language.unroll(16):
+            channel = index * 32 + thread % 32
+            rows[row, channel] = values[channel]
+    language.sync_threads()
+
+
 @language.prim_func
 def shared_attention(
     query: language.Tensor((batch, heads, 512), "float32"),
@@ -211,9 +223,12 @@ def shared_attention(
     sink: language.Tensor((heads,), "float32"),
     result: language.Tensor((batch, heads, 512), "float32"),
 ):
-    with language.Kernel(heads, batch, threads=32) as (head, sample):
+    with language.Kernel(heads // 8, batch, threads=256) as (shard, sample):
         length = language.Cast("int32", history[sample, 0])
-        lane = language.get_thread_binding()
+        thread = language.get_thread_binding()
+        head = shard * 8 + thread // 32
+        lane = thread % 32
+        rows = language.alloc_shared((8, 512), "float32")
         maximum = language.alloc_local((1,), "float32")
         denominator = language.alloc_local((1,), "float32")
         scores = language.alloc_local((64,), "float32")
@@ -226,26 +241,34 @@ def shared_attention(
             previous = language.alloc_local((1,), "float32")
             previous[0] = maximum[0]
             count = language.min(length - block * 64, 64)
-            for row in language.serial(count):
-                values = language.make_tensor_from_addr(history[sample, block * 64 + row + 1], (512,), "float32")
-                total = language.alloc_local((1,), "float32")
-                total[0] = 0.0
-                for index in language.unroll(16):
-                    channel = index * 32 + lane
-                    total[0] += query[sample, head, channel] * values[channel]
-                scores[row] = language.warp_reduce_sum(total[0]) * (512 ** -0.5)
-                maximum[0] = language.max(maximum[0], scores[row])
+            for tile in language.serial(language.ceildiv(count, 8)):
+                valid = language.min(count - tile * 8, 8)
+                read_history(history, sample, block * 64 + tile * 8, valid, rows)
+                for slot in language.serial(valid):
+                    row = tile * 8 + slot
+                    total = language.alloc_local((1,), "float32")
+                    total[0] = 0.0
+                    for index in language.unroll(16):
+                        channel = index * 32 + lane
+                        total[0] += query[sample, head, channel] * rows[slot, channel]
+                    scores[row] = language.warp_reduce_sum(total[0]) * (512 ** -0.5)
+                    maximum[0] = language.max(maximum[0], scores[row])
+                language.sync_threads()
             factor = language.exp(previous[0] - maximum[0])
             denominator[0] *= factor
             for index in language.unroll(16):
                 output[index] *= factor
-            for row in language.serial(count):
-                values = language.make_tensor_from_addr(history[sample, block * 64 + row + 1], (512,), "float32")
-                probability = language.exp(scores[row] - maximum[0])
-                denominator[0] += probability
-                coefficient = language.Cast("float32", language.Cast("bfloat16", probability))
-                for index in language.unroll(16):
-                    output[index] += coefficient * values[index * 32 + lane]
+            for tile in language.serial(language.ceildiv(count, 8)):
+                valid = language.min(count - tile * 8, 8)
+                read_history(history, sample, block * 64 + tile * 8, valid, rows)
+                for slot in language.serial(valid):
+                    row = tile * 8 + slot
+                    probability = language.exp(scores[row] - maximum[0])
+                    denominator[0] += probability
+                    coefficient = language.Cast("float32", language.Cast("bfloat16", probability))
+                    for index in language.unroll(16):
+                        output[index] += coefficient * rows[slot, index * 32 + lane]
+                language.sync_threads()
         denominator[0] += language.exp(sink[head] - maximum[0])
         for index in language.unroll(16):
             result[sample, head, index * 32 + lane] = language.Cast("float32", language.Cast("bfloat16", output[index] / denominator[0]))
@@ -310,7 +333,7 @@ extern "C" int cache_shared(const uint64_t* records, const float* keys, const fl
     return submit(cache_shared_kernel, batch, 256, 0, compressed, history, keys, records, batch, layer, ratio, source, write_compressed);
 }
 extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int batch) {
-    return submit(shared_attention_kernel, dim3(64, batch), 32, 0, history, query, result, sink, batch, 64);
+    return submit(shared_attention_kernel, dim3(8, batch), 256, 8 * 512 * sizeof(float), history, query, result, sink, batch, 64);
 }
 extern "C" int append_rotation(KernelChain* chain, float* queries, const float* rotations, const uint64_t* records,
                                int batch, int heads, float direction) {
@@ -321,7 +344,7 @@ extern "C" int append_rotation(KernelChain* chain, float* queries, const float* 
 extern "C" int append_attention(KernelChain* chain, const float* query, const uint64_t* history, const float* sink,
                                 float* result, int batch, int heads) {
     void* arguments[] = {&history, &query, &result, &sink, &batch, &heads};
-    return chain->append(reinterpret_cast<const void*>(shared_attention_kernel), dim3(heads, batch), 32, arguments);
+    return chain->append(reinterpret_cast<const void*>(shared_attention_kernel), dim3(heads / 8, batch), 256, arguments, 8 * 512 * sizeof(float));
 }
 extern "C" int append_gather(KernelChain* chain, const float* source, const uint64_t* destinations,
                              int batch, int partitions, int rank, int width) {

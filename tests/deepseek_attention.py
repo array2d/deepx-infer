@@ -1,3 +1,4 @@
+import argparse
 import ctypes
 from pathlib import Path
 
@@ -97,6 +98,9 @@ def quantized_compression(values):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--baseline", type=Path)
+    baseline = parser.parse_args().baseline
     torch.manual_seed(257)
     torch.backends.cuda.matmul.allow_tf32 = False
     library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
@@ -104,6 +108,9 @@ def main():
     cache.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5
     attention = library.attend_shared
     attention.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int]
+    if baseline:
+        original = ctypes.CDLL(str(baseline.resolve())).attend_shared
+        original.argtypes = attention.argtypes
     samples = [(0, 0), (0, 1), (1, 126), (1, 127), (1, 128), (0, 510), (0, 511), (1, 1)]
     batch = len(samples)
     pages = torch.randn(2, 4, 44, 128, 512, device="cuda").bfloat16().float()
@@ -127,6 +134,10 @@ def main():
         assert cache(records.data_ptr(), keys.data_ptr(), compressed.data_ptr(), history.data_ptr(),
                      batch, layer, ratio, source, write) == 0
         assert attention(query.data_ptr(), history.data_ptr(), sink.data_ptr(), result.data_ptr(), batch) == 0
+        if baseline:
+            before = torch.empty_like(query)
+            assert original(query.data_ptr(), history.data_ptr(), sink.data_ptr(), before.data_ptr(), batch) == 0
+            torch.testing.assert_close(result, before, rtol=0, atol=0)
         if source and not write:
             assert torch.equal(pages[:, :, source], previous)
         for sample, (session, position) in enumerate(samples):

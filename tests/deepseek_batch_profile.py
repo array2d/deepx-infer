@@ -68,7 +68,8 @@ def attention_logical_bytes(positions, partitions):
     rows = sum(40 * min(length, 128) + 18 * (length // 2) + 20 * length
                for length in range(1, positions + 1))
     return dict(latent_read=layers * remote * 1280 * 4,
-                history_read=rows * remote_heads * 2 * 512 * 4,
+                history_read=rows * (remote_heads // 8) * 2 * 512 * 4,
+                previous_history_read=rows * remote_heads * 2 * 512 * 4,
                 rotation_read=layers * remote_heads * 2 * 64 * 4,
                 sink_read=layers * remote_heads * 4,
                 gather_write=layers * remote * 8192 * 4,
