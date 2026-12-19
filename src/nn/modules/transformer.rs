@@ -57,6 +57,7 @@ impl TokenBlock<'_> {
 pub enum Logits<'a> {
     Owned(Vec<f32>),
     Mapped(&'a mut [f32]),
+    Greedy(&'a [u32]),
 }
 
 pub trait TransformerDecoder {

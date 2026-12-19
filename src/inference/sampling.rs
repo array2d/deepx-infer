@@ -1,3 +1,4 @@
+use crate::nn::modules::transformer::Logits;
 use anyhow::{Result, ensure};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
@@ -29,7 +30,25 @@ impl Sampler {
         }
     }
 
-    pub fn draw(&mut self, logits: &mut [f32]) -> Result<u32> {
+    pub(super) fn draw_at(
+        &mut self,
+        output: &mut Logits<'_>,
+        index: usize,
+        vocabulary: usize,
+    ) -> Result<u32> {
+        let row = index * vocabulary..(index + 1) * vocabulary;
+        match output {
+            Logits::Owned(values) => self.draw(&mut values[row]),
+            Logits::Mapped(values) => self.draw(&mut values[row]),
+            Logits::Greedy(tokens) => {
+                let token = tokens[index];
+                ensure!((token as usize) < vocabulary, "invalid logits");
+                Ok(token)
+            }
+        }
+    }
+
+    fn draw(&mut self, logits: &mut [f32]) -> Result<u32> {
         for &token in &self.seen {
             let score = &mut logits[token as usize];
             *score = if *score < 0.0 {
@@ -80,6 +99,23 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_tokens_are_checked_only_when_consumed() -> Result<()> {
+        let mut sampler = Sampler::new(&Configuration::default(), &[]);
+        let mut tokens = Logits::Greedy(&[3, 4, 1]);
+        assert_eq!(sampler.draw_at(&mut tokens, 0, 4)?, 3);
+        assert!(sampler.draw_at(&mut tokens, 1, 4).is_err());
+        assert_eq!(sampler.draw_at(&mut tokens, 2, 4)?, 1);
+        let mut values = [0., 1., 2., 1., 1., 3., 3., 0.];
+        let mut mapped = Logits::Mapped(&mut values);
+        assert_eq!(sampler.draw_at(&mut mapped, 1, 4)?, 1);
+        assert_eq!(
+            sampler.draw_at(&mut Logits::Owned(values.to_vec()), 0, 4)?,
+            2
+        );
+        Ok(())
+    }
+
     #[test]
     fn penalty_counts_each_prompt_and_generated_token_once() -> Result<()> {
         let settings = Configuration {

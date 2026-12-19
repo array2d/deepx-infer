@@ -42,13 +42,15 @@ def verify_transfers(step):
     assert measurements.keys().isdisjoint({"peer_copy", "upload", "download"})
     assert calls["expert_schedule"] == calls["graph_execution"] == 1
     assert calls["graph_definition"] in (0, 1)
+    for name in ("attention", "cache_batch", "experts", "shared_expert"):
+        assert calls[name] == 40 * calls["graph_definition"]
     partitions, remainder = divmod(measurements["expert_schedule"]["bytes"], 40 * 2 * 4)
     assert remainder == 0
     assert measurements["position_records"]["bytes"] == positions * 3 * 8
     assert measurements["embedding_input"]["bytes"] == positions * 5120 * 4
     assert measurements["engram_input"]["bytes"] == positions * 2 * 6144 * 4
     assert measurements["score_indices"]["bytes"] == scored * 4
-    assert measurements.get("logits_output", {}).get("bytes", 0) == scored * 129280 * 4
+    assert measurements.get("logits_output", {}).get("bytes", 0) == scored * 4
     assert partitions in (1, 2, 4, 8)
     stripe = 5120 * 4 // partitions
     for name in ("source_stripe_read", "shared_stripe_read", "result_stripe_write"):
@@ -99,7 +101,6 @@ def analyze(result, steps):
     calls = total["calls"]
     assert calls["sample"] == len(result["tokens"])
     assert calls["graph_execution"] == len(steps)
-    assert calls["cache_batch"] == calls["shared_expert"] == 40 * calls["graph_definition"]
     scored = [step for step in steps if step["scores"]]
     widths = sorted({step["positions"] for step in scored})
     return dict(total=total, communication=communication(steps), first_scored=summarize(scored[:1]),

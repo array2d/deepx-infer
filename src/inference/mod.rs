@@ -270,14 +270,16 @@ impl Engine {
             .iter()
             .map(|(tokens, start, _)| tokens.len() - start)
             .sum();
-        let mut scores = match &mut logits {
-            Logits::Owned(values) => values.as_mut_slice(),
-            Logits::Mapped(values) => &mut **values,
-        };
+        let vocabulary = self.plan.vocabulary;
         ensure!(
-            scores.len() == self.plan.vocabulary * expected,
-            "unexpected logits"
+            match &logits {
+                Logits::Owned(values) => values.len() == vocabulary * expected,
+                Logits::Mapped(values) => values.len() == vocabulary * expected,
+                Logits::Greedy(tokens) => tokens.len() == expected,
+            },
+            "unexpected decoder output"
         );
+        let mut offset = 0;
         for (prompt, (tokens, start, draft_limit)) in prompts.iter_mut().zip(positions) {
             let count = tokens.len() - start;
             let proposed = count.saturating_sub(1);
@@ -285,13 +287,15 @@ impl Engine {
             if draft_limit != 0 {
                 prompt.activity.model_proposals += proposed;
             }
-            let (rows, remaining) = scores.split_at_mut(count * self.plan.vocabulary);
-            scores = remaining;
+            let first = offset;
+            offset += count;
             let mut consumed = 0;
-            for (index, row) in rows.chunks_exact_mut(self.plan.vocabulary).enumerate() {
+            for index in 0..count {
                 let token = {
                     measure!("sample");
-                    prompt.sampler.draw(row)?
+                    prompt
+                        .sampler
+                        .draw_at(&mut logits, first + index, vocabulary)?
                 };
                 prompt.first_sample.get_or_insert_with(Instant::now);
                 prompt.history.push(token);

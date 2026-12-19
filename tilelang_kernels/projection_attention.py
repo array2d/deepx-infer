@@ -64,6 +64,37 @@ def projection(dtype, tile):
     return multiply.with_attr("global_symbol", f"{name}_{tile}")
 
 
+scored = language.dynamic("scored")
+
+
+@language.prim_func
+def greedy_tokens(
+    logits: language.Tensor((scored, 129280), "float32"),
+    tokens: language.Tensor((scored,), "uint32"),
+):
+    with language.Kernel(scored, threads=256) as sample:
+        thread = language.get_thread_binding()
+        best = language.alloc_local((1,), "uint64")
+        winners = language.alloc_shared((8,), "uint64")
+        best[0] = language.uint64(0)
+        for group in language.unroll(505, annotations={"pragma_unroll_factor": 5}):
+            index = group * 256 + thread
+            bits = language.reinterpret("uint32", logits[sample, index])
+            mask = language.Select(bits >= language.uint32(0x80000000),
+                                   language.uint32(0xFFFFFFFF), language.uint32(0x80000000))
+            key = (language.Cast("uint64", bits ^ mask) << 32) | language.Cast("uint64", 129280 - index)
+            invalid = (bits & language.uint32(0x7FFFFFFF)) >= language.uint32(0x7F800000)
+            best[0] = language.max(best[0], language.Select(invalid, language.uint64(0xFFFFFFFF) << 32, key))
+        winner = language.warp_reduce_max(best[0])
+        if thread % 32 == 0:
+            winners[thread // 32] = winner
+        language.sync_threads()
+        if thread == 0:
+            for warp in language.unroll(8):
+                best[0] = language.max(best[0], winners[warp])
+            tokens[sample] = language.uint32(129280) - language.Cast("uint32", best[0])
+
+
 def vocabulary_projection(tile):
     blocks = language.dynamic("blocks")
 
@@ -98,7 +129,7 @@ projections = [projection(dtype, tile) for dtype in ("float32", "uint8", "uint16
 projections.extend(vocabulary_projection(tile) for tile in (8, 9))
 sources = [
     re.sub(r"/\*[-+.e0-9]+\*/", "", tilelang.lower(function, target="cuda").kernel_source)
-    for function in [convolution, attention(128, True), *projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, gather_projection, project_pair, pool_projection, cache_shared, index_scores, normalize_projection, rotate_heads, history_attention(False), history_attention(True), *mixing_functions, *expert_functions]
+    for function in [convolution, greedy_tokens, attention(128, True), *projections, *map(attention, widths), *map(prepare_heads, widths), residual_normalization, silu_multiply, gather_projection, project_pair, pool_projection, cache_shared, index_scores, normalize_projection, rotate_heads, history_attention(False), history_attention(True), *mixing_functions, *expert_functions]
 ]
 target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
 sources.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800")
@@ -125,6 +156,9 @@ extern "C" int project{suffix}(const {dtype}* weight, const float* vector, float
 """)
 
 sources.append("""
+extern "C" int select_greedy_tokens(const float* logits, uint32_t* tokens, int scored) {
+    return submit(greedy_tokens_kernel, scored, 256, 8 * sizeof(uint64_t), logits, tokens, scored);
+}
 extern "C" int project_vocabulary(const float* weight, const float* vector, float* result, int batch) {
     int blocks = batch > 8 ? eight_row_blocks(batch) : 0;
     if (blocks) {

@@ -66,17 +66,19 @@ pub(super) fn vector(store: &mut Store, path: &str, length: usize) -> Result<Vec
 
 unsafe extern "C" {
     fn set_reduction_order(ordered: i32);
+    fn select_greedy_tokens(logits: *const f32, tokens: *mut u32, scored: i32) -> i32;
 }
 
 pub struct Decoder {
     reduction: super::ReductionOrder,
-    graphs: std::collections::BTreeMap<(usize, usize), Graph>,
+    graphs: std::collections::BTreeMap<(usize, usize, bool), Graph>,
     workspace: [usize; 2],
     projections: Projections,
     attention: Attention,
     memory: Engram,
     inputs: DeviceBuffer,
     logits: DeviceBuffer,
+    tokens: DeviceBuffer<u32>,
     gates: Vec<DeviceBuffer>,
     streams: Streams,
     experts: Experts,
@@ -125,7 +127,8 @@ impl Decoder {
             streams: Streams::load(store)?,
             memory,
             inputs: DeviceBuffer::mapped(6144 * engram::LAYERS.len())?,
-            logits: DeviceBuffer::mapped(VOCABULARY)?,
+            logits: DeviceBuffer::mapped(1)?,
+            tokens: DeviceBuffer::mapped(1)?,
             gates,
             experts,
         })
@@ -137,6 +140,7 @@ impl Decoder {
         work: &mut Workspace,
         batch: usize,
         scored: usize,
+        greedy: bool,
     ) -> Result<()> {
         unsafe {
             set_reduction_order(matches!(self.reduction, super::ReductionOrder::Ordered).into())
@@ -193,8 +197,18 @@ impl Decoder {
         if scored > 0 {
             measure!("head");
             self.streams.collapse(&mut work.input, 2 * LAYERS)?;
+            let output = if greedy {
+                &mut work.output
+            } else {
+                &mut self.logits
+            };
             self.projections
-                .project("head", &work.input, &mut self.logits, scored * WIDTH)?;
+                .project("head", &work.input, output, scored * WIDTH)?;
+            if greedy {
+                check(unsafe {
+                    select_greedy_tokens(output.address, self.tokens.address, scored.try_into()?)
+                })?;
+            }
         }
         Ok(())
     }
@@ -235,12 +249,28 @@ impl TransformerDecoder for Decoder {
         self.attention.prepare(blocks)?;
         let scored = self.streams.begin(store, weights, blocks)?;
         let logits = scored * VOCABULARY;
-        if logits > self.logits.size {
-            self.graphs.clear();
-            self.logits = DeviceBuffer::mapped(logits)?;
-        }
+        let greedy = scored > 0
+            && blocks
+                .iter()
+                .filter(|block| block.score_from < block.tokens.len())
+                .all(|block| {
+                    block.configuration.temperature == 0.0
+                        && block.configuration.repetition_penalty == 1.0
+                });
         let extent = batch * 5 * WIDTH;
-        work.reserve(extent, extent)?;
+        if greedy {
+            if scored > self.tokens.size {
+                self.graphs.clear();
+                self.tokens = DeviceBuffer::mapped(scored)?;
+            }
+            work.reserve(extent, extent.max(logits))?;
+        } else {
+            if logits > self.logits.size {
+                self.graphs.clear();
+                self.logits = DeviceBuffer::mapped(logits)?;
+            }
+            work.reserve(extent, extent)?;
+        }
         let elements = batch * 6144;
         let length = elements * engram::LAYERS.len();
         if self.inputs.size < length {
@@ -277,13 +307,21 @@ impl TransformerDecoder for Decoder {
             self.graphs.clear();
             self.workspace = workspace;
         }
-        let key = (batch, scored);
+        let key = (batch, scored, greedy);
         if !self.graphs.contains_key(&key) {
             measure!("graph_definition");
-            let graph = Graph::define(|recording| self.record(recording, work, batch, scored))?;
+            let graph =
+                Graph::define(|recording| self.record(recording, work, batch, scored, greedy))?;
             self.graphs.insert(key, graph);
         }
-        measure!("logits_output", logits * size_of::<f32>());
+        measure!(
+            "logits_output",
+            if greedy {
+                scored * size_of::<u32>()
+            } else {
+                logits * size_of::<f32>()
+            }
+        );
         {
             measure!("graph_execution");
             self.graphs[&key].launch()?;
@@ -292,13 +330,72 @@ impl TransformerDecoder for Decoder {
         for block in blocks {
             block.session.advance_device(&block.tokens);
         }
-        Ok(Logits::Mapped(self.logits.host_mut(logits)?))
+        if greedy {
+            Ok(Logits::Greedy(self.tokens.host_mut(scored)?))
+        } else {
+            Ok(Logits::Mapped(self.logits.host_mut(logits)?))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn greedy_graph_preserves_score_order_and_rejects_nonfinite_rows() -> Result<()> {
+        let batch = 32;
+        let mut scores = vec![-1.0f32; batch * VOCABULARY];
+        let mut input = DeviceBuffer::new(scores.len())?;
+        let mut tokens = DeviceBuffer::mapped(batch)?;
+        let graph = Graph::define(|_| {
+            check(unsafe { select_greedy_tokens(input.address, tokens.address, batch as i32) })
+        })?;
+        for turn in 0..3 {
+            for (index, row) in scores
+                .as_chunks_mut::<VOCABULARY>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                row.fill(-1.0);
+                let column = (index * 13171 + turn * 257) % VOCABULARY;
+                row[column] = 0.0;
+                row[VOCABULARY - 1] = 0.0;
+                match index {
+                    0 => row.fill(-1.0),
+                    1 => row.fill(-0.0),
+                    2 => row[0] = -0.0,
+                    3 => row[column] = f32::NAN,
+                    4 => row[0] = f32::NEG_INFINITY,
+                    5 => row[VOCABULARY - 1] = f32::INFINITY,
+                    6 => row[VOCABULARY - 1] = f32::MAX,
+                    7 => row[VOCABULARY - 1] = f32::from_bits(1),
+                    _ => row[0] = -0.0,
+                }
+            }
+            input.upload(0, &scores)?;
+            graph.launch()?;
+            for (row, &selected) in scores
+                .as_chunks::<VOCABULARY>()
+                .0
+                .iter()
+                .zip(tokens.host_mut(batch)?.iter())
+            {
+                let expected = if row.iter().all(|score| score.is_finite()) {
+                    (0..VOCABULARY)
+                        .min_by(|&left, &right| {
+                            row[right].total_cmp(&row[left]).then(left.cmp(&right))
+                        })
+                        .unwrap()
+                } else {
+                    VOCABULARY
+                };
+                assert_eq!(selected as usize, expected);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn rounding_matches_float16_e8m7_at_every_boundary() {
         for upper in 0..=u16::MAX {

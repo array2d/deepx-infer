@@ -125,8 +125,6 @@ def verify_mixed(profile):
         assert step["inclusive"]["schedule"]["calls"] == step["inclusive"]["forward"]["calls"] == 1
         if model_name == "DeepSeek-V4.1-Flash":
             verify_transfers(step)
-            for name in ("attention_batch", "cache_batch", "route", "shared_expert"):
-                assert step["inclusive"][name]["calls"] == 40
         mixed += int(step["prefill_positions"] > 0 and step["decode_positions"] > 0)
     assert mixed > 0
     print(dict(steps=len(steps), mixed=mixed, tokens=sum(step["scores"] for step in steps),
