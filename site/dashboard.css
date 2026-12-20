@@ -1,4 +1,4 @@
-svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+:is(.action, .search) svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .legend, .legend span, #detail-title { display: flex; align-items: center; }
 #summary { font-size: 13px; margin-top: 6px; color: var(--fg-dim); }
 .filters { display: grid; grid-template-columns: 1.12fr 1fr 1.08fr minmax(142px, .59fr); gap: 18px; }
