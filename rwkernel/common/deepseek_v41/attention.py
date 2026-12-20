@@ -7,7 +7,7 @@ from rwkernel.common.quantization import decode_float4_e2m1
 batch = language.dynamic("batch")
 heads = language.dynamic("heads")
 width = language.dynamic("width")
-index_stripes = 2048
+index_stripes = 512
 cache_row_bytes = 512 * 2
 
 
@@ -36,9 +36,12 @@ def score_index_history(
         limit = language.if_then_else(source == 3, 2048, 512)
         restricted = visible > limit * 8
         count = language.min(groups, language.ceildiv(visible, 8))
-        first = stripe * 4 + thread // 32
-        if visible > 512 and (peaks == 0 or restricted) and first < count:
-            for block in language.serial(first, count, index_stripes * 4):
+        if visible > 512 and (peaks == 0 or restricted) and stripe * 4 < count:
+            query_tile = language.alloc_shared((32, 4, 8, 4), "float32")
+            for head in language.unroll(32):
+                query_tile[head, thread // 32, lane, thread % 32 // 8] = queries[sample, head, thread]
+            language.sync_threads()
+            for block in language.serial(stripe * 4 + thread // 32, count, index_stripes * 4):
                 group = language.alloc_local((1,), "int32")
                 group[0] = language.if_then_else(peaks == 0 and restricted, candidates[sample, block], block)
                 address = segment_address(records, sample, 130, source, group[0] * 8)
@@ -53,16 +56,18 @@ def score_index_history(
                             keys[row, part, piece] = decode_float4_e2m1(
                                 table[index, part * 16 + channel // 2], channel, table[index, 64 + part])
                     scores_by_row[row] = 0.0
-                for head in language.serial(32):
+                for head in language.unroll(32, annotations={"pragma_unroll_factor": 4}):
                     products = language.alloc_local((2, 4), "float32")
                     for row in language.unroll(2):
                         for piece in language.unroll(4):
                             products[row, piece] = 0.0
                     for part in language.unroll(4):
+                        query = language.alloc_local((4,), "float32")
+                        for piece in language.vectorized(4):
+                            query[piece] = query_tile[head, part, lane, piece]
                         for piece in language.unroll(4):
-                            query = queries[sample, head, part * 32 + piece * 8 + lane]
                             for row in language.unroll(2):
-                                products[row, piece] += query * keys[row, part, piece]
+                                products[row, piece] += query[piece] * keys[row, part, piece]
                     for row in language.unroll(2):
                         total = language.alloc_local((1,), "float32")
                         total[0] = ((products[row, 0] + products[row, 2])
@@ -643,7 +648,7 @@ extern "C" int select_index_history(const uint64_t* records, const float* querie
     int limit = source == 3 ? 2048 : 512;
     for (int peaks = write_candidates && blocks > limit; peaks >= 0; --peaks) {
         int groups = peaks ? blocks : std::min(blocks, limit);
-        int status = submit(score_index_history_kernel, dim3(std::min((groups + 3) / 4, %d), batch), 128, 0, candidates, queries, records, scores, weights, batch, groups, peaks, ratio, source);
+        int status = submit(score_index_history_kernel, dim3(std::min((groups + 3) / 4, %d), batch), 128, 32 * 128 * sizeof(float), candidates, queries, records, scores, weights, batch, groups, peaks, ratio, source);
         if (status) return status;
         status = submit(select_index_rows_kernel, batch, 256, 266 * sizeof(int), candidates, records, scores, selected, batch, peaks, ratio, source);
         if (status) return status;
