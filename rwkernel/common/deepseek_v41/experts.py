@@ -28,6 +28,7 @@ def quantize_activation(
 
 
 routed_blocks = 32
+down_channels = 2
 assignments = language.dynamic("assignments")
 batch = language.dynamic("batch")
 
@@ -35,19 +36,22 @@ batch = language.dynamic("batch")
 def routed_projection(down):
     inputs, outputs = (2304, 5120) if down else (5120, 2304)
     stride = inputs * outputs * 17 // 32
+    channels = down_channels if down else 1
 
     @language.macro
     def accumulate(weight, scales, vector, row, lane, sample, peer, paired, total):
+        exponents = language.alloc_local((channels,), "uint64")
         for packet in language.unroll(inputs // 256, annotations={"pragma_unroll_factor": 1}):
-            exponents = scales[row, packet]
+            for output in language.unroll(channels):
+                exponents[output] = scales[row + output, packet]
             for position in language.unroll(8):
-                group = packet * 8 + position
-                column = group * 32 + lane
-                exponent = language.Cast("uint8", exponents >> (position * 8))
-                decoded = decode_float4_e2m1(weight[row, column // 2], lane, exponent)
-                total[0] += decoded * language.Cast("float32", vector[sample, column])
-                if paired:
-                    total[1] += decoded * language.Cast("float32", vector[peer, column])
+                column = (packet * 8 + position) * 32 + lane
+                for output in language.unroll(channels):
+                    exponent = language.Cast("uint8", exponents[output] >> (position * 8))
+                    decoded = decode_float4_e2m1(weight[row + output, column // 2], lane, exponent)
+                    total[output, 0] += decoded * language.Cast("float32", vector[sample, column])
+                    if paired:
+                        total[output, 1] += decoded * language.Cast("float32", vector[peer, column])
 
     @language.prim_func
     def routed(
@@ -56,9 +60,9 @@ def routed_projection(down):
         result: language.Tensor((assignments, outputs), "float32"),
         part: language.int32,
     ):
-        with language.Kernel(outputs // 4, language.min(assignments, routed_blocks), threads=128) as (block, first):
+        with language.Kernel(outputs // (4 * channels), language.min(assignments, routed_blocks), threads=128) as (block, first):
             thread = language.get_thread_binding()
-            row = block * 4 + thread // 32
+            row = (block * 4 + thread // 32) * channels
             lane = thread % 32
             count = language.Cast("int32", records[0, 0])
             for item in language.serial(first, count, routed_blocks):
@@ -74,20 +78,20 @@ def routed_projection(down):
                     if not down:
                         language.assume(0 <= sample and sample < batch)
                         language.assume(0 <= peer and peer < batch)
-                    total = language.alloc_local((2,), "float32")
-                    total[0] = 0.0
-                    total[1] = 0.0
+                    total = language.alloc_local((channels, 2), "float32")
+                    language.clear(total)
                     if paired > 0:
                         accumulate(weight, scales, vector, row, lane, sample, peer, True, total)
                     else:
                         accumulate(weight, scales, vector, row, lane, sample, peer, False, total)
-                    total[0] = language.warp_reduce_sum(total[0])
-                    if paired > 0:
-                        total[1] = language.warp_reduce_sum(total[1])
-                    if lane == 0:
-                        result[item, row] = language.Cast("float32", language.Cast("bfloat16", total[0]))
+                    for output in language.unroll(channels):
+                        total[output, 0] = language.warp_reduce_sum(total[output, 0])
                         if paired > 0:
-                            result[paired - 1, row] = language.Cast("float32", language.Cast("bfloat16", total[1]))
+                            total[output, 1] = language.warp_reduce_sum(total[output, 1])
+                        if lane == 0:
+                            result[item, row + output] = language.Cast("float32", language.Cast("bfloat16", total[output, 0]))
+                            if paired > 0:
+                                result[paired - 1, row + output] = language.Cast("float32", language.Cast("bfloat16", total[output, 1]))
 
     return routed.with_attr("global_symbol", "routed_down" if down else "routed_input")
 
@@ -436,7 +440,7 @@ extern "C" int quantize_vector(const float* source, float* result, int columns) 
 }
 extern "C" int project_routed(const uint64_t* records, const void* input, float* output, int part, int assignments, int batch) {
     int blocks = min(assignments, """ + str(routed_blocks) + """);
-    if (part == 1) return submit(routed_down_kernel, dim3(1280, blocks), 128, 0, records, output, static_cast<const float*>(input), assignments, part);
+    if (part == 1) return submit(routed_down_kernel, dim3(""" + str(5120 // (4 * down_channels)) + """, blocks), 128, 0, records, output, static_cast<const float*>(input), assignments, part);
     return submit(routed_input_kernel, dim3(576, blocks), 128, 0, records, output, static_cast<const bfloat16_t*>(input), assignments, part);
 }
 extern "C" int gate_expert(const float* gate, const float* up, const uint64_t* records, float* result, int assignments, int shared) {

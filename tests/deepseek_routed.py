@@ -3,19 +3,19 @@ import argparse
 import ctypes
 import json
 from pathlib import Path
-from statistics import median
 
 import torch
-from deepseek_float8 import measure
+from cuda_graph import paired_replay
+from deepseek_mixing import recording
 
 
 def project(path):
-    function = ctypes.CDLL(str(path.resolve())).project_routed
-    function.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3
-    return function
+    library = ctypes.CDLL(str(path.resolve()))
+    library.project_routed.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3
+    return library
 
 
-def verify(functions, batch, count, pairs, routes=6):
+def verify(libraries, batch, count, pairs, routes=6):
     assignments = batch * routes
     elements = 5120 * 2304
     experts = count - pairs
@@ -36,22 +36,34 @@ def verify(functions, batch, count, pairs, routes=6):
         rows = assignments if down else batch
         vector = torch.randn(rows, 2304 if down else 5120, device="cuda",
                              dtype=torch.float32 if down else torch.bfloat16)
-        outputs = torch.full((2, assignments + 1, 5120 if down else 2304), torch.nan, device="cuda")
+        storage = torch.full((2, assignments + 2, 5120 if down else 2304), torch.nan, device="cuda")
+        outputs = storage[:, 1:-1]
 
-        def launch(index):
-            status = functions[index](records.data_ptr(), vector.data_ptr(), outputs[index].data_ptr(),
-                                      part, assignments, rows)
-            assert status == 0, (batch, count, pairs, part, index, status)
+        def build(index, graph):
+            library = libraries[index]
+            with recording(library, graph):
+                status = library.project_routed(records.data_ptr(), vector.data_ptr(), outputs[index].data_ptr(),
+                                                part, assignments, rows)
+                assert status == 0, (batch, count, pairs, part, index, status)
 
-        launch(0)
-        launch(1)
-        assert outputs[:, :count].isfinite().all() and outputs[:, count:].isnan().all()
-        torch.testing.assert_close(outputs[0, :count], outputs[1, :count], rtol=0, atol=0)
-        samples = [[], []]
-        for rotation in range(6):
-            for index in (rotation % 2, 1 - rotation % 2):
-                samples[index].append(measure(lambda: launch(index), max(4, 48 // max(1, count))))
-        baseline, candidate = map(median, samples)
+        def check():
+            assert storage[:, 0].isnan().all() and storage[:, count + 1:].isnan().all()
+            assert outputs[:, :count].isfinite().all()
+            assert torch.equal(*outputs[:, :count].view(torch.int32)), (batch, count, pairs, part)
+
+        with paired_replay(build) as (graphs, (baseline, candidate)):
+            check()
+            vector.neg_()
+            storage.fill_(torch.nan)
+            for replay in graphs:
+                replay()
+            check()
+            records[0, 0] = 0
+            storage.fill_(torch.nan)
+            for replay in graphs:
+                replay()
+            assert storage.isnan().all()
+            records[0, 0] = count
         print(json.dumps(dict(batch=batch, routes=routes, count=count, pairs=pairs, part=part, baseline_ms=baseline,
                               candidate_ms=candidate, speedup=baseline / candidate)), flush=True)
 
@@ -63,7 +75,8 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     arguments = parser.parse_args()
     torch.manual_seed(221)
-    functions = [project(path) for path in (arguments.baseline, kernel_library())]
+    libraries = [project(path) for path in (arguments.baseline, kernel_library())]
     for shape in [(1, 0, 0), (1, 1, 0), (1, 6, 0), (8, 6, 0), (16, 14, 7), (32, 0, 0), (32, 24, 0),
-                  (32, 24, 12), (32, 32, 0), (32, 33, 8), (32, 39, 9), (32, 96, 0, 3), (32, 192, 0)]:
-        verify(functions, *shape)
+                  (32, 24, 12), (32, 32, 0), (32, 33, 8), (32, 39, 9), (32, 96, 0, 3), (32, 192, 0),
+                  (5, 5, 2, 3), (40, 40, 8, 3), (160, 160, 32, 3)]:
+        verify(libraries, *shape)
