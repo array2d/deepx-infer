@@ -322,7 +322,7 @@ impl Draft {
                 *block.draft_history = Some(draft_history(
                     position,
                     self.layers.len(),
-                    block.session.history.pages.len(),
+                    block.session.history.capacity(),
                 )?);
             }
             let history = block.draft_history.as_ref().unwrap();

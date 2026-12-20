@@ -116,20 +116,13 @@ pub struct Weights {
 }
 
 impl Weights {
-    pub fn projection_matrices(
-        &self,
-        store: &mut Store,
-        tied: bool,
-    ) -> Result<BTreeMap<String, Linear>> {
+    pub fn projection_matrices(&self, store: &mut Store) -> Result<BTreeMap<String, Linear>> {
         let _guard = store.lock("device-weights")?;
         let directory = "/device/projections/";
         let mut bytes = 0;
         let mut layout = Vec::new();
         for (name, tensor) in &self.tensors {
-            if tensor.rows > 1
-                && name.ends_with(".weight")
-                && (tied || name != "model.embed_tokens.weight")
-            {
+            if tensor.rows > 1 && name.ends_with(".weight") {
                 let format = match tensor.format {
                     Encoding::Quantized8 => ProjectionFormat::Quantized8,
                     Encoding::Float16E8M7 => ProjectionFormat::Float16E8M7,

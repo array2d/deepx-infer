@@ -9,7 +9,7 @@ use std::{
         Arc,
         mpsc::{self, Sender, SyncSender},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -185,7 +185,34 @@ fn serve_request(mut request: Request, commands: &Sender<Command>) -> Result<()>
     }
 }
 
+struct Pending {
+    submission: Submission,
+    input: Vec<u32>,
+    pages: usize,
+    started: Instant,
+}
+
+impl Pending {
+    fn prepare(engine: &Engine, submission: Submission, limit: usize) -> Result<Self> {
+        let started = Instant::now();
+        let input = engine.chat_input(&submission.messages, &submission.configuration)?;
+        let tokens = input
+            .len()
+            .checked_add(submission.configuration.maximum_new_tokens)
+            .ok_or_else(|| anyhow::anyhow!("context overflow"))?;
+        let pages = (tokens - 1).div_ceil(crate::storage::session::PAGE_ROWS);
+        ensure!(pages <= limit, "request exceeds device page budget");
+        Ok(Self {
+            submission,
+            input,
+            pages,
+            started,
+        })
+    }
+}
+
 struct Client {
+    pages: usize,
     name: String,
     temporary: bool,
     streaming: bool,
@@ -196,16 +223,16 @@ struct Client {
 fn admit(
     engine: &mut Engine,
     nonce: u64,
-    submission: Submission,
+    pending: Pending,
     clients: &mut Vec<Client>,
     prompts: &mut Vec<Prompt>,
 ) {
     let Submission {
         session,
-        messages,
         configuration,
         reply,
-    } = submission;
+        ..
+    } = pending.submission;
     let busy = |name: &str| clients.iter().any(|client| client.name == name);
     let temporary = session.is_none() && busy(&configuration.default_session);
     let name = if temporary {
@@ -221,13 +248,14 @@ fn admit(
         return;
     }
     let streaming = configuration.stream;
-    match engine.chat(&name, &messages, configuration) {
+    match engine.prepare_tokens(&name, &pending.input, configuration, pending.started) {
         Ok(prompt) => {
             if streaming {
                 let _ = reply.try_send(Reply::Start);
             }
             prompts.push(prompt);
             clients.push(Client {
+                pages: pending.pages,
                 name,
                 temporary,
                 streaming,
@@ -261,6 +289,7 @@ pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
         });
     }
     drop(sender);
+    let page_budget = engine.page_budget()?;
     let nonce = rand::random();
     let mut clients: Vec<Client> = Vec::new();
     let mut prompts: Vec<Prompt> = Vec::new();
@@ -280,15 +309,24 @@ pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
                 Command::Configuration(reply) => {
                     let _ = reply.try_send(engine.configuration()?);
                 }
-                Command::Generate(submission) => waiting.push_back(*submission),
+                Command::Generate(submission) => {
+                    let reply = submission.reply.clone();
+                    match Pending::prepare(&engine, *submission, page_budget) {
+                        Ok(pending) => waiting.push_back(pending),
+                        Err(error) => {
+                            let _ = reply.try_send(Reply::Error(400, error.to_string()));
+                        }
+                    }
+                }
             }
         }
-        while waiting
-            .front()
-            .is_some_and(|submission| prompts.len() < submission.configuration.maximum_requests)
-            && prompts
-                .iter()
-                .all(|prompt| prompts.len() < prompt.maximum_requests())
+        while waiting.front().is_some_and(|pending| {
+            prompts.len() < pending.submission.configuration.maximum_requests
+                && clients.iter().map(|client| client.pages).sum::<usize>()
+                    <= page_budget - pending.pages
+        }) && prompts
+            .iter()
+            .all(|prompt| prompts.len() < prompt.maximum_requests())
         {
             admit(
                 &mut engine,

@@ -60,6 +60,7 @@ pub struct Store {
     directory: PathBuf,
     published_blocks: VecDeque<String>,
     weight_pages: HashMap<String, NonNull<[u8]>>,
+    pub(super) page_pools: HashMap<(i32, usize), super::PagePool>,
     pub(super) prefix_mappings: HashMap<(i32, String), Weak<DeviceAllocation>>,
 }
 
@@ -80,6 +81,7 @@ impl Store {
             directory,
             published_blocks: VecDeque::new(),
             weight_pages: HashMap::new(),
+            page_pools: HashMap::new(),
             prefix_mappings: HashMap::new(),
         })
     }

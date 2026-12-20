@@ -5,6 +5,7 @@ use std::ptr::NonNull;
 
 pub(crate) const BATCH_LIMIT: usize = 32;
 pub(super) const PROPOSAL_LIMIT: usize = 8;
+pub const PAGE_LIMIT: &str = "/inference/cache/maximum_device_pages";
 
 trait Parameter: Sized {
     const LANGTYPE: &'static str;
@@ -134,6 +135,14 @@ macro_rules! parameters {
             pub fn set(&mut self, path: &str, input: &str) -> Result<()> {
                 let _guard = self.store.lock("inference")?;
                 let mut next = self.snapshot()?;
+                if path == PAGE_LIMIT {
+                    if input == "auto" {
+                        return self.store.invalidate(PAGE_LIMIT);
+                    }
+                    let limit = input.parse::<usize>()?;
+                    ensure!(limit > 0, "expected a positive device page limit");
+                    return limit.publish(&mut self.store, PAGE_LIMIT);
+                }
                 if path == "/inference/decoding/grammar" {
                     super::grammar::validate(input)?;
                 }
@@ -147,6 +156,34 @@ macro_rules! parameters {
                 }
             }
         }
+    }
+}
+
+impl InferenceStore {
+    pub fn page_limit(store: &mut Store) -> Result<Option<usize>> {
+        let _guard = store.lock("inference")?;
+        store
+            .contains(PAGE_LIMIT)?
+            .then(|| {
+                let binding = usize::bind(store, PAGE_LIMIT)?;
+                usize::read(store, &binding)
+            })
+            .transpose()
+    }
+
+    pub(super) fn page_budget(&mut self, bytes: usize) -> Result<usize> {
+        use crate::storage::cuda_memory;
+        let identity = cuda_memory::identity(cuda_memory::current_device()?)?;
+        let directory = format!("/device/cuda/{identity}/cache");
+        let available = cuda_memory::available_bytes()? * 9 / 10 / bytes;
+        let limit = Self::page_limit(&mut self.store)?
+            .unwrap_or(available)
+            .min(available);
+        let _guard = self.store.lock("inference")?;
+        ensure!(limit > 0, "insufficient device memory for a cache page");
+        bytes.publish(&mut self.store, &format!("{directory}/page_bytes"))?;
+        limit.publish(&mut self.store, &format!("{directory}/maximum_pages"))?;
+        Ok(limit)
     }
 }
 

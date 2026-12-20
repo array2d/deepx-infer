@@ -45,6 +45,8 @@ pub(super) struct DeviceAllocation {
 
 pub struct DeviceMapping(Rc<DeviceAllocation>);
 
+pub(crate) type PagePool = Rc<std::cell::RefCell<Vec<DeviceMapping>>>;
+
 impl DeviceMapping {
     fn new(mapping: *mut Mapping, device: i32) -> Self {
         Self(Rc::new(DeviceAllocation {
@@ -52,6 +54,13 @@ impl DeviceMapping {
             device,
             readers: OnceCell::new(),
         }))
+    }
+
+    pub(crate) fn cache_page(pool: Option<&PagePool>, elements: usize) -> Result<Self> {
+        match pool.and_then(|pool| pool.borrow_mut().pop()) {
+            Some(mapping) => Ok(mapping),
+            None => Self::allocate(elements),
+        }
     }
 
     pub fn allocate(elements: usize) -> Result<Self> {

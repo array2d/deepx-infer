@@ -6,6 +6,7 @@ use std::{
 
 unsafe extern "C" {
     fn cudaDeviceGetAttribute(value: *mut c_int, attribute: c_int, device: c_int) -> c_int;
+    fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
     fn cudaGetDevice(device: *mut c_int) -> c_int;
     fn cudaSetDevice(device: c_int) -> c_int;
     fn cudaDeviceGetPCIBusId(identity: *mut c_char, length: c_int, device: c_int) -> c_int;
@@ -89,6 +90,12 @@ pub fn connect(devices: &[i32]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn available_bytes() -> Result<usize> {
+    let (mut free, mut total) = (0, 0);
+    check(unsafe { cudaMemGetInfo(&mut free, &mut total) })?;
+    Ok(free)
 }
 
 pub(crate) fn current_device() -> Result<i32> {

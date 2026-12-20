@@ -12,6 +12,19 @@ use anyhow::{Result, ensure};
 use std::{ffi::c_int, rc::Rc};
 
 unsafe extern "C" {
+    fn gather_embedding(
+        weight: *const u8,
+        inputs: *const i32,
+        previous: *const u32,
+        output: *mut f32,
+        format: i32,
+        batch: i32,
+        capacity: i32,
+        columns: i32,
+        vocabulary: i32,
+        stream: Stream,
+    ) -> i32;
+
     pub(crate) fn project(
         weight: *const f32,
         vector: *const f32,
@@ -70,6 +83,7 @@ unsafe extern "C" {
 }
 
 #[derive(Clone, Copy)]
+#[repr(i32)]
 pub enum ProjectionFormat {
     Float32E8M23,
     Quantized8,
@@ -86,6 +100,7 @@ impl ProjectionFormat {
     }
 }
 
+#[derive(Clone)]
 pub struct Linear {
     format: ProjectionFormat,
     data: Rc<DeviceMapping>,
@@ -122,6 +137,34 @@ impl Linear {
             format,
             columns,
             rows,
+        })
+    }
+
+    pub(crate) fn gather(
+        &self,
+        inputs: &DeviceBuffer<i32>,
+        previous: &DeviceBuffer<u32>,
+        output: &mut DeviceBuffer,
+        batch: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        ensure!(
+            batch <= inputs.size && batch * self.columns <= output.size,
+            "embedding shape"
+        );
+        check(unsafe {
+            gather_embedding(
+                self.data.address().cast::<u8>().add(self.offset),
+                inputs.address,
+                previous.address,
+                output.address,
+                self.format as i32,
+                batch.try_into()?,
+                previous.size.try_into()?,
+                self.columns.try_into()?,
+                self.rows.try_into()?,
+                stream,
+            )
         })
     }
 

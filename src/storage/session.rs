@@ -82,6 +82,7 @@ pub fn fork(store: &mut Store, source: &str, destination: &str) -> Result<()> {
 }
 
 pub struct Session {
+    pub(crate) prediction: Option<(u64, i32)>,
     prior_tokens: Vec<u32>,
     speculative_start: usize,
     device_start: Option<usize>,
@@ -216,6 +217,7 @@ impl Session {
             })
             .transpose()?;
         Ok(Self {
+            prediction: None,
             paired,
             indexed,
             prior_tokens,
@@ -312,6 +314,7 @@ impl Session {
         }
         self.flush_device_rows(store, self.position() / PAGE_ROWS * PAGE_ROWS)?;
         if let Some(pages) = &mut self.shared {
+            self.history.seal(self.tokens.len() / PAGE_ROWS);
             self.activity.published_pages += self.lock.publish_prefix(
                 store,
                 &self.tokens,
@@ -441,6 +444,50 @@ mod tests {
             1,
         )?;
         assert!(output.iter().all(|value| (value - 1.0).abs() < 1e-5));
+        Ok(())
+    }
+
+    #[test]
+    fn private_pages_grow_and_recycle_without_replacing_the_table() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let mut session = Session::start(&mut store, "growth", &[1], PAGE_ROWS * 32, LAYOUT, true)?;
+        let table = session.history.table();
+        assert!(session.history.pages.is_empty());
+        assert_eq!(session.history.capacity(), 32);
+        for end in [127, 128, 129, 384, 385] {
+            session.history.grow(end)?;
+            assert_eq!(session.history.table(), table);
+            assert_eq!(session.history.pages.len(), end.div_ceil(PAGE_ROWS));
+        }
+        let tail = session.history.pages[3].address();
+        let first = session.history.pages[0].address();
+        session.history.seal(1);
+        assert!(session.history.upload(0, 0, &[2.; 128]).is_err());
+        drop(session);
+        let mut next = Session::start(&mut store, "next", &[1], PAGE_ROWS, LAYOUT, true)?;
+        next.history.grow(PAGE_ROWS)?;
+        assert_eq!(next.history.pages[0].address(), tail);
+        assert_ne!(next.history.pages[0].address(), first);
+        assert!(next.history.grow(PAGE_ROWS + 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_private_tail_uses_one_mapping() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let mut previous = None;
+        for end in 1..10 {
+            let mut session =
+                Session::start(&mut store, "tail", &[1; 12], PAGE_ROWS, LAYOUT, true)?;
+            assert_eq!(session.position(), end - 1);
+            session.append(&mut store, 0, &[1.; 128])?;
+            let address = session.history.pages[0].address();
+            assert_eq!(*previous.get_or_insert(address), address);
+            session.advance(1);
+            session.commit(&mut store)?;
+        }
         Ok(())
     }
 

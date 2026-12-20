@@ -1,7 +1,7 @@
 use anyhow::Result;
 use deepx_infer::inference::{
     Engine,
-    configuration::{Configuration, InferenceStore},
+    configuration::{Configuration, InferenceStore, PAGE_LIMIT},
 };
 use deepx_infer::nn::linear::float8;
 use deepx_infer::storage::{Store, session};
@@ -43,11 +43,15 @@ fn main() -> Result<()> {
             } else {
                 None
             };
+            let limit = InferenceStore::page_limit(&mut store)?;
             let mut settings = if placement.is_some() && !store.contains("/model/published")? {
                 serde_json::json!({})
             } else {
                 serde_json::to_value(InferenceStore::open(store)?.load()?)?
             };
+            if let Some(limit) = limit {
+                settings[PAGE_LIMIT] = serde_json::json!(limit);
+            }
             if let Some((devices, minimum, reduction, history)) = placement {
                 settings[float8::MINIMUM] = minimum;
                 settings[deepseek::SHARED_HISTORY_MINIMUM] = serde_json::json!(history);

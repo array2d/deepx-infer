@@ -43,3 +43,74 @@ def quantized8_tensor_core(output):
                     result[group * 16 + sample, row * 64 + offset] = language.Cast(output, total[offset, sample])
 
     return multiply.with_attr("global_symbol", f"quantized8_tensor_core_{output}")
+
+
+def quantized8_pairs(output, tile):
+    items = 2
+    warps = 4
+
+    @language.prim_func
+    def multiply(
+        activation: language.Tensor((tile, columns), "float16"),
+        weight: language.Tensor((rows, columns // 32, 34), "uint8"),
+        result: language.Tensor((tile, rows), output),
+    ):
+        with language.Kernel(rows // warps, threads=32 * warps) as block:
+            thread = language.get_thread_binding()
+            row = block * warps + thread // 32
+            lane = thread % 32
+            scales = language.view(weight, (rows, columns // 32 * 17), "float16")
+            codes = language.view(weight, (rows, columns // 32 * 34), "int8")
+            total = language.alloc_local((tile,), "float32")
+            for sample in language.unroll(tile):
+                total[sample] = 0.0
+            for section in language.unroll(columns // (32 * items), annotations={"pragma_unroll_factor": 4}):
+                column = section * 32 * items + lane * items
+                group = column // 32
+                scale = language.Cast("float32", scales[row, group * 17])
+                offset = column + group * 2 + 2
+                local_codes = language.alloc_local((items,), "int8")
+                local_input = language.alloc_local((tile, items), "float16")
+                for i in language.vectorized(items):
+                    local_codes[i] = codes[row, offset + i]
+                for sample in language.unroll(tile):
+                    for i in language.vectorized(items):
+                        local_input[sample, i] = activation[sample, column + i]
+                    for i in language.unroll(items):
+                        total[sample] += scale * language.Cast("float32", local_codes[i]) * language.Cast("float32", local_input[sample, i])
+            for sample in language.unroll(tile):
+                answer = language.warp_reduce_sum(total[sample])
+                if lane == 0:
+                    result[sample, row] = language.Cast(output, answer)
+    return multiply.with_attr("global_symbol", f"quantized8_pairs_{output}_{tile}")
+
+
+def embedding(format):
+    vocabulary = language.dynamic("vocabulary")
+    capacity = language.dynamic("capacity")
+    storage = {"quantized8": "uint8", "float16_e8m7": "uint16", "float32": "float32"}[format]
+    stride = columns // 32 * 34 if format == "quantized8" else columns
+
+    @language.prim_func
+    def gather(
+        inputs: language.Tensor((batch,), "int32"),
+        previous: language.Tensor((capacity,), "uint32"),
+        output: language.Tensor((batch, columns), "float32"),
+        weight: language.Tensor((vocabulary, stride), storage),
+    ):
+        with language.Kernel(language.ceildiv(columns, 256), batch, threads=256) as (block, sample):
+            column = block * 256 + language.get_thread_binding()
+            if column < columns:
+                source = inputs[sample]
+                token = language.if_then_else(source < 0, language.Cast("int32", previous[-1 - source]), source)
+                if format == "quantized8":
+                    scales = language.view(weight, (vocabulary, columns // 32, 17), "float16")
+                    group = column // 32
+                    code = language.Cast("int8", weight[token, column + group * 2 + 2])
+                    output[sample, column] = language.Cast("float32", scales[token, group, 0]) * language.Cast("float32", code)
+                elif format == "float16_e8m7":
+                    output[sample, column] = language.reinterpret("float32", language.Cast("uint32", weight[token, column]) << 16)
+                else:
+                    output[sample, column] = weight[token, column]
+
+    return gather.with_attr("global_symbol", f"embedding_{format}")

@@ -1,7 +1,7 @@
 use crate::{
     nn::Workspace,
     storage::{
-        DeviceMapping,
+        DeviceMapping, PagePool,
         cuda_graph::Stream,
         cuda_memory::{DeviceBuffer, check},
         session::PAGE_ROWS,
@@ -46,6 +46,8 @@ pub(crate) fn attention_kernel<T: Activation>(width: usize) -> Result<Attention>
 }
 
 pub struct DeviceHistory {
+    pool: Option<PagePool>,
+    sealed: usize,
     pub pages: Vec<DeviceMapping>,
     readers: std::cell::OnceCell<Vec<i32>>,
     addresses: DeviceBuffer<u64>,
@@ -55,16 +57,58 @@ pub struct DeviceHistory {
 
 impl DeviceHistory {
     pub fn new(pages: Vec<DeviceMapping>, layers: usize, stride: usize) -> Result<Self> {
-        let pointers: Vec<_> = pages.iter().map(|page| page.address() as u64).collect();
-        let mut addresses = DeviceBuffer::new(pointers.len())?;
-        addresses.upload(0, &pointers)?;
+        let capacity = pages.len();
+        Self::with_capacity(pages, layers, stride, capacity, None, 0)
+    }
+
+    pub(crate) fn with_capacity(
+        pages: Vec<DeviceMapping>,
+        layers: usize,
+        stride: usize,
+        capacity: usize,
+        pool: Option<PagePool>,
+        sealed: usize,
+    ) -> Result<Self> {
+        let mut addresses = DeviceBuffer::new(capacity)?;
+        if !pages.is_empty() {
+            let pointers: Vec<_> = pages.iter().map(|page| page.address() as u64).collect();
+            addresses.upload(0, &pointers)?;
+        }
         Ok(Self {
+            pool,
+            sealed,
             pages,
             readers: std::cell::OnceCell::new(),
             addresses,
             layers,
             stride,
         })
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.addresses.size
+    }
+
+    pub(crate) fn seal(&mut self, pages: usize) {
+        self.sealed = pages;
+    }
+
+    pub(crate) fn grow(&mut self, end: usize) -> Result<()> {
+        let count = end.div_ceil(PAGE_ROWS);
+        ensure!(count <= self.capacity(), "cache page budget exceeded");
+        while self.pages.len() < count {
+            let page = DeviceMapping::cache_page(
+                self.pool.as_ref(),
+                self.layers * self.stride * PAGE_ROWS,
+            )?;
+            if let Some(peers) = self.readers.get() {
+                page.share(peers)?;
+            }
+            self.addresses
+                .upload(self.pages.len(), &[page.address() as u64])?;
+            self.pages.push(page);
+        }
+        Ok(())
     }
 
     pub(crate) fn share(&self, peers: &[i32]) -> Result<()> {
@@ -84,8 +128,21 @@ impl DeviceHistory {
     }
 
     pub fn upload(&mut self, layer: usize, position: usize, data: &[f32]) -> Result<()> {
+        ensure!(
+            position / PAGE_ROWS >= self.sealed,
+            "shared prefix is immutable"
+        );
+        self.grow(position + 1)?;
         let offset = (layer * PAGE_ROWS + position % PAGE_ROWS) * self.stride;
         self.pages[position / PAGE_ROWS].upload(offset, data)
+    }
+}
+
+impl Drop for DeviceHistory {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.pool {
+            pool.borrow_mut().extend(self.pages.drain(self.sealed..));
+        }
     }
 }
 

@@ -2,7 +2,7 @@ use super::{
     DeviceHistory, Layout, Restoration, Session, Store,
     shared_prefix::{PageHash, directory},
 };
-use crate::storage::DeviceMapping;
+use crate::storage::{DeviceMapping, PagePool};
 use anyhow::{Result, ensure};
 
 pub const PAGE_ROWS: usize = 128;
@@ -33,8 +33,21 @@ impl Session {
         };
         let stride = layout.stride;
         let elements = PAGE_ROWS * stride * layout.layers;
-        let mut pages = Vec::with_capacity(resident.div_ceil(PAGE_ROWS));
-        for start in (0..resident).step_by(PAGE_ROWS) {
+        let capacity = resident.div_ceil(PAGE_ROWS);
+        let (initial, pool) = match layout.restoration {
+            Restoration::CommonPrefix => {
+                let device = crate::storage::cuda_memory::current_device()?;
+                let pool = store
+                    .page_pools
+                    .entry((device, elements))
+                    .or_default()
+                    .clone();
+                (position, Some(pool))
+            }
+            _ => (resident, None),
+        };
+        let mut pages = Vec::with_capacity(initial.div_ceil(PAGE_ROWS));
+        for start in (0..initial).step_by(PAGE_ROWS) {
             let page = start / PAGE_ROWS;
             let rows = position.min(resident).saturating_sub(start).min(PAGE_ROWS);
             if rows == 0 {
@@ -56,18 +69,28 @@ impl Session {
                                 Restoration::Checkpoint { .. } => private,
                                 Restoration::Indexed { .. } => unreachable!(),
                             };
-                            let mapping = load_page(store, &source, layout, rows)?;
+                            let mapping = load_page(store, &source, layout, rows, pool.as_ref())?;
                             mapping.publish(store, &key)?;
                             Ok(mapping)
                         })?;
                     activity.device_page_hits += usize::from(hit);
                     mapping
                 }
-                None => load_page(store, &private, layout, rows)?,
+                None => load_page(store, &private, layout, rows, pool.as_ref())?,
             };
             pages.push(memory);
         }
-        Ok((DeviceHistory::new(pages, layout.layers, stride)?, activity))
+        Ok((
+            DeviceHistory::with_capacity(
+                pages,
+                layout.layers,
+                stride,
+                capacity,
+                pool,
+                shared.len(),
+            )?,
+            activity,
+        ))
     }
 
     pub(crate) fn advance_device(&mut self, tokens: &[u32]) {
@@ -171,9 +194,15 @@ impl Session {
     }
 }
 
-fn load_page(store: &mut Store, path: &str, layout: Layout, rows: usize) -> Result<DeviceMapping> {
+fn load_page(
+    store: &mut Store,
+    path: &str,
+    layout: Layout,
+    rows: usize,
+    pool: Option<&PagePool>,
+) -> Result<DeviceMapping> {
     let layer_size = PAGE_ROWS * layout.stride;
-    let mut mapping = DeviceMapping::allocate(layer_size * layout.layers)?;
+    let mut mapping = DeviceMapping::cache_page(pool, layer_size * layout.layers)?;
     for layer in 0..layout.layers {
         let bytes = store.read(&format!("{path}/{layer}"))?;
         ensure!(bytes.len() == layer_size * 4, "invalid cache page");

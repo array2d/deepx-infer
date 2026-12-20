@@ -1,12 +1,11 @@
 mod dflash2;
 use super::{
     DraftRequest, Logits, Plan, TokenBlock, TransformerDecoder, chat::Template, greedy_batch,
-    select_greedy_tokens,
 };
 use crate::{
     inference::DeviceSampling,
     nn::{
-        Embedding, Linear, RMSNorm, Workspace,
+        Linear, RMSNorm, Workspace,
         modules::{
             activation::{Activation, attention_kernel},
             normalization::Residual,
@@ -220,20 +219,22 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
 
     fn forward<'a>(
         &'a mut self,
-        store: &mut Store,
-        weights: &Weights,
-        work: &'a mut Workspace,
+        _: &mut Store,
+        _: &Weights,
+        _: &'a mut Workspace,
         blocks: &mut [TokenBlock<'_>],
     ) -> Result<Logits<'a>> {
         let parameters = &self.parameters;
         let batch = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
-        if batch > self.buffers.capacity {
+        let resize = batch > self.buffers.capacity;
+        if resize {
             self.graphs.clear();
             self.buffers = Buffers::new(parameters, batch)?;
         }
         let buffers = &mut self.buffers;
         buffers.state.batch = batch;
-        let mut embeddings = Vec::with_capacity(batch * parameters.hidden_size);
+        let greedy = greedy_batch(blocks);
+        let mut inputs = Vec::with_capacity(batch);
         let mut rotations = Vec::with_capacity(batch * parameters.head_width());
         let mut records = Vec::with_capacity(batch * 3);
         let tiled = T::HALF != 0
@@ -241,7 +242,11 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
             && blocks.iter().any(|block| block.tokens.len() >= 8);
         let mut spans = Vec::new();
         let mut scores = 0;
-        for block in blocks.iter() {
+        for block in blocks.iter_mut() {
+            block
+                .session
+                .history
+                .grow(block.session.position() + block.tokens.len())?;
             if tiled {
                 let mut start = records.len() / 3;
                 for tile in block.tokens.chunks(16) {
@@ -250,7 +255,11 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
                 }
             }
             for (index, &token) in block.tokens.iter().enumerate() {
-                embeddings.extend(self.embedding.forward(store, weights, token as usize)?);
+                let source = match block.session.prediction {
+                    Some((step, row)) if !resize && step == self.step && index == 0 => -1 - row,
+                    _ => token.try_into()?,
+                };
+                inputs.push(source);
                 let position = block.session.position() + index;
                 let destination = if index >= block.score_from {
                     scores += 1;
@@ -261,25 +270,58 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
                 records.extend([block.session.history.table(), position as u64, destination]);
                 parameters.rotate(position, &mut rotations);
             }
+            block.session.prediction = (greedy
+                && block.tokens.len() == block.score_from + 1
+                && block.configuration.speculative_tokens == 0)
+                .then(|| (self.step + 1, (scores - 1) as i32));
         }
-        buffers.state.hidden.upload(0, &embeddings)?;
+        self.step += 1;
+        buffers.inputs.upload(0, &inputs)?;
         buffers.state.records.upload(0, &records)?;
         buffers.rotations.upload(0, &rotations)?;
         if tiled {
             buffers.spans.upload(0, &spans)?;
         }
         let tiles = spans.len();
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.graphs.entry((batch, tiles))
-        {
+        let shape = (batch, tiles, scores, greedy);
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.graphs.entry(shape) {
             entry.insert(Graph::capture(|stream| {
+                self.embedding.gather(
+                    &buffers.inputs,
+                    &buffers.selected,
+                    &mut buffers.state.hidden,
+                    batch,
+                    stream,
+                )?;
                 for (index, layer) in self.layers.iter().enumerate() {
                     layer.forward(buffers, parameters, index, tiles, stream)?;
                 }
                 self.normalization
-                    .forward(&mut buffers.state, true, true, stream)
+                    .forward(&mut buffers.state, true, true, stream)?;
+                if scores != 0 {
+                    self.output.forward_device(
+                        &buffers.state.normalized,
+                        &mut buffers.logits,
+                        scores,
+                        stream,
+                    )?;
+                    if greedy {
+                        check(unsafe {
+                            select_greedy_stream(
+                                buffers.logits.address,
+                                buffers.selected.address,
+                                buffers.tokens.address,
+                                scores.try_into()?,
+                                parameters.vocabulary_size.try_into()?,
+                                stream,
+                            )
+                        })?;
+                    }
+                }
+                Ok(())
             })?);
         }
-        self.graphs[&(batch, tiles)].launch()?;
+        self.graphs[&shape].launch()?;
         if let Some(draft) = &mut self.draft
             && blocks
                 .iter()
@@ -287,29 +329,13 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
         {
             draft.update(buffers, blocks, parameters)?;
         }
-        let greedy = greedy_batch(blocks);
         for block in blocks {
             block.session.advance_device(block.tokens);
         }
         if scores == 0 {
             return Ok(Logits::Owned(Vec::new()));
         }
-        work.reserve(0, scores * parameters.vocabulary_size)?;
-        self.output.forward_device(
-            &buffers.state.normalized,
-            &mut work.output,
-            scores,
-            std::ptr::null_mut(),
-        )?;
         if greedy {
-            check(unsafe {
-                select_greedy_tokens(
-                    work.output.address,
-                    buffers.tokens.address,
-                    scores.try_into()?,
-                    parameters.vocabulary_size.try_into()?,
-                )
-            })?;
             return Ok(Logits::Greedy(buffers.tokens.host_mut(scores)?));
         }
         if self.sampling.is_none() {
@@ -317,13 +343,21 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
         }
         Ok(Logits::Device(
             self.sampling.as_mut().unwrap(),
-            &mut work.output,
+            &mut buffers.logits,
             scores,
         ))
     }
 }
 
 unsafe extern "C" {
+    fn select_greedy_stream(
+        logits: *const f32,
+        selected: *mut u32,
+        tokens: *mut u32,
+        scored: i32,
+        vocabulary: i32,
+        stream: Stream,
+    ) -> i32;
     fn flash_attention(
         query: *const u16,
         records: *const u64,
@@ -365,6 +399,9 @@ unsafe extern "C" {
 
 struct Buffers<T = f32> {
     capacity: usize,
+    inputs: DeviceBuffer<i32>,
+    selected: DeviceBuffer<u32>,
+    logits: DeviceBuffer,
     tokens: DeviceBuffer<u32>,
     spans: DeviceBuffer<[i32; 2]>,
     features: Option<DeviceBuffer>,
@@ -383,6 +420,9 @@ impl<T> Buffers<T> {
         let allocate = |columns| DeviceBuffer::<T>::new(columns * capacity);
         Ok(Self {
             capacity,
+            inputs: DeviceBuffer::new(capacity)?,
+            selected: DeviceBuffer::new(capacity)?,
+            logits: DeviceBuffer::new(capacity * parameters.vocabulary_size)?,
             tokens: DeviceBuffer::mapped(capacity)?,
             spans: DeviceBuffer::new(capacity)?,
             features: parameters
@@ -566,11 +606,12 @@ impl TransformerDecoderLayer {
 }
 
 struct DenseQwen<T> {
+    step: u64,
     draft: Option<dflash2::Draft>,
     sampling: Option<DeviceSampling>,
-    graphs: BTreeMap<(usize, usize), Graph>,
+    graphs: BTreeMap<(usize, usize, usize, bool), Graph>,
     buffers: Buffers<T>,
-    embedding: Embedding,
+    embedding: Linear,
     parameters: Parameters,
     layers: Vec<TransformerDecoderLayer>,
     normalization: RMSNorm,
@@ -583,7 +624,7 @@ impl<T> DenseQwen<T> {
         weights: &Weights,
         parameters: Parameters,
     ) -> Result<Self> {
-        let mut matrices = weights.projection_matrices(store, parameters.tie_word_embeddings)?;
+        let mut matrices = weights.projection_matrices(store)?;
         let layers = (0..parameters.hidden_layers)
             .map(|index| {
                 TransformerDecoderLayer::load(
@@ -599,13 +640,14 @@ impl<T> DenseQwen<T> {
             &weights.values(store, "model.norm.weight")?,
             parameters.normalization_epsilon,
         )?;
-        let name = if parameters.tie_word_embeddings {
-            "model.embed_tokens"
+        let embedding = matrix(&mut matrices, "model.embed_tokens")?;
+        let output = if parameters.tie_word_embeddings {
+            embedding.clone()
         } else {
-            "lm_head"
+            matrix(&mut matrices, "lm_head")?
         };
-        let output = matrix(&mut matrices, name)?;
         Ok(Self {
+            step: 0,
             sampling: None,
             draft: parameters
                 .draft
@@ -615,7 +657,7 @@ impl<T> DenseQwen<T> {
             graphs: BTreeMap::new(),
             buffers: Buffers::new(&parameters, 1)?,
             parameters,
-            embedding: Embedding("model.embed_tokens.weight"),
+            embedding,
             layers,
             normalization,
             output,

@@ -15,7 +15,7 @@ use crate::{
     },
     storage::{
         Store,
-        session::{CacheActivity, Session},
+        session::{CacheActivity, PAGE_ROWS, Restoration, Session},
     },
     weight::Weights,
 };
@@ -161,14 +161,43 @@ impl Engine {
         self.store.load()
     }
 
+    pub(crate) fn page_budget(&mut self) -> Result<usize> {
+        let layout = self.plan.layout;
+        match layout.restoration {
+            Restoration::CommonPrefix => self
+                .store
+                .page_budget(PAGE_ROWS * layout.stride * layout.layers * size_of::<f32>()),
+            _ => Ok(usize::MAX),
+        }
+    }
+
+    pub(crate) fn chat_input(
+        &self,
+        messages: &[Message],
+        configuration: &Configuration,
+    ) -> Result<Vec<u32>> {
+        let prompt = self.plan.template.render(messages, configuration)?;
+        self.encode(&prompt)
+    }
+
+    fn encode(&self, prompt: &str) -> Result<Vec<u32>> {
+        Ok(self
+            .tokenizer
+            .encode(prompt, false)
+            .map_err(anyhow::Error::from_boxed)?
+            .get_ids()
+            .to_vec())
+    }
+
     pub fn chat(
         &mut self,
         name: &str,
         messages: &[Message],
         configuration: Configuration,
     ) -> Result<Prompt> {
-        let prompt = self.plan.template.render(messages, &configuration)?;
-        self.prepare(name, &prompt, configuration)
+        let started = Instant::now();
+        let input = self.chat_input(messages, &configuration)?;
+        self.prepare_tokens(name, &input, configuration, started)
     }
 
     pub fn prepare(
@@ -178,14 +207,11 @@ impl Engine {
         configuration: Configuration,
     ) -> Result<Prompt> {
         let started = Instant::now();
-        let encoded = self
-            .tokenizer
-            .encode(prompt, false)
-            .map_err(anyhow::Error::from_boxed)?;
-        self.prepare_tokens(name, encoded.get_ids(), configuration, started)
+        let input = self.encode(prompt)?;
+        self.prepare_tokens(name, &input, configuration, started)
     }
 
-    fn prepare_tokens(
+    pub(crate) fn prepare_tokens(
         &mut self,
         name: &str,
         input: &[u32],

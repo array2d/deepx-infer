@@ -78,7 +78,7 @@ def complete(index, session, count=24, speculative=0, **sampling):
     return result["choices"][0]["message"]["content"], result["usage"]
 
 
-def trial(workers):
+def trial(workers, expected_peak=None):
     configure("batch/maximum_requests", workers)
     start = monotonic()
     with ThreadPoolExecutor(4) as pool:
@@ -87,9 +87,21 @@ def trial(workers):
     seconds = monotonic() - start
     tokens = sum(usage["completion_tokens"] for _, usage in results)
     peak = max(usage["decoding"]["peak_batch_requests"] for _, usage in results)
-    assert peak == workers, results
+    assert peak == (workers if expected_peak is None else expected_peak), results
     print(dict(peak=peak, generated=tokens, elapsed=seconds, tokens_per_second=tokens/seconds), flush=True)
     return [text for text, _ in results]
+
+
+def verify_page_budget():
+    assert trial(1) == trial(4, 2)
+    try:
+        complete(1, "excess", 257)
+    except urllib.error.HTTPError as error:
+        assert error.code == 400 and b"page budget" in error.read()
+    else:
+        raise AssertionError("request exceeds two pages")
+    assert complete(0, "recovered", 1)[1]["completion_tokens"] == 1
+    print("admission, queue progress and oversized request rejection passed", flush=True)
 
 
 def verify_mixed(profile):
@@ -215,15 +227,20 @@ if __name__ == "__main__":
     parser.add_argument("--store", type=Path)
     parser.add_argument("--loader", default="qwen3")
     parser.add_argument("--service-only", action="store_true")
+    parser.add_argument("--page-budget", action="store_true")
     parser.add_argument("--mixed-profile", type=Path)
     arguments = parser.parse_args()
+    if arguments.page_budget and not arguments.model:
+        parser.error("--page-budget requires an isolated model")
     if bool(arguments.store) == bool(arguments.model):
         parser.error("supply a Qwen3 model or a dedicated initialized test store")
     with (nullcontext(arguments.store) if arguments.store else TemporaryDirectory(dir="target")) as store:
         if arguments.model:
             layers = json.loads((arguments.model / "config.json").read_text())["num_hidden_layers"]
             subprocess.run([sys.executable, "-m", "model." + arguments.loader, store, arguments.model], check=True)
-            if not arguments.service_only and not arguments.mixed_profile:
+            if arguments.page_budget:
+                configure("cache/maximum_device_pages", 2)
+            elif not arguments.service_only and not arguments.mixed_profile:
                 verify_candidates()
         experiment = uuid4().hex + "-"
         sessions = set()
@@ -247,7 +264,9 @@ if __name__ == "__main__":
                     sleep(0.1)
             else:
                 raise RuntimeError("service unavailable")
-            if arguments.mixed_profile:
+            if arguments.page_budget:
+                verify_page_budget()
+            elif arguments.mixed_profile:
                 verify_mixed(arguments.mixed_profile)
             else:
                 verify_service()

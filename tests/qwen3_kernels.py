@@ -10,21 +10,26 @@ integer = ctypes.c_int
 
 
 def projection():
-    for rows, columns in [(64, 96), (192, 512), (73, 160)]:
+    for rows, columns in [(64, 96), (192, 512), (73, 160), (256, 2560), (128, 4096)]:
         scales = (torch.randn(rows, columns // 32, 1, device="cuda") / 1024).half()
         codes = torch.randint(-128, 128, (rows, columns // 32, 32), dtype=torch.int8, device="cuda")
         packed = torch.cat((scales.view(torch.uint8), codes.view(torch.uint8)), dim=2)
         weights = (codes.float() * scales).flatten(1)
-        for batch in (1, 4, 7, 8, 15, 16, 17, 31, 32):
+        for batch in (1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32):
             activation = torch.randn(batch, columns, device="cuda").half()
             decoded = weights.half().float() if batch >= 8 and rows % 64 == 0 else weights
-            expected = activation.float() @ decoded.T
+            expected = activation.double() @ decoded.double().T
             for precision in (torch.float16, torch.float32):
                 multiply = getattr(library, f"project_quantized8_{str(precision).split('.')[-1]}")
                 multiply.argtypes = [pointer] * 3 + [integer] * 3 + [pointer]
                 result = torch.empty((batch, rows), device="cuda", dtype=precision)
                 assert multiply(packed.data_ptr(), activation.data_ptr(), result.data_ptr(), rows, columns, batch, None) == 0
-                torch.testing.assert_close(result, expected.to(precision), atol=2e-5, rtol=1e-3 if precision == torch.float16 else 1e-5)
+                tolerance = 1e-3 if precision == torch.float16 else 1e-5
+                error = torch.linalg.vector_norm(result.double() - expected)
+                assert error <= tolerance * torch.linalg.vector_norm(expected)
+                accumulation = columns // 32 if batch >= 8 and rows % 64 == 0 else 1
+                absolute = max(2e-5, accumulation * torch.finfo(torch.float32).eps * expected.abs().max().item())
+                torch.testing.assert_close(result, expected.to(precision), atol=absolute, rtol=tolerance)
 
 
 def attention():

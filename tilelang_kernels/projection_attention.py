@@ -2,7 +2,7 @@ from pathlib import Path
 import re
 import tilelang
 from float8 import tensor_core_projection
-from quantization import quantized8_tensor_core
+from quantization import embedding, quantized8_pairs, quantized8_tensor_core
 from sampling import sampling_functions, sampling_headers, sampling_launches
 import tilelang.language as language
 from deepseek_attention import gather_projection, project_pair, pool_projection, history_cache, score_index_history, select_index_rows, normalize_projection, rotation, normalize_index_keys, encode_index_keys, encode_index_queries, history_attention, launch_attention
@@ -133,6 +133,7 @@ def vocabulary_projection(tile):
 
 widths = (64, 128, 256)
 projections = [projection(dtype, tile) for dtype in ("float32", "uint8", "uint16") for tile in (1, 4, 8)]
+projections.extend(embedding(format) for format in ("quantized8", "float16_e8m7", "float32"))
 projections.extend(vocabulary_projection(tile) for tile in (8, 9))
 formats = ("float32", "float16")
 projections.extend(projection("uint8", tile, "float16", output) for output in formats for tile in (1, 4))
@@ -144,6 +145,7 @@ sources = [sampling_headers] + [
 ]
 target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_75"})
 with target:
+    sources.extend(tilelang.lower(quantized8_pairs(output, tile), target=target).kernel_source for output in formats for tile in (1, 2, 3, 4))
     sources.append(tilelang.lower(flash_attention(), target=target).kernel_source)
     sources.extend(tilelang.lower(quantized8_tensor_core(output), target=target).kernel_source for output in formats)
 target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
@@ -175,6 +177,22 @@ extern "C" int flash_attention(const half_t* query, const uint64_t* records, hal
     flash_attention_kernel<<<dim3(heads, tiles), 32, 20480, stream>>>(query, records, result, spans, batch, groups, heads, layer, tiles);
     return cudaGetLastError();
 }
+extern "C" int select_greedy_stream(const float* logits, uint32_t* selected, uint32_t* tokens, int scored, int vocabulary, cudaStream_t stream) {
+    greedy_tokens_kernel<<<scored, 256, 8 * sizeof(uint64_t), stream>>>(logits, selected, scored, vocabulary);
+    auto status = cudaGetLastError();
+    if (status) return status;
+    return cudaMemcpyAsync(tokens, selected, scored * sizeof(uint32_t), cudaMemcpyDefault, stream);
+}
+extern "C" int gather_embedding(const void* weight, const int* inputs, const uint32_t* previous, float* output, int format, int batch, int capacity, int columns, int vocabulary, cudaStream_t stream) {
+    dim3 grid((columns + 255) / 256, batch);
+    switch (format) {
+        case 0: embedding_float32_kernel<<<grid, 256, 0, stream>>>(inputs, output, previous, (const float*)weight, batch, capacity, columns, vocabulary); break;
+        case 1: embedding_quantized8_kernel<<<grid, 256, 0, stream>>>(inputs, output, previous, (const unsigned char*)weight, batch, capacity, columns, vocabulary); break;
+        case 2: embedding_float16_e8m7_kernel<<<grid, 256, 0, stream>>>(inputs, output, previous, (const unsigned short*)weight, batch, capacity, columns, vocabulary); break;
+        default: return cudaErrorInvalidValue;
+    }
+    return cudaGetLastError();
+}
 extern "C" int select_greedy_tokens(const float* logits, uint32_t* tokens, int scored, int vocabulary) {
     return submit(greedy_tokens_kernel, scored, 256, 8 * sizeof(uint64_t), logits, tokens, scored, vocabulary);
 }
@@ -193,10 +211,15 @@ extern "C" int project_vocabulary(const float* weight, const float* vector, floa
 """)
 
 for dtype, scalar in [("float32", "float"), ("float16", "half_t")]:
+    pairs = "\n".join(f"case {tile}: quantized8_pairs_{dtype}_{tile}_kernel<<<rows / 4, 128, 0, stream>>>(input, weight, result, columns, rows); break;" for tile in (1, 2, 3, 4))
     sources.append(f"""
 extern "C" int project_quantized8_{dtype}(const unsigned char* weight, const half_t* input, {scalar}* result, int rows, int columns, int batch, cudaStream_t stream) {{
     if (batch >= 8 && rows % 64 == 0) {{
         quantized8_tensor_core_{dtype}_kernel<<<dim3(rows / 64, (batch + 15) / 16), 128, 5120, stream>>>(input, result, weight, batch, columns, rows);
+    }} else if (batch <= 4 && columns % 64 == 0 && rows % 4 == 0) {{
+        switch (batch) {{
+            {pairs}
+        }}
     }} else if (batch == 1) {{
         quantized8_scalar_{dtype}_1_kernel<<<rows, 32, 0, stream>>>(result, input, weight, columns, rows);
     }} else {{
