@@ -109,6 +109,7 @@ impl<'a> Source<'a> {
                     Encoding::Float16E5M10 => "float16",
                     Encoding::Float16E8M7 => "bfloat16",
                     Encoding::Float8E4M3 => "float8/e4m3",
+                    Encoding::Float8E8M0 => "float8/e8m0",
                     _ => "uint8",
                 };
                 let columns = if kind == "uint8" {

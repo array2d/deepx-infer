@@ -46,7 +46,8 @@ impl Tensor {
             Dtype::BF16 => "bfloat16",
             Dtype::F16 => "float16",
             Dtype::I8 => "int8",
-            Dtype::U8 | Dtype::F8_E8M0 => "uint8",
+            Dtype::U8 => "uint8",
+            Dtype::F8_E8M0 => "float8/e8m0",
             Dtype::F8_E4M3 => "float8/e4m3",
             other => anyhow::bail!("unsupported page dtype {other:?} for {path}"),
         };
@@ -230,6 +231,28 @@ pub fn inspect(store: &mut Store, path: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_pages_preserve_exponent_encoding() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let scale = Tensor {
+            shard: "layer".into(),
+            offset: 0,
+            bytes: 4,
+            dtype: Dtype::F8_E8M0,
+            shape: vec![2, 2],
+        };
+        let data = [0, 127, 128, 255];
+        let key = "/weights/deepseek/layers/0/attn/wq_b/scale/0";
+        scale.publish_page(&mut store, key, &data)?;
+        assert_eq!(store.langtype(key)?, "[2,2]float8/e8m0");
+        assert_eq!(store.read(key)?, data);
+        scale.publish_page(&mut store, key, &data[..2])?;
+        assert_eq!(store.langtype(key)?, "[2]float8/e8m0");
+        assert_eq!(store.read(key)?, &data[..2]);
+        Ok(())
+    }
 
     #[test]
     fn lookup_uses_the_published_range_and_shape() -> Result<()> {

@@ -144,7 +144,7 @@ mod tests {
         );
         assert_eq!(
             reader.langtype("/weights/table/scale/0")?,
-            format!("[{count},8]uint8")
+            format!("[{count},8]float8/e8m0")
         );
         let embedding = weights.scaled_embedding("table")?;
         let values = embedding.gather(&reader, &[boundary, boundary - 1, boundary])?;
