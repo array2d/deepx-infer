@@ -1,0 +1,320 @@
+import { readRuns, compareRuns, metrics, ranking, seriesName, workloadKey, requestTimings } from './benchmarks.js'
+
+const byId = id => document.getElementById(id)
+const whole = new Intl.NumberFormat('en-US')
+const number = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const numericOrder = new Intl.Collator('en', { numeric: true })
+const colors = new Map([
+  ['deepx-infer', '#5a4def'], ['vLLM', '#149e90'], ['SGLang · Triton', '#ef9146'], ['SGLang · torch_native', '#6997d9']
+])
+const versions = run => run.engine_tag || run.engine_commit?.slice(0, 7) || '—'
+const displayTime = run => new Date(run.started_at_utc).toLocaleString('en-US', {
+  timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+})
+const color = run => colors.get(seriesName(run))
+const format = value => Number.isFinite(value) ? number.format(value) : '—'
+const hardware = run => run.graphics_processor_count + ' × ' + run.graphics_processor.replace(/^NVIDIA (GeForce )?/, '') +
+  (run.device_memory_mebibytes ? ' · ' + Math.round(run.device_memory_mebibytes / 1024) + ' GiB' : '')
+const workload = run => [run.input_tokens_per_request + ' in / ' + run.output_tokens_per_request + ' out', run.weight_format,
+  run.prefix_reuse_enabled ? 'prefix reuse' : '', run.speculative_tokens ? 'draft ' + run.speculative_tokens : '',
+  run.temperature ? 'T ' + run.temperature : ''].filter(Boolean).join(' · ')
+
+function element(tag, className, text) {
+  const node = document.createElement(tag)
+  if (className) node.className = className
+  if (text != null) node.textContent = text
+  return node
+}
+
+function button(text, action, className) {
+  const node = element('button', className, text)
+  node.onclick = action
+  return node
+}
+
+function marker(run) {
+  const dot = element('i', 'marker')
+  dot.style.background = color(run)
+  return dot
+}
+
+function commitLink(run) {
+  const link = element('a', 'version', versions(run))
+  if (/^[\w.-]+\/[\w.-]+$/.test(run.engine_repository) && /^[a-f\d]{40}$/i.test(run.engine_commit)) {
+    link.href = 'https://github.com/' + run.engine_repository + '/commit/' + run.engine_commit
+    link.title = run.engine_commit
+  }
+  return link
+}
+
+function showDetails(run) {
+  byId('detail-title').replaceChildren(marker(run), run.engine, commitLink(run))
+  const content = byId('detail-content')
+  content.replaceChildren(element('p', '', run.model + ' · ' + displayTime(run) + ' UTC'))
+  const measurements = element('div', 'measurements')
+  for (const metric of metrics) {
+    const tile = element('div', '', metric.name)
+    tile.append(element('strong', '', format(run[metric.key]) + ' ' + metric.unit))
+    measurements.append(tile)
+  }
+  content.append(measurements)
+  const timings = requestTimings(run)
+  if (timings.length) {
+    const timeline = element('div', 'timeline')
+    const duration = Math.max(...timings.map(row => row[4]))
+    const scale = value => value / duration * 100 + '%'
+    for (const [task, start, first, last, end] of timings) {
+      const line = element('div', 'request')
+      const range = element('span', 'range')
+      const waiting = element('i', 'waiting')
+      const decoding = element('i', 'decoding')
+      waiting.style.marginLeft = scale(start)
+      waiting.style.width = scale(first - start)
+      decoding.style.width = scale(last - first)
+      range.append(waiting, decoding)
+      line.title = 'First token ' + format((first - start) / 1000) + ' ms · Decode ' + format((last - first) / 1000) + ' ms'
+      line.append('#' + task, range, format((end - start) / 1000000) + ' s')
+      timeline.append(line)
+    }
+    const legend = element('div', 'legend')
+    legend.append(element('i', 'waiting'), 'Time to first token', element('i', 'decoding'), 'Decode')
+    content.append(element('h3', '', 'Request timeline'), legend, timeline)
+  }
+  const fields = element('dl')
+  for (const [name, value] of Object.entries(run)) {
+    if (value == null || metrics.some(metric => metric.key === name)) continue
+    fields.append(element('dt', '', name.replaceAll('_', ' ')), element('dd', '', value))
+  }
+  content.append(element('h3', '', 'Run details'), fields)
+  byId('details').showModal()
+  content.scrollTop = 0
+}
+
+function drawRanking(rows, metric) {
+  const chart = byId('ranking')
+  const lower = metric.unit === 'ms'
+  byId('direction').textContent = lower ? '↓ Lower is better' : '↑ Higher is better'
+  byId('ranking-caption').textContent = metric.label + ' (' + metric.unit + ')'
+  chart.replaceChildren()
+  if (!rows.length) {
+    chart.textContent = 'No complete measurements for this selection.'
+    return
+  }
+  const maximum = Math.max(...rows.map(run => run[metric.key]))
+  for (const run of rows) {
+    const row = button('', () => showDetails(run), 'rank')
+    const label = element('span', 'engine', run.engine)
+    label.append(element('small', '', run.attention_backend))
+    const bar = element('span', 'bar')
+    bar.style.backgroundColor = color(run)
+    bar.style.width = (maximum ? 100 * run[metric.key] / maximum : 0) + '%'
+    const track = element('span', 'track')
+    track.append(bar)
+    row.append(label, track, element('strong', '', format(run[metric.key])))
+    row.title = 'Inspect ' + seriesName(run) + ' · ' + versions(run)
+    chart.append(row)
+  }
+}
+
+function drawScaling(series, loads, metric, active, select) {
+  const chart = byId('scaling')
+  const entries = Array.from(series).sort(([a], [b]) => {
+    const order = Array.from(colors.keys())
+    return order.indexOf(a) - order.indexOf(b)
+  })
+  byId('unit').textContent = metric.unit
+  byId('scaling-caption').textContent = 'Latest complete runs by concurrent requests'
+  chart.replaceChildren()
+  if (!entries.length) return
+  const values = entries.flatMap(([, points]) => Array.from(points.values(), run => run[metric.key]))
+  const maximum = Math.max(...values) || 1
+  const magnitude = 10 ** Math.floor(Math.log10(maximum / 4))
+  const step = Math.ceil(maximum / 4 / magnitude) * magnitude
+  const graph = element('div', 'graph')
+  const grid = element('div', 'grid')
+  for (let tick = 4; tick >= 0; tick--) {
+    const line = element('span', '', Number((step * tick).toPrecision(5)).toLocaleString('en-US'))
+    grid.append(line)
+  }
+  const groups = element('div', 'groups')
+  for (const load of loads) {
+    const cluster = element('div', 'cluster')
+    const caption = button(load, () => select(load), 'tick')
+    caption.ariaLabel = 'Compare ' + load + ' concurrent requests'
+    caption.ariaPressed = load === active
+    cluster.append(caption)
+    for (const [name, points] of entries) {
+      const run = points.get(load)
+      if (!run) {
+        cluster.append(element('span', 'column'))
+        continue
+      }
+      const column = button('', () => showDetails(run), 'column')
+      const height = 100 * run[metric.key] / (step * 4)
+      const value = format(run[metric.key])
+      column.style.height = height + '%'
+      column.style.background = color(run)
+      column.ariaLabel = name + ', concurrency ' + load + ', ' + value + ' ' + metric.unit
+      column.dataset.value = value
+      cluster.append(column)
+    }
+    groups.append(cluster)
+  }
+  const legend = element('div', 'legend')
+  for (const [name, points] of entries) {
+    const item = element('span')
+    item.append(marker(points.values().next().value), name)
+    legend.append(item)
+  }
+  graph.append(grid, groups)
+  chart.append(graph, legend)
+}
+
+const columns = [
+  ['Engine', 'engine'], ['Version', 'engine_commit'], ['Throughput', metrics[0].key],
+  ['Decode', metrics[1].key], ['First token', metrics[2].key], ['Latency', metrics[3].key],
+  ['Started (UTC)', 'started_at_utc']
+]
+
+function historyTable() {
+  let order = 'started_at_utc'
+  let direction = -1
+  let rows = []
+  const search = byId('search')
+  function render() {
+    const query = search.value.toLowerCase().trim()
+    const matches = rows.filter(run => [run.engine, run.attention_backend, run.engine_commit, run.engine_tag]
+      .join(' ').toLowerCase().includes(query))
+    const numeric = metrics.some(metric => metric.key === order)
+    const value = run => order === 'engine_commit' ? versions(run) : run[order]
+    matches.sort((a, b) => direction * (numeric ? value(a) - value(b) : numericOrder.compare(value(a), value(b))))
+    byId('count').textContent = matches.length
+    byId('empty').hidden = matches.length > 0
+    const body = byId('runs')
+    body.replaceChildren()
+    for (const run of matches) {
+      const row = element('tr')
+      const engine = button('', () => showDetails(run), 'row-name')
+      engine.append(marker(run), run.engine, element('small', '', run.attention_backend))
+      const first = element('td')
+      first.append(engine)
+      const version = element('td')
+      version.append(commitLink(run))
+      row.append(first, version)
+      for (const metric of metrics) {
+        const cell = element('td', '', format(run[metric.key]))
+        cell.append(element('small', '', ' ' + metric.unit))
+        row.append(cell)
+      }
+      const date = element('td', '', displayTime(run))
+      date.append(element('span', 'chevron', '›'))
+      row.append(date)
+      row.onclick = event => {
+        if (!event.target.closest('a, button')) showDetails(run)
+      }
+      body.append(row)
+    }
+    for (const column of byId('columns').children) {
+      column.ariaSort = column.dataset.key === order ? (direction === -1 ? 'descending' : 'ascending') : 'none'
+    }
+  }
+  for (const [name, key] of columns) {
+    const header = element('th')
+    header.dataset.key = key
+    header.append(button(name, () => {
+      direction = order === key ? -direction : (key.endsWith('milliseconds') || key === 'engine' ? 1 : -1)
+      order = key
+      render()
+    }))
+    byId('columns').append(header)
+  }
+  search.oninput = render
+  return selection => {
+    rows = selection
+    render()
+  }
+}
+
+function filter(id, runs, key, label) {
+  const select = byId(id)
+  const groups = Map.groupBy(runs, key)
+  const choices = Array.from(groups, ([value, rows]) => [label(rows[0]), value])
+  choices.sort(([a], [b]) => numericOrder.compare(a, b))
+  const previous = select.value
+  select.replaceChildren(...choices.map(([name, value], index) => {
+    const duplicated = choices.some(([other, id]) => name === other && id !== value)
+    return new Option(duplicated ? name + ' · ' + (index + 1) : name, value)
+  }))
+  if (groups.has(previous)) select.value = previous
+  return groups.get(select.value)
+}
+
+function dashboard(runs) {
+  const renderTable = historyTable()
+  let selectedMetric = metrics[0]
+  let concurrency = 4
+  for (const name of new Set(runs.map(seriesName))) {
+    if (!colors.has(name)) colors.set(name, 'hsl(' + colors.size * 137.5 % 360 + ' 57% 48%)')
+  }
+  const requests = runs.reduce((total, run) => total + run.requests, 0)
+  byId('summary').textContent = whole.format(runs.length) + ' runs  ·  ' + whole.format(requests) + ' requests'
+  byId('updated').textContent = 'Latest run  ·  ' + displayTime(runs[0]) + ' UTC'
+
+  function changeConcurrency(value) {
+    concurrency = value
+    update()
+  }
+
+  function update() {
+    const models = filter('model', runs, run => run.model, run => run.model)
+    const devices = filter('hardware', models, hardware, hardware)
+    const selection = filter('workload', devices, workloadKey, workload)
+    const loads = [...new Set(selection.map(run => run.concurrency))].sort((a, b) => a - b)
+    if (!loads.includes(concurrency)) concurrency = loads[0]
+    byId('concurrency').replaceChildren(...loads.map(load => {
+      const option = button(load, () => changeConcurrency(load))
+      option.ariaPressed = load === concurrency
+      return option
+    }))
+    const series = compareRuns(selection, selectedMetric)
+    drawRanking(ranking(series, concurrency, selectedMetric), selectedMetric)
+    drawScaling(series, loads, selectedMetric, concurrency, changeConcurrency)
+    renderTable(selection.filter(run => run.concurrency === concurrency))
+    Array.from(byId('metrics').children).forEach((item, index) => { item.ariaPressed = metrics[index] === selectedMetric })
+  }
+
+  for (const metric of metrics) {
+    const option = button('', () => {
+      selectedMetric = metric
+      update()
+    })
+    option.append(element('span', 'long', metric.name), element('span', 'short', metric.short))
+    option.ariaLabel = metric.name
+    byId('metrics').append(option)
+  }
+  for (const id of ['model', 'hardware', 'workload']) byId(id).onchange = update
+  byId('close').onclick = () => byId('details').close()
+  byId('details').onclick = event => {
+    if (event.target === byId('details')) byId('details').close()
+  }
+  update()
+  byId('status').hidden = true
+  byId('dashboard').hidden = false
+}
+
+async function start() {
+  const [sqlite, response] = await Promise.all([
+    window.initSqlJs({ locateFile: () => 'sqlite.wasm' }),
+    fetch(byId('database').href)
+  ])
+  if (!response.ok) throw new Error('Database request failed (' + response.status + ')')
+  const database = new sqlite.Database(new Uint8Array(await response.arrayBuffer()))
+  const runs = readRuns(database)
+  database.close()
+  if (!runs.length) throw new Error('The benchmark table is empty')
+  dashboard(runs)
+}
+
+window.addEventListener('DOMContentLoaded', () => start().catch(error => {
+  byId('status').textContent = 'Could not load benchmarks. ' + error.message
+}))

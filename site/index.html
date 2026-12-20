@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Compare measured inference throughput, decode speed and latency across deepx-infer, vLLM and SGLang. Inspect configurations and individual request timings.">
+  <title>Inference benchmarks · deepx-infer</title>
+  <link rel="icon" href="mark.svg">
+  <link rel="preload" href="inter.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="dashboard.css">
+  <script defer src="sqlite.js"></script>
+  <script type="module" src="dashboard.js"></script>
+</head>
+<body>
+<header>
+  <div class="container top">
+    <a class="brand" href="./"><img alt="" width="34" height="34" src="mark.svg">deepx-infer</a>
+    <nav>
+      <a id="database" href="sqlitedb" download="sqlitedb">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
+        <span>Download </span>SQLite
+      </a>
+      <a href="https://github.com/array2d/deepx-infer" aria-label="View deepx-infer on GitHub">
+        <svg viewBox="0 0 16 16" class="github"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.075.55-.17.55-.38v-1.49c-2.23.48-2.7-.94-2.7-.94-.36-.92-.89-1.17-.89-1.17-.72-.5.06-.49.06-.49.8.06 1.22.82 1.22.82.72 1.22 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.22 2.2.82A7.6 7.6 0 018 3.87c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.74.54 1.49v2.18c0 .21.15.46.55.38A8 8 0 008 0Z"/></svg>
+        <span>GitHub ↗</span>
+      </a>
+    </nav>
+  </div>
+</header>
+<main class="container">
+  <div class="heading">
+    <h1>Inference benchmarks</h1>
+    <div id="summary"></div>
+  </div>
+  <p id="status" role="status">Reading benchmark data…</p>
+  <noscript>Enable JavaScript to read the SQLite database in your browser.</noscript>
+  <div id="dashboard" hidden>
+    <section class="filters" aria-label="Benchmark filters">
+      <label>Model<select id="model"></select></label>
+      <label>Hardware<select id="hardware"></select></label>
+      <label>Workload<select id="workload"></select></label>
+      <div><span>Concurrency</span><div id="concurrency" class="segment" role="group" aria-label="Concurrent requests"></div></div>
+    </section>
+    <div id="metrics" role="group" aria-label="Comparison metric"></div>
+    <section class="charts" aria-label="Benchmark charts">
+      <article>
+        <div class="title"><h2>Engine ranking</h2><span id="direction"></span></div>
+        <p id="ranking-caption"></p>
+        <div id="ranking" aria-live="polite"></div>
+      </article>
+      <article>
+        <div class="title"><h2>Concurrency scaling</h2><span id="unit"></span></div>
+        <p id="scaling-caption"></p>
+        <div id="scaling"></div>
+      </article>
+    </section>
+    <section class="history">
+      <div class="title">
+        <h2>Run history <span id="count"></span></h2>
+        <label class="search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><input id="search" type="search" placeholder="Engine, backend or commit" aria-label="Filter run history"></label>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr id="columns"></tr></thead>
+          <tbody id="runs"></tbody>
+        </table>
+      </div>
+      <p id="empty" hidden>No runs match this search.</p>
+    </section>
+  </div>
+  <footer>
+    <a href="https://github.com/array2d/deepx-infer/blob/main/benchmark/sqlitedb">benchmark/sqlitedb ↗</a>
+    <span id="updated"></span>
+  </footer>
+</main>
+<dialog id="details" aria-labelledby="detail-title">
+  <div class="title"><h2 id="detail-title"></h2><button id="close" aria-label="Close run details">×</button></div>
+  <div id="detail-content"></div>
+</dialog>
+</body>
+</html>
