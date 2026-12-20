@@ -78,7 +78,7 @@ def compare(libraries, table, lengths):
             select(*arguments)
             calls[index].append(partial(select, *arguments))
         for data in (scores, candidates, selected[:, layer]):
-            assert torch.equal(*data), (length, batch, layer, data.shape, (data[0] != data[1]).sum().item())
+            assert torch.equal(*data.view(torch.int32)), (length, batch, layer, data.shape, (data[0] != data[1]).sum().item())
 
     expected = selected[0].clone()
     selected.fill_(-1)
@@ -103,7 +103,9 @@ def compare(libraries, table, lengths):
         selected.fill_(-1)
         for replay in graphs:
             replay()
-        assert torch.equal(*selected) and not torch.equal(selected[0], expected), (length, batch, "new inputs")
+        for data in (scores, candidates, selected):
+            assert torch.equal(*data.view(torch.int32)), (length, batch, "new inputs")
+        assert not torch.equal(selected[0], expected)
     print(f"context={length} minimum={min(lengths)} batch={batch} baseline_ms={before:.4f} candidate_ms={after:.4f} "
           f"speedup={before / after:.3f} selected_rows={selected[0].numel()}", flush=True)
 

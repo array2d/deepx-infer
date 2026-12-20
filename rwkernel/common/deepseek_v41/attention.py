@@ -47,8 +47,8 @@ def score_index_history(
             language.sync_threads()
             for block in language.serial(stripe * 4 + thread // 32, language.ceildiv(count, 2), index_stripes * 4):
                 keys = language.alloc_local((4, 4, 4), "float32")
-                scores_by_row = language.alloc_local((4,), "float32")
-                language.clear(scores_by_row)
+                score = language.alloc_local((1,), "float32")
+                score[0] = 0.0
                 groups_by_slot = language.alloc_local((2,), "int32")
                 for offset in language.unroll(2):
                     item = language.min(block * 2 + offset, count - 1)
@@ -74,29 +74,33 @@ def score_index_history(
                         for piece in language.unroll(4):
                             for row in language.unroll(4):
                                 products[row, piece] += query[piece] * keys[row, part, piece]
+                    totals = language.alloc_local((4,), "float32")
                     for row in language.unroll(4):
-                        total = language.alloc_local((1,), "float32")
-                        total[0] = ((products[row, 0] + products[row, 2])
-                                    + (products[row, 1] + products[row, 3]))
-                        for stage in language.unroll(3):
-                            total[0] += language.shfl_xor(total[0], 4 >> stage, 32)
-                        scores_by_row[row] += factors[head] * language.max(0.0, total[0])
-                for row in language.unroll(4):
-                    scores_by_row[row] = language.Cast("float32", language.Cast("bfloat16", scores_by_row[row]))
+                        totals[row] = ((products[row, 0] + products[row, 2])
+                                       + (products[row, 1] + products[row, 3]))
+                    for stage in language.unroll(2):
+                        offset = 2 >> stage
+                        first = (lane & (offset * 2)) == 0
+                        for index in language.unroll(offset):
+                            kept = language.Select(first, totals[index], totals[index + offset])
+                            sent = language.Select(first, totals[index + offset], totals[index])
+                            totals[index] = kept + language.shfl_xor(sent, offset * 2, 32)
+                    total = totals[0] + language.shfl_xor(totals[0], 1, 32)
+                    score[0] += factors[head] * language.max(0.0, total)
+                score[0] = rounded(score[0])
+                output = block * 2 + lane // 4
                 if peaks != 0:
-                    for offset in language.unroll(2):
-                        output = block * 2 + offset
-                        peak = language.warp_reduce_max(language.max(scores_by_row[offset * 2], scores_by_row[offset * 2 + 1]))
-                        if thread % 32 == 0 and output < count:
-                            scores[sample, output] = language.if_then_else(
-                                source == 3 and (output + 1) * 8 >= visible, language.infinity("float32"), peak)
-                elif lane == 0:
-                    for offset in language.unroll(2):
-                        output = block * 2 + offset
-                        for row in language.unroll(2):
-                            slot = row * 4 + thread % 32 // 8
-                            if output < count and groups_by_slot[offset] * 8 + slot < visible:
-                                scores[sample, output * 8 + slot] = scores_by_row[offset * 2 + row]
+                    for stage in language.unroll(3):
+                        mask = language.Select(stage == 2, 2, 16 >> stage)
+                        score[0] = language.max(score[0], language.shfl_xor(score[0], mask, 32))
+                    if thread % 32 < 8 and lane % 4 == 0 and output < count:
+                        scores[sample, output] = language.if_then_else(
+                            source == 3 and (output + 1) * 8 >= visible, language.infinity("float32"), score[0])
+                elif lane % 2 == 0:
+                    slot = lane % 4 // 2 * 4 + thread % 32 // 8
+                    group = language.Select(lane < 4, groups_by_slot[0], groups_by_slot[1])
+                    if output < count and group * 8 + slot < visible:
+                        scores[sample, output * 8 + slot] = score[0]
 
 
 @language.macro

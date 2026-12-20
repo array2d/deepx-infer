@@ -142,14 +142,15 @@ def selection(library):
 
 def segments(library):
     select = kernel(library, "select_index_history", 6, 5)
-    lengths = [1026, 1039, 4095, 4097, 4104, 4105, 8194, 16383, 16384, 16385, 16393, 32767, 32768,
+    lengths = [1026, 1039, 4095, 4097, 4104, 4105, 8192, 8193, 8194, 8209, 8210, 16383, 16384,
+               16385, 16393, 32767, 32768,
                32769, 65537, 131072, 131073, 262145, 524305, 1048561, 1048575, 1048576]
     total = lengths[-1]
     packed = torch.zeros(total, 68, device="cuda", dtype=torch.uint8)
     packed[:, 64:] = 127
-    codes = torch.randint(0, 8, (total, 4), device="cuda", dtype=torch.uint8)
-    packed[:, 0] = codes[:, 0] | (codes[:, 1] << 4)
-    packed[:, 1] = codes[:, 2] | (codes[:, 3] << 4)
+    channels = torch.arange(8, device="cuda") * 17
+    codes = torch.randint(0, 8, (total, 8), device="cuda", dtype=torch.uint8)
+    packed[:, channels // 2] = codes << ((channels % 2) * 4).byte()
     features = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.], device="cuda")[codes.long()]
     addresses = torch.tensor([part.data_ptr() for part in packed.split(32768)], device="cuda", dtype=torch.int64)
     table = torch.zeros(258, device="cuda", dtype=torch.int64)
@@ -157,7 +158,7 @@ def segments(library):
     batch = len(lengths)
     records = torch.tensor([[table.data_ptr(), length - 1] for length in lengths], device="cuda", dtype=torch.int64)
     query = torch.zeros(batch, 32, 128, device="cuda")
-    query[:, :4, :4] = torch.eye(4, device="cuda")
+    query[:, :8, channels] = torch.eye(8, device="cuda")
     weights = torch.zeros(batch, 32, device="cuda")
     scores = torch.empty(batch, 131072, device="cuda")
     candidates = torch.empty(batch, 2048, device="cuda", dtype=torch.int32)
@@ -179,21 +180,27 @@ def segments(library):
     for layer in (2, 8, 14, 20, 24, 28, 32, 36):
         source = min(3, (layer - 2) // 6)
         ratio = 2 if layer < 20 else 1
-        weights[:, :4] = torch.tensor([layer - 22, 8, -32, 10], device="cuda")
-        expected = rounded(features @ weights[0, :4])
+        weights[:, :8] = torch.tensor([layer - 22, 8, -32, 10, -2, 11, 17, -7], device="cuda")
+        expected = rounded(features @ weights[0, :8])
         select(records, query, weights, scores, candidates, selected, batch, ratio, source, int(layer <= 20), total)
         for sample, length in enumerate(lengths):
             visible = length // ratio
             values = expected[:visible]
-            if layer == 20 and visible > 16384:
+            limit = 2048 if source == 3 else 512
+            if layer <= 20 and visible > limit * 8:
                 padded = torch.nn.functional.pad(values, (0, -visible % 8), value=-torch.inf)
                 peaks = padded.view(-1, 8).amax(1)
-                peaks[-1] = torch.inf
-                assert torch.equal(scores[sample, 16384:peaks.numel()], peaks[16384:]), (layer, length, "peaks")
-                kept = peaks.argsort(stable=True, descending=True)[:2048].sort().values
-                assert torch.equal(kept, candidates[sample]), (layer, length, "blocks")
-                shortlist[length] = torch.zeros_like(peaks, dtype=torch.bool)
-                shortlist[length][kept] = True
+                if source == 3:
+                    peaks[-1] = torch.inf
+                assert torch.equal(scores[sample, limit * 8:peaks.numel()], peaks[limit * 8:]), (layer, length, "peaks")
+                kept = peaks.argsort(stable=True, descending=True)[:limit].sort().values
+                assert torch.equal(kept, candidates[sample, :limit]), (layer, length, "blocks")
+                rows = (kept[:, None] * 8 + torch.arange(8, device="cuda")).flatten()
+                chosen = values[rows[rows < visible]]
+                assert torch.equal(scores[sample, :chosen.numel()], chosen), (layer, length, "scores")
+                if source == 3:
+                    shortlist[length] = torch.zeros_like(peaks, dtype=torch.bool)
+                    shortlist[length][kept] = True
             if layer > 20 and visible > 16384:
                 values = values.masked_fill(~shortlist[length].repeat_interleave(8)[:visible], -torch.inf)
             rows = values.argsort(stable=True, descending=True)[:512].sort().values
