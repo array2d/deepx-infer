@@ -32,11 +32,13 @@ def run(directory, calibration, width):
 
 def read_turns(directory, width):
     lines = (directory / f"draft-{width}.log").read_text().splitlines()
+    assert sum(line.startswith("test result: ok. 1 passed; 0 failed;") for line in lines) == 1
     rows = [json.loads(line.removeprefix("coding-turn ")) for line in lines if line.startswith("coding-turn ")]
     assert [(row["width"], row["trial"], row["turn"]) for row in rows] == [
         (width, trial, turn) for trial in range(4) for turn in range(1, 5)]
     for row in rows:
         result = row["generation"]
+        assert len(bytes.fromhex(row["input_sha256"])) == 32
         assert 0 < len(result["tokens"]) <= row["limit"]
         assert result["stopped"] or len(result["tokens"]) == row["limit"]
         assert 0 <= result["cached"] < result["prompt_tokens"]
@@ -46,17 +48,23 @@ def read_turns(directory, width):
     return rows
 
 
-def report(reference, rows):
+def differences(reference, rows):
     failures = []
     for row in rows:
         original = reference[row["turn"] - 1]
-        same_input = row["input_sha256"] == original["input_sha256"]
         before, after = original["generation"], row["generation"]
+        same_input = (row["input_sha256"] == original["input_sha256"] and row["limit"] == original["limit"]
+                      and before["prompt_tokens"] == after["prompt_tokens"] and before["cached"] == after["cached"])
         difference = next((index for index, pair in enumerate(zip_longest(before["tokens"], after["tokens"]))
                            if pair[0] != pair[1]), None)
         if not same_input or difference is not None or before["stopped"] != after["stopped"]:
             failures.append(dict(trial=row["trial"], turn=row["turn"], same_input=same_input,
                                  first_different_token=difference if same_input else None))
+    return failures
+
+
+def report(reference, rows):
+    failures = differences(reference, rows)
     turns = []
     for position in range(4):
         trials = rows[4 + position::4]
@@ -84,16 +92,27 @@ def report(reference, rows):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("assertions required")
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("calibration", type=Path)
     parser.add_argument("--draft-widths", nargs="+", type=int, choices=[0, 3, 5], default=[0, 3, 5])
+    parser.add_argument("--reference-directory", type=Path, help="Verified greedy coding logs for token comparison only")
     arguments = parser.parse_args()
+    if len(set(arguments.draft_widths)) != len(arguments.draft_widths):
+        parser.error("duplicate draft widths")
+    reference = None
+    if arguments.reference_directory:
+        reference = read_turns(arguments.reference_directory, 0)
+        assert not differences(reference, reference), "inconsistent greedy reference"
+    elif arguments.draft_widths[0] != 0:
+        parser.error("start with greedy decoding or supply --reference-directory")
     assert os.environ["DEEPX_INFER_BENCHMARK_STORE"]
     arguments.directory.mkdir(parents=True, exist_ok=True)
     calibration = histogram(arguments.calibration)
-    passed = True
     for width in arguments.draft_widths:
         run(arguments.directory, calibration, width)
-        passed &= report(read_turns(arguments.directory, 0), read_turns(arguments.directory, width))
-    assert passed, "coding token or proposal mismatch"
+        rows = read_turns(arguments.directory, width)
+        reference = reference or rows
+        assert report(reference, rows), "coding token or proposal mismatch"
