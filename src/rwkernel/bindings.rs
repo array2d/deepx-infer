@@ -124,12 +124,18 @@ bindings! {
         first: i32,
         select_rows: i32,
     ) -> i32;
+    fn combine_balanced(outputs: *const u64, result: *mut f32, batch: i32, partitions: i32, rank: i32) -> i32;
     fn combine_channels(
         endpoints: *const u64,
         result: *mut f32,
         batch: i32,
         partitions: i32,
         rank: i32,
+    ) -> i32;
+    fn device_allocation_granularity(granularity: *mut usize) -> i32;
+    fn dispatch_balanced(
+        routes: *const f32, addresses: *const u64, statistics: *mut i32, batch: i32, partitions: i32, experts: i32,
+        placement: *const u64, histogram: *mut i32, outputs: *mut u64, shared_rows: i32,
     ) -> i32;
     fn dispatch_draft(
         inputs: *const f32,
@@ -341,6 +347,26 @@ bindings! {
         input: *const f32,
         output: *mut f32,
         batch: i32,
+    ) -> i32;
+    fn distribute_vocabulary_input(source: *const f32, local: *mut f32, elements: i32) -> i32;
+    fn project_vocabulary_shard(
+        weight: *const f32,
+        input: *const f32,
+        output: *mut f32,
+        batch: i32,
+    ) -> i32;
+    fn select_vocabulary_candidate(
+        logits: *const f32,
+        candidates: *mut u64,
+        scored: i32,
+        vocabulary: i32,
+        remaining: i32,
+    ) -> i32;
+    fn merge_vocabulary_candidates(
+        candidates: *const u64,
+        tokens: *mut u32,
+        scored: i32,
+        size: i32,
     ) -> i32;
     fn quantize_vector(source: *const f32, result: *mut f32, columns: i32) -> i32;
     fn record_kernels(graph: Handle, previous: Handle);

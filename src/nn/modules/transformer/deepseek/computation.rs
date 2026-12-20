@@ -129,21 +129,18 @@ impl ExpertWorkspace {
         projection(1, &self.activated, &self.sum, WIDTH, INTERMEDIATE)
     }
 
-    pub(super) fn destinations(&self) -> [u64; 5] {
+    pub(super) fn destinations(&self) -> [u64; 6] {
         [
             self.records.address as u64,
             self.indices.address as u64,
             self.endpoints.address as u64,
             self.input.address as u64,
             self.sum.address as u64,
+            self.partial.address as u64,
         ]
     }
 
-    pub(super) fn routed(&mut self, batch: usize, shared: bool) -> Result<()> {
-        self.reduce(batch, shared, batch * ACTIVE)
-    }
-
-    pub(super) fn reduce(&mut self, batch: usize, shared: bool, assignments: usize) -> Result<()> {
+    pub(super) fn project_routes(&mut self, batch: usize, assignments: usize) -> Result<()> {
         measure!("routed_experts");
         let count = assignments.try_into()?;
         let rows = batch.try_into()?;
@@ -178,13 +175,18 @@ impl ExpertWorkspace {
                 count,
             )
         })?;
+        Ok(())
+    }
+
+    pub(super) fn reduce(&mut self, batch: usize, shared: bool, assignments: usize) -> Result<()> {
+        self.project_routes(batch, assignments)?;
         check(unsafe {
             sum_experts(
                 self.partial.address,
                 self.indices.address,
                 self.sum.address,
-                count,
-                rows,
+                assignments.try_into()?,
+                batch.try_into()?,
                 shared.into(),
             )
         })

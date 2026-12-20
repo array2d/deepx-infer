@@ -20,6 +20,7 @@ const SEGMENTS: usize = 32;
 const WINDOW_PAGES: usize = 2;
 pub(super) const WINDOW: usize = PAGE_ROWS * WINDOW_PAGES;
 const TABLE_SIZE: usize = WINDOW_PAGES + SOURCES.len() * SEGMENTS * 2;
+const COMPRESSED_ROW_BYTES: usize = WIDTH * size_of::<f32>();
 
 impl Layout {
     pub(crate) const DEEPSEEK_INDEXED: Self = Self {
@@ -35,11 +36,33 @@ fn ratio(source: usize) -> usize {
     if source == 3 { 1 } else { 2 }
 }
 
+fn unallocated_segments(
+    capacity: usize,
+    granularity: usize,
+    mapped: [usize; SOURCES.len()],
+) -> usize {
+    let segment = |rows: usize| {
+        (rows * COMPRESSED_ROW_BYTES).next_multiple_of(granularity)
+            + (rows * KEY_BYTES).next_multiple_of(granularity)
+    };
+    let full = segment(SEGMENT_ROWS);
+    let mut bytes = 0;
+    for (source, allocated) in mapped.into_iter().enumerate() {
+        let rows = (capacity / ratio(source)).saturating_sub(allocated * SEGMENT_ROWS);
+        bytes += (rows / SEGMENT_ROWS) * full + segment(rows % SEGMENT_ROWS);
+    }
+    bytes
+}
+
+pub(super) fn history_bytes(capacity: usize, granularity: usize) -> usize {
+    TABLE_SIZE * size_of::<u64>() + unallocated_segments(capacity, granularity, [0; SOURCES.len()])
+}
+
 fn objects(rows: usize) -> [(&'static str, usize, String); 2] {
     [
         (
             "compressed",
-            rows * WIDTH * 4,
+            rows * COMPRESSED_ROW_BYTES,
             format!("[{rows}][{WIDTH}]float32"),
         ),
         (
@@ -146,6 +169,14 @@ fn window(position: usize) -> impl Iterator<Item = (usize, usize, usize)> {
 }
 
 impl IndexedHistory {
+    pub(super) fn remaining_bytes(&self, granularity: usize) -> usize {
+        unallocated_segments(
+            self.capacity,
+            granularity,
+            self.sources.each_ref().map(Vec::len),
+        )
+    }
+
     pub(super) fn reopen(
         store: &mut Store,
         lock: &SessionLock,
@@ -328,6 +359,17 @@ mod tests {
     const LAYOUT: Layout = Layout::DEEPSEEK_INDEXED;
 
     #[test]
+    fn indexed_growth_charges_only_unallocated_segments() {
+        let granularity = 2 * 1024 * 1024;
+        let capacity = SEGMENT_ROWS * 2 + 1;
+        let initial = unallocated_segments(capacity, granularity, [0; 4]);
+        let partial = unallocated_segments(capacity, granularity, [1; 4]);
+        assert_eq!(initial - partial, 4 * 34 * granularity);
+        assert_eq!(partial, 36 * granularity);
+        assert_eq!(unallocated_segments(capacity, granularity, [1, 1, 1, 3]), 0);
+    }
+
+    #[test]
     #[ignore = "requires six GiB of free device memory"]
     fn million_token_history_is_allocated_by_segment() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -343,6 +385,7 @@ mod tests {
         }
         let history = request.indexed.as_ref().unwrap();
         assert_eq!(history.sources.each_ref().map(Vec::len), [16, 16, 16, 32]);
+        assert_eq!(history.remaining_bytes(1), 0);
         let slots = history.addresses.download(TABLE_SIZE)?;
         let mut bytes = 0;
         for (source, segments) in history.sources.iter().enumerate() {
@@ -360,6 +403,11 @@ mod tests {
         let window: usize = request.history.pages.iter().map(DeviceMapping::bytes).sum();
         let pairs = request.paired.as_ref().unwrap().0.size * 4;
         assert_eq!((window, pairs), (20 * 1024 * 1024, 64 * 3072 * 4));
+        let tables = (history.addresses.size + request.history.capacity()) * size_of::<u64>();
+        assert_eq!(
+            LAYOUT.cache_bytes(limit, 1),
+            bytes + window + pairs + tables
+        );
         println!(
             "full indexed history rows={limit} segment_bytes={bytes} window_bytes={window} pair_bytes={pairs}"
         );
@@ -440,7 +488,18 @@ mod tests {
             assert_eq!(copy.position(), length);
             copy.attention_table(length + 1, &[])?;
             let hits = copy.activity.device_page_hits;
-            println!("shared mappings {hits}");
+            let live = std::env::var("DEEPX_INFER_OWNER_LIVE")? == "true";
+            assert_eq!(hits, if live { 10 } else { 0 });
+            let restored = copy.activity.restored_bytes;
+            let sealed = 5 * SEGMENT_ROWS * (COMPRESSED_ROW_BYTES + KEY_BYTES);
+            assert_eq!(
+                restored,
+                PAGE_ROWS * LAYERS * COMPRESSED_ROW_BYTES + if live { 0 } else { sealed }
+            );
+            let mut window = [0; 4];
+            download_bytes(&copy.history.pages[1], &mut window)?;
+            assert_eq!(f32::from_ne_bytes(window), 7.);
+            println!("shared mappings {hits}, restored bytes {restored}");
             for (source, segments) in copy.indexed.as_ref().unwrap().sources.iter().enumerate() {
                 for (number, segment) in segments.iter().take(2 / ratio(source)).enumerate() {
                     let mut data = [0; KEY_BYTES];
@@ -455,9 +514,6 @@ mod tests {
                 }
             }
             copy.commit(&mut reader)?;
-            if std::env::var_os("DEEPX_INFER_OWNER_LIVE").is_some() {
-                assert_eq!(hits, 10);
-            }
             return Ok(());
         }
         let directory = tempfile::tempdir()?;
@@ -529,10 +585,8 @@ mod tests {
                     "storage::session::indexed::tests::sealed_segments_survive_fork_and_owner_exit",
                     "--nocapture",
                 ])
-                .env("DEEPX_INFER_SEGMENT_READER", directory.path());
-            if live {
-                command.env("DEEPX_INFER_OWNER_LIVE", "1");
-            }
+                .env("DEEPX_INFER_SEGMENT_READER", directory.path())
+                .env("DEEPX_INFER_OWNER_LIVE", live.to_string());
             ensure!(command.status()?.success(), "segment reader failed");
             Ok(())
         };

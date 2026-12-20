@@ -522,15 +522,18 @@ def gather_projection(
 
 launch_attention = """
 #include <cuda.h>
-extern "C" int share_device_mapping(const void* address, size_t bytes, const int* peers, int count) {
+extern "C" int device_allocation_granularity(size_t* granularity) {
     CUmemAllocationProp properties{};
     properties.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     properties.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     properties.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
     auto status = cuCtxGetDevice(&properties.location.id);
     if (status != CUDA_SUCCESS) return status;
+    return cuMemGetAllocationGranularity(granularity, &properties, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+}
+extern "C" int share_device_mapping(const void* address, size_t bytes, const int* peers, int count) {
     size_t granularity;
-    status = cuMemGetAllocationGranularity(&granularity, &properties, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+    auto status = device_allocation_granularity(&granularity);
     if (status != CUDA_SUCCESS) return status;
     CUmemAccessDesc access[8]{};
     for (int index = 0; index < count; ++index) {

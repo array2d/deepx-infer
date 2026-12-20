@@ -10,6 +10,7 @@ use super::{
     experts::{Experts, LAYERS, WIDTH},
     mixing::Streams,
     projection::{Projections, SOURCES, VOCABULARY, decode},
+    vocabulary::ParallelVocabulary,
 };
 use crate::storage::{
     Store,
@@ -74,6 +75,7 @@ pub struct Decoder {
     draft: Option<DSpark>,
     workspace: [usize; 2],
     projections: Projections,
+    vocabulary: Option<ParallelVocabulary>,
     attention: Attention,
     memory: Engram,
     inputs: DeviceBuffer,
@@ -85,6 +87,14 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    fn primary_vocabulary_rows(&self) -> usize {
+        if self.vocabulary.is_some() {
+            super::vocabulary::ROWS
+        } else {
+            VOCABULARY
+        }
+    }
+
     pub(crate) fn with_context(store: &mut Store, context: usize) -> Result<Self> {
         ensure!(
             context <= super::indexer::CONTEXT,
@@ -97,6 +107,9 @@ impl Decoder {
         if indexed {
             projections.open_indexer(store, experts.primary())?;
         }
+        let vocabulary = super::parallel_vocabulary(store)?
+            .then(|| ParallelVocabulary::new(&experts.devices(), projections.vocabulary_weight()))
+            .transpose()?;
         let mut gates = Vec::new();
         for layer in engram::LAYERS {
             let root = format!("layers/{layer}/engram/gate");
@@ -132,6 +145,7 @@ impl Decoder {
             graphs: std::collections::BTreeMap::new(),
             workspace: [0; 2],
             projections,
+            vocabulary,
             attention: Attention::new(store, experts.devices(), context.max(CONTEXT))?,
             streams: Streams::load(store)?,
             memory,
@@ -155,6 +169,7 @@ impl Decoder {
         unsafe {
             set_reduction_order(matches!(self.reduction, super::ReductionOrder::Ordered).into())
         };
+        self.experts.decoding = scored == batch;
         let elements = batch * 6144;
         for layer in 0..LAYERS {
             if let Ok(index) = engram::LAYERS.binary_search(&layer) {
@@ -223,6 +238,15 @@ impl Decoder {
             measure!("head");
             self.streams
                 .collapse(recording, &mut work.input, 2 * LAYERS)?;
+            if greedy && let Some(vocabulary) = &self.vocabulary {
+                return vocabulary.select(
+                    recording,
+                    self.projections.vocabulary_weight(),
+                    work,
+                    &mut self.tokens,
+                    scored,
+                );
+            }
             let output = if greedy {
                 &mut work.output
             } else {
@@ -265,7 +289,7 @@ impl TransformerDecoder for Decoder {
                 }
             },
             template: Template::DeepSeekV41,
-            maximum: VOCABULARY,
+            maximum: self.primary_vocabulary_rows().max(5 * WIDTH),
         }
     }
 
@@ -302,8 +326,11 @@ impl TransformerDecoder for Decoder {
             if scored > self.tokens.size {
                 self.graphs.clear();
                 self.tokens = DeviceBuffer::mapped(scored)?;
+                if let Some(vocabulary) = &mut self.vocabulary {
+                    vocabulary.reserve(scored)?;
+                }
             }
-            work.reserve(extent, extent.max(logits))?;
+            work.reserve(extent, extent.max(scored * self.primary_vocabulary_rows()))?;
         } else {
             if logits > self.logits.size {
                 self.graphs.clear();
@@ -378,6 +405,7 @@ impl TransformerDecoder for Decoder {
             measure!("graph_execution");
             self.graphs[&key].launch()?;
             self.experts.verify_schedule(0..LAYERS, batch)?;
+            self.experts.observe(store, scored == batch)?;
         }
         for block in blocks {
             block.session.advance_device(block.tokens);

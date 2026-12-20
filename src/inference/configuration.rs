@@ -1,4 +1,10 @@
-use crate::{nn::modules::transformer::Architecture, storage::Store};
+use crate::{
+    nn::modules::transformer::Architecture,
+    storage::{
+        Store, cuda_memory,
+        session::{Layout, Restoration, Session},
+    },
+};
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use std::ptr::NonNull;
@@ -159,6 +165,42 @@ macro_rules! parameters {
     }
 }
 
+pub(crate) struct CacheBudget {
+    layout: Layout,
+    granularity: usize,
+    bytes: usize,
+}
+
+impl CacheBudget {
+    pub(crate) fn reservation(&self, capacity: usize) -> Result<usize> {
+        let bytes = self.layout.cache_bytes(capacity, self.granularity);
+        ensure!(bytes <= self.bytes, "request exceeds device page budget");
+        Ok(bytes)
+    }
+
+    pub(crate) fn can_admit(&self, active: impl Iterator<Item = usize>, request: usize) -> bool {
+        active.sum::<usize>() <= self.bytes - request
+    }
+
+    fn available_bytes() -> Result<usize> {
+        Ok(cuda_memory::available_bytes()? * 9 / 10)
+    }
+
+    pub(crate) fn can_allocate<'a>(
+        &self,
+        active: impl Iterator<Item = &'a Session>,
+        request: usize,
+    ) -> Result<bool> {
+        if matches!(self.layout.restoration, Restoration::CommonPrefix) {
+            return Ok(true);
+        }
+        let growth = active
+            .map(|session| session.remaining_cache_bytes(self.granularity))
+            .sum::<usize>();
+        Ok(growth + request <= Self::available_bytes()?)
+    }
+}
+
 impl InferenceStore {
     pub fn page_limit(store: &mut Store) -> Result<Option<usize>> {
         let _guard = store.lock("inference")?;
@@ -171,11 +213,21 @@ impl InferenceStore {
             .transpose()
     }
 
-    pub(super) fn page_budget(&mut self, bytes: usize) -> Result<usize> {
-        use crate::storage::cuda_memory;
+    pub(super) fn cache_budget(&mut self, layout: Layout) -> Result<CacheBudget> {
         let identity = cuda_memory::identity(cuda_memory::current_device()?)?;
         let directory = format!("/device/cuda/{identity}/cache");
-        let available = cuda_memory::available_bytes()? * 9 / 10 / bytes;
+        let granularity = match layout.restoration {
+            Restoration::CommonPrefix => 1,
+            Restoration::Checkpoint { .. } | Restoration::Indexed { .. } => {
+                let mut granularity = 0;
+                cuda_memory::check(unsafe {
+                    crate::rwkernel::device_allocation_granularity(&mut granularity)
+                })?;
+                granularity
+            }
+        };
+        let bytes = layout.page_bytes(granularity);
+        let available = CacheBudget::available_bytes()? / bytes;
         let limit = Self::page_limit(&mut self.store)?
             .unwrap_or(available)
             .min(available);
@@ -183,7 +235,11 @@ impl InferenceStore {
         ensure!(limit > 0, "insufficient device memory for a cache page");
         bytes.publish(&mut self.store, &format!("{directory}/page_bytes"))?;
         limit.publish(&mut self.store, &format!("{directory}/maximum_pages"))?;
-        Ok(limit)
+        Ok(CacheBudget {
+            layout,
+            granularity,
+            bytes: bytes * limit,
+        })
     }
 }
 
@@ -308,6 +364,82 @@ impl Configuration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_admission_keeps_the_last_sample_out_of_cache() -> Result<()> {
+        let layout = Layout {
+            layers: 1,
+            stride: 128,
+            restoration: Restoration::CommonPrefix,
+        };
+        let page = 128 * 128 * size_of::<f32>();
+        let budget = CacheBudget {
+            layout,
+            granularity: 1,
+            bytes: 2 * page,
+        };
+        assert_eq!(budget.reservation(129)?, page);
+        assert_eq!(budget.reservation(130)?, 2 * page);
+        assert!(budget.reservation(258).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_reserves_window_and_paired_rows_until_release() -> Result<()> {
+        let layout = Layout {
+            layers: 44,
+            stride: 512,
+            restoration: Restoration::Checkpoint {
+                resident_rows: 512,
+                paired_width: 3072,
+            },
+        };
+        let granularity = 2 * 1024 * 1024;
+        let page = 6 * granularity + size_of::<u64>();
+        let paired = 3072 * size_of::<f32>();
+        let budget = CacheBudget {
+            layout,
+            granularity,
+            bytes: 4 * page + 64 * paired,
+        };
+        let small = budget.reservation(3)?;
+        let large = budget.reservation(512)?;
+        assert_eq!(small, page + 4 * paired);
+        assert_eq!(budget.reservation(129)?, 2 * page + 64 * paired);
+        assert_eq!(large, budget.bytes);
+        assert_eq!(budget.reservation(1024)?, large);
+        assert!(!budget.can_admit([small].into_iter(), large));
+        assert!(budget.can_admit(std::iter::empty(), large));
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_reservation_rounds_each_mapping_separately() -> Result<()> {
+        let granularity = 2 * 1024 * 1024;
+        let metadata = 64 * 3072 * size_of::<f32>() + 260 * size_of::<u64>();
+        let window = 10 * granularity;
+        let limit = 80 * 34 * granularity + window + metadata;
+        let budget = CacheBudget {
+            layout: Layout::DEEPSEEK_INDEXED,
+            granularity,
+            bytes: limit,
+        };
+        assert_eq!(
+            budget.reservation(129)?,
+            8 * granularity + window + metadata
+        );
+        assert_eq!(
+            budget.reservation(32769)? - budget.reservation(32768)?,
+            2 * granularity
+        );
+        assert_eq!(budget.reservation(1_048_576)?, limit);
+        let tighter = CacheBudget {
+            bytes: limit - 1,
+            ..budget
+        };
+        assert!(tighter.reservation(1_048_576).is_err());
+        Ok(())
+    }
 
     #[test]
     fn decoding_parameters_are_typed_and_initialized_once() -> Result<()> {

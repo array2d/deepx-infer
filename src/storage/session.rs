@@ -28,6 +28,39 @@ pub struct Layout {
     pub restoration: Restoration,
 }
 
+impl Layout {
+    fn resident_rows(self, capacity: usize) -> usize {
+        match self.restoration {
+            Restoration::CommonPrefix => capacity,
+            Restoration::Checkpoint { resident_rows, .. } => capacity.min(resident_rows),
+            Restoration::Indexed { .. } => capacity.min(indexed::WINDOW),
+        }
+    }
+
+    pub(crate) fn page_bytes(self, granularity: usize) -> usize {
+        (PAGE_ROWS * self.layers * self.stride * size_of::<f32>()).next_multiple_of(granularity)
+    }
+
+    pub(crate) fn cache_bytes(self, capacity: usize, granularity: usize) -> usize {
+        let page = self.page_bytes(granularity);
+        let (paired_width, indexed_bytes) = match self.restoration {
+            Restoration::CommonPrefix => return (capacity - 1).div_ceil(PAGE_ROWS) * page,
+            Restoration::Checkpoint { paired_width, .. } => (paired_width, 0),
+            Restoration::Indexed { paired_width } => {
+                (paired_width, indexed::history_bytes(capacity, granularity))
+            }
+        };
+        let rows = self.resident_rows(capacity);
+        rows.div_ceil(PAGE_ROWS) * (page + size_of::<u64>())
+            + paired_slots(rows) * paired_width * size_of::<f32>()
+            + indexed_bytes
+    }
+}
+
+fn paired_slots(rows: usize) -> usize {
+    rows.next_multiple_of(2).min(64)
+}
+
 struct SessionLock {
     _guard: File,
     name: String,
@@ -154,14 +187,11 @@ impl Session {
             store.delete_tree(&format!("{}/", lock.cache))?;
             lock.release_prefix(store)?;
         }
-        let (position, resident, shared) = match layout.restoration {
+        let resident = layout.resident_rows(capacity);
+        let (position, shared) = match layout.restoration {
             Restoration::CommonPrefix => {
                 let shared = lock.match_prefix(store, consumed, previous, committed)?;
-                (
-                    previous.max(shared.len() * PAGE_ROWS),
-                    capacity,
-                    Some(shared),
-                )
+                (previous.max(shared.len() * PAGE_ROWS), Some(shared))
             }
             Restoration::Checkpoint { resident_rows, .. } => {
                 if previous > 0 && capacity > resident_rows {
@@ -170,9 +200,9 @@ impl Session {
                 let shared = (capacity <= resident_rows)
                     .then(|| lock.owned(store))
                     .transpose()?;
-                (previous, capacity.min(resident_rows), shared)
+                (previous, shared)
             }
-            Restoration::Indexed { .. } => (previous, capacity.min(indexed::WINDOW), None),
+            Restoration::Indexed { .. } => (previous, None),
         };
         let (mut history, mut activity) = Self::restore_pages(
             store,
@@ -190,7 +220,7 @@ impl Session {
             | Restoration::Indexed {
                 paired_width: width,
             } if width > 0 => {
-                let slots = resident.next_multiple_of(2).min(64);
+                let slots = paired_slots(resident);
                 let mut rows = DeviceBuffer::new(slots * width)?;
                 if position % 2 == 1 {
                     let bytes = store.read(&format!("{}/state/unpaired", lock.cache))?;
@@ -232,6 +262,12 @@ impl Session {
             shared,
             restoration: layout.restoration,
         })
+    }
+
+    pub(crate) fn remaining_cache_bytes(&self, granularity: usize) -> usize {
+        self.indexed
+            .as_ref()
+            .map_or(0, |history| history.remaining_bytes(granularity))
     }
 
     pub(crate) fn attention_table(&mut self, end: usize, peers: &[i32]) -> Result<u64> {

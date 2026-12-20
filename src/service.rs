@@ -1,4 +1,8 @@
-use crate::inference::{Engine, Generation, Prompt, chat::Message, configuration::Configuration};
+use crate::inference::{
+    Engine, Generation, Prompt,
+    chat::Message,
+    configuration::{CacheBudget, Configuration},
+};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -188,31 +192,27 @@ fn serve_request(mut request: Request, commands: &Sender<Command>) -> Result<()>
 struct Pending {
     submission: Submission,
     input: Vec<u32>,
-    pages: usize,
+    cache_bytes: usize,
     started: Instant,
 }
 
 impl Pending {
-    fn prepare(engine: &Engine, submission: Submission, limit: usize) -> Result<Self> {
+    fn prepare(engine: &Engine, submission: Submission, budget: &CacheBudget) -> Result<Self> {
         let started = Instant::now();
         let input = engine.chat_input(&submission.messages, &submission.configuration)?;
-        let tokens = input
-            .len()
-            .checked_add(submission.configuration.maximum_new_tokens)
-            .ok_or_else(|| anyhow::anyhow!("context overflow"))?;
-        let pages = (tokens - 1).div_ceil(crate::storage::session::PAGE_ROWS);
-        ensure!(pages <= limit, "request exceeds device page budget");
+        let capacity = engine.request_capacity(&input, &submission.configuration)?;
+        let cache_bytes = budget.reservation(capacity)?;
         Ok(Self {
             submission,
             input,
-            pages,
+            cache_bytes,
             started,
         })
     }
 }
 
 struct Client {
-    pages: usize,
+    cache_bytes: usize,
     name: String,
     temporary: bool,
     streaming: bool,
@@ -255,7 +255,7 @@ fn admit(
             }
             prompts.push(prompt);
             clients.push(Client {
-                pages: pending.pages,
+                cache_bytes: pending.cache_bytes,
                 name,
                 temporary,
                 streaming,
@@ -275,6 +275,7 @@ fn admit(
 }
 
 pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
+    let cache_budget = engine.cache_budget()?;
     let server = Arc::new(Server::http(("127.0.0.1", port)).map_err(anyhow::Error::from_boxed)?);
     let (sender, commands) = mpsc::channel();
     for _ in 0..CONNECTIONS {
@@ -289,11 +290,11 @@ pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
         });
     }
     drop(sender);
-    let page_budget = engine.page_budget()?;
     let nonce = rand::random();
     let mut clients: Vec<Client> = Vec::new();
     let mut prompts: Vec<Prompt> = Vec::new();
     let mut waiting = VecDeque::new();
+    let mut waiting_for_memory = false;
     loop {
         let first = if prompts.is_empty() && waiting.is_empty() {
             Some(commands.recv()?)
@@ -311,7 +312,7 @@ pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
                 }
                 Command::Generate(submission) => {
                     let reply = submission.reply.clone();
-                    match Pending::prepare(&engine, *submission, page_budget) {
+                    match Pending::prepare(&engine, *submission, &cache_budget) {
                         Ok(pending) => waiting.push_back(pending),
                         Err(error) => {
                             let _ = reply.try_send(Reply::Error(400, error.to_string()));
@@ -320,21 +321,35 @@ pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
                 }
             }
         }
-        while waiting.front().is_some_and(|pending| {
-            prompts.len() < pending.submission.configuration.maximum_requests
-                && clients.iter().map(|client| client.pages).sum::<usize>()
-                    <= page_budget - pending.pages
-        }) && prompts
-            .iter()
-            .all(|prompt| prompts.len() < prompt.maximum_requests())
+        while !waiting_for_memory
+            && waiting.front().is_some_and(|pending| {
+                prompts.len() < pending.submission.configuration.maximum_requests
+                    && cache_budget.can_admit(
+                        clients.iter().map(|client| client.cache_bytes),
+                        pending.cache_bytes,
+                    )
+            })
+            && prompts
+                .iter()
+                .all(|prompt| prompts.len() < prompt.maximum_requests())
         {
-            admit(
-                &mut engine,
-                nonce,
-                waiting.pop_front().unwrap(),
-                &mut clients,
-                &mut prompts,
-            );
+            let pending = waiting.pop_front().unwrap();
+            if !cache_budget.can_allocate(
+                prompts.iter().map(|prompt| &prompt.session),
+                pending.cache_bytes,
+            )? {
+                if clients.is_empty() {
+                    let _ = pending.submission.reply.try_send(Reply::Error(
+                        503,
+                        "insufficient device memory for request cache".into(),
+                    ));
+                } else {
+                    waiting.push_front(pending);
+                    waiting_for_memory = true;
+                }
+                continue;
+            }
+            admit(&mut engine, nonce, pending, &mut clients, &mut prompts);
         }
         if prompts.is_empty() {
             continue;
@@ -355,6 +370,7 @@ pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
                 continue;
             }
             let client = clients.swap_remove(index);
+            waiting_for_memory = false;
             let reply = {
                 let prompt = prompts.swap_remove(index);
                 match &result {

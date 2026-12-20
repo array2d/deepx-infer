@@ -301,6 +301,10 @@ impl Projections {
             .cast()
     }
 
+    pub(super) fn vocabulary_weight(&self) -> &DeviceMapping {
+        &self.matrices["head"].1
+    }
+
     pub(super) fn compressor_weight(&self, name: &str) -> *const f32 {
         let (matrix, weights) = &self.matrices[name];
         assert_eq!(

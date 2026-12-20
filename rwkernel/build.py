@@ -26,7 +26,8 @@ quantized8_tiles = resolve(architecture, dense, "geometry").quantized8_tiles
 widths = (64, 128, 256)
 formats = ("float32", "float16")
 functions = [
-    draft.convolution, sampling.greedy_tokens, *sampling.sampling_functions, decoder.attention(128, "float32", True),
+    draft.convolution, sampling.greedy_tokens, sampling.vocabulary_candidate, sampling.merge_vocabulary,
+    *sampling.sampling_functions, decoder.attention(128, "float32", True),
     *(projection.projection(dtype, tile) for dtype in ("float32", "uint8", "uint16") for tile in (1, 4, 8)),
     *(quantization.embedding(format) for format in ("quantized8", "float16_e8m7", "float32")),
     *float32_projections,
@@ -75,6 +76,12 @@ extern "C" int gather_embedding(const void* weight, const int* inputs, const uin
 }
 extern "C" int select_greedy_tokens(const float* logits, uint32_t* tokens, int scored, int vocabulary) {
     return submit(greedy_tokens_kernel, scored, 256, 8 * sizeof(uint64_t), logits, tokens, scored, vocabulary);
+}
+extern "C" int select_vocabulary_candidate(const float* logits, uint64_t* candidates, int scored, int vocabulary, int remaining) {
+    return submit(vocabulary_candidate_kernel, scored, 256, 8 * sizeof(uint64_t), candidates, logits, remaining, scored, vocabulary);
+}
+extern "C" int merge_vocabulary_candidates(const uint64_t* candidates, uint32_t* tokens, int scored, int size) {
+    return submit(merge_vocabulary_kernel, (scored + 31) / 32, 32, 0, candidates, tokens, scored, size);
 }
 """)
 

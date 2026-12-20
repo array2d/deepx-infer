@@ -1,3 +1,4 @@
+mod balance;
 use super::{PLACEMENT, READY, computation::ExpertWorkspace};
 use crate::{
     nn::linear::float8::Plan,
@@ -6,6 +7,10 @@ use crate::{
     storage::{DeviceMapping, Store},
 };
 use anyhow::{Context, Result, ensure};
+use balance::Balance;
+pub use balance::{
+    INTERVAL, RELOCATE, REPLICAS, SHARED_MINIMUM, configure, record, settings, snapshot,
+};
 use half::bf16 as Float16E8M7;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,7 +115,10 @@ pub struct Route {
     pub coefficient: f32,
 }
 
-use crate::rwkernel::{combine_channels, dispatch_experts, distribute_channels, route_experts};
+use crate::rwkernel::{
+    combine_balanced, combine_channels, dispatch_balanced, dispatch_experts, distribute_channels,
+    route_experts,
+};
 
 fn read_routes(output: &DeviceBuffer, batch: usize) -> Result<Vec<Route>> {
     output
@@ -142,6 +150,8 @@ pub struct Experts {
     routes: DeviceBuffer,
     addresses: DeviceBuffer<u64>,
     statistics: DeviceBuffer<i32>,
+    balance: Option<Balance>,
+    pub(super) decoding: bool,
     scale: f32,
 }
 
@@ -195,7 +205,12 @@ impl Experts {
             values.upload(0, bytemuck::cast_slice(bias))?;
             biases.insert(layer, values);
         }
-        Self::new(workers, biases, scale, plan)
+        drop(_guard);
+        let mut experts = Self::new(workers, biases, scale, plan)?;
+        if only.is_none() {
+            experts.balance = Balance::load(store, &experts.workers)?;
+        }
+        Ok(experts)
     }
 
     fn new(
@@ -208,12 +223,14 @@ impl Experts {
         let partitions = workers.len();
         let mut experts = Self {
             plan,
+            balance: None,
+            decoding: false,
             schedules: BTreeMap::new(),
             computations: BTreeMap::new(),
             input: DeviceBuffer::new(WIDTH)?,
             workers,
             biases,
-            addresses: DeviceBuffer::mapped(partitions * (LAYERS + 5))?,
+            addresses: DeviceBuffer::mapped(partitions * (LAYERS + 6))?,
             statistics: DeviceBuffer::mapped(LAYERS * partitions * 2)?,
             routes: DeviceBuffer::new(ACTIVE * 2)?,
             scale,
@@ -229,7 +246,7 @@ impl Experts {
         self.schedules.clear();
         self.computations.clear();
         for (row, worker) in table
-            .as_chunks_mut::<{ LAYERS + 5 }>()
+            .as_chunks_mut::<{ LAYERS + 6 }>()
             .0
             .iter_mut()
             .zip(&mut self.workers)
@@ -260,7 +277,19 @@ impl Experts {
         serde_json::json!({"devices":devices})
     }
 
+    pub(super) fn observe(&mut self, store: &mut Store, decoding: bool) -> Result<()> {
+        if let Some(plan) = &mut self.balance
+            && decoding
+        {
+            plan.observe(store, &self.workers)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn reserve(&mut self, batch: usize) -> Result<()> {
+        if let Some(plan) = &mut self.balance {
+            plan.reserve(batch)?;
+        }
         if self.routes.size < batch * ACTIVE * 2 {
             self.bind(batch)?;
             self.input = DeviceBuffer::new(batch * WIDTH)?;
@@ -329,17 +358,38 @@ impl Experts {
         let primary = self.primary();
         let rows = batch.try_into()?;
         let devices = partitions.try_into()?;
+        let statistics = self.statistics.address.wrapping_add(layer * partitions * 2);
+        let shared_rows = self
+            .balance
+            .as_ref()
+            .map_or(batch, |plan| plan.shared_rows(batch, partitions));
         cuda_memory::check(unsafe {
-            dispatch_experts(
-                self.routes.address,
-                self.addresses.address,
-                self.statistics.address.add(layer * partitions * 2),
-                rows,
-                devices,
-                layer.try_into()?,
-                count.try_into()?,
-                ROUTED_BYTES.try_into()?,
-            )
+            match &self.balance {
+                Some(plan) => dispatch_balanced(
+                    self.routes.address,
+                    self.addresses.address,
+                    statistics,
+                    rows,
+                    devices,
+                    count.try_into()?,
+                    plan.addresses.address.add(layer * COUNT * 8),
+                    plan.histogram
+                        .address
+                        .add((usize::from(self.decoding) * LAYERS + layer) * COUNT),
+                    plan.outputs.address,
+                    shared_rows.try_into()?,
+                ),
+                None => dispatch_experts(
+                    self.routes.address,
+                    self.addresses.address,
+                    statistics,
+                    rows,
+                    devices,
+                    layer.try_into()?,
+                    count.try_into()?,
+                    ROUTED_BYTES.try_into()?,
+                ),
+            }
         })?;
         let dispatch = recording.last();
         let mut transfers = Vec::with_capacity(partitions);
@@ -357,24 +407,45 @@ impl Experts {
                 )
             })?;
             transfers.push(recording.last());
-            if rank == 0 {
+            if rank == 0 && shared_rows == batch {
                 worker.work.shared(
                     &worker.weights[&layer],
                     count * ROUTED_BYTES,
                     batch,
                     &self.plan,
                 )?;
-                worker.work.routed(batch, true)?;
+                match self.balance {
+                    Some(_) => worker.work.project_routes(batch, batch * ACTIVE)?,
+                    None => worker.work.reduce(batch, true, batch * ACTIVE)?,
+                }
                 completed.push(recording.last());
             }
         }
         recording.join(&transfers)?;
         let distributed = recording.last();
         completed.push(distributed);
-        for worker in &mut self.workers[1..] {
+        for (rank, worker) in self
+            .workers
+            .iter_mut()
+            .enumerate()
+            .skip(usize::from(shared_rows == batch))
+        {
             recording.resume(distributed);
             cuda_memory::select(worker.partition.device)?;
-            worker.work.routed(batch, false)?;
+            if shared_rows != batch {
+                let (weights, offset) = if rank == 0 {
+                    (&worker.weights[&layer], count * ROUTED_BYTES)
+                } else {
+                    self.balance.as_ref().unwrap().shared(rank, layer)
+                };
+                worker
+                    .work
+                    .shared(weights, offset, shared_rows, &self.plan)?;
+            }
+            match self.balance {
+                Some(_) => worker.work.project_routes(batch, batch * ACTIVE)?,
+                None => worker.work.reduce(batch, false, batch * ACTIVE)?,
+            }
             completed.push(recording.last());
         }
         recording.join(&completed)?;
@@ -384,13 +455,22 @@ impl Experts {
             recording.resume(ready);
             cuda_memory::select(worker.partition.device)?;
             cuda_memory::check(unsafe {
-                combine_channels(
-                    worker.work.endpoints.address,
-                    self.input.address,
-                    rows,
-                    devices,
-                    rank.try_into()?,
-                )
+                match &self.balance {
+                    Some(plan) => combine_balanced(
+                        plan.outputs.address,
+                        self.input.address,
+                        rows,
+                        devices,
+                        rank.try_into()?,
+                    ),
+                    None => combine_channels(
+                        worker.work.endpoints.address,
+                        self.input.address,
+                        rows,
+                        devices,
+                        rank.try_into()?,
+                    ),
+                }
             })?;
             results.push(recording.last());
         }
@@ -658,6 +738,72 @@ mod tests {
             assert_eq!(output, expected);
         }
         assert!(routes_seen.into_iter().all(|active| active));
+        let batch = 32;
+        let mut inputs = vec![0.; batch * WIDTH];
+        for (sample, row) in inputs.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+            for (column, value) in row.iter_mut().enumerate() {
+                *value = ((column * 3 + sample) % 13 + 1) as f32 * 0.125;
+            }
+            row[8] = if sample % 4 == 0 { 0. } else { 16. };
+        }
+        experts.upload_input(&inputs)?;
+        experts.select_device(0, batch)?;
+        let reference = experts.forward_device(0, batch)?.download(inputs.len())?;
+        let mut expected = vec![0i32; COUNT];
+        for route in experts.selected(batch)? {
+            expected[route.expert] += 1;
+        }
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let mut balance = Balance::allocate(&experts.workers, 1, false, 8, 1, None)?;
+        balance.install(&mut store, &experts.workers, &[0; COUNT])?;
+        experts.balance = Some(balance);
+        experts.decoding = true;
+        experts.reserve(batch)?;
+        let graph = Graph::define(|recording| {
+            experts.append(recording, 0, batch)?;
+            Ok(())
+        })?;
+        let mut peak = Vec::new();
+        for _ in 0..2 {
+            experts.upload_input(&inputs)?;
+            graph.launch()?;
+            experts.verify_schedule(0..1, batch)?;
+            let output = experts.input.download(inputs.len())?;
+            assert!(
+                output
+                    .iter()
+                    .zip(&reference)
+                    .all(|(left, right)| left.to_bits() == right.to_bits())
+            );
+            let mut histogram = vec![0; COUNT];
+            experts
+                .balance
+                .as_ref()
+                .unwrap()
+                .histogram
+                .download_into(LAYERS * COUNT, &mut histogram)?;
+            assert_eq!(histogram, expected);
+            peak.push(
+                *experts
+                    .statistics
+                    .host_mut(16)?
+                    .iter()
+                    .step_by(2)
+                    .max()
+                    .unwrap(),
+            );
+            experts.observe(&mut store, true)?;
+        }
+        assert!(peak[1] < peak[0], "{peak:?}");
+        let mut plan = serde_json::json!({});
+        snapshot(&mut store, &mut plan)?;
+        assert_eq!(plan["/execution/experts/placement/updates"], 3);
+        let owners = plan["/execution/experts/placement/stripe_devices"]
+            .as_array()
+            .unwrap();
+        assert_eq!(owners.len(), COUNT * 8);
+        assert!(owners[..ACTIVE * 8].iter().any(|rank| rank != 0));
         Ok(())
     }
 

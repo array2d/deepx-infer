@@ -15,7 +15,7 @@ use crate::{
     },
     storage::{
         Store,
-        session::{CacheActivity, PAGE_ROWS, Restoration, Session},
+        session::{CacheActivity, Session},
     },
     weight::Weights,
 };
@@ -161,14 +161,25 @@ impl Engine {
         self.store.load()
     }
 
-    pub(crate) fn page_budget(&mut self) -> Result<usize> {
-        let layout = self.plan.layout;
-        match layout.restoration {
-            Restoration::CommonPrefix => self
-                .store
-                .page_budget(PAGE_ROWS * layout.stride * layout.layers * size_of::<f32>()),
-            _ => Ok(usize::MAX),
-        }
+    pub(crate) fn cache_budget(&mut self) -> Result<configuration::CacheBudget> {
+        self.store.cache_budget(self.plan.layout)
+    }
+
+    pub(crate) fn request_capacity(
+        &self,
+        input: &[u32],
+        configuration: &Configuration,
+    ) -> Result<usize> {
+        let capacity = input
+            .len()
+            .checked_add(configuration.maximum_new_tokens)
+            .context("context overflow")?;
+        ensure!(
+            !input.is_empty()
+                && capacity <= self.plan.context.min(configuration.maximum_context_tokens),
+            "invalid prompt or context length"
+        );
+        Ok(capacity)
     }
 
     pub(crate) fn chat_input(
@@ -223,15 +234,12 @@ impl Engine {
             configuration.speculative_tokens == 0 || self.plan.reversible_cache,
             "speculation requires a decoder with reversible cache state"
         );
-        let count = configuration.maximum_new_tokens;
-        let capacity = input.len().checked_add(count).context("context overflow")?;
+        let capacity = self.request_capacity(input, &configuration)?;
         ensure!(
-            !input.is_empty()
-                && capacity <= self.plan.context.min(configuration.maximum_context_tokens)
-                && input
-                    .iter()
-                    .all(|&token| (token as usize) < self.plan.vocabulary),
-            "invalid prompt or context length"
+            input
+                .iter()
+                .all(|&token| (token as usize) < self.plan.vocabulary),
+            "token outside model vocabulary"
         );
 
         let grammar = self
@@ -434,8 +442,39 @@ mod tests {
 
     fn fixed_batch(engine: &mut Engine, names: &[String], trial: usize) -> Result<()> {
         let batch = names.len();
+        let workload =
+            std::env::var("DEEPX_INFER_BENCHMARK_WORKLOAD").unwrap_or_else(|_| "numbers".into());
+        let numbers = match workload.as_str() {
+            "numbers" => batch,
+            "articles" => 0,
+            "mixed" => batch / 2,
+            _ => anyhow::bail!("unknown benchmark workload"),
+        };
+        let configuration = engine.configuration()?;
+        let mut messages = (0..batch)
+            .map(|index| {
+                Message::user(format!(
+                    "从 {} 开始连续列出一百个整数，用逗号分隔。",
+                    11 + index
+                ))
+            })
+            .collect::<Vec<_>>();
+        if numbers < batch {
+            let length = engine.chat_input(&messages[..1], &configuration)?.len();
+            messages.truncate(numbers);
+            for topic in "music history energy water law science space art health food work life trade nature language culture education weather sports travel money time software physics politics medicine cities security air literature farming schools oceans math cinema transport birds books taxes games tourism trees architecture machines design sleep light democracy finance engineering economics markets photography wildlife migration poetry theater chemistry biology religion family technology business communication agriculture computers climate mathematics advertising cooking memory clothing fish evolution community traffic animals ships war cars competition justice training media philosophy geography children power painting growth fire languages houses football construction metal banking coffee movies".split_whitespace() {
+                if messages.len() == batch {
+                    break;
+                }
+                let article = Message::user(format!("Please write a detailed article about {topic} in ten paragraphs, starting with a surprising fact."));
+                if engine.chat_input(std::slice::from_ref(&article), &configuration)?.len() == length {
+                    messages.push(article);
+                }
+            }
+            ensure!(messages.len() == batch, "insufficient equal-length prompts");
+        }
         let mut prompts = Vec::new();
-        for (index, name) in names.iter().enumerate() {
+        for (message, name) in messages.into_iter().zip(names) {
             let mut configuration = engine.configuration()?;
             configuration.maximum_requests = batch;
             configuration.maximum_batch_tokens = batch;
@@ -444,10 +483,6 @@ mod tests {
             configuration.speculative_tokens = 0;
             configuration.reuse_prompt = false;
             ensure!(configuration.greedy(), "greedy benchmark required");
-            let message = serde_json::from_value(serde_json::json!({
-                "role":"user",
-                "content":format!("从 {} 开始连续列出一百个整数，用逗号分隔。",11 + index)
-            }))?;
             prompts.push(engine.chat(name, &[message], configuration)?);
         }
         let length = prompts[0].prompt_tokens;
@@ -473,7 +508,7 @@ mod tests {
             .collect::<Vec<_>>();
         ensure!(tokens.iter().all(|row| row.len() == 16), "incomplete batch");
         let report = serde_json::json!({
-            "batch":batch, "trial":trial, "tokens":tokens, "prompt_tokens":length,
+            "batch":batch, "trial":trial, "tokens":tokens, "prompt_tokens":length,"workload":workload,
             "first_seconds":(first-start).as_secs_f64(),
             "decode_tokens_per_second": (batch*15) as f64 / (end-first).as_secs_f64(),
             "tokens_per_second": (batch*16) as f64 / (end-start).as_secs_f64()

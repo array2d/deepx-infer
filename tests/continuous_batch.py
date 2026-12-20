@@ -1,6 +1,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import json
 from pathlib import Path
 import re
@@ -93,15 +93,20 @@ def trial(workers, expected_peak=None):
 
 
 def verify_page_budget():
-    assert trial(1) == trial(4, 2)
+    context = original["/inference/generation/maximum_context_tokens"]
+    indexed = model_name == "DeepSeek-V4.1-Flash" and context > 512
+    serial = trial(1)
+    with request(0, "interrupted", 64, True) as stream:
+        assert stream.readline().startswith(b"data: ")
     try:
-        complete(1, "excess", 257)
+        complete(1, "excess", min(context - 64, 32768) if indexed else 257)
     except urllib.error.HTTPError as error:
         assert error.code == 400 and b"page budget" in error.read()
     else:
-        raise AssertionError("request exceeds two pages")
-    assert complete(0, "recovered", 1)[1]["completion_tokens"] == 1
-    print("admission, queue progress and oversized request rejection passed", flush=True)
+        raise AssertionError("request exceeds the configured cache budget")
+    assert trial(4, 1 if indexed else 2) == serial
+    assert complete(0, "interrupted", 1)[1]["completion_tokens"] == 1
+    print("admission, interrupted stream, queue progress and oversized request rejection passed", flush=True)
 
 
 def verify_mixed(profile):
@@ -230,17 +235,14 @@ if __name__ == "__main__":
     parser.add_argument("--page-budget", action="store_true")
     parser.add_argument("--mixed-profile", type=Path)
     arguments = parser.parse_args()
-    if arguments.page_budget and not arguments.model:
-        parser.error("--page-budget requires an isolated model")
     if bool(arguments.store) == bool(arguments.model):
         parser.error("supply a Qwen3 model or a dedicated initialized test store")
-    with (nullcontext(arguments.store) if arguments.store else TemporaryDirectory(dir="target")) as store:
+    with ExitStack() as cleanup:
+        store = arguments.store or cleanup.enter_context(TemporaryDirectory(dir="target"))
         if arguments.model:
             layers = json.loads((arguments.model / "config.json").read_text())["num_hidden_layers"]
             subprocess.run([sys.executable, "-m", "model." + arguments.loader, store, arguments.model], check=True)
-            if arguments.page_budget:
-                configure("cache/maximum_device_pages", 2)
-            elif not arguments.service_only and not arguments.mixed_profile:
+            if not arguments.page_budget and not arguments.service_only and not arguments.mixed_profile:
                 verify_candidates()
         experiment = uuid4().hex + "-"
         sessions = set()
@@ -252,6 +254,11 @@ if __name__ == "__main__":
         address = f"http://127.0.0.1:{port}"
         server = Path("target/profiled") if arguments.mixed_profile else binary
         with (arguments.mixed_profile.open("xb") if arguments.mixed_profile else nullcontext()) as diagnostics:
+            if arguments.page_budget:
+                configure("cache/maximum_device_pages", 3 if model_name == "DeepSeek-V4.1-Flash" else 2)
+                if arguments.store:
+                    cleanup.callback(configure, "cache/maximum_device_pages",
+                                     original.get("/inference/cache/maximum_device_pages", "auto"))
             process = subprocess.Popen([server, "serve", store, str(port)], stderr=diagnostics)
         try:
             deadline = monotonic() + 90

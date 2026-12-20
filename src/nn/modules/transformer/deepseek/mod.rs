@@ -16,6 +16,7 @@ mod parallel;
 mod projection;
 pub mod structure;
 pub(super) mod text;
+mod vocabulary;
 #[cfg(test)]
 pub(crate) use text::Decoder;
 
@@ -55,9 +56,32 @@ pub fn reduction_order(store: &mut Store) -> Result<ReductionOrder> {
     Ok(serde_json::from_slice(store.read(REDUCTION_ORDER)?)?)
 }
 
+pub const PARALLEL_VOCABULARY: &str = "/inference/device/projections/vocabulary/parallel";
+
+pub(super) fn private_plan() -> Result<Option<Store>> {
+    std::env::var_os("DEEPX_INFER_PROJECTION_STORE")
+        .map(|path| Store::open(Path::new(&path)))
+        .transpose()
+}
+
+pub(super) fn parallel_vocabulary(store: &mut Store) -> Result<bool> {
+    let mut private = private_plan()?;
+    let store = private.as_mut().unwrap_or(store);
+    let _guard = store.lock("inference")?;
+    Ok(store.contains(PARALLEL_VOCABULARY)? && store.read(PARALLEL_VOCABULARY)? == [1])
+}
+
 pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
     let _guard = store.lock("inference")?;
     match path {
+        PARALLEL_VOCABULARY | experts::RELOCATE => {
+            let parallel = value.parse::<bool>()?;
+            store.allocate_typed(path, 1, "bool")?[0] = u8::from(parallel);
+            Ok(())
+        }
+        experts::REPLICAS | experts::INTERVAL | experts::SHARED_MINIMUM => {
+            experts::configure(store, path, value)
+        }
         SHARED_HISTORY_MINIMUM => {
             let minimum = value.parse::<std::num::NonZeroU32>()?;
             store.write(path, &serde_json::to_vec(&minimum)?)

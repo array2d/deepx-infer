@@ -13,6 +13,14 @@ use std::{env, path::Path};
 fn main() -> Result<()> {
     let arguments: Vec<_> = env::args().skip(1).collect();
     match arguments.as_slice() {
+        [command, path] if command == "record-expert-load" => {
+            use std::io::Read;
+            let mut data = Vec::new();
+            std::io::stdin()
+                .take(40 * 384 * 4 + 1)
+                .read_to_end(&mut data)?;
+            deepseek::experts::record(&mut Store::open(Path::new(path))?, &data)
+        }
         [command, path] if command == "record-projection-benchmark" => {
             let data = std::io::read_to_string(std::io::stdin())?;
             float8::record_benchmark(&mut Store::open(Path::new(path))?, data.as_bytes())
@@ -20,6 +28,7 @@ fn main() -> Result<()> {
         [command, path] if command == "kernel-plan" => {
             let mut store = Store::open(Path::new(path))?;
             let mut plan = float8::snapshot(&mut store)?;
+            deepseek::experts::snapshot(&mut store, &mut plan)?;
             if store.contains(deepseek::SHARED_HISTORY_PLAN)? {
                 plan[deepseek::SHARED_HISTORY_PLAN] =
                     serde_json::from_slice(store.read(deepseek::SHARED_HISTORY_PLAN)?)?;
@@ -39,6 +48,7 @@ fn main() -> Result<()> {
                     float8::policy(&mut store)?,
                     deepseek::reduction_order(&mut store)?,
                     deepseek::shared_history_minimum(&mut store)?,
+                    deepseek::experts::settings(&mut store)?,
                 ))
             } else {
                 None
@@ -52,7 +62,8 @@ fn main() -> Result<()> {
             if let Some(limit) = limit {
                 settings[PAGE_LIMIT] = serde_json::json!(limit);
             }
-            if let Some((devices, minimum, reduction, history)) = placement {
+            if let Some((devices, minimum, reduction, history, experts)) = placement {
+                settings.as_object_mut().unwrap().extend(experts);
                 settings[float8::MINIMUM] = minimum;
                 settings[deepseek::SHARED_HISTORY_MINIMUM] = serde_json::json!(history);
                 settings[deepseek::REDUCTION_ORDER] = serde_json::json!(reduction);
@@ -63,13 +74,18 @@ fn main() -> Result<()> {
         }
         [command, path, key, value] if command == "configure" => {
             let mut store = Store::open(Path::new(path))?;
-            if key == float8::MINIMUM
-                || (matches!(
-                    key.as_str(),
-                    deepseek::PLACEMENT
-                        | deepseek::SHARED_HISTORY_MINIMUM
-                        | deepseek::REDUCTION_ORDER
-                ) && store.contains(deepseek::READY)?)
+            if matches!(
+                key.as_str(),
+                float8::MINIMUM
+                    | deepseek::PARALLEL_VOCABULARY
+                    | deepseek::experts::RELOCATE
+                    | deepseek::experts::REPLICAS
+                    | deepseek::experts::INTERVAL
+                    | deepseek::experts::SHARED_MINIMUM
+            ) || (matches!(
+                key.as_str(),
+                deepseek::PLACEMENT | deepseek::SHARED_HISTORY_MINIMUM | deepseek::REDUCTION_ORDER
+            ) && store.contains(deepseek::READY)?)
             {
                 return deepseek::configure(&mut store, key, value);
             }
@@ -155,7 +171,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | record-projection-benchmark STORE | kernel-plan STORE | initialize-decoding STORE | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] (PROMPT | --stdin) | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
+            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | record-projection-benchmark STORE | record-expert-load STORE | kernel-plan STORE | initialize-decoding STORE | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] (PROMPT | --stdin) | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
         ),
     }
 }
