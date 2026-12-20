@@ -14,7 +14,7 @@ for (const [name, source] of Object.entries({
   'dashboard.css': 'dashboard.css'
 })) copyFileSync(source, 'public/' + name)
 
-const kvlang = 'e1d6ca106e1fe4e100787584d21f06e777655d6f'
+const kvlang = '472b4064d0ae9db3f6595eb80994a0a625cb8002'
 async function source(path) {
   const response = await fetch('https://raw.githubusercontent.com/array2d/kvlang/' + kvlang + '/' + path)
   if (!response.ok) throw new Error(path + ' returned ' + response.status)
