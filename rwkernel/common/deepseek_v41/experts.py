@@ -36,6 +36,19 @@ def routed_projection(down):
     inputs, outputs = (2304, 5120) if down else (5120, 2304)
     stride = inputs * outputs * 17 // 32
 
+    @language.macro
+    def accumulate(weight, scales, vector, row, lane, sample, peer, paired, total):
+        for packet in language.unroll(inputs // 256, annotations={"pragma_unroll_factor": 1}):
+            exponents = scales[row, packet]
+            for position in language.unroll(8):
+                group = packet * 8 + position
+                column = group * 32 + lane
+                exponent = language.Cast("uint8", exponents >> (position * 8))
+                decoded = decode_float4_e2m1(weight[row, column // 2], lane, exponent)
+                total[0] += decoded * language.Cast("float32", vector[sample, column])
+                if paired:
+                    total[1] += decoded * language.Cast("float32", vector[peer, column])
+
     @language.prim_func
     def routed(
         records: language.Tensor((assignments + 1, 3), "uint64"),
@@ -55,7 +68,7 @@ def routed_projection(down):
                 if paired != item + 1:
                     address = records[item + 1, 0] + language.Cast("uint64", part) * stride
                     weight = language.make_tensor_from_addr(address, (outputs, inputs // 2), "uint8")
-                    scale = language.make_tensor_from_addr(address + inputs * outputs // 2, (outputs, inputs // 32), "uint8")
+                    scales = language.make_tensor_from_addr(address + inputs * outputs // 2, (outputs, inputs // 256), "uint64")
                     sample = item if down else language.Cast("int32", records[item + 1, 1])
                     peer = paired - 1 if down else language.Cast("int32", records[language.max(1, paired), 1])
                     if not down:
@@ -64,13 +77,10 @@ def routed_projection(down):
                     total = language.alloc_local((2,), "float32")
                     total[0] = 0.0
                     total[1] = 0.0
-                    decoded = language.alloc_local((1,), "float32")
-                    for group in language.unroll(inputs // 32, annotations={"pragma_unroll_factor": 4}):
-                        column = group * 32 + lane
-                        decoded[0] = decode_float4_e2m1(weight[row, column // 2], lane, scale[row, group])
-                        total[0] += decoded[0] * language.Cast("float32", vector[sample, column])
-                        if paired > 0:
-                            total[1] += decoded[0] * language.Cast("float32", vector[peer, column])
+                    if paired > 0:
+                        accumulate(weight, scales, vector, row, lane, sample, peer, True, total)
+                    else:
+                        accumulate(weight, scales, vector, row, lane, sample, peer, False, total)
                     total[0] = language.warp_reduce_sum(total[0])
                     if paired > 0:
                         total[1] = language.warp_reduce_sum(total[1])
