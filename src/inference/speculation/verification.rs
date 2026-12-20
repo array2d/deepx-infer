@@ -108,7 +108,9 @@ fn compare(
 
 fn engine() -> Result<Engine> {
     let directory = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
-    Engine::load(Store::open(Path::new(&directory))?)
+    let mut engine = Engine::load(Store::open(Path::new(&directory))?)?;
+    engine.readback = crate::storage::cuda_memory::Readback::RejectInference;
+    Ok(engine)
 }
 
 #[test]
@@ -209,7 +211,32 @@ fn mixed_requests() -> Result<()> {
         prompts.rotate_left(1);
         indices.rotate_left(1);
         peak = peak.max(prompts.len());
+        let positions = prompts
+            .iter()
+            .map(|prompt| prompt.session.position())
+            .collect::<Vec<_>>();
+        let decoding = prompts
+            .iter()
+            .map(|prompt| prompt.first_sample.is_some())
+            .collect::<Vec<_>>();
+        let started = Instant::now();
         engine.step(&mut prompts)?;
+        let elapsed = started.elapsed().as_secs_f64();
+        let mut advanced = 0;
+        for (prompt, position) in prompts.iter().zip(&positions) {
+            ensure!(
+                prompt.session.position() > *position,
+                "request stalled in mixed batch"
+            );
+            advanced += prompt.session.position() - position;
+        }
+        ensure!(advanced <= 16, "mixed batch exceeds row budget");
+        println!(
+            "mixed-step {}",
+            serde_json::json!({
+                "step":steps,"requests":indices,"decoding":decoding,"advanced":advanced,"seconds":elapsed
+            })
+        );
         steps += 1;
         for row in (0..prompts.len()).rev() {
             let prompt = &prompts[row];

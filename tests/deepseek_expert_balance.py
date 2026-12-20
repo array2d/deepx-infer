@@ -51,7 +51,7 @@ def histogram(path):
     return struct.pack("<15360I", *counts)
 
 
-def run(name, directory, calibration, batches, workload):
+def run(name, directory, calibration, batches, workload, width, budget):
     settings = cases[name]
     with tempfile.TemporaryDirectory() as store:
         for key, value in {threshold: 0, **settings}.items():
@@ -62,7 +62,12 @@ def run(name, directory, calibration, batches, workload):
         environment = dict(os.environ, DEEPX_INFER_PROJECTION_STORE=store, DEEPX_INFER_BENCHMARK_WORKLOAD=workload,
                            DEEPX_INFER_BENCHMARK_DECODING=decoding,
                            DEEPX_INFER_BENCHMARK_BATCHES=",".join(map(str, batches)))
-        log = directory / f"{name}.log"
+        environment["DEEPX_INFER_BENCHMARK_DRAFT_WIDTH"] = str(width)
+        environment.pop("DEEPX_INFER_BENCHMARK_TOKEN_BUDGET", None)
+        if budget:
+            environment["DEEPX_INFER_BENCHMARK_TOKEN_BUDGET"] = str(budget)
+        label = f"{name}-draft-{width}" if width else name
+        log = directory / f"{label}.log"
         with log.open("x") as output:
             start = time.monotonic()
             subprocess.run(["cargo", "test", "--release", "--locked", "--lib",
@@ -70,15 +75,21 @@ def run(name, directory, calibration, batches, workload):
                            env=environment, stdout=output, stderr=subprocess.STDOUT, check=True)
             elapsed = time.monotonic() - start
         plan = json.loads(subprocess.check_output([binary, "kernel-plan", store]))
-        (directory / f"{name}.json").write_text(json.dumps(plan))
+        log.with_suffix(".json").write_text(json.dumps(plan))
         assert all(plan[key] == (True if value == "true" else value) for key, value in settings.items())
         if replicas in settings:
             assert any(expert < 384 for expert in plan[placement + "replica_experts"]) == (name != "control")
             assert plan[placement + "updates"] == 1 + len(batches) * 2 * int(interval in settings)
-        print(json.dumps(dict(case=name, wall_seconds=elapsed)), flush=True)
+        print(json.dumps(dict(case=label, wall_seconds=elapsed)), flush=True)
         trials = read_trials(log, batches)
-        assert all(row["workload"] == workload and row["decoding"] == decoding
-                   and row["readback"] == "RejectInference" for rows in trials.values() for row in rows)
+        for batch, rows in trials.items():
+            for row in rows:
+                assert row["workload"] == workload and row["decoding"] == decoding
+                assert row["readback"] == "RejectInference" and row["width"] == width
+                assert row["decode_budget"] == (budget or batch)
+                assert row["accepted"] + row["request_steps"] == 15 * batch
+                assert 0 <= row["accepted"] <= row["proposed"] <= row["request_steps"] * width
+                assert bool(row["proposed"]) == bool(width)
         return trials
 
 
@@ -89,17 +100,27 @@ if __name__ == "__main__":
     parser.add_argument("cases", nargs="+", choices=cases)
     parser.add_argument("--workload", choices=["numbers", "articles", "mixed"], default="numbers")
     parser.add_argument("--batches", nargs="+", type=int, default=[1, 8, 16, 32])
+    parser.add_argument("--draft-widths", nargs="+", type=int, choices=range(6), default=[0])
+    parser.add_argument("--token-budget", type=int, choices=range(1, 65))
     arguments = parser.parse_args()
+    if any(arguments.draft_widths):
+        assert arguments.token_budget and arguments.token_budget > max(arguments.batches)
+        assert set(arguments.cases) <= {"baseline", "combined", "replicas", "vocabulary", "shared"}
     assert os.environ["DEEPX_INFER_BENCHMARK_STORE"]
     arguments.directory.mkdir(parents=True, exist_ok=True)
     load = histogram(arguments.calibration)
     differences = 0
-    for case in arguments.cases:
-        trials = run(case, arguments.directory, load, arguments.batches, arguments.workload)
-        if case != "baseline":
+    for width in arguments.draft_widths:
+        for case in arguments.cases:
+            trials = run(case, arguments.directory, load, arguments.batches, arguments.workload,
+                         width, arguments.token_budget)
+            if case == "baseline" and not width:
+                continue
             baseline = read_trials(arguments.directory / "baseline.log", arguments.batches)
-            assert all(row["workload"] == arguments.workload for rows in baseline.values() for row in rows)
+            assert all(row["workload"] == arguments.workload and not row["width"]
+                       and row["decode_budget"] == (arguments.token_budget or batch)
+                       for batch, rows in baseline.items() for row in rows)
             results = compare(baseline, trials)
-            print(json.dumps(dict(case=case, results=results)), flush=True)
+            print(json.dumps(dict(case=case, width=width, results=results)), flush=True)
             differences += sum(row["token_differences"] for row in results)
     assert differences == 0, differences

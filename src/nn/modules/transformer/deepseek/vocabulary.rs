@@ -144,11 +144,11 @@ mod tests {
             weight.upload(start * WIDTH, &tile)?;
         }
         let mut parallel = ParallelVocabulary::new(devices, &weight)?;
-        let mut work = Workspace::new(32 * ROWS)?;
-        let full = DeviceBuffer::new(32 * VOCABULARY)?;
-        let mut reference = DeviceBuffer::mapped(32)?;
-        let mut tokens = DeviceBuffer::mapped(32)?;
-        for scored in [1, 4, 7, 8, 9, 16, 17, 24, 31, 32] {
+        let mut work = Workspace::new(64 * ROWS)?;
+        let full = DeviceBuffer::new(64 * VOCABULARY)?;
+        let mut reference = DeviceBuffer::mapped(64)?;
+        let mut tokens = DeviceBuffer::mapped(64)?;
+        for scored in [1, 4, 7, 8, 9, 16, 17, 24, 31, 32, 33, 48, 63, 64] {
             parallel.reserve(scored)?;
             let count = scored as i32;
             let graph = Graph::define(|recording| {

@@ -28,6 +28,7 @@ use std::time::Instant;
 use tokenizers::Tokenizer;
 
 pub struct Engine {
+    draft_limits: [u8; configuration::BATCH_LIMIT],
     readback: Readback,
     decoder: Box<dyn TransformerDecoder>,
     plan: Plan,
@@ -145,6 +146,7 @@ impl Engine {
         let plan = decoder.plan();
         let work = Workspace::new(plan.maximum)?;
         Ok(Self {
+            draft_limits: InferenceStore::draft_limits(store.storage())?,
             readback: if InferenceStore::reject_downloads(store.storage())? {
                 Readback::RejectInference
             } else {
@@ -293,7 +295,7 @@ impl Engine {
             .count();
         let mut blocks = {
             measure!("schedule");
-            speculation::schedule(prompts, |requests| {
+            speculation::schedule(prompts, &self.draft_limits, |requests| {
                 self.decoder
                     .propose(self.store.storage(), &self.weights, requests)
             })?
@@ -487,26 +489,36 @@ mod tests {
             }
             ensure!(messages.len() == batch, "insufficient equal-length prompts");
         }
-        let mut prompts = Vec::new();
-        for (message, name) in messages.into_iter().zip(names) {
-            let mut configuration = engine.configuration()?;
-            configuration.maximum_requests = batch;
-            configuration.maximum_batch_tokens = batch;
-            configuration.prefill_chunk = 1;
-            configuration.maximum_new_tokens = 16;
-            configuration.speculative_tokens = 0;
-            configuration.reuse_prompt = false;
-            ensure!(configuration.greedy(), "greedy benchmark required");
-            match decoding.as_str() {
-                "greedy" => (),
-                "top_one" => {
-                    configuration.temperature = 1.0;
-                    configuration.top_k = 1;
-                }
-                _ => anyhow::bail!("unknown benchmark decoding"),
+        let width = std::env::var("DEEPX_INFER_BENCHMARK_DRAFT_WIDTH")
+            .map_or(Ok(0), |value| value.parse::<usize>())?;
+        let budget = std::env::var("DEEPX_INFER_BENCHMARK_TOKEN_BUDGET")
+            .map_or(Ok(batch), |value| value.parse::<usize>())?;
+        ensure!(
+            budget >= batch && (width == 0 || budget > batch),
+            "no verification rows"
+        );
+        let mut configuration = configuration;
+        configuration.maximum_requests = batch;
+        configuration.maximum_batch_tokens = batch;
+        configuration.prefill_chunk = 1;
+        configuration.maximum_new_tokens = 16;
+        configuration.speculative_tokens = width;
+        configuration.matching_tokens = engine.plan.context;
+        configuration.reuse_prompt = false;
+        ensure!(configuration.greedy(), "greedy benchmark required");
+        match decoding.as_str() {
+            "greedy" => (),
+            "top_one" => {
+                configuration.temperature = 1.0;
+                configuration.top_k = 1;
             }
-            prompts.push(engine.chat(name, &[message], configuration)?);
+            _ => anyhow::bail!("unknown benchmark decoding"),
         }
+        let mut prompts = messages
+            .into_iter()
+            .zip(names)
+            .map(|(message, name)| engine.chat(name, &[message], configuration.clone()))
+            .collect::<Result<Vec<_>>>()?;
         let length = prompts[0].prompt_tokens;
         ensure!(
             prompts
@@ -514,23 +526,58 @@ mod tests {
                 .all(|p| p.cached == 0 && p.prompt_tokens == length),
             "expected equal fresh prompts"
         );
+        let mut order: Vec<_> = (0..batch).collect();
+        let mut active = batch;
+        let mut times = Vec::with_capacity(15);
+        let mut request_steps = 0;
         let start = Instant::now();
         for _ in 0..length {
             engine.step(&mut prompts)?;
         }
+        for prompt in &mut prompts {
+            ensure!(
+                prompt.history.len() == length + 1 && !prompt.done(),
+                "first token boundary"
+            );
+            prompt.configuration.maximum_batch_tokens = budget;
+        }
         let first = Instant::now();
-        for _ in 1..16 {
-            ensure!(prompts.iter().all(|p| !p.done()), "unexpected early stop");
-            engine.step(&mut prompts)?;
+        while active > 0 {
+            request_steps += active;
+            let step = Instant::now();
+            engine.step(&mut prompts[..active])?;
+            times.push(step.elapsed().as_secs_f64() * 1000.);
+            for index in (0..active).rev() {
+                if prompts[index].done() {
+                    active -= 1;
+                    prompts.swap(index, active);
+                    order.swap(index, active);
+                }
+            }
         }
         let end = Instant::now();
-        let tokens = prompts
-            .into_iter()
-            .map(|mut p| p.history.split_off(length))
-            .collect::<Vec<_>>();
+        let mut tokens = vec![Vec::new(); batch];
+        let mut proposed = 0;
+        let mut accepted = 0;
+        for (mut prompt, index) in prompts.into_iter().zip(order) {
+            ensure!(
+                prompt.session.position() + 1 == prompt.history.len(),
+                "unverified cache tail"
+            );
+            proposed += prompt.activity.model_proposals;
+            accepted += prompt.activity.model_accepted_tokens;
+            tokens[index] = prompt.history.split_off(length);
+        }
         ensure!(tokens.iter().all(|row| row.len() == 16), "incomplete batch");
+        ensure!(
+            (width > 0) == (proposed > 0) && request_steps + accepted == 15 * batch,
+            "draft accounting mismatch"
+        );
+        times.sort_unstable_by(f64::total_cmp);
         let report = serde_json::json!({
             "decoding":decoding, "readback":format!("{:?}", engine.readback),
+            "width":width,"decode_budget":budget,"steps":times.len(),"request_steps":request_steps,
+            "proposed":proposed,"accepted":accepted,"step_p95_ms":times[(times.len()*95).div_ceil(100)-1],
             "batch":batch, "trial":trial, "tokens":tokens, "prompt_tokens":length,"workload":workload,
             "first_seconds":(first-start).as_secs_f64(),
             "decode_tokens_per_second": (batch*15) as f64 / (end-first).as_secs_f64(),

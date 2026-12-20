@@ -64,22 +64,6 @@ impl Verification {
 }
 
 impl Prompt {
-    pub(super) fn demand(&self) -> usize {
-        let position = self.session.position();
-        if position + 1 == self.history.len() {
-            let remaining =
-                self.configuration.maximum_new_tokens - (self.history.len() - self.prompt_tokens);
-            remaining.min(1 + self.configuration.speculative_tokens)
-        } else {
-            prefill_demand(
-                position,
-                &self.history,
-                self.session.prior_tokens(),
-                &self.configuration,
-            )
-        }
-    }
-
     fn prepare<'a>(
         &'a mut self,
         batch: usize,
@@ -188,6 +172,7 @@ impl Budget {
 
 pub(super) fn schedule<'a>(
     prompts: &'a mut [Prompt],
+    draft_limits: &[u8; super::configuration::BATCH_LIMIT],
     propose: impl FnOnce(&mut [DraftRequest<'_>]) -> Result<()>,
 ) -> Result<Vec<TokenBlock<'a>>> {
     let batch = prompts.len();
@@ -195,21 +180,26 @@ pub(super) fn schedule<'a>(
     let rows = &mut limits[..batch];
     let mut budget = usize::MAX;
     for (prompt, limit) in prompts.iter().zip(rows.iter_mut()) {
-        *limit = prompt.demand();
+        *limit = prefill_demand(
+            prompt.session.position(),
+            &prompt.history,
+            prompt.session.prior_tokens(),
+            &prompt.configuration,
+        );
         budget = budget.min(prompt.configuration.maximum_batch_tokens);
     }
     super::distribute(rows, budget);
-    for (prompt, count) in prompts.iter().zip(rows.iter_mut()) {
-        *count = (*count).min(prompt.history.len() - prompt.session.position());
-    }
     let available = budget - rows.iter().sum::<usize>();
+    let draft_limit = available.min(usize::from(draft_limits[batch - 1]));
     let mut outputs = [(0, [1.; PROPOSAL_LIMIT]); super::configuration::BATCH_LIMIT];
     let mut requests = Vec::new();
     for ((prompt, &count), (proposed, conditional)) in
         prompts.iter_mut().zip(rows.iter()).zip(&mut outputs)
     {
         let allowance = if prompt.session.position() + 1 == prompt.history.len() {
-            prompt.demand().min(1 + available)
+            let remaining = prompt.configuration.maximum_new_tokens
+                - (prompt.history.len() - prompt.prompt_tokens);
+            remaining.min(1 + draft_limit.min(prompt.configuration.speculative_tokens))
         } else {
             count
         };
@@ -258,7 +248,8 @@ fn prefill_demand(
     configuration: &super::configuration::Configuration,
 ) -> usize {
     let pending = history.len() - position;
-    let reserve_anchor = configuration.speculative_tokens > 0
+    let reserve_anchor = pending > 1
+        && configuration.speculative_tokens > 0
         && pending <= configuration.prefill_chunk
         && prior.len() > history.len()
         && prior.starts_with(history);
@@ -319,6 +310,20 @@ mod tests {
     }
 
     #[test]
+    fn full_batch_spends_only_spare_rows_on_drafts() -> Result<()> {
+        for (budget, expected) in [(32, 1), (64, 2), (96, 3)] {
+            let mut rows = [1; 32];
+            let mut candidates = Budget::default();
+            for index in 0..rows.len() {
+                candidates.offer(index, &[0.9; 5])?;
+            }
+            candidates.assign(&mut rows, budget - 32);
+            assert_eq!(rows, [expected; 32]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn every_source_stops_on_the_first_disagreement_or_end_token() -> Result<()> {
         for source in [Source::Prompt, Source::Session, Source::Model] {
             let mut verification = Verification {
@@ -363,6 +368,7 @@ mod tests {
         };
         let prior = [1, 2, 3, 4, 5, 6, 7, 8];
         let history = &prior[..6];
+        assert_eq!(prefill_demand(5, history, &prior, &configuration), 1);
         assert_eq!(prefill_demand(0, history, &prior, &configuration), 4);
         assert_eq!(prefill_demand(4, history, &[], &configuration), 2);
         let mut requests = [prefill_demand(4, history, &prior, &configuration), 8];

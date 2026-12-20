@@ -698,7 +698,7 @@ mod tests {
         bias.upload(0, &[0.; COUNT])?;
         let mut experts = Experts::new(workers, BTreeMap::from([(0, bias)]), 1., Plan::default())?;
         let mut routes_seen = [false; 8];
-        for batch in [8, 1, 5, 9, 8] {
+        for batch in [8, 1, 5, 9, 8, 33, 48, 63, 64] {
             let mut inputs = vec![0.; batch * WIDTH];
             for (sample, row) in inputs.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
                 for (column, value) in row.iter_mut().enumerate() {
@@ -741,7 +741,7 @@ mod tests {
             assert_eq!(output, expected);
         }
         assert!(routes_seen.into_iter().all(|active| active));
-        let batch = 32;
+        let batch = 64;
         let mut inputs = vec![0.; batch * WIDTH];
         for (sample, row) in inputs.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
             for (column, value) in row.iter_mut().enumerate() {

@@ -11,6 +11,7 @@ use std::ptr::NonNull;
 
 pub(crate) const BATCH_LIMIT: usize = 32;
 pub(super) const PROPOSAL_LIMIT: usize = 8;
+pub const DRAFT_LIMITS: &str = "/inference/decoding/draft_limit_by_batch";
 pub const REJECT_DOWNLOADS: &str = "/inference/device/transfers/reject_inference_downloads";
 pub const PAGE_LIMIT: &str = "/inference/cache/maximum_device_pages";
 
@@ -142,6 +143,12 @@ macro_rules! parameters {
             pub fn set(&mut self, path: &str, input: &str) -> Result<()> {
                 let _guard = self.store.lock("inference")?;
                 let mut next = self.snapshot()?;
+                if path == DRAFT_LIMITS {
+                    let limits = input.split(',').map(str::parse::<u8>).collect::<Result<Vec<_>,_>>()?;
+                    ensure!(limits.len() == BATCH_LIMIT && limits.iter().all(|&limit| usize::from(limit) <= PROPOSAL_LIMIT), "expected 32 draft limits in 0..=8");
+                    self.store.allocate_typed(path, BATCH_LIMIT, "[32]uint8")?.copy_from_slice(&limits);
+                    return Ok(());
+                }
                 if path == REJECT_DOWNLOADS {
                     return input.parse::<bool>()?.publish(&mut self.store, path);
                 }
@@ -206,6 +213,14 @@ impl CacheBudget {
 }
 
 impl InferenceStore {
+    pub fn draft_limits(store: &mut Store) -> Result<[u8; BATCH_LIMIT]> {
+        let _guard = store.lock("inference")?;
+        if store.contains(DRAFT_LIMITS)? {
+            return Ok(store.read(DRAFT_LIMITS)?.try_into()?);
+        }
+        Ok([PROPOSAL_LIMIT as u8; BATCH_LIMIT])
+    }
+
     pub fn reject_downloads(store: &mut Store) -> Result<bool> {
         let _guard = store.lock("inference")?;
         Ok(store.contains(REJECT_DOWNLOADS)?
@@ -449,6 +464,24 @@ mod tests {
             ..budget
         };
         assert!(tighter.reservation(1_048_576).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn draft_limit_table_is_indexed_by_active_requests() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        Configuration::default().write(&mut store)?;
+        assert_eq!(InferenceStore::draft_limits(&mut store)?, [8; 32]);
+        let mut writer = InferenceStore::open(store)?;
+        let values = (1..=32)
+            .map(|batch| (32 / batch - 1).min(5).to_string())
+            .collect::<Vec<_>>();
+        writer.set(DRAFT_LIMITS, &values.join(","))?;
+        assert!(writer.set(DRAFT_LIMITS, "5,3").is_err());
+        assert!(writer.set(DRAFT_LIMITS, &["9"; 32].join(",")).is_err());
+        let limits = InferenceStore::draft_limits(writer.storage())?;
+        assert_eq!([limits[0], limits[7], limits[15], limits[31]], [5, 3, 1, 0]);
         Ok(())
     }
 
