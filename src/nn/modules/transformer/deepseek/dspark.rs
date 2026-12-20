@@ -28,12 +28,13 @@ use std::collections::BTreeMap;
 const LAYERS: usize = 3;
 const RANK: usize = 256;
 const EXPERTS: usize = 128;
+pub(super) const ROUTES: usize = 3;
 pub(super) const BLOCK: usize = 5;
 const WINDOW: usize = 128;
 const NOISE: u32 = 128799;
 
 use crate::rwkernel::{
-    attend_draft_positions, dispatch_draft, draft_prefix_confidence, index_draft_history,
+    attend_draft_positions, dispatch_draft_groups, draft_prefix_confidence, index_draft_history,
     markov_bias, prepare_draft_inputs, quantize_attention_output,
 };
 
@@ -67,7 +68,7 @@ struct Batch {
     first: DeviceBuffer,
     second: DeviceBuffer,
     routes: DeviceBuffer,
-    experts: ExpertWorkspace,
+    experts: ExpertWorkspace<ROUTES>,
     vocabulary_inputs: Vec<DeviceMapping>,
     logits: DeviceBuffer,
     tokens: DeviceBuffer<u32>,
@@ -164,7 +165,7 @@ impl Batch {
             keys: DeviceBuffer::new(rows * HEAD)?,
             first: DeviceBuffer::new(rows * 64 * HEAD)?,
             second: DeviceBuffer::new(rows * 64 * HEAD)?,
-            routes: DeviceBuffer::new(rows * 3 * 2)?,
+            routes: DeviceBuffer::new(rows * ROUTES * 2)?,
             experts: ExpertWorkspace::new(device, rows)?,
             vocabulary_inputs: match vocabulary {
                 Some(head) => head.draft_inputs(rows)?,
@@ -280,7 +281,7 @@ impl Batch {
         )?;
         let experts = &mut self.experts;
         check(unsafe {
-            dispatch_draft(
+            dispatch_draft_groups(
                 self.input.address,
                 self.first.address,
                 parameters.address(&format!("{root}.gate.bias")),
@@ -299,7 +300,7 @@ impl Batch {
             rows,
             &parameters.plan,
         )?;
-        experts.reduce(rows, true, rows * 3)?;
+        experts.reduce(rows, true)?;
         Ok(())
     }
 

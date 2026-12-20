@@ -1,3 +1,4 @@
+use super::dspark;
 use super::experts::{ACTIVE, COUNT, INTERMEDIATE, WIDTH};
 use crate::{
     nn::modules::linear::float8::{Plan, project_grouped_float8},
@@ -10,10 +11,11 @@ use anyhow::{Context, Result, ensure};
 
 pub(super) use crate::rwkernel::quantize_vector;
 use crate::rwkernel::{
-    gate_expert, project_routed_down, project_routed_gate_up, project_router, sum_experts,
+    gate_expert, project_draft_down, project_draft_gate_up, project_routed_down,
+    project_routed_gate_up, project_router, sum_experts,
 };
 
-pub(super) struct ExpertWorkspace {
+pub(super) struct ExpertWorkspace<const ROUTES: usize = ACTIVE> {
     device: i32,
     pub(super) records: DeviceBuffer<u64>,
     pub(super) indices: DeviceBuffer<i32>,
@@ -26,14 +28,14 @@ pub(super) struct ExpertWorkspace {
     pub(super) sum: DeviceBuffer,
 }
 
-impl ExpertWorkspace {
+impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
     pub(super) fn new(device: i32, batch: usize) -> Result<Self> {
         cuda_memory::select(device)?;
-        let assignments = batch * ACTIVE;
+        let assignments = batch * ROUTES;
         Ok(Self {
             device,
             records: DeviceBuffer::new((assignments + 1) * 3)?,
-            indices: DeviceBuffer::new(assignments)?,
+            indices: DeviceBuffer::new(batch * ACTIVE)?,
             endpoints: DeviceBuffer::new(batch * 8 * 2)?,
             input: DeviceBuffer::new(batch * WIDTH)?,
             gate: DeviceBuffer::new(assignments * INTERMEDIATE)?,
@@ -142,11 +144,23 @@ impl ExpertWorkspace {
         ]
     }
 
-    pub(super) fn project_routes(&mut self, assignments: usize) -> Result<()> {
+    pub(super) fn project_routes(&mut self, batch: usize) -> Result<()> {
         measure!("routed_experts");
+        const { assert!(ROUTES == dspark::ROUTES || ROUTES == ACTIVE) }
+        let assignments = batch * ROUTES;
         let count = assignments.try_into()?;
+        let gate_up = if ROUTES == dspark::ROUTES {
+            project_draft_gate_up
+        } else {
+            project_routed_gate_up
+        };
+        let down = if ROUTES == dspark::ROUTES {
+            project_draft_down
+        } else {
+            project_routed_down
+        };
         check(unsafe {
-            project_routed_gate_up(
+            gate_up(
                 self.records.address,
                 self.input.address,
                 self.gate.address,
@@ -156,7 +170,7 @@ impl ExpertWorkspace {
         })?;
         self.activate(assignments, false)?;
         check(unsafe {
-            project_routed_down(
+            down(
                 self.records.address,
                 self.activated.address,
                 self.partial.address,
@@ -165,14 +179,14 @@ impl ExpertWorkspace {
         })
     }
 
-    pub(super) fn reduce(&mut self, batch: usize, shared: bool, assignments: usize) -> Result<()> {
-        self.project_routes(assignments)?;
+    pub(super) fn reduce(&mut self, batch: usize, shared: bool) -> Result<()> {
+        self.project_routes(batch)?;
         check(unsafe {
             sum_experts(
                 self.partial.address,
                 self.indices.address,
                 self.sum.address,
-                assignments.try_into()?,
+                (batch * ROUTES).try_into()?,
                 batch.try_into()?,
                 shared.into(),
             )

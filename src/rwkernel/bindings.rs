@@ -146,7 +146,7 @@ bindings! {
         routes: *const f32, addresses: *const u64, statistics: *mut i32, batch: i32, partitions: i32, experts: i32,
         placement: *const u64, histogram: *mut i32, outputs: *mut u64, shared_rows: i32,
     ) -> i32;
-    fn dispatch_draft(
+    fn dispatch_draft_groups(
         inputs: *const f32,
         logits: *const f32,
         bias: *const f32,
@@ -371,6 +371,19 @@ bindings! {
         records: *const u64,
         batch: i32,
         source: i32,
+    ) -> i32;
+    fn project_draft_down(
+        records: *const u64,
+        input: *const f32,
+        output: *mut f32,
+        assignments: i32,
+    ) -> i32;
+    fn project_draft_gate_up(
+        records: *const u64,
+        input: *const u16,
+        gate: *mut f32,
+        up: *mut f32,
+        assignments: i32,
     ) -> i32;
     fn project_routed_down(
         records: *const u64,

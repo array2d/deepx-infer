@@ -211,16 +211,22 @@ def compare_prediction_heads(libraries, embedding, head, inputs, projection, sou
             print("DSpark prediction heads", requests, width, before, after, before / after)
 
 
-def draft_partners(selected):
+def draft_groups(selected):
     import torch
-    pending = {}
-    partners = [0] * selected.numel()
+    groups = {}
     for item, expert in enumerate(selected.flatten().tolist(), 1):
-        if expert in pending:
-            partners[pending.pop(expert) - 1] = partners[item - 1] = item
-        else:
-            pending[expert] = item
-    return torch.tensor(partners, device=selected.device, dtype=torch.int64)
+        groups.setdefault(expert, []).append(item)
+    records = [[0, 0] for _ in range(selected.numel())]
+    for group in groups.values():
+        for start in range(0, len(group), 4):
+            items = group[start:start + 4]
+            if len(items) >= 2:
+                records[items[0] - 1][1] = records[items[1] - 1][1] = items[1]
+            if len(items) == 4:
+                records[items[0] - 1][0] = (items[2] << 32) | items[3]
+                for item in items[2:]:
+                    records[item - 1][1] = item
+    return torch.tensor(records, device=selected.device, dtype=torch.int64).T
 
 
 def kernels(checkpoint, requests, baseline):
@@ -229,7 +235,7 @@ def kernels(checkpoint, requests, baseline):
     torch.manual_seed(408)
     library = ctypes.CDLL(str(kernel_library().resolve()))
     rows = 5 * requests
-    dispatch = kernel(library, "dispatch_draft", 9, 1)
+    dispatch = kernel(library, "dispatch_draft_groups", 9, 1)
     inputs = torch.full((rows, 5120), torch.nan, device="cuda")
     begin = kernel(library, "prepare_draft_inputs", 7, 1)
     anchors = torch.randn((requests, 5120), device="cuda")
@@ -265,9 +271,10 @@ def kernels(checkpoint, requests, baseline):
     assert records[0, 0] == rows * 3 and (indices[:, 3:] == -1).all()
     assert torch.equal(indices[:, :3].flatten(), torch.arange(rows * 3, device="cuda"))
     assert torch.equal(records[1:, 0], inputs.data_ptr() + selected.flatten() * (3 * 2304 * 5120 * 17 // 32))
-    assert torch.equal(records[1:, 1], torch.arange(rows * 3, device="cuda") // 3)
+    extra, partners = draft_groups(selected)
+    assert torch.equal(records[1:, 1], extra)
     coefficients = routes[:, :, 1].contiguous().view(torch.int32).flatten().long()
-    assert torch.equal(records[1:, 2], coefficients | (draft_partners(selected) << 32))
+    assert torch.equal(records[1:, 2], coefficients | (partners << 32))
     verify_history(library, requests)
     verify_head_inputs(library, requests)
     if checkpoint:

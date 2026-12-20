@@ -422,8 +422,8 @@ impl Experts {
                     &self.plan,
                 )?;
                 match self.balance {
-                    Some(_) => worker.work.project_routes(batch * ACTIVE)?,
-                    None => worker.work.reduce(batch, true, batch * ACTIVE)?,
+                    Some(_) => worker.work.project_routes(batch)?,
+                    None => worker.work.reduce(batch, true)?,
                 }
                 completed.push(recording.last());
             }
@@ -450,8 +450,8 @@ impl Experts {
                     .shared(weights, offset, shared_rows, &self.plan)?;
             }
             match self.balance {
-                Some(_) => worker.work.project_routes(batch * ACTIVE)?,
-                None => worker.work.reduce(batch, false, batch * ACTIVE)?,
+                Some(_) => worker.work.project_routes(batch)?,
+                None => worker.work.reduce(batch, false)?,
             }
             completed.push(recording.last());
         }

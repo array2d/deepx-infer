@@ -73,9 +73,9 @@ def verify(libraries, batch, count, pairs, routes=6):
                           candidate_ms=after, speedup=before / after)), flush=True)
 
 
-def compare_draft(libraries, weights, requests, pattern):
-    from deepseek_dspark import draft_partners
-    batch = 5 * requests
+def compare_draft(libraries, weights, requests, positions, pattern):
+    from deepseek_dspark import draft_groups
+    batch = positions * requests
     assignments = batch * 3
     inputs = torch.randn(batch, 5120, device="cuda")
     logits = torch.randn(batch, 128, device="cuda")
@@ -95,12 +95,14 @@ def compare_draft(libraries, weights, requests, pattern):
     def build(index, graph):
         library = libraries[index]
         gate, up, activated, partial = (tensor[index, 1:-1] for tensor in storage)
+        dispatch = "dispatch_draft_groups" if index else "dispatch_draft"
+        family = "draft" if index else "routed"
         with recording(library, graph):
-            kernel(library, "dispatch_draft", 9, 1)(
+            kernel(library, dispatch, 9, 1)(
                 inputs, logits, bias, weights, routes[index], records[index], indices[index], routed[index], result[index], batch)
-            kernel(library, "project_routed_gate_up", 4, 1)(records[index], routed[index], gate, up, assignments)
+            kernel(library, f"project_{family}_gate_up", 4, 1)(records[index], routed[index], gate, up, assignments)
             kernel(library, "gate_expert", 4, 2)(gate, up, records[index], activated, assignments, 0)
-            kernel(library, "project_routed_down", 3, 1)(records[index], activated, partial, assignments)
+            kernel(library, f"project_{family}_down", 3, 1)(records[index], activated, partial, assignments)
             kernel(library, "sum_experts", 3, 3)(partial, indices[index], result[index], assignments, batch, 1)
 
     with paired_replay(build) as (graphs, (before, after)):
@@ -114,18 +116,21 @@ def compare_draft(libraries, weights, requests, pattern):
             records.zero_()
             for replay in graphs:
                 replay()
-            partners = draft_partners(routes[0, :, :, 0])
+            extra, partners = draft_groups(routes[0, :, :, 0])
             assert torch.equal(*routes) and torch.equal(*indices) and torch.equal(*routed)
             assert (records[:, 0, 0] == assignments).all()
-            assert torch.equal(*records[:, 1:, :2])
-            assert torch.equal(records[1, 1:, 2], records[0, 1:, 2] | (partners << 32))
+            assert torch.equal(*records[:, 1:, 0])
+            assert torch.equal(records[1, 1:, 1], extra)
+            assert torch.equal(records[1, 1:, 2], (records[0, 1:, 2] & 0xffffffff) | (partners << 32))
             for tensor in storage:
                 assert tensor[:, [0, -1]].isnan().all() and tensor[:, 1:-1].isfinite().all()
-                assert torch.equal(*tensor[:, 1:-1].view(torch.int32)), (requests, pattern, turn)
+                assert torch.equal(*tensor[:, 1:-1].view(torch.int32)), (requests, positions, pattern, turn)
             assert result.isfinite().all() and torch.equal(*result.view(torch.int32))
             if not turn:
-                pairs = partners.count_nonzero().item() // 2
-    print(json.dumps(dict(requests=requests, pattern=pattern, assignments=assignments, pairs=pairs,
+                groups_of_four = extra.count_nonzero().item()
+                pairs = partners.count_nonzero().item() // 2 - groups_of_four * 2
+    print(json.dumps(dict(requests=requests, positions=positions, pattern=pattern, assignments=assignments,
+                          groups_of_four=groups_of_four, pairs=pairs,
                           baseline_ms=before, candidate_ms=after, speedup=before / after)), flush=True)
 
 
@@ -133,9 +138,10 @@ def draft(libraries):
     elements = 5120 * 2304
     weights = torch.randint(0, 256, (128, 3, elements * 17 // 32), device="cuda", dtype=torch.uint8)
     weights[:, :, elements // 2:].random_(115, 130)
-    for requests in (1, 8, 32):
-        for pattern in ("round_robin", "random", "hot"):
-            compare_draft(libraries, weights, requests, pattern)
+    for positions in (5, 1):
+        for requests in (1, 8, 32):
+            for pattern in ("round_robin", "random", "hot"):
+                compare_draft(libraries, weights, requests, positions, pattern)
 
 
 if __name__ == "__main__":
