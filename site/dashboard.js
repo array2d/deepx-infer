@@ -1,16 +1,20 @@
-import { readRuns, compareRuns, metrics as measurements, ranking, seriesName, workloadKey, requestTimings } from './benchmarks.js'
+import { readRuns, compareRuns, metricsFor as measurements, measurementTime, ranking, seriesName, workloadKey, requestTimings } from './benchmarks.js'
 
 const byId = id => document.getElementById(id)
 const chinese = new URLSearchParams(location.search).get('lang') === 'zh'
 const language = (english, translation) => chinese ? translation : english
 
-const metrics = measurements.map((metric, index) => {
-  const [name, short, label] = [
-    ['吞吐量', '吞吐量', '每秒输出的 token 总数'],
-    ['解码速度', '解码速度', '单请求解码速度中位数'],
-    ['首个 token 延迟', '首字延迟', '单请求首个 token 延迟中位数'],
-    ['请求延迟', '请求延迟', '单请求端到端延迟中位数']
-  ][index]
+const translations = {
+  output_tokens_per_second: ['吞吐量', '吞吐量', '每秒输出的 token 总数'],
+  median_request_decode_tokens_per_second: ['解码速度', '解码速度', '单请求解码速度中位数'],
+  median_time_to_first_token_milliseconds: ['首个 token 延迟', '首字延迟', '单请求首个 token 延迟中位数'],
+  median_request_latency_milliseconds: ['请求延迟', '请求延迟', '单请求端到端延迟中位数'],
+  decode_tokens_per_second: ['批量解码', '批量解码', '整个批次的解码吞吐量，排除首个 token'],
+  prefill_tokens_per_second: ['预填充', '预填充', '分段预填充吞吐量']
+}
+
+const metricsFor = run => measurements(run).map(metric => {
+  const [name, short, label] = translations[metric.key]
   return chinese ? { ...metric, name, short, label } : metric
 })
 
@@ -44,14 +48,15 @@ const colors = new Map([
   ['deepx-infer', 'var(--chart-1)'], ['vLLM', 'var(--chart-2)'], ['SGLang · Triton', 'var(--chart-3)'], ['SGLang · torch_native', 'var(--chart-4)']
 ])
 const versions = run => run.engine_tag || run.engine_commit?.slice(0, 7) || '—'
-const displayTime = run => new Date(run.started_at_utc).toLocaleString(language('en-US', 'zh-CN'), {
+const displayTime = run => new Date(measurementTime(run)).toLocaleString(language('en-US', 'zh-CN'), {
   timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
 })
 const color = run => colors.get(seriesName(run))
 const format = value => Number.isFinite(value) ? number.format(value) : '—'
 const hardware = run => run.graphics_processor_count + ' × ' + run.graphics_processor.replace(/^NVIDIA (GeForce )?/, '') +
   (run.device_memory_mebibytes ? ' · ' + Math.round(run.device_memory_mebibytes / 1024) + ' GiB' : '')
-const workload = run => [run.input_tokens_per_request + language(' in / ', ' 输入 / ') + run.output_tokens_per_request + language(' out', ' 输出'), run.weight_format,
+const workload = run => [run.measurement_scope === 'streaming_end_to_end' ? run.benchmark_tool.split('/').at(-1) : run.measurement_scope.replaceAll('_', ' '),
+  run.input_tokens_per_request + language(' in / ', ' 输入 / ') + run.output_tokens_per_request + language(' out', ' 输出'), run.weight_format,
   run.prefix_reuse_enabled ? language('prefix reuse', '前缀复用') : '', run.speculative_tokens ? language('draft ', '草稿 ') + run.speculative_tokens : '',
   run.temperature ? 'T ' + run.temperature : ''].filter(Boolean).join(' · ')
 
@@ -84,6 +89,7 @@ function commitLink(run) {
 }
 
 function showDetails(run) {
+  const metrics = metricsFor(run)
   byId('detail-title').replaceChildren(marker(run), run.engine, commitLink(run))
   const content = byId('detail-content')
   content.replaceChildren(element('p', '', run.model + ' · ' + displayTime(run) + ' UTC'))
@@ -159,7 +165,7 @@ function drawScaling(series, loads, metric, active, select) {
     return order.indexOf(a) - order.indexOf(b)
   })
   byId('unit').textContent = metric.unit
-  byId('scaling-caption').textContent = language('Latest complete runs by concurrent requests', '每个并发数下最近一次完整测试的结果')
+  byId('scaling-caption').textContent = language('Latest complete run per concurrency, median of repeated trials', '每个并发数取最近一组完整测试，重复测试取中位数')
   chart.replaceChildren()
   if (!entries.length) return
   const values = entries.flatMap(([, points]) => Array.from(points.values(), run => run[metric.key]))
@@ -206,13 +212,13 @@ function drawScaling(series, loads, metric, active, select) {
   chart.append(graph, legend)
 }
 
-const columns = [
-  [language('Engine', '引擎'), 'engine'], [language('Version', '版本'), 'engine_commit'],
-  ...metrics.map(metric => [metric.short, metric.key]), [language('Started (UTC)', '开始时间 (UTC)'), 'started_at_utc']
-]
-
-function historyTable() {
-  let order = 'started_at_utc'
+function historyTable(metrics) {
+  const columns = [
+    [language('Engine', '引擎'), 'engine'], [language('Version', '版本'), 'engine_commit'], ...metrics.map(metric => [metric.short, metric.key]),
+    [language('Time (UTC)', '时间 (UTC)'), 'time']
+  ]
+  byId('columns').replaceChildren()
+  let order = 'time'
   let direction = -1
   let rows = []
   const search = byId('search')
@@ -221,7 +227,7 @@ function historyTable() {
     const matches = rows.filter(run => [run.engine, run.attention_backend, run.engine_commit, run.engine_tag]
       .join(' ').toLowerCase().includes(query))
     const numeric = metrics.some(metric => metric.key === order)
-    const value = run => order === 'engine_commit' ? versions(run) : run[order]
+    const value = run => order === 'time' ? measurementTime(run) : order === 'engine_commit' ? versions(run) : run[order]
     matches.sort((a, b) => direction * (numeric ? value(a) - value(b) : numericOrder.compare(value(a), value(b))))
     byId('count').textContent = matches.length
     byId('empty').hidden = matches.length > 0
@@ -230,7 +236,7 @@ function historyTable() {
     for (const run of matches) {
       const row = element('tr')
       const engine = button('', () => showDetails(run), 'row-name')
-      engine.append(marker(run), run.engine, element('small', '', run.attention_backend))
+      engine.append(marker(run), run.engine, run.trial ? language(' · trial ', ' · 轮次 ') + run.trial : '', element('small', '', run.attention_backend))
       const first = element('td')
       first.append(engine)
       const version = element('td')
@@ -285,8 +291,7 @@ function filter(id, runs, key, label) {
 }
 
 function dashboard(runs) {
-  const renderTable = historyTable()
-  let selectedMetric = metrics[0]
+  let renderTable, selectedMetric, metrics
   let concurrency = 4
   for (const name of new Set(runs.map(seriesName))) {
     if (!colors.has(name)) colors.set(name, 'hsl(' + colors.size * 137.5 % 360 + ' 57% 48%)')
@@ -300,10 +305,24 @@ function dashboard(runs) {
     update()
   }
 
-  function update() {
+  function update(changeWorkload = false) {
     const models = filter('model', runs, run => run.model, run => run.model)
     const devices = filter('hardware', models, hardware, hardware)
     const selection = filter('workload', devices, workloadKey, workload)
+    if (changeWorkload) {
+      metrics = metricsFor(selection[0])
+      selectedMetric = metrics.find(metric => metric.key === selectedMetric?.key) ?? metrics[0]
+      renderTable = historyTable(metrics)
+      byId('metrics').replaceChildren(...metrics.map(metric => {
+        const option = button('', () => {
+          selectedMetric = metric
+          update()
+        })
+        option.append(element('span', 'long', metric.name), element('span', 'short', metric.short))
+        option.ariaLabel = metric.name
+        return option
+      }))
+    }
     const loads = [...new Set(selection.map(run => run.concurrency))].sort((a, b) => a - b)
     if (!loads.includes(concurrency)) concurrency = loads[0]
     byId('concurrency').replaceChildren(...loads.map(load => {
@@ -318,21 +337,12 @@ function dashboard(runs) {
     Array.from(byId('metrics').children).forEach((item, index) => { item.ariaPressed = metrics[index] === selectedMetric })
   }
 
-  for (const metric of metrics) {
-    const option = button('', () => {
-      selectedMetric = metric
-      update()
-    })
-    option.append(element('span', 'long', metric.name), element('span', 'short', metric.short))
-    option.ariaLabel = metric.name
-    byId('metrics').append(option)
-  }
-  for (const id of ['model', 'hardware', 'workload']) byId(id).onchange = update
+  for (const id of ['model', 'hardware', 'workload']) byId(id).onchange = () => update(true)
   byId('close').onclick = () => byId('details').close()
   byId('details').onclick = event => {
     if (event.target === byId('details')) byId('details').close()
   }
-  update()
+  update(true)
   byId('status').hidden = true
   byId('dashboard').hidden = false
 }
