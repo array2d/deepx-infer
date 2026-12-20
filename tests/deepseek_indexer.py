@@ -140,7 +140,8 @@ def selection(library):
 
 def segments(library):
     select = kernel(library, "select_index_history", 6, 5)
-    lengths = [4097, 8194, 16383, 16384, 16385, 32767, 32768, 32769, 65537, 131072, 1048575, 1048576]
+    lengths = [1026, 1039, 4095, 4097, 4104, 4105, 8194, 16383, 16384, 16385, 16393, 32767, 32768,
+               32769, 65537, 131072, 131073, 262145, 524305, 1048561, 1048575, 1048576]
     total = lengths[-1]
     packed = torch.zeros(total, 68, device="cuda", dtype=torch.uint8)
     packed[:, 64:] = 127
@@ -184,6 +185,7 @@ def segments(library):
                 padded = torch.nn.functional.pad(values, (0, -visible % 8), value=-torch.inf)
                 peaks = padded.view(-1, 8).amax(1)
                 peaks[-1] = torch.inf
+                assert torch.equal(scores[sample, 16384:peaks.numel()], peaks[16384:]), (layer, length, "peaks")
                 kept = peaks.argsort(stable=True, descending=True)[:2048].sort().values
                 assert torch.equal(kept, candidates[sample]), (layer, length, "blocks")
                 shortlist[length] = torch.zeros_like(peaks, dtype=torch.bool)

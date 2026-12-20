@@ -29,36 +29,38 @@ def score_index_history(
     peaks: language.int32,
     groups: language.int32,
 ):
-    with language.Kernel(language.min(language.ceildiv(groups, 4), index_stripes), batch, threads=128) as (stripe, sample):
+    with language.Kernel(language.min(language.ceildiv(groups, 8), index_stripes), batch, threads=128) as (stripe, sample):
         thread = language.get_thread_binding()
         lane = thread % 8
         visible = language.truncdiv(language.Cast("int32", records[sample, 1]) + 1, ratio)
         limit = language.if_then_else(source == 3, 2048, 512)
         restricted = visible > limit * 8
         count = language.min(groups, language.ceildiv(visible, 8))
-        if visible > 512 and (peaks == 0 or restricted) and stripe * 4 < count:
+        if visible > 512 and (peaks == 0 or restricted) and stripe * 8 < count:
             query_tile = language.alloc_shared((32, 4, 8, 4), "float32")
             for head in language.unroll(32):
                 query_tile[head, thread // 32, lane, thread % 32 // 8] = queries[sample, head, thread]
             language.sync_threads()
-            for block in language.serial(stripe * 4 + thread // 32, count, index_stripes * 4):
-                group = language.alloc_local((1,), "int32")
-                group[0] = language.if_then_else(peaks == 0 and restricted, candidates[sample, block], block)
-                address = segment_address(records, sample, 130, source, group[0] * 8)
-                table = language.make_tensor_from_addr(address, (32768, 68), "uint8")
-                keys = language.alloc_local((2, 4, 4), "float32")
-                scores_by_row = language.alloc_local((2,), "float32")
-                for row in language.unroll(2):
-                    index = language.min(group[0] * 8 + row * 4 + thread % 32 // 8, visible - 1) % 32768
-                    for part in language.unroll(4):
-                        for piece in language.unroll(4):
-                            channel = piece * 8 + lane
-                            keys[row, part, piece] = decode_float4_e2m1(
-                                table[index, part * 16 + channel // 2], channel, table[index, 64 + part])
-                    scores_by_row[row] = 0.0
-                for head in language.unroll(32, annotations={"pragma_unroll_factor": 4}):
-                    products = language.alloc_local((2, 4), "float32")
+            for block in language.serial(stripe * 4 + thread // 32, language.ceildiv(count, 2), index_stripes * 4):
+                keys = language.alloc_local((4, 4, 4), "float32")
+                scores_by_row = language.alloc_local((4,), "float32")
+                language.clear(scores_by_row)
+                groups_by_slot = language.alloc_local((2,), "int32")
+                for offset in language.unroll(2):
+                    item = language.min(block * 2 + offset, count - 1)
+                    groups_by_slot[offset] = language.if_then_else(peaks == 0 and restricted, candidates[sample, item], item)
+                    address = segment_address(records, sample, 130, source, groups_by_slot[offset] * 8)
+                    table = language.make_tensor_from_addr(address, (32768, 68), "uint8")
                     for row in language.unroll(2):
+                        index = language.min(groups_by_slot[offset] * 8 + row * 4 + thread % 32 // 8, visible - 1) % 32768
+                        for part in language.unroll(4):
+                            for piece in language.unroll(4):
+                                channel = piece * 8 + lane
+                                keys[offset * 2 + row, part, piece] = decode_float4_e2m1(
+                                    table[index, part * 16 + channel // 2], channel, table[index, 64 + part])
+                for head in language.unroll(32, annotations={"pragma_unroll_factor": 4}):
+                    products = language.alloc_local((4, 4), "float32")
+                    for row in language.unroll(4):
                         for piece in language.unroll(4):
                             products[row, piece] = 0.0
                     for part in language.unroll(4):
@@ -66,27 +68,31 @@ def score_index_history(
                         for piece in language.vectorized(4):
                             query[piece] = query_tile[head, part, lane, piece]
                         for piece in language.unroll(4):
-                            for row in language.unroll(2):
+                            for row in language.unroll(4):
                                 products[row, piece] += query[piece] * keys[row, part, piece]
-                    for row in language.unroll(2):
+                    for row in language.unroll(4):
                         total = language.alloc_local((1,), "float32")
                         total[0] = ((products[row, 0] + products[row, 2])
                                     + (products[row, 1] + products[row, 3]))
                         for stage in language.unroll(3):
                             total[0] += language.shfl_xor(total[0], 4 >> stage, 32)
                         scores_by_row[row] += weights[sample, head] * language.max(0.0, total[0])
-                for row in language.unroll(2):
+                for row in language.unroll(4):
                     scores_by_row[row] = language.Cast("float32", language.Cast("bfloat16", scores_by_row[row]))
                 if peaks != 0:
-                    peak = language.warp_reduce_max(language.max(scores_by_row[0], scores_by_row[1]))
-                    if thread % 32 == 0:
-                        scores[sample, block] = language.if_then_else(
-                            source == 3 and (block + 1) * 8 >= visible, language.infinity("float32"), peak)
+                    for offset in language.unroll(2):
+                        output = block * 2 + offset
+                        peak = language.warp_reduce_max(language.max(scores_by_row[offset * 2], scores_by_row[offset * 2 + 1]))
+                        if thread % 32 == 0 and output < count:
+                            scores[sample, output] = language.if_then_else(
+                                source == 3 and (output + 1) * 8 >= visible, language.infinity("float32"), peak)
                 elif lane == 0:
-                    for row in language.unroll(2):
-                        slot = row * 4 + thread % 32 // 8
-                        if group[0] * 8 + slot < visible:
-                            scores[sample, block * 8 + slot] = scores_by_row[row]
+                    for offset in language.unroll(2):
+                        output = block * 2 + offset
+                        for row in language.unroll(2):
+                            slot = row * 4 + thread % 32 // 8
+                            if output < count and groups_by_slot[offset] * 8 + slot < visible:
+                                scores[sample, output * 8 + slot] = scores_by_row[offset * 2 + row]
 
 
 @language.macro
@@ -648,7 +654,7 @@ extern "C" int select_index_history(const uint64_t* records, const float* querie
     int limit = source == 3 ? 2048 : 512;
     for (int peaks = write_candidates && blocks > limit; peaks >= 0; --peaks) {
         int groups = peaks ? blocks : std::min(blocks, limit);
-        int status = submit(score_index_history_kernel, dim3(std::min((groups + 3) / 4, %d), batch), 128, 32 * 128 * sizeof(float), candidates, queries, records, scores, weights, batch, groups, peaks, ratio, source);
+        int status = submit(score_index_history_kernel, dim3(std::min((groups + 7) / 8, %d), batch), 128, 32 * 128 * sizeof(float), candidates, queries, records, scores, weights, batch, groups, peaks, ratio, source);
         if (status) return status;
         status = submit(select_index_rows_kernel, batch, 256, 266 * sizeof(int), candidates, records, scores, selected, batch, peaks, ratio, source);
         if (status) return status;
