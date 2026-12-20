@@ -63,13 +63,13 @@ fn main() -> Result<()> {
         }
         [command, path, key, value] if command == "configure" => {
             let mut store = Store::open(Path::new(path))?;
-            if matches!(
-                key.as_str(),
-                deepseek::PLACEMENT
-                    | deepseek::SHARED_HISTORY_MINIMUM
-                    | deepseek::REDUCTION_ORDER
-                    | float8::MINIMUM
-            ) && store.contains(deepseek::READY)?
+            if key == float8::MINIMUM
+                || (matches!(
+                    key.as_str(),
+                    deepseek::PLACEMENT
+                        | deepseek::SHARED_HISTORY_MINIMUM
+                        | deepseek::REDUCTION_ORDER
+                ) && store.contains(deepseek::READY)?)
             {
                 return deepseek::configure(&mut store, key, value);
             }

@@ -8,7 +8,7 @@ import sys
 
 
 threshold = "/inference/device/projections/float8/e4m3/tensor_core/minimum_batch"
-batches = (1, 4, 8, 9, 16, 24, 32)
+batches = (1, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32)
 binary = Path("target/release/deepx-infer")
 
 
@@ -46,6 +46,7 @@ def compare(baseline, tensor):
 def measurements(path, devices):
     samples = {}
     measured = []
+    dimensions = ("rows", "columns", "groups", "batch", "minimum", "narrow_tile")
     for line in path.read_text().splitlines():
         if not line.startswith("{"):
             continue
@@ -53,85 +54,106 @@ def measurements(path, devices):
         if "device" in row:
             measured.append(row["device"])
             continue
-        key = tuple(row[name] for name in ("rows", "columns", "groups", "batch", "narrow_tile"))
+        key = tuple(row[name] for name in dimensions)
         group = samples.setdefault(key, {})
         assert measured[-1] not in group
+        assert row["partitions"] == (8 if row["matrix"] == "wo_b_rank" else 1)
         group[measured[-1]] = row
-    assert measured == devices and len(samples) == 59
+    assert measured == devices
+    choices = {(batch, minimum) for batch in batches if batch >= 8
+               for minimum in ((8, 16) if batch in (24, 31) else (8,))}
+    shapes = {key[:3] for key in samples}
+    assert len(shapes) == 8 and set(samples) == {(*shape, *choice, 0) for shape in shapes for choice in choices}
     results = []
-    for group in samples.values():
+    for key, group in samples.items():
         row = group[devices[0]]
         assert list(group) == (devices if row["matrix"].endswith("_rank") else devices[:1])
-        record = {name: row[name] for name in ("rows", "columns", "groups", "batch", "narrow_tile")}
+        record = dict(zip(dimensions, key))
         record["speedup"] = min(sample["speedup"] for sample in group.values())
-        record["different_elements"] = sum(sample["different_elements"] for sample in group.values())
+        record["different_elements"] = max(sample["different_elements"] for sample in group.values())
+        record["relative_error"] = max(sample["tensor_error"]["relative_norm"] for sample in group.values())
+        record["maximum_error_ratio"] = max(sample["tensor_error"]["maximum_ratio"] for sample in group.values())
         results.append(record)
     return results
 
 
 def run(store, directory, calibrate, trial):
     directory.mkdir()
-    evaluate = trial or calibrate
+    private = directory / "projection-store"
+    graph = "/execution/graphs/projections/float8/e4m3"
+    command = ["cargo", "test", "--release", "--locked", "--lib", "inference::tests::fixed_batch_throughput",
+               "--", "--ignored", "--exact", "--nocapture"]
+    environment = {**os.environ, "DEEPX_INFER_BENCHMARK_STORE": str(store.resolve()),
+                   "DEEPX_INFER_PROJECTION_STORE": str(private.resolve())}
 
-    def record(result):
-        subprocess.run([binary, "record-projection-benchmark", store], check=True, input=json.dumps(result), text=True)
+    def record(name, result):
+        data = json.dumps(result, indent=2)
+        (directory / name).write_text(data)
+        subprocess.run([binary, "record-projection-benchmark", private], check=True, input=data, text=True)
 
     def configuration():
         return json.loads(subprocess.check_output([binary, "configuration", store]))
 
-    def configure(minimum):
-        subprocess.run([binary, "configure", store, threshold, str(minimum)], check=True)
-        assert configuration() == {**original, threshold: minimum}
+    def sweep(minimum):
+        subprocess.run([binary, "configure", private, threshold, str(minimum)], check=True)
+        output = directory / f"minimum-{minimum}.log"
+        with output.open("xb") as stream:
+            result = subprocess.run(command, env=environment, stdout=stream, stderr=subprocess.STDOUT)
+        output.with_suffix(".exit").write_text(str(result.returncode))
+        result.check_returncode()
+        plan = json.loads(subprocess.check_output([binary, "kernel-plan", private]))
+        output.with_suffix(".json").write_text(json.dumps(plan, indent=2))
+        devices = plan["/execution/devices"]
+        assert len(set(devices)) == len(devices) == 8
+        for identity in devices:
+            root = f"/device/cuda/{identity}"
+            assert plan[f"{root}/compute/capability"] == 80
+            assert plan[f"{root}/kernels/projections/float8/e4m3/float16/e8m7"] == [8, 16, 32]
+            assert plan[f"{root}/kernels/plan/family"] == "deepseek_v41"
+            assert plan[f"{root}/kernels/plan/image"] == "sm80"
+            assert plan[f"{root}/kernels/plan/execution"] == "native"
+        assert plan[f"{graph}/accumulator"] == "float32/e8m23"
+        selection = plan[f"{graph}/shapes/selection"]
+        used = [json.loads(line.removeprefix("projection-selection ")) for line in output.read_text().splitlines()
+                if line.startswith("projection-selection ")]
+        assert used == [selection], (minimum, used, selection)
+        assert plan[f"{graph}/shapes/qualified"] == (minimum == "auto" and bool(selection))
+        if isinstance(minimum, int):
+            assert not selection
+            assert plan[f"{graph}/multiply/float16/e8m7"] == ([8, 16, 32] if minimum == 8 else [])
+        return read_trials(output), devices, selection
 
     original = configuration()
     assert original[threshold] == "auto"
-    command = ["cargo", "test", "--release", "--locked", "--lib", "inference::tests::fixed_batch_throughput",
-               "--", "--ignored", "--exact", "--nocapture"]
-    runs = []
-    placements = []
-    try:
-        for minimum in (0, "trial" if evaluate else 8):
-            configure(minimum)
-            output = directory / f"minimum-{minimum}.log"
-            with output.open("xb") as stream:
-                result = subprocess.run(command, env={**os.environ, "DEEPX_INFER_BENCHMARK_STORE": str(store)},
-                                        stdout=stream, stderr=subprocess.STDOUT)
-            output.with_suffix(".exit").write_text(str(result.returncode))
-            result.check_returncode()
-            plan = json.loads(subprocess.check_output([binary, "kernel-plan", store]))
-            output.with_suffix(".json").write_text(json.dumps(plan, indent=2))
-            devices = plan["/execution/devices"]
-            placements.append(devices)
-            assert len(set(devices)) == len(devices) == 8 and devices == placements[0]
-            for identity in devices:
-                root = f"/device/cuda/{identity}"
-                assert plan[f"{root}/compute/capability"] == 80
-                assert plan[f"{root}/kernels/projections/float8/e4m3/float16/e8m7"] == [8, 16, 32]
-            graph = "/execution/graphs/projections/float8/e4m3"
-            assert plan[f"{graph}/accumulator"] == "float32/e8m23"
-            runs.append(read_trials(output))
-            selected = plan[f"{graph}/shapes/selection"]
-            if minimum == "trial":
-                assert not plan[f"{graph}/shapes/qualified"]
-                assert all(row["different_elements"] == 0 and row["speedup"] > 1 for row in selected)
-            else:
-                assert not selected
-                assert plan[f"{graph}/multiply/float16/e8m7"] == ([8, 16, 32] if minimum == 8 else [])
-            if evaluate and minimum == 0:
-                evidence = directory / "projections.jsonl"
-                with evidence.open("xb") as stream:
-                    subprocess.run([sys.executable, Path(__file__).with_name("deepseek_tensor_core.py"),
-                                    "--calibrate", *devices], stdout=stream, check=True)
-                record(dict(devices=devices, measurements=measurements(evidence, devices), trials=[]))
-        summary = compare(*runs)
-        (directory / "summary.json").write_text(json.dumps(summary, indent=2))
-        if calibrate:
-            record(summary)
-    finally:
-        configure(original[threshold])
+    baseline, devices, _ = sweep(0)
+    evaluate = trial or calibrate
+    if evaluate:
+        evidence = directory / "projections.jsonl"
+        with evidence.open("xb") as stream:
+            subprocess.run([sys.executable, Path(__file__).with_name("deepseek_tensor_core.py"),
+                            "--calibrate", *devices], stdout=stream, check=True)
+        samples = measurements(evidence, devices)
+        record("measurements.json", dict(devices=devices, measurements=samples))
+    candidate, placement, selection = sweep("trial" if evaluate else 8)
+    assert placement == devices
+    if evaluate:
+        assert selection and any(row["minimum"] for row in selection), "no Tensor Core candidates measured"
+    summary = compare(baseline, candidate)
+    (directory / "summary.json").write_text(json.dumps(summary, indent=2))
     for row in summary:
         print(json.dumps(row), flush=True)
-    assert not any(row["token_differences"] for row in summary), "generated token mismatch"
+    if calibrate:
+        record("validation.json", dict(devices=devices, selection=selection, trials=summary))
+        verified, placement, active = sweep("auto")
+        assert placement == devices
+        passed = {row["batch"] for row in summary if row["token_differences"] == 0
+                  and row["decode_speedup"] > 1 and row["speedup"] > 1}
+        assert active == [row for row in selection if row["batch"] in passed]
+        replay = compare(baseline, verified)
+        (directory / "replay.json").write_text(json.dumps(replay, indent=2))
+        assert not any(row["token_differences"] for row in replay), "auto replay token mismatch"
+    assert configuration() == original
+    assert not any(row["token_differences"] for row in summary), "trial token mismatch"
 
 
 if __name__ == "__main__":

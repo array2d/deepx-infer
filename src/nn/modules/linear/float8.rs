@@ -3,7 +3,7 @@ use crate::storage::{
     Store,
     cuda_memory::{self, DeviceBuffer, check},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
 pub(crate) use crate::rwkernel::project_grouped_float8;
@@ -11,9 +11,7 @@ pub(crate) use crate::rwkernel::project_grouped_float8;
 pub const MINIMUM: &str = "/inference/device/projections/float8/e4m3/tensor_core/minimum_batch";
 const DEVICES: &str = "/execution/devices";
 const GRAPH: &str = "/execution/graphs/projections/float8/e4m3";
-const CANDIDATES: &str = "/execution/benchmarks/projections/float8/e4m3/candidates";
-const BENCHMARK: &str = "/execution/benchmarks/projections/float8/e4m3/validation";
-const TILES: [i32; 3] = [8, 16, 32];
+const TILES: [u8; 3] = [8, 16, 32];
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,7 +33,7 @@ fn parse(value: &str) -> Result<Policy> {
 
 pub(crate) fn configure(store: &mut Store, value: &str) -> Result<()> {
     parse(value)?;
-    store.write(MINIMUM, value.as_bytes())
+    store_bytes(store, MINIMUM, value.as_bytes(), "[]char/utf8")
 }
 
 fn requested(store: &mut Store) -> Result<Policy> {
@@ -94,7 +92,7 @@ fn probe(family: &'static str, device: i32) -> Result<KernelPlan> {
     }
     if plan.supports_bfloat16() {
         for batch in TILES {
-            verify(batch, 8)?;
+            verify(batch.into(), 8)?;
         }
     }
     Ok(plan)
@@ -112,27 +110,102 @@ struct Trial {
     speedup: f64,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) const BATCHES: [usize; 11] = [1, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32];
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+struct Selection {
+    rows: u32,
+    columns: u32,
+    groups: u32,
+    batch: u32,
+    minimum: u32,
+    narrow_tile: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static USED: std::cell::RefCell<std::collections::BTreeSet<Selection>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn report_selection() {
+    USED.with_borrow(|selected| println!("projection-selection {}", json!(selected)));
+}
+
+impl Selection {
+    fn shape(&self) -> (usize, usize, usize, usize) {
+        (
+            self.rows as usize,
+            self.columns as usize,
+            self.groups as usize,
+            self.batch as usize,
+        )
+    }
+}
+
+#[derive(serde::Deserialize)]
 struct Measurement {
-    rows: usize,
-    columns: usize,
-    groups: usize,
-    batch: usize,
-    narrow_tile: i32,
+    #[serde(flatten)]
+    selection: Selection,
     different_elements: usize,
+    relative_error: f64,
+    maximum_error_ratio: f64,
     speedup: f64,
 }
 
 impl Measurement {
-    fn shape(&self) -> (usize, usize, usize, usize) {
-        (self.rows, self.columns, self.groups, self.batch)
+    fn eligible(&self) -> Result<bool> {
+        let choice = self.selection;
+        let (rows, columns, groups, batch) = choice.shape();
+        ensure!(
+            groups > 0
+                && rows > 0
+                && rows.is_multiple_of(32 * groups)
+                && columns > 0
+                && columns.is_multiple_of(256)
+                && BATCHES.contains(&batch)
+                && self.different_elements <= rows * batch
+                && self.speedup > 0.0,
+            "invalid projection measurement"
+        );
+        let accurate = match (choice.minimum, choice.narrow_tile) {
+            (8 | 16 | 32, 0) if choice.batch >= choice.minimum => {
+                (0.0..=0.006).contains(&self.relative_error)
+                    && (0.0..=0.01).contains(&self.maximum_error_ratio)
+            }
+            (0, 1 | 4 | 8)
+                if matches!(
+                    choice.shape(),
+                    (640, 8192, 1, 1 | 8) | (1024, 4096, 1, 1 | 16)
+                ) && choice.batch.is_multiple_of(choice.narrow_tile) =>
+            {
+                self.different_elements == 0
+            }
+            _ => anyhow::bail!("invalid projection kernel"),
+        };
+        Ok(accurate && self.speedup > 1.0)
     }
+}
+
+#[derive(serde::Deserialize)]
+struct Measurements {
+    devices: Vec<String>,
+    measurements: Vec<Measurement>,
+}
+
+#[derive(serde::Deserialize)]
+struct Validation {
+    devices: Vec<String>,
+    selection: Vec<Selection>,
+    trials: Vec<Trial>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Plan {
     minimum: i32,
-    selected: Vec<Measurement>,
+    selected: Vec<Selection>,
 }
 
 impl Plan {
@@ -145,14 +218,97 @@ impl Plan {
     ) -> (i32, i32) {
         match self
             .selected
-            .binary_search_by_key(&(rows, columns, groups, batch), Measurement::shape)
-            .ok()
-            .map(|index| &self.selected[index])
+            .binary_search_by_key(&(rows, columns, groups, batch), Selection::shape)
         {
-            Some(sample) if sample.narrow_tile == 0 => (8, 0),
-            Some(sample) => (0, sample.narrow_tile),
-            None => (self.minimum, 0),
+            Ok(index) => {
+                let choice = self.selected[index];
+                #[cfg(test)]
+                USED.with_borrow_mut(|used| used.insert(choice));
+                (choice.minimum as i32, choice.narrow_tile as i32)
+            }
+            Err(_) => (self.minimum, 0),
         }
+    }
+
+    fn candidates(measurements: &[Measurement]) -> Result<Self> {
+        let mut best = std::collections::BTreeMap::new();
+        for sample in measurements {
+            if sample.eligible()? {
+                best.entry(sample.selection.shape())
+                    .and_modify(|winner: &mut &Measurement| {
+                        if sample.speedup > winner.speedup {
+                            *winner = sample;
+                        }
+                    })
+                    .or_insert(sample);
+            }
+        }
+        Ok(Self {
+            minimum: 0,
+            selected: best.into_values().map(|sample| sample.selection).collect(),
+        })
+    }
+
+    fn validate(&mut self, report: Validation) -> Result<()> {
+        ensure!(
+            report.selection == self.selected,
+            "validation plan mismatch"
+        );
+        ensure!(
+            report.trials.iter().map(|trial| trial.batch).eq(BATCHES),
+            "incomplete batch sweep"
+        );
+        self.selected.retain(|choice| {
+            report.trials.iter().any(|trial| {
+                trial.batch == choice.batch as usize
+                    && trial.token_differences == 0
+                    && trial.speedup > 1.0
+                    && trial.decode_speedup > 1.0
+            })
+        });
+        Ok(())
+    }
+
+    fn publish(&self, store: &mut Store, key: &str) -> Result<()> {
+        let records: Vec<_> = self
+            .selected
+            .iter()
+            .map(|s| {
+                [
+                    s.rows,
+                    s.columns,
+                    s.groups,
+                    s.batch,
+                    s.minimum,
+                    s.narrow_tile,
+                ]
+            })
+            .collect();
+        store_bytes(store, key, bytemuck::cast_slice(&records), "[][6]uint32")
+    }
+
+    fn read(store: &mut Store, key: &str) -> Result<Self> {
+        let (records, tail) = store.read(key)?.as_chunks::<{ size_of::<[u32; 6]>() }>();
+        ensure!(tail.is_empty(), "invalid projection table");
+        let selected = records
+            .iter()
+            .map(|record| {
+                let [rows, columns, groups, batch, minimum, narrow_tile] =
+                    bytemuck::pod_read_unaligned::<[u32; 6]>(record);
+                Selection {
+                    rows,
+                    columns,
+                    groups,
+                    batch,
+                    minimum,
+                    narrow_tile,
+                }
+            })
+            .collect();
+        Ok(Self {
+            minimum: 0,
+            selected,
+        })
     }
 
     #[cfg(test)]
@@ -164,14 +320,13 @@ impl Plan {
             (1024, 4096, 16, 8),
         ]
         .into_iter()
-        .map(|(rows, columns, batch, narrow_tile)| Measurement {
+        .map(|(rows, columns, batch, narrow_tile)| Selection {
             rows,
             columns,
             groups: 1,
             batch,
+            minimum: 0,
             narrow_tile,
-            different_elements: 0,
-            speedup: 1.2,
         })
         .collect();
         Self {
@@ -188,116 +343,83 @@ impl Plan {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Benchmark {
-    devices: Vec<String>,
-    measurements: Vec<Measurement>,
-    trials: Vec<Trial>,
-}
-
-impl Benchmark {
-    fn select(&self) -> Plan {
-        let mut selected = std::collections::BTreeMap::new();
-        for sample in self
-            .measurements
-            .iter()
-            .filter(|sample| sample.different_elements == 0 && sample.speedup > 1.0)
-        {
-            let best = selected.entry(sample.shape()).or_insert(sample);
-            if sample.speedup > best.speedup {
-                *best = sample;
-            }
-        }
-        Plan {
-            minimum: 0,
-            selected: selected.into_values().cloned().collect(),
+fn profile(store: &mut Store, devices: &[String]) -> Result<String> {
+    let mut path = String::from("/execution/benchmarks/projections/float8/e4m3/deepseek_v41");
+    for identity in devices {
+        let root = format!("/device/cuda/{identity}/kernels/plan");
+        path.push('/');
+        path.push_str(identity);
+        for field in ["architecture", "image"] {
+            path.push('-');
+            path.push_str(std::str::from_utf8(
+                store.read(&format!("{root}/{field}"))?,
+            )?);
         }
     }
-
-    fn qualifies(&self, plan: &Plan) -> bool {
-        !plan.selected.is_empty()
-            && self
-                .trials
-                .iter()
-                .map(|trial| trial.batch)
-                .eq([1, 4, 8, 9, 16, 24, 32])
-            && self.trials.iter().all(|trial| {
-                let affected = plan
-                    .selected
-                    .iter()
-                    .any(|sample| sample.batch == trial.batch);
-                trial.token_differences == 0
-                    && (!affected || (trial.speedup > 1.0 && trial.decode_speedup > 1.0))
-            })
-    }
+    Ok(path)
 }
 
 pub fn record_benchmark(store: &mut Store, data: &[u8]) -> Result<()> {
     let _guard = store.lock("inference")?;
-    let devices: Vec<String> = serde_json::from_slice(store.read(DEVICES)?)?;
-    let (key, benchmark) = match requested(store)? {
+    let devices = identities(store)?;
+    let root = profile(store, &devices)?;
+    let candidates = format!("{root}/candidates");
+    match requested(store)? {
         Policy::Minimum(0) => {
-            let benchmark: Benchmark = serde_json::from_slice(data)?;
+            let input: Measurements = serde_json::from_slice(data)?;
             ensure!(
-                benchmark.trials.is_empty() && !benchmark.measurements.is_empty(),
-                "expected projection measurements"
+                input.devices == devices && !input.measurements.is_empty(),
+                "expected matching projection measurements"
             );
-            for sample in &benchmark.measurements {
-                ensure!(
-                    match sample.narrow_tile {
-                        0 => matches!(sample.batch, 8 | 9 | 16 | 24 | 32),
-                        1 | 4 | 8 =>
-                            matches!(
-                                sample.shape(),
-                                (640, 8192, 1, 1 | 8) | (1024, 4096, 1, 1 | 16)
-                            ) && sample.batch.is_multiple_of(sample.narrow_tile as usize),
-                        _ => false,
-                    },
-                    "invalid projection measurement"
-                );
-            }
-            (CANDIDATES, benchmark)
+            Plan::candidates(&input.measurements)?.publish(store, &candidates)
         }
         Policy::Trial => {
-            let mut benchmark: Benchmark = serde_json::from_slice(store.read(CANDIDATES)?)?;
-            benchmark.trials = serde_json::from_slice(data)?;
-            (BENCHMARK, benchmark)
+            let validation: Validation = serde_json::from_slice(data)?;
+            ensure!(validation.devices == devices, "benchmark device mismatch");
+            let mut plan = Plan::read(store, &candidates)?;
+            plan.validate(validation)?;
+            plan.publish(store, &format!("{root}/validated"))
         }
         _ => anyhow::bail!("record operator timings at minimum 0 and model results in trial mode"),
-    };
-    ensure!(benchmark.devices == devices, "benchmark device mismatch");
-    store.write(key, &serde_json::to_vec(&benchmark)?)
+    }
 }
 
-fn select(
-    policy: Policy,
-    available: bool,
-    devices: &[String],
-    benchmark: Option<Benchmark>,
-) -> Result<(Plan, bool)> {
+fn select(store: &mut Store, policy: Policy, available: bool, devices: &[String]) -> Result<Plan> {
     match policy {
         Policy::Minimum(minimum) => {
             ensure!(
                 minimum == 0 || available,
                 "Float16 E8M7 tensor cores required on every participating device"
             );
-            Ok((Plan::forced(minimum), false))
+            Ok(Plan::forced(minimum))
         }
-        Policy::Trial | Policy::Auto => {
-            let measured = benchmark.filter(|result| available && result.devices == devices);
-            if policy == Policy::Trial {
-                let candidate = measured.context("missing matching projection measurements")?;
-                return Ok((candidate.select(), false));
+        Policy::Trial => {
+            ensure!(available, "trial requires Float16 E8M7 tensor cores");
+            let root = profile(store, devices)?;
+            Plan::read(store, &format!("{root}/candidates"))
+        }
+        Policy::Auto => {
+            let key = format!("{}/validated", profile(store, devices)?);
+            if available && store.contains(&key)? {
+                return Plan::read(store, &key);
             }
-            if let Some(result) = measured {
-                let plan = result.select();
-                if result.qualifies(&plan) {
-                    return Ok((plan, true));
-                }
-            }
-            Ok((Plan::default(), false))
+            Ok(Plan::default())
         }
     }
+}
+
+fn store_bytes(store: &mut Store, key: &str, value: &[u8], kind: &str) -> Result<()> {
+    store
+        .allocate_typed(key, value.len(), kind)?
+        .copy_from_slice(value);
+    Ok(())
+}
+
+fn identities(store: &mut Store) -> Result<Vec<String>> {
+    Ok(std::str::from_utf8(store.read(DEVICES)?)?
+        .split('\0')
+        .map(str::to_owned)
+        .collect())
 }
 
 fn publish(store: &mut Store, measured: Vec<KernelPlan>) -> Result<Vec<String>> {
@@ -306,23 +428,32 @@ fn publish(store: &mut Store, measured: Vec<KernelPlan>) -> Result<Vec<String>> 
         plan.publish(store)?;
         let identity = &plan.identity;
         let device = format!("/device/cuda/{identity}");
-        store.write(
+        store_bytes(
+            store,
             &format!("{device}/compute/capability"),
-            &serde_json::to_vec(&plan.capability)?,
+            &plan.capability.to_le_bytes(),
+            "int32",
         )?;
-        store.write(&tiles(identity, "float32/e8m23"), b"[1,2,3,4,5,6,7,8,9]")?;
-        let verified: &[i32] = if plan.supports_bfloat16() {
+        store_bytes(
+            store,
+            &tiles(identity, "float32/e8m23"),
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+            "[]uint8",
+        )?;
+        let verified: &[u8] = if plan.supports_bfloat16() {
             &TILES
         } else {
             &[]
         };
-        store.write(
-            &tiles(identity, "float16/e8m7"),
-            &serde_json::to_vec(verified)?,
-        )?;
+        store_bytes(store, &tiles(identity, "float16/e8m7"), verified, "[]uint8")?;
         identities.push(plan.identity);
     }
-    store.write(DEVICES, &serde_json::to_vec(&identities)?)?;
+    store_bytes(
+        store,
+        DEVICES,
+        identities.join("\0").as_bytes(),
+        "[]char/utf8",
+    )?;
     Ok(identities)
 }
 
@@ -334,6 +465,10 @@ pub(crate) fn detect_current(store: &mut Store, family: &'static str) -> Result<
 }
 
 pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<Plan> {
+    let mut private = std::env::var_os("DEEPX_INFER_PROJECTION_STORE")
+        .map(|path| Store::open(std::path::Path::new(&path)))
+        .transpose()?;
+    let store = private.as_mut().unwrap_or(store);
     let measured = devices
         .iter()
         .copied()
@@ -344,88 +479,85 @@ pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<Plan> {
     let available = measured.iter().all(KernelPlan::supports_bfloat16);
     let identities = publish(store, measured)?;
     let policy = requested(store)?;
-    let key = if policy == Policy::Trial {
-        CANDIDATES
-    } else {
-        BENCHMARK
-    };
-    let benchmark = store
-        .contains(key)?
-        .then(|| -> Result<Benchmark> { Ok(serde_json::from_slice(store.read(key)?)?) })
-        .transpose()?;
-    let (plan, qualified) = select(policy, available, &identities, benchmark)?;
-    let tensor = plan
-        .selected
-        .iter()
-        .filter(|sample| sample.narrow_tile == 0);
-    let selected: Vec<i32> = TILES
+    let plan = select(store, policy, available, &identities)?;
+    let qualified = policy == Policy::Auto && !plan.selected.is_empty();
+    let selected: Vec<u8> = TILES
         .into_iter()
         .filter(|&tile| {
-            (plan.minimum > 0 && tile >= plan.minimum)
-                || tensor
-                    .clone()
-                    .any(|sample| sample.batch & tile as usize != 0)
+            (plan.minimum > 0 && i32::from(tile) >= plan.minimum)
+                || plan.selected.iter().any(|sample| {
+                    sample.minimum > 0
+                        && u32::from(tile) >= sample.minimum
+                        && sample.batch & u32::from(tile) != 0
+                })
         })
         .collect();
-    store.write(
-        &format!("{GRAPH}/tensor_core/qualified"),
-        &serde_json::to_vec(&(qualified && !selected.is_empty()))?,
+    for (name, value) in [
+        ("tensor_core", qualified && !selected.is_empty()),
+        ("shapes", qualified),
+    ] {
+        store_bytes(
+            store,
+            &format!("{GRAPH}/{name}/qualified"),
+            &[u8::from(value)],
+            "bool",
+        )?;
+    }
+    plan.publish(store, &format!("{GRAPH}/shapes/selection"))?;
+    store_bytes(
+        store,
+        &format!("{GRAPH}/accumulator"),
+        b"float32/e8m23",
+        "[]char/utf8",
     )?;
-    store.write(
-        &format!("{GRAPH}/shapes/qualified"),
-        &serde_json::to_vec(&qualified)?,
-    )?;
-    store.write(
-        &format!("{GRAPH}/shapes/selection"),
-        &serde_json::to_vec(&plan.selected)?,
-    )?;
-    store.write(&format!("{GRAPH}/accumulator"), br#""float32/e8m23""#)?;
-    store.write(
+    store_bytes(
+        store,
         &format!("{GRAPH}/multiply/float16/e8m7"),
-        &serde_json::to_vec(&selected)?,
+        &selected,
+        "[]uint8",
     )?;
-    store.write(
+    let scalar: &[u8] = if plan.minimum == 8 {
+        &[1, 2, 3, 4, 5, 6, 7]
+    } else {
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9]
+    };
+    store_bytes(
+        store,
         &format!("{GRAPH}/multiply/float32/e8m23"),
-        if plan.minimum == 8 {
-            b"[1,2,3,4,5,6,7]"
-        } else {
-            b"[1,2,3,4,5,6,7,8,9]"
-        },
+        scalar,
+        "[]uint8",
     )?;
     Ok(plan)
 }
 
 pub fn snapshot(store: &mut Store) -> Result<Value> {
     let _guard = store.lock("inference")?;
-    let identities: Vec<String> = serde_json::from_slice(store.read(DEVICES)?)?;
-    let has_graph = store.contains(&format!("{GRAPH}/accumulator"))?;
+    let devices = identities(store)?;
     let mut values = json!({});
-    let mut collect = |key: String| -> Result<()> {
-        values[&key] = serde_json::from_slice(store.read(&key)?)?;
-        Ok(())
-    };
-    collect(DEVICES.into())?;
-    for identity in &identities {
-        collect(format!("/device/cuda/{identity}/compute/capability"))?;
+    values[DEVICES] = json!(devices);
+    for identity in devices {
+        let key = format!("/device/cuda/{identity}/compute/capability");
+        values[&key] = json!(i32::from_le_bytes(store.read(&key)?.try_into()?));
         for format in ["float32/e8m23", "float16/e8m7"] {
-            collect(tiles(identity, format))?;
+            let key = tiles(&identity, format);
+            values[&key] = json!(store.read(&key)?);
         }
-    }
-    if has_graph {
-        for key in [
-            "accumulator",
-            "shapes/qualified",
-            "shapes/selection",
-            "tensor_core/qualified",
-            "multiply/float16/e8m7",
-            "multiply/float32/e8m23",
-        ] {
-            collect(format!("{GRAPH}/{key}"))?;
-        }
-    }
-    for identity in identities {
         for key in store.children(&format!("/device/cuda/{identity}/kernels/plan/"))? {
             values[&key] = Value::String(std::str::from_utf8(store.read(&key)?)?.to_owned());
+        }
+    }
+    let key = format!("{GRAPH}/accumulator");
+    if store.contains(&key)? {
+        values[&key] = json!(std::str::from_utf8(store.read(&key)?)?);
+        for name in ["tensor_core", "shapes"] {
+            let key = format!("{GRAPH}/{name}/qualified");
+            values[&key] = json!(store.read(&key)? == [1]);
+        }
+        let key = format!("{GRAPH}/shapes/selection");
+        values[&key] = json!(Plan::read(store, &key)?.selected);
+        for format in ["float32/e8m23", "float16/e8m7"] {
+            let key = format!("{GRAPH}/multiply/{format}");
+            values[&key] = json!(store.read(&key)?);
         }
     }
     Ok(values)
@@ -434,60 +566,84 @@ pub fn snapshot(store: &mut Store) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn benchmark(identity: &str) -> Result<Benchmark> {
-        let mut benchmark: Benchmark = serde_json::from_value(json!({
-            "devices": [identity],
-            "measurements": [
-                {"rows":640,"columns":8192,"groups":1,"batch":8,"narrow_tile":4,"different_elements":0,"speedup":1.2},
-                {"rows":640,"columns":8192,"groups":1,"batch":8,"narrow_tile":0,"different_elements":1,"speedup":1.5},
-                {"rows":512,"columns":5120,"groups":1,"batch":8,"narrow_tile":0,"different_elements":0,"speedup":1.1},
-                {"rows":512,"columns":5120,"groups":1,"batch":16,"narrow_tile":0,"different_elements":0,"speedup":0.9}
-            ],
-            "trials": []
-        }))?;
-        benchmark.trials = [1, 4, 8, 9, 16, 24, 32]
-            .into_iter()
-            .map(|batch| Trial {
+
+    fn sample(rows: u32, batch: u32, speedup: f64) -> Measurement {
+        Measurement {
+            selection: Selection {
+                rows,
+                columns: 1280,
+                groups: 1,
                 batch,
-                token_differences: 0,
-                speedup: 1.1,
-                decode_speedup: 1.1,
-            })
-            .collect();
-        Ok(benchmark)
+                minimum: 8,
+                narrow_tile: 0,
+            },
+            different_elements: 89,
+            relative_error: 0.0003,
+            maximum_error_ratio: 0.008,
+            speedup,
+        }
+    }
+
+    fn validation(plan: &Plan) -> Validation {
+        Validation {
+            devices: vec!["first".into()],
+            selection: plan.selected.clone(),
+            trials: BATCHES
+                .into_iter()
+                .map(|batch| Trial {
+                    batch,
+                    token_differences: 0,
+                    speedup: 1.1,
+                    decode_speedup: 1.1,
+                })
+                .collect(),
+        }
     }
 
     #[test]
-    fn shape_selection_requires_exact_outputs_and_model_gain() -> Result<()> {
-        let devices = ["first".to_string()];
-        let mut result = benchmark("first")?;
-        let plan = result.select();
-        assert_eq!(plan.kernel(640, 8192, 1, 8), (0, 4));
-        assert_eq!(plan.kernel(512, 5120, 1, 8), (8, 0));
-        assert_eq!(plan.kernel(512, 5120, 1, 16), (0, 0));
-        assert_eq!(plan.kernel(512, 5120, 8, 8), (0, 0));
-        assert!(result.qualifies(&plan));
-        result.trials[4].token_differences = 16;
-        assert!(!result.qualifies(&plan));
-        result.trials[4].token_differences = 0;
-        result.trials[2].decode_speedup = 0.88;
-        assert!(!result.qualifies(&plan));
-        result.trials[2].decode_speedup = 1.1;
-        result.trials.pop();
-        assert!(!result.qualifies(&plan));
-        for (available, identity) in [(false, "first"), (true, "other")] {
-            let choose = |policy| select(policy, available, &devices, Some(benchmark(identity)?));
-            assert!(!choose(Policy::Auto)?.1);
-            assert!(choose(Policy::Trial).is_err());
+    fn filter_measurements_and_validate_each_batch() -> Result<()> {
+        let mut relative = sample(4096, 15, 1.5);
+        relative.relative_error = 0.0061;
+        let mut maximum = sample(4096, 17, 1.5);
+        maximum.maximum_error_ratio = 0.0101;
+        let mut tail = sample(4096, 24, 1.45);
+        tail.selection.minimum = 16;
+        let mut plan = Plan::candidates(&[
+            sample(4096, 8, 1.08),
+            sample(4096, 9, 0.80),
+            sample(32768, 9, 1.56),
+            sample(4096, 16, 1.88),
+            sample(4096, 24, 1.32),
+            tail,
+            sample(4096, 32, 2.69),
+            relative,
+            maximum,
+        ])?;
+        assert_eq!(plan.selected.len(), 5);
+        assert_eq!(plan.kernel(4096, 1280, 1, 24), (16, 0));
+        assert_eq!(plan.kernel(4096, 1280, 1, 9), (0, 0));
+        assert_eq!(plan.kernel(32768, 1280, 1, 9), (8, 0));
+        assert_eq!(plan.kernel(4096, 1280, 2, 16), (0, 0));
+        assert_eq!(plan.kernel(4096, 1280, 1, 31), (0, 0));
+        let mut partial = validation(&plan);
+        partial.trials.pop();
+        assert!(plan.validate(partial).is_err());
+        let mut stale = validation(&plan);
+        stale.selection.pop();
+        assert!(plan.validate(stale).is_err());
+        let mut report = validation(&plan);
+        for trial in &mut report.trials {
+            match trial.batch {
+                8 => trial.speedup = 0.97,
+                9 => trial.decode_speedup = 1.0,
+                24 => trial.token_differences = 1,
+                _ => (),
+            }
         }
-        for tile in TILES {
-            assert!(select(Policy::Minimum(tile), false, &devices, None).is_err());
-            assert_eq!(
-                select(Policy::Minimum(tile), true, &devices, None)?
-                    .0
-                    .minimum,
-                tile
-            );
+        plan.validate(report)?;
+        assert_eq!(plan.selected.len(), 2);
+        for batch in [16, 32] {
+            assert_eq!(plan.kernel(4096, 1280, 1, batch), (8, 0));
         }
         Ok(())
     }
@@ -499,25 +655,46 @@ mod tests {
         configure(&mut store, "0")?;
         assert_eq!(bind(&mut store, &[0])?.minimum, 0);
         assert!(configure(&mut store, "7").is_err());
-        assert_eq!(policy(&mut store)?, 0);
-        let identity = cuda_memory::identity(0)?;
+        let devices = identities(&mut store)?;
         let capability = cuda_memory::compute_capability(0)?;
-        let mut benchmark = benchmark(&identity)?;
-        let trials = std::mem::take(&mut benchmark.trials);
-        record_benchmark(&mut store, &serde_json::to_vec(&benchmark)?)?;
-        configure(&mut store, "auto")?;
-        assert!(bind(&mut store, &[0])?.selected.is_empty());
+        let data = json!({"devices":devices,"measurements":[
+            {"rows":640,"columns":8192,"groups":1,"batch":8,"minimum":0,"narrow_tile":4,"different_elements":0,"relative_error":0,"maximum_error_ratio":0,"speedup":1.2},
+            {"rows":640,"columns":8192,"groups":1,"batch":8,"minimum":8,"narrow_tile":0,"different_elements":5,"relative_error":0.001,"maximum_error_ratio":0.005,"speedup":1.1},
+            {"rows":4096,"columns":1280,"groups":1,"batch":16,"minimum":8,"narrow_tile":0,"different_elements":89,"relative_error":0.0003,"maximum_error_ratio":0.008,"speedup":1.88}
+        ]});
+        record_benchmark(&mut store, &serde_json::to_vec(&data)?)?;
+        let trial = select(&mut store, Policy::Trial, true, &devices)?;
+        assert_eq!(trial.kernel(640, 8192, 1, 8), (0, 4));
+        assert!(select(&mut store, Policy::Trial, false, &devices).is_err());
+        assert!(
+            select(&mut store, Policy::Auto, true, &devices)?
+                .selected
+                .is_empty()
+        );
         configure(&mut store, "trial")?;
-        assert_eq!(policy(&mut store)?, "trial");
-        record_benchmark(&mut store, &serde_json::to_vec(&trials)?)?;
+        let report = json!({"devices":devices,"selection":trial.selected,"trials":validation(&trial).trials});
+        record_benchmark(&mut store, &serde_json::to_vec(&report)?)?;
+        assert!(
+            select(&mut store, Policy::Auto, true, &vec![devices[0].clone(); 8])?
+                .selected
+                .is_empty()
+        );
+        for tile in TILES {
+            assert!(select(&mut store, Policy::Minimum(tile.into()), false, &devices).is_err());
+        }
         configure(&mut store, "auto")?;
-        let plan = bind(&mut store, &[0])?;
-        assert_eq!(plan.selected.len(), if capability >= 80 { 2 } else { 0 });
         drop(store);
         let mut reopened = Store::open(directory.path())?;
+        assert_eq!(policy(&mut reopened)?, "auto");
+        assert_eq!(
+            select(&mut reopened, Policy::Auto, true, &devices)?.selected,
+            trial.selected
+        );
+        let plan = bind(&mut reopened, &[0])?;
+        assert_eq!(plan.selected.len(), if capability >= 80 { 2 } else { 0 });
         let snapshot = snapshot(&mut reopened)?;
         assert_eq!(
-            snapshot[format!("/device/cuda/{identity}/compute/capability")],
+            snapshot[format!("/device/cuda/{}/compute/capability", devices[0])],
             capability
         );
         assert_eq!(
@@ -526,7 +703,7 @@ mod tests {
         );
         assert_eq!(
             snapshot[format!("{GRAPH}/shapes/selection")],
-            serde_json::to_value(plan.selected)?
+            json!(plan.selected)
         );
         Ok(())
     }

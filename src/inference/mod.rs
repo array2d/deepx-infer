@@ -401,7 +401,7 @@ mod tests {
         let path = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
         let mut engine = Engine::load(Store::open(std::path::Path::new(&path))?)?;
         let run = rand::random::<u64>();
-        for batch in [1, 4, 8, 9, 16, 24, 32] {
+        for batch in crate::nn::linear::float8::BATCHES {
             for trial in 0..4 {
                 let names: Vec<_> = (0..batch)
                     .map(|index| format!("throughput-{run}-{batch}-{trial}-{index}"))
@@ -413,6 +413,7 @@ mod tests {
                 result?;
             }
         }
+        crate::nn::linear::float8::report_selection();
         Ok(())
     }
 
