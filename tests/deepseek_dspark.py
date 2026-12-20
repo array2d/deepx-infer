@@ -42,6 +42,37 @@ def fixture(source, directory):
                     file.write(b"\x80\x3f" * 256)
 
 
+def verify_history_storage(library, pages, records):
+    import torch
+    from deepseek_attention import quantized_keys
+    from deepseek_indexer import kernel, rotate
+    store = kernel(library, "normalize_and_store_draft_keys", 4, 2)
+    normalize = kernel(library, "normalize_projection", 2, 2)
+    requests = len(records)
+    positions = records[:, 1]
+    unique = positions.unique()
+    rotations = torch.empty(1048576, 32, 2, device="cuda")
+    angles = torch.randn(len(unique), 32, device="cuda")
+    rotations[unique] = torch.stack((angles.sin(), angles.cos()), -1)
+    expected = pages.clone()
+    active = torch.arange(requests, device="cuda")
+    library.set_reduction_order.restype = None
+    for ordered in (1, 0):
+        library.set_reduction_order(ordered)
+        for layer in range(3):
+            source = torch.randn(requests, 512, device="cuda")
+            gain = torch.randn(512, device="cuda").bfloat16().float()
+            reference = source.clone()
+            normalize(reference, gain, requests, 512)
+            rotate(reference, rotations[positions])
+            selected = active[active % 3 != layer]
+            addresses = records[:, 0].masked_fill(active % 3 == layer, 0)
+            destinations = torch.stack((addresses, positions), 1)
+            expected[selected, layer, positions[selected] % 256] = quantized_keys(reference)[selected].bfloat16()
+            store(source, gain, rotations, destinations, requests, layer)
+            assert torch.equal(pages.view(torch.int16), expected.view(torch.int16))
+
+
 def verify_history(library, requests):
     import torch
     from deepseek_attention import quantized_keys
@@ -49,10 +80,10 @@ def verify_history(library, requests):
     pack = kernel(library, "pack_draft_history", 5, 3)
     attend = kernel(library, "attend_draft_queries", 5, 2)
     reference = kernel(library, "attend_shared", 4, 1)
-    store = kernel(library, "store_draft_keys", 2, 2)
     pages = torch.randn(requests, 3, 256, 512, dtype=torch.bfloat16, device="cuda")
     records = torch.tensor([[page.data_ptr(), (0, 1, 127, 128, 129, 255, 256, 1048575)[index % 8], 0]
                             for index, page in enumerate(pages)], dtype=torch.int64, device="cuda")
+    verify_history_storage(library, pages, records)
     history = torch.zeros(5, requests, 641, dtype=torch.int64, device="cuda")
     rows = requests * 5
     angles = torch.randn(rows, 32, device="cuda")
@@ -65,7 +96,6 @@ def verify_history(library, requests):
         expanded = keys[sources]
         rotate(expanded, rotations)
         expected = quantized_keys(expanded).view_as(candidates)
-        store(expanded[:requests], records[:, :2].contiguous(), requests, layer)
         pack(records, history, keys, rotations, candidates, layer, requests, projected)
         assert torch.equal(candidates.float().view(torch.int32), expected.view(torch.int32))
         for count in ([1, 3, 5] if layer == 2 else [5]):
@@ -80,7 +110,6 @@ def verify_history(library, requests):
             assert torch.equal(result.view(torch.int32), original.view(torch.int32))
     for index, position in enumerate(records[:, 1].tolist()):
         window = pages[index, 2]
-        assert torch.equal(window[position % 256].float().view(torch.int32), expected[0, index].view(torch.int32))
         positions = sorted(range(max(0, position - 128), position), key=lambda row: row % 128)
         previous = [window[row % 256].data_ptr() for row in positions]
         pointers = previous + [sample[index].data_ptr() for sample in candidates]

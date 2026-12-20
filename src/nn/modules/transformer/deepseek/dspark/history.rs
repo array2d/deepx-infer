@@ -1,4 +1,4 @@
-use super::{DSpark, HEAD, LAYERS, TokenBlock, WIDTH, WINDOW, normalize, quantize};
+use super::{DSpark, HEAD, LAYERS, Recording, TokenBlock, WIDTH, WINDOW, normalize, quantize};
 use crate::{
     nn::modules::{activation::DeviceHistory, transformer::DraftHistory},
     storage::{
@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::Result;
 
-use crate::rwkernel::{capture_streams, rotate_heads, store_draft_keys};
+use crate::rwkernel::{capture_streams, normalize_and_store_draft_keys};
 
 pub(in super::super) struct History {
     records: DeviceBuffer<u64>,
@@ -65,29 +65,40 @@ impl History {
         }
         Ok(resized)
     }
+}
+
+impl DSpark {
+    pub(in super::super) const CAPTURE_START: usize = super::super::experts::LAYERS - LAYERS;
+
+    pub(in super::super) fn captures(block: &TokenBlock<'_>) -> bool {
+        block.configuration.speculative_tokens > 0 && block.remaining_prompt < WINDOW
+    }
 
     pub(in super::super) fn capture(
-        &self,
+        &mut self,
+        recording: &Recording,
         hidden: &DeviceBuffer,
+        angles: &DeviceBuffer,
         batch: usize,
         layer: usize,
     ) -> Result<()> {
         check(unsafe {
             capture_streams(
                 hidden.address,
-                self.captured.address,
+                self.history.captured.address,
                 batch.try_into()?,
                 layer.try_into()?,
             )
-        })
+        })?;
+        if layer + 1 == LAYERS {
+            let captured = recording.last();
+            self.update(batch, angles)?;
+            recording.resume(captured);
+        }
+        Ok(())
     }
-}
 
-impl DSpark {
-    pub(in super::super) fn captures(block: &TokenBlock<'_>) -> bool {
-        block.configuration.speculative_tokens > 0 && block.remaining_prompt < WINDOW
-    }
-    pub(in super::super) fn update(&mut self, batch: usize, angles: &DeviceBuffer) -> Result<()> {
+    fn update(&mut self, batch: usize, angles: &DeviceBuffer) -> Result<()> {
         let parameters = &self.parameters;
         let history = &mut self.history;
         parameters.project(
@@ -111,26 +122,11 @@ impl DSpark {
                 &mut history.keys,
                 batch,
             )?;
-            normalize(
-                &history.keys,
-                parameters.address(&format!("{root}.kv_norm.weight")),
-                batch,
-                HEAD,
-            )?;
             check(unsafe {
-                rotate_heads(
+                normalize_and_store_draft_keys(
                     history.keys.address,
+                    parameters.address(&format!("{root}.kv_norm.weight")),
                     angles.address,
-                    history.records.address,
-                    batch.try_into()?,
-                    1,
-                    1.,
-                    0,
-                )
-            })?;
-            check(unsafe {
-                store_draft_keys(
-                    history.keys.address,
                     history.records.address,
                     batch.try_into()?,
                     layer as i32,
@@ -162,11 +158,11 @@ fn synthetic_checkpoint() -> Result<()> {
         .records
         .host_mut(2)?
         .copy_from_slice(&[base, 0]);
-    let update = Graph::define(|_| {
+    let update = Graph::define(|recording| {
         for index in 0..LAYERS {
-            draft.history.capture(&hidden, 1, index)?;
+            draft.capture(recording, &hidden, &angles, 1, index)?;
         }
-        draft.update(1, &angles)
+        quantize(&hidden, 4 * WIDTH)
     })?;
     update.launch()?;
     assert_eq!(

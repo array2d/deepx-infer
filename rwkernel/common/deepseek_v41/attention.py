@@ -430,6 +430,18 @@ def compressed_lane(value: language.float32) -> language.bfloat16:
     return language.Cast("bfloat16", language.round(scaled / spacing) * spacing * scale)
 
 
+@language.macro
+def store_key_row(keys, gain, rotations, page, sample, position, layer, row, ordered):
+    factor = normalization_factor(keys, sample, 512, ordered)
+    for side in language.unroll(4):
+        channel = side * 128 + language.get_thread_binding()
+        value = language.alloc_local((1,), "float32")
+        value[0] = rounded(keys[sample, channel] * factor * gain[channel])
+        if channel >= 448:
+            value[0] = rotated_lane(value[0], rotations, position, channel, 1.0)
+        page[layer, row, channel] = language.Cast("bfloat16", quantized_lane(value[0]))
+
+
 def history_cache(indexed):
     @language.prim_func
     def cache_shared(
@@ -457,14 +469,7 @@ def history_cache(indexed):
                 table = language.make_tensor_from_addr(records[sample, 0], (language.ceildiv(length, page_rows),), "uint64")
                 page = language.make_tensor_from_addr(table[position // page_rows], (44, page_rows, 512), "bfloat16")
             if section == 0:
-                factor = normalization_factor(keys, sample, 512, ordered)
-                for side in language.unroll(4):
-                    channel = side * 128 + lane
-                    value = language.alloc_local((1,), "float32")
-                    value[0] = rounded(keys[sample, channel] * factor * gain[channel])
-                    if channel >= 448:
-                        value[0] = rotated_lane(value[0], rotations, position, channel, 1.0)
-                    page[layer, position % page_rows, channel] = language.Cast("bfloat16", quantized_lane(value[0]))
+                store_key_row(keys, gain, rotations, page, sample, position, layer, position % page_rows, ordered)
             else:
                 index = (section - 1) * 128 + lane
                 if write_compressed != 0 and index < 512:

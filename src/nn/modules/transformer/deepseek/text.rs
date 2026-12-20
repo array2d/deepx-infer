@@ -187,11 +187,13 @@ impl Decoder {
                 )?;
                 self.streams.inject(&work.input, &self.gates[index])?;
             }
-            if capture && layer >= LAYERS - 3 {
-                self.draft.as_ref().unwrap().history.capture(
+            if capture && layer >= DSpark::CAPTURE_START {
+                self.draft.as_mut().unwrap().capture(
+                    recording,
                     &self.streams.hidden,
+                    &self.attention.rotations,
                     batch,
-                    layer - (LAYERS - 3),
+                    layer - DSpark::CAPTURE_START,
                 )?;
             }
             for (branch, name) in ["attn", "ffn"].into_iter().enumerate() {
@@ -231,12 +233,6 @@ impl Decoder {
                 recording.join(&[coefficients, recording.last()])?;
                 self.streams.expand(update, next)?;
             }
-        }
-        if capture {
-            self.draft
-                .as_mut()
-                .unwrap()
-                .update(batch, &self.attention.rotations)?;
         }
         if scored > 0 {
             measure!("head");

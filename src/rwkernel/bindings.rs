@@ -281,6 +281,14 @@ bindings! {
         batch: i32,
     ) -> i32;
     fn mixing_squared_norm(hidden: *const f32, norms: *mut f32, batch: i32) -> i32;
+    fn normalize_and_store_draft_keys(
+        keys: *const f32,
+        gain: *const f32,
+        rotations: *const f32,
+        records: *const u64,
+        batch: i32,
+        layer: i32,
+    ) -> i32;
     fn normalize_projection(
         values: *mut f32,
         gain: *const f32,
@@ -531,7 +539,6 @@ bindings! {
         half_precision: i32,
         stream: Stream,
     ) -> i32;
-    fn store_draft_keys(keys: *const f32, records: *const u64, batch: i32, layer: i32) -> i32;
     fn sum_experts(
         partial: *const f32,
         indices: *const i32,

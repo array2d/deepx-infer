@@ -1,5 +1,5 @@
 import tilelang.language as language
-from .attention import cache_row_bytes, history_attention, normalize_row, rotated_lane
+from .attention import cache_row_bytes, history_attention, normalize_row, rotated_lane, store_key_row
 from .experts import quantized_lane, routing
 
 batch = language.dynamic("batch")
@@ -23,15 +23,17 @@ def capture_streams(
 @language.prim_func
 def store_draft_keys(
     keys: language.Tensor((batch, 512), "float32"),
+    gain: language.Tensor((512,), "float32"),
+    rotations: language.Tensor((1048576, 32, 2), "float32"),
     records: language.Tensor((batch, 2), "uint64"),
     layer: language.int32,
+    ordered: language.int32,
 ):
-    with language.Kernel(2, batch, threads=256) as (group, sample):
-        column = group * 256 + language.get_thread_binding()
+    with language.Kernel(batch, threads=128) as sample:
         if records[sample, 0] != 0:
             cache = language.make_tensor_from_addr(records[sample, 0], (3, 256, 512), "bfloat16")
-            row = language.Cast("int32", records[sample, 1]) % 256
-            cache[layer, row, column] = language.Cast("bfloat16", quantized_lane(keys[sample, column]))
+            position = language.Cast("int32", records[sample, 1])
+            store_key_row(keys, gain, rotations, cache, sample, position, layer, position % 256, ordered)
 
 
 requests = language.dynamic("requests")
@@ -212,8 +214,9 @@ dspark_launches = """
 extern "C" int capture_streams(const float* hidden, float* result, int batch, int layer) {
     return submit(capture_streams_kernel, dim3(20, batch), 256, 0, hidden, result, batch, layer);
 }
-extern "C" int store_draft_keys(const float* keys, const uint64_t* records, int batch, int layer) {
-    return submit(store_draft_keys_kernel, dim3(2, batch), 256, 0, keys, records, batch, layer);
+extern "C" int normalize_and_store_draft_keys(const float* keys, const float* gain, const float* rotations,
+                                             const uint64_t* records, int batch, int layer) {
+    return submit(store_draft_keys_kernel, batch, 128, reduction_storage(512), gain, keys, records, rotations, batch, layer, ordered_reduction);
 }
 extern "C" int begin_draft(const float* anchors, const float* noise, const uint64_t* metadata, uint32_t* tokens,
                            float* hidden, float* inputs, int requests) {
