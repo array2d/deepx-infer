@@ -291,18 +291,19 @@ bindings! {
         batch: i32,
         layer: i32,
     ) -> i32;
+    fn normalize_compressed_projection(
+        pairs: *const u64,
+        records: *const u64,
+        gain: *const f32,
+        result: *mut f32,
+        batch: i32,
+        source: i32,
+    ) -> i32;
     fn normalize_projection(
         values: *mut f32,
         gain: *const f32,
         batch: i32,
         width: i32,
-    ) -> i32;
-    fn pool_projection(
-        pairs: *const u64,
-        records: *const u64,
-        result: *mut f32,
-        batch: i32,
-        source: i32,
     ) -> i32;
     fn prepare_heads(
         query: *mut c_void,
@@ -449,15 +450,6 @@ bindings! {
         page_rows: i32,
         half_precision: i32,
     ) -> Option<Attention>;
-    fn rotate_heads(
-        values: *mut f32,
-        rotations: *const f32,
-        records: *const u64,
-        batch: i32,
-        heads: i32,
-        direction: f32,
-        offset: i32,
-    ) -> i32;
     fn route_experts(
         logits: *const f32,
         bias: *const f32,

@@ -23,8 +23,8 @@ pub(super) const LATENT: usize = 1280;
 const HISTORY: usize = 1 + 128 + super::index::SELECTED_ROWS;
 
 pub(crate) use crate::rwkernel::cache_attention_input;
-pub(super) use crate::rwkernel::{normalize_projection, rotate_heads};
-use crate::rwkernel::{pool_projection, project_pair};
+pub(super) use crate::rwkernel::normalize_projection;
+use crate::rwkernel::{normalize_compressed_projection, project_pair};
 
 fn frequencies(compressed: bool) -> [f32; 32] {
     let base: f32 = if compressed { 160000.0 } else { 10000.0 };
@@ -251,36 +251,18 @@ impl Attention {
                 )?;
             }
             check(unsafe {
-                pool_projection(
+                normalize_compressed_projection(
                     self.pairs.address,
                     self.records.address,
+                    self.compressor_gain.address.add(index * HEAD),
                     self.compressed.address,
                     count,
                     index as i32,
                 )
             })?;
-            check(unsafe {
-                normalize_projection(
-                    self.compressed.address,
-                    self.compressor_gain.address.add(index * HEAD),
-                    count,
-                    HEAD as i32,
-                )
-            })?;
             if let Some(indexer) = &mut self.indexer {
                 indexer.key(&inputs, &self.compressed)?;
             }
-            check(unsafe {
-                rotate_heads(
-                    self.compressed.address,
-                    rotations,
-                    self.records.address,
-                    count,
-                    1,
-                    1.0,
-                    ratio - 1,
-                )
-            })?;
         }
         quantize(work, elements)?;
         projections.project(
@@ -412,20 +394,24 @@ mod tests {
             }
             assert_eq!(values.download(input.len())?, input);
         }
+        let mut chain = crate::storage::cuda_graph::KernelChain {
+            graph: std::ptr::null_mut(),
+            previous: std::ptr::null_mut(),
+        };
         for (heads, direction) in [(1, 1.), (64, 1.), (64, -1.)] {
             let mut input = samples(batch * heads * HEAD);
             let mut pairs = positions.map(|position| rotations(position, heads == 64));
             values.upload(0, &input)?;
             angles.upload(0, pairs.as_flattened())?;
             check(unsafe {
-                rotate_heads(
+                crate::rwkernel::append_rotation(
+                    &mut chain,
                     values.address,
                     angles.address,
                     records.address,
                     batch as i32,
                     heads as i32,
                     direction,
-                    0,
                 )
             })?;
             for (sample, rotations) in input.chunks_exact_mut(heads * HEAD).zip(&mut pairs) {
@@ -462,18 +448,21 @@ mod tests {
         let mut weights = DeviceBuffer::new(HEAD * WIDTH)?;
         let mut gates = DeviceBuffer::new(HEAD * WIDTH)?;
         let mut matrix = vec![0.; HEAD * WIDTH];
-        for row in matrix.as_chunks_mut::<WIDTH>().0 {
-            row[0] = 1.;
+        for (index, row) in matrix.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+            row[2 * (index % 2)] = 1.;
         }
         weights.upload(0, &matrix)?;
         for row in matrix.as_chunks_mut::<WIDTH>().0 {
-            row.swap(0, 1);
+            row.fill(0.);
+            row[1] = 1.;
         }
         gates.upload(0, &matrix)?;
         let mut sample = vec![0.; 3 * WIDTH];
         sample[0] = 2.;
         sample[1] = 3f32.ln();
+        sample[2] = 4.;
         sample[WIDTH] = 6.;
+        sample[WIDTH + 2] = 8.;
         sample[2 * WIDTH] = 11.;
         inputs.upload(0, &sample)?;
         for index in 0..3 {
@@ -492,10 +481,23 @@ mod tests {
             )
         })?;
         let output = DeviceBuffer::new(HEAD * 3)?;
-        check(unsafe { pool_projection(pairs.address, records.address, output.address, 3, 0) })?;
+        let mut gain = DeviceBuffer::new(HEAD)?;
+        gain.upload(0, &[1.; HEAD])?;
+        let mut expected = [3., 5.].repeat(HEAD / 2);
+        normalize(&mut expected, &[1.; HEAD]);
+        check(unsafe {
+            normalize_compressed_projection(
+                pairs.address,
+                records.address,
+                gain.address,
+                output.address,
+                3,
+                0,
+            )
+        })?;
         let result = output.download(HEAD * 3)?;
         assert_eq!(result[..HEAD], [0.; HEAD]);
-        assert_eq!(result[HEAD..2 * HEAD], [3.; HEAD]);
+        assert_eq!(result[HEAD..2 * HEAD], expected);
         session.history.pages[0].upload_bytes(0, &[0; HEAD * size_of::<half::bf16>()])?;
         session.begin_verification();
         session.advance_device(&[12, 13, 14]);
@@ -517,8 +519,17 @@ mod tests {
                 0,
             )
         })?;
-        check(unsafe { pool_projection(pairs.address, records.address, output.address, 1, 0) })?;
-        assert_eq!(output.download(HEAD)?, [3.; HEAD]);
+        check(unsafe {
+            normalize_compressed_projection(
+                pairs.address,
+                records.address,
+                gain.address,
+                output.address,
+                1,
+                0,
+            )
+        })?;
+        assert_eq!(output.download(HEAD)?, expected);
         Ok(())
     }
 }

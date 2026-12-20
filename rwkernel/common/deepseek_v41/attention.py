@@ -198,12 +198,12 @@ def normalization_factor(values, sample, channels, ordered, round_input=False):
 
 
 @language.macro
-def normalize_row(values, gain, output, sample, channels, ordered):
+def normalize_row(values, row, gain, output, sample, channels, ordered):
     lane = language.get_thread_binding()
-    factor = normalization_factor(values, sample, channels, ordered)
+    factor = normalization_factor(values, row, channels, ordered)
     for part in language.serial(channels // 128):
         column = part * 128 + lane
-        output[sample, column] = rounded(values[sample, column] * factor * gain[column])
+        output[sample, column] = rounded(values[row, column] * factor * gain[column])
 
 
 @language.prim_func
@@ -213,7 +213,7 @@ def normalize_projection(
     ordered: language.int32,
 ):
     with language.Kernel(batch, threads=128) as sample:
-        normalize_row(values, gain, values, sample, width, ordered)
+        normalize_row(values, sample, gain, values, sample, width, ordered)
 
 
 @language.prim_func
@@ -222,12 +222,11 @@ def rotate_heads(
     rotations: language.Tensor((1048576, 32, 2), "float32"),
     records: language.Tensor((batch, 2), "uint64"),
     direction: language.float32,
-    offset: language.int32,
 ):
     with language.Kernel(heads, batch, threads=32) as (head, sample):
         lane = language.get_thread_binding()
         channel = 448 + lane * 2
-        position = language.max(0, language.Cast("int32", records[sample, 1]) - offset)
+        position = language.Cast("int32", records[sample, 1])
         sine = rotations[position, lane, 0] * direction
         cosine = rotations[position, lane, 1]
         left = language.alloc_local((1,), "float32")
@@ -392,30 +391,40 @@ def project_pair(
 
 
 @language.prim_func
-def pool_projection(
+def normalize_compressed_projection(
     pairs: language.Tensor((batch,), "uint64"),
     records: language.Tensor((batch, 2), "uint64"),
+    gain: language.Tensor((512,), "float32"),
     result: language.Tensor((batch, 512), "float32"),
     source: language.int32,
+    ordered: language.int32,
 ):
-    with language.Kernel(2, batch, threads=256) as (group, sample):
-        column = group * 256 + language.get_thread_binding()
-        value = language.alloc_local((1,), "float32")
-        value[0] = 0.0
-        if source == 3:
-            value[0] = result[sample, column]
-        elif records[sample, 1] % 2 == 1:
-            pair = language.make_tensor_from_addr(pairs[sample], (2, 3, 2, 512), "float32")
-            delta = pair[0, source, 1, column] - pair[1, source, 1, column]
-            first = 1.0 / (1.0 + language.exp(-delta))
-            second = 1.0 / (1.0 + language.exp(delta))
-            value[0] = (language.call_extern("float32", "__fmul_rn", first, pair[0, source, 0, column])
-                        + language.call_extern("float32", "__fmul_rn", second, pair[1, source, 0, column]))
-        result[sample, column] = language.Cast("float32", language.Cast("bfloat16", value[0]))
+    with language.Kernel(batch, threads=128) as sample:
+        pooled = language.alloc_shared((1, 512), "float32")
+        for part in language.unroll(4):
+            column = part * 128 + language.get_thread_binding()
+            value = language.alloc_local((1,), "float32")
+            value[0] = 0.0
+            if source == 3:
+                value[0] = result[sample, column]
+            elif records[sample, 1] % 2 == 1:
+                pair = language.make_tensor_from_addr(pairs[sample], (2, 3, 2, 512), "float32")
+                delta = pair[0, source, 1, column] - pair[1, source, 1, column]
+                first = 1.0 / (1.0 + language.exp(-delta))
+                second = 1.0 / (1.0 + language.exp(delta))
+                value[0] = product(first, pair[0, source, 0, column]) + product(second, pair[1, source, 0, column])
+            pooled[0, column] = rounded(value[0])
+        normalize_row(pooled, 0, gain, result, sample, 512, ordered)
 
 
 @language.macro
-def compressed_lane(value: language.float32) -> language.bfloat16:
+def compressed_lane(compressed, sample, index, rotations, position, ratio) -> language.bfloat16:
+    rotated = language.alloc_local((1,), "float32")
+    rotated[0] = compressed[sample, index]
+    if index >= 448:
+        row = language.max(0, position + 1 - ratio)
+        rotated[0] = rounded(rotated_lane(rotated[0], rotations, row, index, 1.0))
+    value = rotated[0]
     peak = language.alloc_local((1,), "float32")
     peak[0] = language.abs(value)
     for stage in language.unroll(4):
@@ -477,9 +486,9 @@ def history_cache(indexed):
                             row = language.truncdiv(position, ratio)
                             address = segment_address(records, sample, 2, source - 40, row)
                             segment = language.make_tensor_from_addr(address, (32768, 512), "bfloat16")
-                            segment[row % 32768, index] = compressed_lane(compressed[sample, index])
+                            segment[row % 32768, index] = compressed_lane(compressed, sample, index, rotations, position, ratio)
                     else:
-                        page[source, position % page_rows, index] = compressed_lane(compressed[sample, index])
+                        page[source, position % page_rows, index] = compressed_lane(compressed, sample, index, rotations, position, ratio)
                 window = language.min(length, 128)
                 visible = language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
                 count = window + language.min(visible, 512)
@@ -671,9 +680,6 @@ extern "C" int share_device_mapping(const void* address, size_t bytes, const int
 extern "C" int normalize_projection(float* values, const float* gain, int batch, int width) {
     return submit(normalize_projection_kernel, batch, 128, reduction_storage(), gain, values, batch, ordered_reduction, width);
 }
-extern "C" int rotate_heads(float* queries, const float* rotations, const uint64_t* records, int batch, int heads, float direction, int offset) {
-    return submit(rotate_heads_kernel, dim3(heads, batch), 32, 0, queries, records, rotations, batch, direction, heads, offset);
-}
 extern "C" int store_index_keys(const float* keys, const float* gain, const float* rotations, const uint64_t* records, int batch, int source) {
     return submit(store_index_keys_kernel, batch, 128, reduction_storage(128), gain, keys, records, rotations, batch, ordered_reduction, source);
 }
@@ -696,8 +702,9 @@ extern "C" int project_pair(const float* inputs, const float* weights, const flo
                             const uint64_t* records, int batch, int source) {
     return submit(project_pair_kernel, dim3(512, batch), 32, 0, gates, inputs, pairs, records, weights, batch, source);
 }
-extern "C" int pool_projection(const uint64_t* pairs, const uint64_t* records, float* result, int batch, int source) {
-    return submit(pool_projection_kernel, dim3(2, batch), 256, 0, pairs, records, result, batch, source);
+extern "C" int normalize_compressed_projection(const uint64_t* pairs, const uint64_t* records, const float* gain,
+                                                float* result, int batch, int source) {
+    return submit(normalize_compressed_projection_kernel, batch, 128, 512 * sizeof(float) + reduction_storage(512), gain, pairs, records, result, batch, ordered_reduction, source);
 }
 extern "C" int distribute_queries(float* values, const float* gain, const uint64_t* destinations, int batch, int partitions) {
     return submit(distribute_queries_kernel, batch, 128, reduction_storage(1280), destinations, gain, values, batch, ordered_reduction, partitions);
@@ -714,8 +721,7 @@ extern "C" int attend_shared(const float* query, const uint64_t* history, const 
 }
 extern "C" int append_rotation(KernelChain* chain, float* queries, const float* rotations, const uint64_t* records,
                                int batch, int heads, float direction) {
-    int offset = 0;
-    void* arguments[] = {&queries, &records, &rotations, &batch, &direction, &heads, &offset};
+    void* arguments[] = {&queries, &records, &rotations, &batch, &direction, &heads};
     return chain->append(reinterpret_cast<const void*>(rotate_heads_kernel), dim3(heads, batch), 32, arguments);
 }
 extern "C" int append_attention(KernelChain* chain, const float* query, const uint64_t* history, const float* sink,

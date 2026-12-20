@@ -174,6 +174,8 @@ def segments(library):
     gain = torch.ones(512, device="cuda")
     rotations = torch.zeros(lengths[-1], 32, 2, device="cuda")
     rotations[:, :, 1] = 1
+    rotations[-2, :, 0] = 1
+    rotations[-2, :, 1] = 0
     for layer in (2, 8, 14, 20, 24, 28, 32, 36):
         source = min(3, (layer - 2) // 6)
         ratio = 2 if layer < 20 else 1
@@ -202,7 +204,9 @@ def segments(library):
         if layer <= 20:
             from deepseek_attention import quantized_compression
             last = 32767 + (total // ratio - 1) // 32768
-            assert torch.equal(memory[last], quantized_compression(compressed)[0])
+            rotated = compressed.clone()
+            rotate(rotated, rotations[total - ratio])
+            assert torch.equal(memory[last], quantized_compression(rotated)[0])
     print("segmented index comparisons passed", len(lengths) * 8)
     weights.zero_()
     select(records, query, weights, scores, candidates, selected, batch, 1, 3, 1, total)

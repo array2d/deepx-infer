@@ -189,7 +189,7 @@ def normalize_draft(
     ordered: language.int32,
 ):
     with language.Kernel(batch, threads=128) as sample:
-        normalize_row(values, gain, output, sample, 5120, ordered)
+        normalize_row(values, sample, gain, output, sample, 5120, ordered)
 
 
 @language.prim_func

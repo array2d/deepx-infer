@@ -168,7 +168,9 @@ def main():
         normalized = rounded(keys * (keys.square().mean(1, keepdim=True) + 1e-20).sqrt().reciprocal() * gain)
         rotate(normalized, rotations[records[:, 1]])
         expected_keys = quantized_keys(normalized)
-        expected_compressed = quantized_compression(compressed)
+        rotated = compressed.clone()
+        rotate(rotated, rotations[(records[:, 1] + 1 - ratio).clamp_min(0)])
+        expected_compressed = quantized_compression(rotated)
         previous = pages[:, :, source].clone()
         assert cache(records.data_ptr(), keys.data_ptr(), gain.data_ptr(), rotations.data_ptr(),
                      compressed.data_ptr(), history.data_ptr(), None,
