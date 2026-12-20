@@ -56,9 +56,9 @@ const format = value => Number.isFinite(value) ? number.format(value) : '—'
 const hardware = run => run.graphics_processor_count + ' × ' + run.graphics_processor.replace(/^NVIDIA (GeForce )?/, '') +
   (run.device_memory_mebibytes ? ' · ' + Math.round(run.device_memory_mebibytes / 1024) + ' GiB' : '')
 const workload = run => [run.measurement_scope === 'streaming_end_to_end' ? run.benchmark_tool.split('/').at(-1) : run.measurement_scope.replaceAll('_', ' '),
-  run.input_tokens_per_request + language(' in / ', ' 输入 / ') + run.output_tokens_per_request + language(' out', ' 输出'), run.weight_format,
+  run.input_tokens_per_request + language(' in / ', ' 输入 / ') + run.output_tokens_per_request + language(' out', ' 输出'),
   run.prefix_reuse_enabled ? language('prefix reuse', '前缀复用') : '', run.speculative_tokens ? language('draft ', '草稿 ') + run.speculative_tokens : '',
-  run.temperature ? 'T ' + run.temperature : ''].filter(Boolean).join(' · ')
+  run.temperature ? 'T ' + run.temperature : '', run.weight_format.split(',')[0]].filter(Boolean).join(' · ')
 
 function element(tag, className, text) {
   const node = document.createElement(tag)
@@ -279,14 +279,16 @@ function historyTable(metrics) {
 function filter(id, runs, key, label) {
   const select = byId(id)
   const groups = Map.groupBy(runs, key)
-  const choices = Array.from(groups, ([value, rows]) => [label(rows[0]), value])
+  const choices = Array.from(groups, ([value, rows]) => [label(rows[0]), value, new Set(rows.map(seriesName)).size])
   choices.sort(([a], [b]) => numericOrder.compare(a, b))
-  const previous = select.value
-  select.replaceChildren(...choices.map(([name, value], index) => {
+  const previous = groups.has(select.value) ? select.value : choices.reduce((best, next) => next[2] > best[2] ? next : best)[1]
+  select.replaceChildren(...choices.map(([name, value]) => {
     const duplicated = choices.some(([other, id]) => name === other && id !== value)
-    return new Option(duplicated ? name + ' · ' + (index + 1) : name, value)
+    const tokenizer = groups.get(value)[0].tokenizer_sha256?.slice(0, 7) || '—'
+    return new Option(duplicated ? name + ' · tokenizer ' + tokenizer : name, value)
   }))
-  if (groups.has(previous)) select.value = previous
+  select.value = previous
+  select.title = select.selectedOptions[0].text
   return groups.get(select.value)
 }
 

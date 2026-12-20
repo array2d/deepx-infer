@@ -61,7 +61,7 @@ select:hover, .search:focus-within { border-color: var(--accent); }
   #language { border: 0; padding: 0; }
   .brand { font-size: 17px; gap: 6px; }
   .brand img { width: 28px; height: 28px; }
-  .sibling { font-size: 0; gap: 0; }
+  .sibling { display: none; }
   .action { padding: 8px; }
   h2 { font-size: 16px; }
 }
