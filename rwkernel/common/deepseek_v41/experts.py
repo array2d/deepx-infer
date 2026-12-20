@@ -256,93 +256,99 @@ def dispatch(balanced):
         experts: language.int32,
         stride: language.int32,
     ):
-        with language.Kernel(partitions, threads=32) as rank:
+        with language.Kernel(partitions, 2, threads=32) as (rank, section):
             lane = language.get_thread_binding()
-            records = language.make_tensor_from_addr(addresses[rank, 40], (batch * 6 + 1, 3), "uint64")
-            indices = language.make_tensor_from_addr(addresses[rank, 41], (batch * 6,), "int32")
-            endpoints = language.make_tensor_from_addr(addresses[rank, 42], (batch, partitions, 2), "uint64")
-            samples = language.alloc_local((1,), "int32")
-            samples[0] = 0
-            for block in language.serial(language.ceildiv(batch * partitions, 32)):
-                index = block * 32 + lane
-                present = language.alloc_local((1,), "int32")
-                present[0] = 0
-                if index < batch * partitions:
-                    sample = index // partitions
-                    target = index % partitions
-                    for pick in language.unroll(6):
-                        logical = language.Cast("int32", routes[sample, pick, 0])
-                        if balanced:
-                            owner = language.Cast("int32", placement[logical, ((sample * 6 + pick) // 32) % 8] & 7)
-                            if owner == target:
-                                present[0] = 1
-                        else:
-                            if logical // experts == target:
-                                present[0] = 1
-                    active_sample = present[0] != 0 or target == 0
-                    destination = addresses[target, 43] + language.Cast("uint64", sample) * 10240
-                    endpoints[sample, target, 0] = language.if_then_else(active_sample, destination, language.uint64(0))
+            if section == 0:
+                records = language.make_tensor_from_addr(addresses[rank, 40], (batch * 6 + 1, 3), "uint64")
+                indices = language.make_tensor_from_addr(addresses[rank, 41], (batch * 6,), "int32")
+                total = language.alloc_local((1,), "int32")
+                invalid = language.alloc_local((1,), "int32")
+                total[0] = 0
+                invalid[0] = 0
+                base = addresses[rank, 45 if balanced else layer]
+                for group in language.serial(language.ceildiv(batch * 6, 32)):
+                    slot = group * 32 + lane
+                    index = language.min(slot, batch * 6 - 1)
+                    expert = language.Cast("int32", routes[index // 6, index % 6, 0])
+                    coefficient = routes[index // 6, index % 6, 1]
+                    destination = language.alloc_local((1,), "uint64")
+                    device = language.alloc_local((1,), "int32")
                     if balanced:
-                        if target == 0:
+                        location = placement[expert, group % 8]
+                        device[0] = language.Cast("int32", location & 7)
+                        destination[0] = location - language.Cast("uint64", device[0])
+                    else:
+                        device[0] = expert // experts
+                        destination[0] = base + language.Cast("uint64", expert % experts) * stride
+                    assigned = slot < batch * 6 and device[0] == rank
+                    active = language.Cast("uint32", language.ballot_sync(assigned))
+                    lower = (language.uint32(1) << lane) - language.uint32(1)
+                    item = total[0] + language.call_extern("int32", "__popc", active & lower)
+                    matches = language.call_extern("uint32", "__match_any_sync", language.uint32(4294967295), expert) & active
+                    second = language.call_extern("int32", "__popc", matches & lower) % 2
+                    later = matches & ~(lower | (language.uint32(1) << lane))
+                    neighbor = language.call_extern("int32", "__ffs", later)
+                    partner = language.call_extern("int32", "__shfl_sync", language.uint32(4294967295), item + 1, language.max(0, neighbor - 1))
+                    paired = language.if_then_else(second != 0, item + 1, language.if_then_else(neighbor == 0, 0, partner))
+                    if balanced:
+                        if assigned:
+                            if collect != 0:
+                                language.atomic_add(histogram[expert], 1)
+                            outputs[slot // 6, slot % 6 + 1] = base + language.Cast("uint64", item) * 20480 + language.Cast("uint64", expert // experts)
+                    else:
+                        if slot < batch * 6:
+                            indices[slot] = language.if_then_else(assigned, item, -1)
+                    if assigned:
+                        records[item + 1, 0] = destination[0]
+                        records[item + 1, 1] = language.Cast("uint64", slot // 6)
+                        records[item + 1, 2] = ((language.Cast("uint64", paired) << 32)
+                                                 | language.Cast("uint64", language.reinterpret("uint32", coefficient)))
+                    if language.isinf(coefficient) or language.isnan(coefficient):
+                        invalid[0] = 1
+                    total[0] += language.call_extern("int32", "__popc", active)
+                failed = language.warp_reduce_max(invalid[0])
+                if lane == 0:
+                    records[0, 0] = language.Cast("uint64", total[0])
+                    statistics[rank, 0] = language.if_then_else(failed == 0, total[0], -1)
+            else:
+                endpoints = language.make_tensor_from_addr(addresses[rank, 42], (batch, partitions, 2), "uint64")
+                target = lane % partitions
+                input_base = addresses[target, 43]
+                sum_base = addresses[target, 44]
+                samples = language.alloc_local((1,), "int32")
+                samples[0] = 0
+                for block in language.serial(language.ceildiv(batch, 32)):
+                    sample = block * 32 + lane
+                    targets = language.alloc_local((1,), "int32")
+                    targets[0] = 0
+                    if sample < batch:
+                        for pick in language.unroll(6):
+                            logical = language.Cast("int32", routes[sample, pick, 0])
+                            if balanced:
+                                owner = language.Cast("int32", placement[logical, ((sample * 6 + pick) // 32) % 8] & 7)
+                                targets[0] |= 1 << owner
+                            else:
+                                targets[0] |= 1 << (logical // experts)
+                        if balanced:
                             shared = addresses[sample // shared_rows, 44] + language.Cast("uint64", sample % shared_rows) * 20480
                             endpoints[sample, 0, 1] = shared
                             if rank == 0:
                                 outputs[sample, 0] = shared
-                    else:
-                        address = addresses[target, 44] + language.Cast("uint64", sample) * 20480
-                        endpoints[sample, target, 1] = language.if_then_else(active_sample, address, language.uint64(0))
-                first = present[0] != 0 and index % partitions == rank
-                samples[0] += language.call_extern("int32", "__popc", language.Cast("uint32", language.ballot_sync(first)))
-            total = language.alloc_local((1,), "int32")
-            invalid = language.alloc_local((1,), "int32")
-            total[0] = 0
-            invalid[0] = 0
-            for group in language.serial(language.ceildiv(batch * 6, 32)):
-                slot = group * 32 + lane
-                index = language.min(slot, batch * 6 - 1)
-                expert = language.Cast("int32", routes[index // 6, index % 6, 0])
-                coefficient = routes[index // 6, index % 6, 1]
-                destination = language.alloc_local((1,), "uint64")
-                device = language.alloc_local((1,), "int32")
-                if balanced:
-                    location = placement[expert, group % 8]
-                    device[0] = language.Cast("int32", location & 7)
-                    destination[0] = location - language.Cast("uint64", device[0])
-                else:
-                    device[0] = expert // experts
-                    destination[0] = addresses[rank, layer] + language.Cast("uint64", expert % experts) * stride
-                assigned = slot < batch * 6 and device[0] == rank
-                active = language.Cast("uint32", language.ballot_sync(assigned))
-                prefix = active & ((language.uint32(1) << lane) - language.uint32(1))
-                item = total[0] + language.call_extern("int32", "__popc", prefix)
-                matches = language.call_extern("uint32", "__match_any_sync", language.uint32(4294967295), expert) & active
-                lower = (language.uint32(1) << lane) - language.uint32(1)
-                second = language.call_extern("int32", "__popc", matches & lower) % 2
-                later = matches & ~(lower | (language.uint32(1) << lane))
-                neighbor = language.call_extern("int32", "__ffs", later)
-                partner = language.call_extern("int32", "__shfl_sync", language.uint32(4294967295), item + 1, language.max(0, neighbor - 1))
-                paired = language.if_then_else(second != 0, item + 1, language.if_then_else(neighbor == 0, 0, partner))
-                if balanced:
-                    if assigned:
-                        if collect != 0:
-                            language.atomic_add(histogram[expert], 1)
-                        outputs[slot // 6, slot % 6 + 1] = addresses[rank, 45] + language.Cast("uint64", item) * 20480 + language.Cast("uint64", expert // experts)
-                else:
-                    if slot < batch * 6:
-                        indices[slot] = language.if_then_else(assigned, item, -1)
-                if assigned:
-                    records[item + 1, 0] = destination[0]
-                    records[item + 1, 1] = language.Cast("uint64", slot // 6)
-                    records[item + 1, 2] = ((language.Cast("uint64", paired) << 32)
-                                             | language.Cast("uint64", language.reinterpret("uint32", coefficient)))
-                if language.isinf(coefficient) or language.isnan(coefficient):
-                    invalid[0] = 1
-                total[0] += language.call_extern("int32", "__popc", active)
-            failed = language.warp_reduce_max(invalid[0])
-            if lane == 0:
-                records[0, 0] = language.Cast("uint64", total[0])
-                statistics[rank, 0] = language.if_then_else(failed == 0, total[0], -1)
-                statistics[rank, 1] = samples[0]
+                    active = ((targets[0] >> rank) & 1) != 0
+                    samples[0] += language.call_extern("int32", "__popc", language.Cast("uint32", language.ballot_sync(active)))
+                    for stripe in language.serial(partitions):
+                        row = stripe * (32 // partitions) + lane // partitions
+                        mask = language.call_extern("int32", "__shfl_sync", language.uint32(4294967295), targets[0], row)
+                        request = block * 32 + row
+                        if request < batch:
+                            active_sample = ((mask | 1) >> target) & 1
+                            destination = input_base + language.Cast("uint64", request) * 10240
+                            endpoints[request, target, 0] = language.if_then_else(active_sample != 0, destination, language.uint64(0))
+                            if not balanced:
+                                address = sum_base + language.Cast("uint64", request) * 20480
+                                endpoints[request, target, 1] = language.if_then_else(active_sample != 0, address, language.uint64(0))
+                if lane == 0:
+                    statistics[rank, 1] = samples[0]
 
     return dispatch_experts.with_attr("global_symbol", "dispatch_balanced" if balanced else "dispatch_experts")
 
@@ -412,12 +418,12 @@ static int submit(Kernel kernel, dim3 grid, int threads, unsigned shared, Values
 }
 extern "C" int dispatch_experts(const float* routes, const uint64_t* addresses, int* statistics,
                                  int batch, int partitions, int layer, int experts, int stride) {
-    return submit(dispatch_experts_kernel, partitions, 32, 0, addresses, routes, statistics, batch, experts, layer, partitions, stride);
+    return submit(dispatch_experts_kernel, dim3(partitions, 2), 32, 0, addresses, routes, statistics, batch, experts, layer, partitions, stride);
 }
 extern "C" int dispatch_balanced(const float* routes, const uint64_t* addresses, int* statistics,
                                  int batch, int partitions, int experts, const uint64_t* placement,
                                  int* histogram, uint64_t* outputs, int shared_rows) {
-    return submit(dispatch_balanced_kernel, partitions, 32, 0, addresses, histogram, outputs, placement, routes, statistics, batch, int(histogram != nullptr), experts, partitions, shared_rows);
+    return submit(dispatch_balanced_kernel, dim3(partitions, 2), 32, 0, addresses, histogram, outputs, placement, routes, statistics, batch, int(histogram != nullptr), experts, partitions, shared_rows);
 }
 extern "C" int combine_balanced(const uint64_t* outputs, float* result, int batch, int partitions, int rank) {
     return submit(combine_balanced_kernel, dim3(160 / partitions, batch), 32, 0, outputs, result, batch, partitions, rank);
