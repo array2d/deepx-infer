@@ -10,6 +10,13 @@ pub struct Message {
 
 #[cfg(test)]
 impl Message {
+    pub(super) fn assistant(content: String) -> Self {
+        Self {
+            role: "assistant".into(),
+            content,
+        }
+    }
+
     pub(super) fn user(content: String) -> Self {
         Self {
             role: "user".into(),

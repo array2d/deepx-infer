@@ -1,6 +1,8 @@
 pub mod chat;
 #[cfg(test)]
 mod chunked_prefill;
+#[cfg(test)]
+mod coding;
 pub mod configuration;
 mod grammar;
 mod sampling;
