@@ -301,6 +301,59 @@ fn synthetic_checkpoint() -> Result<()> {
             }
         }
     }
-    assert_eq!(batch.graphs.len(), 5);
+    for count in [1, 8, 32] {
+        for width in [1, 3, 5] {
+            let mut outputs = vec![(0, [0; BLOCK], [0.; BLOCK]); count];
+            let mut requests: Vec<_> = outputs
+                .iter_mut()
+                .enumerate()
+                .map(|(index, (proposed, tokens, scores))| DraftRequest {
+                    history: &histories[index],
+                    anchor: (index % 3) as u32,
+                    position: positions[index % positions.len()],
+                    candidates: &mut tokens[..width],
+                    conditional_acceptance: &mut scores[..width],
+                    proposed,
+                })
+                .collect();
+            let mut times = Vec::new();
+            for trial in 0..6 {
+                let start = std::time::Instant::now();
+                batch.run(
+                    &draft.parameters,
+                    &mut requests,
+                    |input, logits, elements| {
+                        assert_eq!(elements, count * width * WIDTH);
+                        matrix.forward(
+                            &draft.parameters.plan,
+                            weight.address,
+                            input,
+                            logits,
+                            elements,
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                if trial > 0 {
+                    times.push(start.elapsed().as_micros());
+                }
+                for request in &requests {
+                    assert_eq!(*request.proposed, width);
+                    for position in 0..width {
+                        assert_eq!(
+                            request.candidates[position],
+                            request.anchor + 1 + position as u32
+                        );
+                        assert!(
+                            (request.conditional_acceptance[position] - 0.7310586).abs() < 1e-6
+                        );
+                    }
+                }
+            }
+            assert!(batch.graphs.contains_key(&(count, width)));
+            times.sort();
+            println!("DSpark prefix {count} {width} {times:?}");
+        }
+    }
     Ok(())
 }

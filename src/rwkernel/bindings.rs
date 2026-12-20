@@ -166,13 +166,14 @@ bindings! {
         partitions: i32,
         rank: i32,
     ) -> i32;
-    fn draft_confidence(
+    fn draft_prefix_confidence(
         embedding: *const f32,
         hidden: *const f32,
         previous: *const u32,
         weight: *const f32,
         result: *mut u32,
         requests: i32,
+        width: i32,
     ) -> i32;
     fn draft_convolution(
         source: *const f32,

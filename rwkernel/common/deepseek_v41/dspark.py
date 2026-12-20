@@ -188,8 +188,9 @@ extern "C" int markov_bias(const float* embedding, const float* head, float* log
     if (requests == 1) return submit(markov_bias_1_kernel, 32320, 128, 0, embedding, head, logits, previous, requests);
     return submit(markov_bias_4_kernel, dim3(32320, (requests + 3) / 4), 128, 0, embedding, head, logits, previous, requests);
 }
-extern "C" int draft_confidence(const float* embedding, const float* hidden, const uint32_t* previous,
-                                 const float* weight, uint32_t* result, int requests) {
-    return submit(draft_confidence_kernel, dim3(5, requests), 32, 0, embedding, hidden, previous, result, weight, requests);
+extern "C" int draft_prefix_confidence(const float* embedding, const float* hidden, const uint32_t* previous,
+                                        const float* weight, uint32_t* result, int requests, int width) {
+    if (width < 1 || width > 5) return cudaErrorInvalidValue;
+    return submit(draft_confidence_kernel, dim3(width, requests), 32, 0, embedding, hidden, previous, result, weight, requests);
 }
 """

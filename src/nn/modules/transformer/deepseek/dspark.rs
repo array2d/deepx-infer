@@ -32,7 +32,7 @@ const WINDOW: usize = 128;
 const NOISE: u32 = 128799;
 
 use crate::rwkernel::{
-    attend_shared, begin_draft, dispatch_draft, draft_confidence, draft_history, markov_bias,
+    attend_shared, begin_draft, dispatch_draft, draft_history, draft_prefix_confidence, markov_bias,
 };
 
 fn normalize(values: &DeviceBuffer, gain: *const f32, batch: usize, width: usize) -> Result<()> {
@@ -53,7 +53,7 @@ pub(super) struct DSpark {
 }
 
 struct Batch {
-    graphs: BTreeMap<usize, Graph>,
+    graphs: BTreeMap<(usize, usize), Graph>,
     capacity: usize,
     noise: DeviceBuffer,
     metadata: DeviceBuffer<u64>,
@@ -272,6 +272,7 @@ impl Batch {
         &mut self,
         parameters: &Parameters,
         recording: &Recording,
+        width: usize,
         head: impl FnOnce(&DeviceBuffer, &mut DeviceBuffer, usize) -> Result<()>,
     ) -> Result<()> {
         let rows = self.streams.batch;
@@ -318,17 +319,18 @@ impl Batch {
                 self.streams.combine(&mut self.input, false, false)?;
             }
         }
+        let predictions = width * requests;
         normalize(
             &self.input,
             parameters.address("mtp.2.norm.weight"),
-            rows,
+            predictions,
             WIDTH,
         )?;
-        head(&self.input, &mut self.logits, rows * WIDTH)?;
+        head(&self.input, &mut self.logits, predictions * WIDTH)?;
         self.streams.combine(&mut self.input, false, false)?;
         let embedding = parameters.address("mtp.2.markov_head.embed.weight");
         let markov = parameters.address("mtp.2.markov_head.head.weight");
-        for position in 0..BLOCK {
+        for position in 0..width {
             let logits = self
                 .logits
                 .address
@@ -345,13 +347,14 @@ impl Batch {
             })?;
         }
         check(unsafe {
-            draft_confidence(
+            draft_prefix_confidence(
                 embedding,
                 self.input.address,
                 self.tokens.address,
                 parameters.address("mtp.2.confidence_head.proj.weight"),
                 self.results.address,
                 requests as i32,
+                width as i32,
             )
         })
     }
@@ -363,6 +366,14 @@ impl Batch {
         head: impl FnOnce(&DeviceBuffer, &mut DeviceBuffer, usize) -> Result<()>,
     ) -> Result<()> {
         let count = requests.len();
+        let width = requests
+            .iter()
+            .map(|request| request.candidates.len())
+            .max()
+            .unwrap_or(0)
+            .min(BLOCK);
+        ensure!(width > 0, "empty DSpark proposal");
+        let shape = (count, width);
         let rows = count * BLOCK;
         let metadata = self.metadata.host_mut(count * 3)?.as_chunks_mut::<3>().0;
         let angles = self.angles.host_mut(rows * 64)?.as_chunks_mut::<64>().0;
@@ -376,13 +387,13 @@ impl Batch {
                 angles[position * count + index] = rotations(request.position + position, false);
             }
         }
-        if !self.graphs.contains_key(&count) {
+        if !self.graphs.contains_key(&shape) {
             self.streams.batch = rows;
-            let graph = Graph::define(|recording| self.record(parameters, recording, head))?;
-            self.graphs.insert(count, graph);
+            let graph = Graph::define(|recording| self.record(parameters, recording, width, head))?;
+            self.graphs.insert(shape, graph);
         }
-        measure!("dspark_graph", rows * 2 * size_of::<u32>());
-        self.graphs[&count].launch()?;
+        measure!("dspark_graph", count * width * 2 * size_of::<u32>());
+        self.graphs[&shape].launch()?;
         let results = self
             .results
             .host_mut(rows * 2)?
