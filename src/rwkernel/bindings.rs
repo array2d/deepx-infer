@@ -307,6 +307,12 @@ bindings! {
         batch: i32,
         tensor_core_minimum: i32,
     ) -> i32;
+    fn project_mixing(
+        weight: *const f32,
+        input: *const f32,
+        output: *mut f32,
+        batch: i32,
+    ) -> i32;
     fn project_pair(
         inputs: *const f32,
         weights: *const f32,
@@ -322,6 +328,12 @@ bindings! {
         output: *mut f32,
         part: i32,
         assignments: i32,
+        batch: i32,
+    ) -> i32;
+    fn project_router(
+        weight: *const f32,
+        input: *const f32,
+        output: *mut f32,
         batch: i32,
     ) -> i32;
     fn project_vocabulary(

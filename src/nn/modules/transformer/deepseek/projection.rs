@@ -2,7 +2,9 @@ use super::{
     computation::quantize_vector,
     engram,
     experts::{LAYERS, WIDTH},
-    index, parallel,
+    index,
+    mixing::COEFFICIENTS,
+    parallel,
     structure::Tensor,
 };
 use crate::{
@@ -27,7 +29,7 @@ use std::collections::BTreeMap;
 pub(super) const VOCABULARY: usize = 129280;
 pub(crate) const SOURCES: [usize; 4] = [2, 8, 14, 20];
 
-use crate::rwkernel::project_vocabulary;
+use crate::rwkernel::{project_mixing, project_vocabulary};
 
 pub(super) struct Matrix {
     pub(super) rows: usize,
@@ -65,7 +67,13 @@ fn layout() -> BTreeMap<String, Matrix> {
             );
         }
         for name in ["hc_attn_fn", "hc_ffn_fn"] {
-            insert(format!("{root}/{name}"), 24, 4 * WIDTH, 1, Dtype::F32);
+            insert(
+                format!("{root}/{name}"),
+                COEFFICIENTS,
+                4 * WIDTH,
+                1,
+                Dtype::F32,
+            );
         }
         if engram::LAYERS.contains(&layer) {
             insert(
@@ -351,6 +359,8 @@ impl Matrix {
                     plan.kernel(self.rows, columns, self.groups, batch).0,
                 )
             })?;
+        } else if self.rows == COEFFICIENTS && columns == 4 * WIDTH {
+            check(unsafe { project_mixing(address, input.address, output.address, batch as i32) })?;
         } else if self.rows == VOCABULARY && self.columns == WIDTH {
             check(unsafe {
                 project_vocabulary(address, input.address, output.address, batch as i32)

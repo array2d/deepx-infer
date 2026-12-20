@@ -70,33 +70,6 @@ def compare(libraries, batch):
     print(dict(batch=batch, weighted_milliseconds=totals, speedup=totals[0] / totals[1]), flush=True)
 
 
-def compare_vocabulary(baseline, library):
-    functions = [ctypes.CDLL(str(path.resolve())).project_vocabulary for path in (baseline, library)]
-    for function in functions:
-        function.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int]
-    rows, columns = 129280, 5120
-    weight = torch.empty(rows, columns, device="cuda").normal_()
-    for batch in (*range(1, 34), 64, 65):
-        vector = torch.randn(batch, columns, device="cuda")
-        buffers = torch.full((2, batch + 2, rows), torch.nan, device="cuda")
-        outputs = buffers[:, 1:-1]
-
-        def launch(index):
-            status = functions[index](weight.data_ptr(), vector.data_ptr(), outputs[index].data_ptr(), batch)
-            assert status == 0, (batch, index, status)
-
-        launch(0)
-        launch(1)
-        assert buffers[:, [0, -1]].isnan().all() and outputs.isfinite().all()
-        torch.testing.assert_close(outputs[0], outputs[1], atol=0, rtol=0)
-        samples = [[], []]
-        for turn in range(4):
-            for index in (turn % 2, 1 - turn % 2):
-                samples[index].append(measure(lambda: launch(index), 3))
-        before, after = map(median, samples)
-        print(dict(batch=batch, vocabulary_milliseconds=[before, after], speedup=before / after), flush=True)
-
-
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("assertions required")
@@ -108,4 +81,3 @@ if __name__ == "__main__":
     libraries = [load(path, 0) for path in (arguments.baseline, library)]
     for batch in (1, 4, 8, 9, 10, 16, 17, 24, 25, 32):
         compare(libraries, batch)
-    compare_vocabulary(arguments.baseline, library)

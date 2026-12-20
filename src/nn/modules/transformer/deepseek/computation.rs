@@ -1,9 +1,6 @@
 use super::experts::{ACTIVE, COUNT, INTERMEDIATE, WIDTH};
 use crate::{
-    nn::modules::linear::{
-        float8::{Plan, project_grouped_float8},
-        project,
-    },
+    nn::modules::linear::float8::{Plan, project_grouped_float8},
     storage::{
         DeviceMapping,
         cuda_memory::{self, DeviceBuffer, check},
@@ -12,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 
 pub(super) use crate::rwkernel::quantize_vector;
-use crate::rwkernel::{gate_expert, project_routed, sum_experts};
+use crate::rwkernel::{gate_expert, project_routed, project_router, sum_experts};
 
 pub(super) struct ExpertWorkspace {
     device: i32,
@@ -65,12 +62,10 @@ impl ExpertWorkspace {
             .checked_sub(WIDTH * COUNT)
             .context("router weights")?;
         check(unsafe {
-            project(
+            project_router(
                 weights.address().add(offset),
                 input.address,
                 self.sum.address,
-                COUNT as i32,
-                WIDTH as i32,
                 batch.try_into()?,
             )
         })?;

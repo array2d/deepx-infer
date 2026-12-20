@@ -11,7 +11,7 @@ use crate::storage::{
 };
 use anyhow::Result;
 
-const COEFFICIENTS: usize = 24;
+pub(super) const COEFFICIENTS: usize = 24;
 
 use crate::rwkernel::{
     collapse_streams, expand_streams, inject_engram, mix_coefficients, mixing_squared_norm,
