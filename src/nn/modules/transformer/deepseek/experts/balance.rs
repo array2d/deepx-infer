@@ -26,17 +26,14 @@ pub fn configure(store: &mut Store, key: &str, text: &str) -> Result<()> {
         key != INTERVAL || value <= 1_000_000,
         "invalid observation interval"
     );
-    store
-        .allocate_typed(key, 4, "uint32")?
-        .copy_from_slice(&value.to_le_bytes());
-    Ok(())
+    store.put(key, value)
 }
 
 fn read(store: &mut Store, path: &str) -> Result<usize> {
     if !store.contains(path)? {
         return Ok(0);
     }
-    Ok(u32::from_le_bytes(store.read(path)?.try_into()?) as usize)
+    Ok(store.scalar::<u32>(path)? as usize)
 }
 
 pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
@@ -48,7 +45,7 @@ pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
     }
     for key in [super::super::PARALLEL_VOCABULARY, RELOCATE] {
         if store.contains(key)? {
-            settings.insert(key.into(), (store.read(key)? == [1]).into());
+            settings.insert(key.into(), store.scalar::<bool>(key)?.into());
         }
     }
     Ok(settings)
@@ -61,17 +58,10 @@ pub fn snapshot(store: &mut Store, plan: &mut Value) -> Result<()> {
         plan[STEPS] = read(store, STEPS)?.into();
     }
     if store.contains(OWNERS)? {
-        plan[OWNERS] = serde_json::json!(store.read(OWNERS)?);
+        plan[OWNERS] = serde_json::json!(store.array::<u8>(OWNERS)?);
     }
     if store.contains(PLACEMENT)? {
-        let ids = store
-            .read(PLACEMENT)?
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|bytes| u16::from_le_bytes(*bytes))
-            .collect::<Vec<_>>();
-        plan[PLACEMENT] = serde_json::json!(ids);
+        plan[PLACEMENT] = serde_json::json!(store.array::<u16>(PLACEMENT)?);
     }
     Ok(())
 }
@@ -82,10 +72,7 @@ pub fn record(store: &mut Store, bytes: &[u8]) -> Result<()> {
         "expected [40][384]uint32 expert counts"
     );
     let _guard = store.lock("inference")?;
-    store
-        .allocate_typed(LOAD, bytes.len(), "[40,384]uint32")?
-        .copy_from_slice(bytes);
-    Ok(())
+    store.write_typed(LOAD, bytes, &format!("[{LAYERS},{COUNT}]uint32"))
 }
 
 struct Placement {
@@ -185,7 +172,7 @@ impl Balance {
         let _guard = settings.lock("inference")?;
         let slots = read(settings, REPLICAS)?;
         let interval = read(settings, INTERVAL)?;
-        let relocate = settings.contains(RELOCATE)? && settings.read(RELOCATE)? == [1];
+        let relocate = settings.contains(RELOCATE)? && settings.scalar::<bool>(RELOCATE)?;
         ensure!(
             slots != 0 || (!relocate && interval == 0),
             "expert reassignment needs replica slots"
@@ -204,17 +191,9 @@ impl Balance {
             "provide expert counts or configure an observation interval"
         );
         let load = if slots != 0 && settings.contains(LOAD)? {
-            let bytes = settings.read(LOAD)?;
-            ensure!(
-                bytes.len() == LAYERS * COUNT * 4,
-                "invalid expert histogram"
-            );
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|v| u32::from_le_bytes(*v))
-                .collect()
+            let counts = settings.array::<u32>(LOAD)?;
+            ensure!(counts.len() == LAYERS * COUNT, "invalid expert histogram");
+            counts.to_vec()
         } else {
             vec![0; LAYERS * COUNT]
         };
@@ -389,14 +368,9 @@ impl Balance {
         }
         if self.slots > 0 {
             let kind = format!("[{layers},{devices},{}]uint16", self.slots);
-            settings
-                .allocate_typed(PLACEMENT, self.previous.len() * 2, &kind)?
-                .copy_from_slice(bytemuck::cast_slice(&self.previous));
+            settings.write_typed(PLACEMENT, bytemuck::cast_slice(&self.previous), &kind)?;
         }
-        settings
-            .allocate_typed(STEPS, 4, "uint32")?
-            .copy_from_slice(&self.updates.to_le_bytes());
-        Ok(())
+        settings.put(STEPS, self.updates)
     }
 
     fn offset(&self, rank: usize, layer: usize, slot: usize, layers: usize) -> usize {

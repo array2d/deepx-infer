@@ -188,9 +188,7 @@ impl KernelPlan {
             ("image", format!("sm{}", self.kernels.target)),
             ("execution", self.execution.to_owned()),
         ] {
-            store
-                .allocate_typed(&format!("{prefix}/{key}"), value.len(), "[]char/utf8")?
-                .copy_from_slice(value.as_bytes());
+            store.put_text(&format!("{prefix}/{key}"), &value)?;
         }
         Ok(())
     }

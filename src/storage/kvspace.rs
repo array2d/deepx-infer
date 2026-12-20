@@ -74,7 +74,7 @@ pub(super) fn langtype_attribute(langtype: &str, bytes: usize) -> Result<Vec<u8>
         .split_once(']')
         .map_or((None, langtype), |(shape, kind)| (Some(shape), kind));
     let width = match kind {
-        "uint8" | "int8" | "bool" | "float8/e4m3" | "float8/e5m2" | "float8/e8m0" => 1,
+        "uint8" | "int8" | "bool" | "float8/e4m3" | "float8/e5m2" => 1,
         "uint16" | "int16" | "float16" | "bfloat16" => 2,
         "float32" | "int32" | "uint32" => 4,
         "float64" | "int64" | "uint64" => 8,
@@ -516,7 +516,14 @@ mod tests {
         let key = "/sessions/one/cache/index/20/0";
         store.allocate_typed(key, 68, "[1,68]uint8")?.fill(5);
         assert_eq!(store.langtype(key)?, "[1,68]uint8");
-        for kind in ["", "json", "[67]uint8", "[1][68]uint8", "int32"] {
+        for kind in [
+            "",
+            "json",
+            "[68]float8/e8m0",
+            "[67]uint8",
+            "[1][68]uint8",
+            "int32",
+        ] {
             assert!(store.allocate_typed(key, 68, kind).is_err());
         }
         assert_eq!(store.read(key)?, &[5; 68]);

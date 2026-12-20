@@ -47,12 +47,9 @@ fn execute(
     store.put(&layer, request.layer)?;
     store.put_text(&counter, ENTRY)?;
     drop(guard);
-    experts.upload_input(
-        bytemuck::try_cast_slice(store.read(&input)?)
-            .map_err(|_| anyhow::anyhow!("invalid hidden state"))?,
-    )?;
+    experts.upload_input(store.array(&input)?)?;
     loop {
-        let path = std::str::from_utf8(store.read(&counter)?)?.to_owned();
+        let path = store.text(&counter)?.to_owned();
         let number = store.scalar::<usize>(&layer)?;
         match store.text(&path)? {
             "route" => {
@@ -93,18 +90,18 @@ pub fn snapshot(store: &mut Store, frame: &str) -> Result<serde_json::Value> {
         "expected an execution frame"
     );
     let _guard = store.lock("expert-frames")?;
-    let instruction = std::str::from_utf8(store.read(&format!("{frame}/instruction"))?)?.to_owned();
+    let instruction = store.text(&format!("{frame}/instruction"))?.to_owned();
     let mut state = serde_json::json!({"instruction":instruction});
     if instruction != "waiting" {
         state["layer"] = store.scalar::<usize>(&format!("{frame}/layer"))?.into();
-        state["input_elements"] = (store.read(&format!("{frame}/input"))?.len() / 4).into();
+        state["input_elements"] = store.array::<f32>(&format!("{frame}/input"))?.len().into();
     }
     if matches!(instruction.as_str(), COMPUTE | "return") {
         let routes = read_routes(store, &format!("{frame}/routes"))?;
         state["routes"] = serde_json::to_value(routes)?;
     }
     if instruction == "return" {
-        state["output_elements"] = (store.read(&format!("{frame}/output"))?.len() / 4).into();
+        state["output_elements"] = store.array::<f32>(&format!("{frame}/output"))?.len().into();
     }
     Ok(state)
 }

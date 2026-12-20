@@ -178,9 +178,7 @@ pub fn publish(store: &mut Store, directory: &Path) -> Result<serde_json::Value>
         } else {
             mapping.upload_bytes(tensor.offset, data)?;
         }
-        store
-            .allocate_typed(&offset_key(name), 8, "uint64")?
-            .copy_from_slice(&(tensor.offset as u64).to_le_bytes());
+        store.put(&offset_key(name), tensor.offset)?;
     }
     mapping.publish_typed(store, &key, &format!("[{}]uint8", layout.bytes))?;
     Ok(serde_json::json!({"tensors":tensors.len(), "device_bytes":layout.bytes, "device_key":key}))
@@ -210,7 +208,7 @@ impl Parameters {
         };
         for (name, tensor) in &layout.tensors {
             ensure!(
-                store.read(&offset_key(name))? == (tensor.offset as u64).to_le_bytes(),
+                store.scalar::<usize>(&offset_key(name))? == tensor.offset,
                 "invalid offset for {name}"
             );
         }

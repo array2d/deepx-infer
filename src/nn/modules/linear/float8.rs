@@ -40,7 +40,7 @@ fn requested(store: &mut Store) -> Result<Policy> {
     if !store.contains(MINIMUM)? {
         configure(store, "auto")?;
     }
-    parse(std::str::from_utf8(store.read(MINIMUM)?)?)
+    parse(store.text(MINIMUM)?)
 }
 
 pub fn policy(store: &mut Store) -> Result<Value> {
@@ -292,13 +292,12 @@ impl Plan {
     }
 
     fn read(store: &mut Store, key: &str) -> Result<Self> {
-        let (records, tail) = store.read(key)?.as_chunks::<{ size_of::<[u32; 6]>() }>();
+        let (records, tail) = store.array::<u32>(key)?.as_chunks::<6>();
         ensure!(tail.is_empty(), "invalid projection table");
         let selected = records
             .iter()
             .map(|record| {
-                let [rows, columns, groups, batch, minimum, narrow_tile] =
-                    bytemuck::pod_read_unaligned::<[u32; 6]>(record);
+                let [rows, columns, groups, batch, minimum, narrow_tile] = *record;
                 Selection {
                     rows,
                     columns,
@@ -355,9 +354,7 @@ fn profile(store: &mut Store, devices: &[String]) -> Result<String> {
         path.push_str(identity);
         for field in ["architecture", "image"] {
             path.push('-');
-            path.push_str(std::str::from_utf8(
-                store.read(&format!("{root}/{field}"))?,
-            )?);
+            path.push_str(store.text(&format!("{root}/{field}"))?);
         }
     }
     Ok(path)
@@ -413,7 +410,8 @@ fn select(store: &mut Store, policy: Policy, available: bool, devices: &[String]
 }
 
 fn identities(store: &mut Store) -> Result<Vec<String>> {
-    Ok(std::str::from_utf8(store.read(DEVICES)?)?
+    Ok(store
+        .text(DEVICES)?
         .split('\0')
         .map(str::to_owned)
         .collect())
@@ -502,27 +500,27 @@ pub fn snapshot(store: &mut Store) -> Result<Value> {
     values[DEVICES] = json!(devices);
     for identity in devices {
         let key = format!("/device/cuda/{identity}/compute/capability");
-        values[&key] = json!(i32::from_le_bytes(store.read(&key)?.try_into()?));
+        values[&key] = json!(store.scalar::<i32>(&key)?);
         for format in ["float32/e8m23", "float16/e8m7"] {
             let key = tiles(&identity, format);
-            values[&key] = json!(store.read(&key)?);
+            values[&key] = json!(store.array::<u8>(&key)?);
         }
         for key in store.children(&format!("/device/cuda/{identity}/kernels/plan/"))? {
-            values[&key] = Value::String(std::str::from_utf8(store.read(&key)?)?.to_owned());
+            values[&key] = Value::String(store.text(&key)?.to_owned());
         }
     }
     let key = format!("{GRAPH}/accumulator");
     if store.contains(&key)? {
-        values[&key] = json!(std::str::from_utf8(store.read(&key)?)?);
+        values[&key] = json!(store.text(&key)?);
         for name in ["tensor_core", "shapes"] {
             let key = format!("{GRAPH}/{name}/qualified");
-            values[&key] = json!(store.read(&key)? == [1]);
+            values[&key] = json!(store.scalar::<bool>(&key)?);
         }
         let key = format!("{GRAPH}/shapes/selection");
         values[&key] = json!(Plan::read(store, &key)?.selected);
         for format in ["float32/e8m23", "float16/e8m7"] {
             let key = format!("{GRAPH}/multiply/{format}");
-            values[&key] = json!(store.read(&key)?);
+            values[&key] = json!(store.array::<u8>(&key)?);
         }
     }
     Ok(values)

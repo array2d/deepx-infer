@@ -104,17 +104,13 @@ pub(super) fn parallel_vocabulary(store: &mut Store) -> Result<bool> {
     let mut private = store.private_plan()?;
     let store = private.as_mut().unwrap_or(store);
     let _guard = store.lock("inference")?;
-    Ok(store.contains(PARALLEL_VOCABULARY)? && store.read(PARALLEL_VOCABULARY)? == [1])
+    Ok(store.contains(PARALLEL_VOCABULARY)? && store.scalar::<bool>(PARALLEL_VOCABULARY)?)
 }
 
 pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
     let _guard = store.lock("inference")?;
     match path {
-        PARALLEL_VOCABULARY | experts::RELOCATE => {
-            let parallel = value.parse::<bool>()?;
-            store.allocate_typed(path, 1, "bool")?[0] = u8::from(parallel);
-            Ok(())
-        }
+        PARALLEL_VOCABULARY | experts::RELOCATE => store.put(path, value.parse::<bool>()?),
         experts::REPLICAS | experts::INTERVAL | experts::SHARED_MINIMUM => {
             experts::configure(store, path, value)
         }

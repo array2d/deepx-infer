@@ -46,9 +46,8 @@ impl Tensor {
             Dtype::BF16 => "bfloat16",
             Dtype::F16 => "float16",
             Dtype::I8 => "int8",
-            Dtype::U8 => "uint8",
+            Dtype::U8 | Dtype::F8_E8M0 => "uint8",
             Dtype::F8_E4M3 => "float8/e4m3",
-            Dtype::F8_E8M0 => "float8/e8m0",
             other => anyhow::bail!("unsupported page dtype {other:?} for {path}"),
         };
         let length = bytes.len() * 8 / self.dtype.bitsize();

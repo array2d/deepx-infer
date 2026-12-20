@@ -104,6 +104,14 @@ mod tests {
         )?;
         let weights = source.publish(&mut Store::open(directory.path())?)?;
         let mut reader = Store::open(directory.path())?;
+        assert_eq!(
+            reader.langtype("/weights/table/weight/1")?,
+            "[1,256]float8/e4m3"
+        );
+        assert_eq!(
+            reader.langtype("/weights/table/scale/0")?,
+            format!("[{count},8]uint8")
+        );
         let values =
             weights.gather_scaled(&mut reader, "table", &[boundary, boundary - 1, boundary])?;
         assert_eq!(values.len(), 3 * 256);
