@@ -15,7 +15,7 @@ def projection():
         codes = torch.randint(-128, 128, (rows, columns // 32, 32), dtype=torch.int8, device="cuda")
         packed = torch.cat((scales.view(torch.uint8), codes.view(torch.uint8)), dim=2)
         weights = (codes.float() * scales).flatten(1)
-        for batch in (1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32):
+        for batch in (1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128):
             activation = torch.randn(batch, columns, device="cuda").half()
             decoded = weights.half().float() if batch >= 8 and rows % 64 == 0 else weights
             expected = activation.double() @ decoded.double().T

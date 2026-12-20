@@ -136,6 +136,7 @@ projections = [projection(dtype, tile) for dtype in ("float32", "uint8", "uint16
 projections.extend(embedding(format) for format in ("quantized8", "float16_e8m7", "float32"))
 projections.extend(vocabulary_projection(tile) for tile in (8, 9))
 formats = ("float32", "float16")
+quantized8_tiles = (16, 32, 64)
 projections.extend(projection("uint8", tile, "float16", output) for output in formats for tile in (1, 4))
 decoder_functions = [function(width, dtype) for dtype in formats for width in widths for function in (attention, prepare_heads)]
 decoder_functions.extend(function(dtype) for dtype in formats for function in (residual_normalization, silu_multiply))
@@ -147,7 +148,7 @@ target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_75"})
 with target:
     sources.extend(tilelang.lower(quantized8_pairs(output, tile), target=target).kernel_source for output in formats for tile in (1, 2, 3, 4))
     sources.append(tilelang.lower(flash_attention(), target=target).kernel_source)
-    sources.extend(tilelang.lower(quantized8_tensor_core(output), target=target).kernel_source for output in formats)
+    sources.extend(tilelang.lower(quantized8_tensor_core(output, tile), target=target).kernel_source for output in formats for tile in quantized8_tiles)
 target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
 sources.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800")
 with target:
@@ -211,11 +212,16 @@ extern "C" int project_vocabulary(const float* weight, const float* vector, floa
 """)
 
 for dtype, scalar in [("float32", "float"), ("float16", "half_t")]:
+    tensor_core = " else ".join(
+        (f"if (batch <= {tile}) " if tile < quantized8_tiles[-1] else "")
+        + f"quantized8_tensor_core_{dtype}_{tile}_kernel<<<dim3(rows / 64, (batch + {tile - 1}) / {tile}), 128, {(64 + tile) * 64}, stream>>>(input, result, weight, batch, columns, rows);"
+        for tile in quantized8_tiles
+    )
     pairs = "\n".join(f"case {tile}: quantized8_pairs_{dtype}_{tile}_kernel<<<rows / 4, 128, 0, stream>>>(input, weight, result, columns, rows); break;" for tile in (1, 2, 3, 4))
     sources.append(f"""
 extern "C" int project_quantized8_{dtype}(const unsigned char* weight, const half_t* input, {scalar}* result, int rows, int columns, int batch, cudaStream_t stream) {{
     if (batch >= 8 && rows % 64 == 0) {{
-        quantized8_tensor_core_{dtype}_kernel<<<dim3(rows / 64, (batch + 15) / 16), 128, 5120, stream>>>(input, result, weight, batch, columns, rows);
+        {tensor_core}
     }} else if (batch <= 4 && columns % 64 == 0 && rows % 4 == 0) {{
         switch (batch) {{
             {pairs}
