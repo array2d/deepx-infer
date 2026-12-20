@@ -73,14 +73,83 @@ def verify(libraries, batch, count, pairs, routes=6):
                           candidate_ms=after, speedup=before / after)), flush=True)
 
 
+def compare_draft(libraries, weights, requests, pattern):
+    from deepseek_dspark import draft_partners
+    batch = 5 * requests
+    assignments = batch * 3
+    inputs = torch.randn(batch, 5120, device="cuda")
+    logits = torch.randn(batch, 128, device="cuda")
+    bias = torch.zeros(128, device="cuda")
+    if pattern == "round_robin":
+        chosen = torch.arange(assignments, device="cuda").view(batch, 3) % 128
+        logits.scatter_(1, chosen, 12.0)
+    if pattern == "hot":
+        bias[:3] = 10
+    routes = torch.empty(2, batch, 3, 2, device="cuda")
+    records = torch.zeros(2, assignments + 1, 3, device="cuda", dtype=torch.int64)
+    indices = torch.empty(2, batch, 6, device="cuda", dtype=torch.int32)
+    routed = torch.empty(2, batch, 5120, device="cuda", dtype=torch.bfloat16)
+    result = torch.empty(2, batch, 5120, device="cuda")
+    storage = [torch.empty(2, assignments + 2, columns, device="cuda") for columns in (2304, 2304, 2304, 5120)]
+
+    def build(index, graph):
+        library = libraries[index]
+        gate, up, activated, partial = (tensor[index, 1:-1] for tensor in storage)
+        with recording(library, graph):
+            kernel(library, "dispatch_draft", 9, 1)(
+                inputs, logits, bias, weights, routes[index], records[index], indices[index], routed[index], result[index], batch)
+            kernel(library, "project_routed_gate_up", 4, 1)(records[index], routed[index], gate, up, assignments)
+            kernel(library, "gate_expert", 4, 2)(gate, up, records[index], activated, assignments, 0)
+            kernel(library, "project_routed_down", 3, 1)(records[index], activated, partial, assignments)
+            kernel(library, "sum_experts", 3, 3)(partial, indices[index], result[index], assignments, batch, 1)
+
+    with paired_replay(build) as (graphs, (before, after)):
+        for turn in range(2):
+            if turn:
+                inputs.neg_()
+                logits.neg_()
+                bias.neg_()
+            for tensor in storage:
+                tensor.fill_(torch.nan)
+            records.zero_()
+            for replay in graphs:
+                replay()
+            partners = draft_partners(routes[0, :, :, 0])
+            assert torch.equal(*routes) and torch.equal(*indices) and torch.equal(*routed)
+            assert (records[:, 0, 0] == assignments).all()
+            assert torch.equal(*records[:, 1:, :2])
+            assert torch.equal(records[1, 1:, 2], records[0, 1:, 2] | (partners << 32))
+            for tensor in storage:
+                assert tensor[:, [0, -1]].isnan().all() and tensor[:, 1:-1].isfinite().all()
+                assert torch.equal(*tensor[:, 1:-1].view(torch.int32)), (requests, pattern, turn)
+            assert result.isfinite().all() and torch.equal(*result.view(torch.int32))
+            if not turn:
+                pairs = partners.count_nonzero().item() // 2
+    print(json.dumps(dict(requests=requests, pattern=pattern, assignments=assignments, pairs=pairs,
+                          baseline_ms=before, candidate_ms=after, speedup=before / after)), flush=True)
+
+
+def draft(libraries):
+    elements = 5120 * 2304
+    weights = torch.randint(0, 256, (128, 3, elements * 17 // 32), device="cuda", dtype=torch.uint8)
+    weights[:, :, elements // 2:].random_(115, 130)
+    for requests in (1, 8, 32):
+        for pattern in ("round_robin", "random", "hot"):
+            compare_draft(libraries, weights, requests, pattern)
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("assertions required")
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
+    parser.add_argument("--draft", action="store_true")
     arguments = parser.parse_args()
     torch.manual_seed(221)
     libraries = [ctypes.CDLL(str(path.resolve())) for path in (arguments.baseline, kernel_library())]
+    if arguments.draft:
+        draft(libraries)
+        raise SystemExit
     for shape in [(1, 0, 0), (1, 1, 0), (1, 6, 0), (8, 6, 0), (16, 14, 7), (32, 0, 0), (32, 24, 0),
                   (32, 24, 12), (32, 32, 0), (32, 33, 8), (32, 39, 9), (32, 96, 0, 3), (32, 192, 0),
                   (5, 5, 2, 3), (40, 40, 8, 3), (160, 160, 32, 3)]:

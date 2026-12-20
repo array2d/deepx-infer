@@ -99,14 +99,30 @@ def dispatch_draft(
         routed[sample, column] = language.Cast("bfloat16", value)
         if column == 0 and sample == 0:
             records[0, 0] = language.Cast("uint64", batch * 3)
-        if column < 3:
-            item = sample * 3 + column
-            expert = language.Cast("uint64", routes[sample, column, 0])
-            records[item + 1, 0] = experts + expert * (3 * 2304 * 5120 * 17 // 32)
-            records[item + 1, 1] = language.Cast("uint64", sample)
-            records[item + 1, 2] = language.Cast("uint64", language.reinterpret("uint32", routes[sample, column, 1]))
-            indices[sample, column] = item
-            indices[sample, column + 3] = -1
+        if column < 96:
+            pick = column // 32
+            item = sample * 3 + pick
+            expert = routes[sample, pick, 0]
+            earlier = language.alloc_local((1,), "int32")
+            following = language.alloc_local((1,), "int32")
+            earlier[0] = 0
+            following[0] = batch * 3
+            for slot in language.serial(column % 32, batch * 3, 32):
+                if routes[slot // 3, slot % 3, 0] == expert:
+                    earlier[0] += language.Cast("int32", slot < item)
+                    if slot > item:
+                        following[0] = language.min(following[0], slot)
+            ordinal = language.warp_reduce_sum(earlier[0])
+            neighbor = language.warp_reduce_min(following[0])
+            if column % 32 == 0:
+                paired = language.if_then_else(ordinal % 2 != 0, item + 1,
+                    language.if_then_else(neighbor == batch * 3, 0, neighbor + 1))
+                records[item + 1, 0] = experts + language.Cast("uint64", expert) * (3 * 2304 * 5120 * 17 // 32)
+                records[item + 1, 1] = language.Cast("uint64", sample)
+                records[item + 1, 2] = ((language.Cast("uint64", paired) << 32)
+                                         | language.Cast("uint64", language.reinterpret("uint32", routes[sample, pick, 1])))
+                indices[sample, pick] = item
+                indices[sample, pick + 3] = -1
 
 
 def markov_bias(tile, rows_per_warp):
