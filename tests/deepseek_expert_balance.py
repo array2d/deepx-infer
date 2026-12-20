@@ -18,6 +18,7 @@ vocabulary = "/inference/device/projections/vocabulary/parallel"
 placement = "/execution/experts/placement/"
 cases = {
     "baseline": {},
+    "top_one": {},
     "control": {replicas: 1},
     "replicas": {replicas: 1},
     "relocate": {replicas: 1, "/inference/device/experts/relocate": "true"},
@@ -57,7 +58,9 @@ def run(name, directory, calibration, batches, workload):
             subprocess.run([binary, "configure", store, key, str(value)], check=True)
         if replicas in settings:
             subprocess.run([binary, "record-expert-load", store], input=bytes(len(calibration)) if name == "control" else calibration, check=True)
+        decoding = "top_one" if name == "top_one" else "greedy"
         environment = dict(os.environ, DEEPX_INFER_PROJECTION_STORE=store, DEEPX_INFER_BENCHMARK_WORKLOAD=workload,
+                           DEEPX_INFER_BENCHMARK_DECODING=decoding,
                            DEEPX_INFER_BENCHMARK_BATCHES=",".join(map(str, batches)))
         log = directory / f"{name}.log"
         with log.open("x") as output:
@@ -74,7 +77,8 @@ def run(name, directory, calibration, batches, workload):
             assert plan[placement + "updates"] == 1 + len(batches) * 2 * int(interval in settings)
         print(json.dumps(dict(case=name, wall_seconds=elapsed)), flush=True)
         trials = read_trials(log, batches)
-        assert all(row["workload"] == workload for rows in trials.values() for row in rows)
+        assert all(row["workload"] == workload and row["decoding"] == decoding
+                   and row["readback"] == "RejectInference" for rows in trials.values() for row in rows)
         return trials
 
 

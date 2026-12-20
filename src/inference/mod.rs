@@ -419,6 +419,7 @@ mod tests {
     fn fixed_batch_throughput() -> Result<()> {
         let path = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
         let mut engine = Engine::load(Store::open(std::path::Path::new(&path))?)?;
+        engine.readback = Readback::RejectInference;
         let run = rand::random::<u64>();
         let supported = crate::nn::linear::float8::BATCHES;
         let batches = match std::env::var_os("DEEPX_INFER_BENCHMARK_BATCHES") {
@@ -455,6 +456,8 @@ mod tests {
         let batch = names.len();
         let workload =
             std::env::var("DEEPX_INFER_BENCHMARK_WORKLOAD").unwrap_or_else(|_| "numbers".into());
+        let decoding =
+            std::env::var("DEEPX_INFER_BENCHMARK_DECODING").unwrap_or_else(|_| "greedy".into());
         let numbers = match workload.as_str() {
             "numbers" => batch,
             "articles" => 0,
@@ -494,6 +497,14 @@ mod tests {
             configuration.speculative_tokens = 0;
             configuration.reuse_prompt = false;
             ensure!(configuration.greedy(), "greedy benchmark required");
+            match decoding.as_str() {
+                "greedy" => (),
+                "top_one" => {
+                    configuration.temperature = 1.0;
+                    configuration.top_k = 1;
+                }
+                _ => anyhow::bail!("unknown benchmark decoding"),
+            }
             prompts.push(engine.chat(name, &[message], configuration)?);
         }
         let length = prompts[0].prompt_tokens;
@@ -519,6 +530,7 @@ mod tests {
             .collect::<Vec<_>>();
         ensure!(tokens.iter().all(|row| row.len() == 16), "incomplete batch");
         let report = serde_json::json!({
+            "decoding":decoding, "readback":format!("{:?}", engine.readback),
             "batch":batch, "trial":trial, "tokens":tokens, "prompt_tokens":length,"workload":workload,
             "first_seconds":(first-start).as_secs_f64(),
             "decode_tokens_per_second": (batch*15) as f64 / (end-first).as_secs_f64(),
