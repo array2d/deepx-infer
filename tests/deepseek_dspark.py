@@ -113,7 +113,45 @@ def verify_head_inputs(library, requests):
             print("DSpark head inputs", requests, width, ordered, before, after, before / after)
 
 
-def kernels(checkpoint, requests):
+def predict(library, embedding, head, inputs, projection, logits, tokens, output):
+    from deepseek_indexer import kernel
+    width, requests, vocabulary = logits.shape
+    markov = kernel(library, "markov_bias", 4, 1)
+    greedy = kernel(library, "select_greedy_tokens", 2, 2)
+    confidence = kernel(library, "draft_prefix_confidence", 5, 2)
+    for position in range(width):
+        markov(embedding, head, logits[position], tokens[position], requests)
+        greedy(logits[position], tokens[position + 1], requests, vocabulary)
+    confidence(embedding, inputs, tokens, projection, output, requests, width)
+
+
+def compare_prediction_heads(libraries, embedding, head, inputs, projection, source, anchors):
+    import torch
+    from cuda_graph import paired_replay
+    from deepseek_mixing import recording
+    requests = anchors.numel()
+    logits = torch.empty((2, *source.shape), device="cuda")
+    tokens = torch.full((2, 6, requests), -1, dtype=torch.int32, device="cuda")
+    output = torch.full((2, requests, 5, 2), -1, dtype=torch.int32, device="cuda")
+    tokens[:, 0] = anchors
+
+    def build(index, graph):
+        with recording(libraries[index], graph):
+            predict(libraries[index], embedding, head, inputs, projection, logits[index, :width], tokens[index], output[index])
+
+    for width in (1, 3, 5):
+        with paired_replay(build, lambda: logits.copy_(source)) as (graphs, (before, after)):
+            for values in (source, -source):
+                logits.copy_(values)
+                for replay in graphs:
+                    replay()
+                assert torch.equal(*logits.view(torch.int32)) and torch.equal(*tokens) and torch.equal(*output)
+                assert torch.equal(tokens[1, 1:width + 1], logits[1, :width].argmax(2))
+                assert (output[:, :, width:] == -1).all()
+            print("DSpark prediction heads", requests, width, before, after, before / after)
+
+
+def kernels(checkpoint, requests, baseline):
     import torch
     from deepseek_indexer import kernel
     torch.manual_seed(408)
@@ -174,22 +212,20 @@ def kernels(checkpoint, requests):
         embedding = torch.randn((129280, 256), device="cuda").bfloat16().float()
         head = (torch.randn_like(embedding) / 16).bfloat16().float()
         projection = (torch.randn(5376, device="cuda") / 64).bfloat16().float()
-    markov = kernel(library, "markov_bias", 4, 1)
-    greedy = kernel(library, "select_greedy_tokens", 2, 2)
-    confidence = kernel(library, "draft_prefix_confidence", 5, 2)
     tokens = torch.zeros((6, requests), device="cuda", dtype=torch.int32)
     tokens[0] = 128799 - torch.arange(requests, device="cuda")
     logits = torch.randn((5, requests, 129280), device="cuda")
+    if baseline:
+        compare_prediction_heads((baseline, library), embedding, head, inputs, projection, logits, tokens[0])
     expected = logits.clone()
+    output = torch.empty((requests, 5, 2), dtype=torch.int32, device="cuda")
+    predict(library, embedding, head, inputs, projection, logits, tokens, output)
     for index in range(5):
         previous = tokens[index]
         expected[index] += embedding[previous] @ head.T
-        markov(embedding, head, logits[index], previous, requests)
-        greedy(logits[index], tokens[index + 1], requests, logits.shape[-1])
         assert torch.equal(tokens[index + 1], expected[index].argmax(1))
     torch.testing.assert_close(logits, expected, atol=2e-4, rtol=2e-5)
-    output = torch.empty((requests, 5, 2), dtype=torch.int32, device="cuda")
-    confidence(embedding, inputs, tokens, projection, output, requests, 5)
+    confidence = kernel(library, "draft_prefix_confidence", 5, 2)
     for width in range(1, 5):
         subset = torch.full_like(output, -1)
         confidence(embedding, inputs, tokens, projection, subset, requests, width)
@@ -232,8 +268,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--baseline", type=Path)
     arguments = parser.parse_args()
     if arguments.fixture:
         verify(arguments.fixture)
-    for requests in (1, 3, 4, 7, 8, 32):
-        kernels(arguments.checkpoint, requests)
+    baseline = ctypes.CDLL(str(arguments.baseline.resolve())) if arguments.baseline else None
+    for requests in (1, 2, 3, 4, 5, 7, 8, 9, 16, 32):
+        kernels(arguments.checkpoint, requests, baseline)

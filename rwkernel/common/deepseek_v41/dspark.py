@@ -109,7 +109,7 @@ def dispatch_draft(
             indices[sample, column + 3] = -1
 
 
-def markov_bias(tile):
+def markov_bias(tile, rows_per_warp):
     @language.prim_func
     def project(
         embedding: language.Tensor((129280, 256), "float32"),
@@ -117,26 +117,31 @@ def markov_bias(tile):
         logits: language.Tensor((requests, 129280), "float32"),
         previous: language.Tensor((requests,), "uint32"),
     ):
-        with language.Kernel(32320, language.ceildiv(requests, tile), threads=128) as (group, block):
+        with language.Kernel(32320 // rows_per_warp, language.ceildiv(requests, tile), threads=128) as (group, block):
             thread = language.get_thread_binding()
-            row = group * 4 + thread // 32
-            scores = language.alloc_local((tile,), "float32")
+            row = (group * 4 + thread // 32) * rows_per_warp
+            scores = language.alloc_local((tile, rows_per_warp), "float32")
+            weights = language.alloc_local((rows_per_warp,), "float32")
             tokens = language.alloc_local((tile,), "int32")
+            language.clear(scores)
             for index in language.unroll(tile):
                 request = block * tile + index
-                scores[index] = 0.0
                 tokens[index] = language.if_then_else(request < requests, language.Cast("int32", previous[request]), 129280)
             for part in language.unroll(8):
                 column = part * 32 + thread % 32
-                value = head[row, column]
+                for output in language.unroll(rows_per_warp):
+                    weights[output] = head[row + output, column]
                 for index in language.unroll(tile):
                     if tokens[index] < 129280:
-                        scores[index] += embedding[tokens[index], column] * value
+                        value = embedding[tokens[index], column]
+                        for output in language.unroll(rows_per_warp):
+                            scores[index, output] += value * weights[output]
             for index in language.unroll(tile):
-                total = language.warp_reduce_sum(scores[index])
                 request = block * tile + index
-                if thread % 32 == 0 and request < requests:
-                    logits[request, row] += total
+                for output in language.unroll(rows_per_warp):
+                    total = language.warp_reduce_sum(scores[index, output])
+                    if thread % 32 == 0 and request < requests:
+                        logits[request, row + output] += total
 
     return project.with_attr("global_symbol", f"markov_bias_{tile}")
 
@@ -179,7 +184,7 @@ def draft_confidence(
 
 
 dspark_functions = [begin_draft, capture_streams, store_draft_keys, pack_draft_history, routing(128, 3, "route_draft"),
-                    dispatch_draft, normalize_draft, markov_bias(1), markov_bias(4), draft_confidence]
+                    dispatch_draft, normalize_draft, markov_bias(1, 1), markov_bias(8, 2), draft_confidence]
 dspark_launches = """
 extern "C" int capture_streams(const float* hidden, float* result, int batch, int layer) {
     return submit(capture_streams_kernel, dim3(20, batch), 256, 0, hidden, result, batch, layer);
@@ -209,7 +214,7 @@ extern "C" int draft_head_inputs(const float* hidden, const float* coefficients,
 }
 extern "C" int markov_bias(const float* embedding, const float* head, float* logits, const uint32_t* previous, int requests) {
     if (requests == 1) return submit(markov_bias_1_kernel, 32320, 128, 0, embedding, head, logits, previous, requests);
-    return submit(markov_bias_4_kernel, dim3(32320, (requests + 3) / 4), 128, 0, embedding, head, logits, previous, requests);
+    return submit(markov_bias_8_kernel, dim3(16160, (requests + 7) / 8), 128, 0, embedding, head, logits, previous, requests);
 }
 extern "C" int draft_prefix_confidence(const float* embedding, const float* hidden, const uint32_t* previous,
                                         const float* weight, uint32_t* result, int requests, int width) {
