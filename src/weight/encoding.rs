@@ -41,6 +41,14 @@ pub(crate) fn float8_e4_m3(code: u8) -> f32 {
     f32::from_bits(value.to_bits() | (u32::from(code & 128) << 24))
 }
 
+pub(super) fn float8_e8_m0(exponent: u8) -> f32 {
+    match exponent {
+        0 => f32::from_bits(1 << 22),
+        255 => f32::NAN,
+        _ => f32::from_bits(u32::from(exponent) << 23),
+    }
+}
+
 fn float16_e5_m10(bytes: &[u8]) -> f32 {
     Float16E5M10::from_le_bytes([bytes[0], bytes[1]]).to_f32()
 }
@@ -50,11 +58,7 @@ pub(super) fn dequantize(format: Encoding, bytes: &[u8], output: &mut Vec<f32>) 
     for data in bytes.chunks_exact(length) {
         match format {
             Float8E4M3 => output.push(float8_e4_m3(data[0])),
-            Float8E8M0 => output.push(match data[0] {
-                0 => f32::from_bits(1 << 22),
-                255 => f32::NAN,
-                exponent => f32::from_bits(u32::from(exponent) << 23),
-            }),
+            Float8E8M0 => output.push(float8_e8_m0(data[0])),
             Float32E8M23 => output.push(f32::from_le_bytes(data.try_into()?)),
             Float16E5M10 => output.push(float16_e5_m10(data)),
             Float16E8M7 => output.push(Float16E8M7::from_le_bytes(data.try_into()?).to_f32()),

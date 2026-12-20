@@ -347,15 +347,12 @@ impl TransformerDecoder for Decoder {
                 }
                 for &token in block.tokens {
                     let rows = history.advance(&self.memory.mapping, token)?;
-                    for (index, layer) in engram::LAYERS.into_iter().enumerate() {
+                    for (index, embedding) in self.memory.embeddings.iter().enumerate() {
                         let start = index * elements + sample * 6144;
                         let mut row = inputs[start..start + 6144].iter_mut();
-                        self.memory.weights.visit_scaled(
-                            store,
-                            &format!("layers/{layer}/engram/embedding"),
-                            &rows[index],
-                            |value| *row.next().unwrap() = value.to_f32(),
-                        )?;
+                        embedding.visit(store, &rows[index], |value| {
+                            *row.next().unwrap() = value.to_f32()
+                        })?;
                         ensure!(row.len() == 0, "incomplete engram embedding");
                     }
                     sample += 1;

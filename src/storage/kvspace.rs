@@ -1,5 +1,6 @@
 use super::{DeviceMapping, device_memory::DeviceAllocation};
 use anyhow::{Context, Result, ensure};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::{self, File};
@@ -102,6 +103,8 @@ pub(super) fn langtype_attribute(langtype: &str, bytes: usize) -> Result<Vec<u8>
     Ok([&[1, length[0], length[1]], langtype.as_bytes()].concat())
 }
 
+type WeightPages = HashMap<String, HashMap<usize, NonNull<[u8]>>>;
+
 pub struct Store {
     pub(super) handle: NonNull<c_void>,
     base: NonNull<u8>,
@@ -109,7 +112,7 @@ pub struct Store {
     #[cfg(test)]
     temporary_plan: Option<tempfile::TempDir>,
     published_blocks: VecDeque<String>,
-    weight_pages: HashMap<String, NonNull<[u8]>>,
+    weight_pages: RefCell<WeightPages>,
     pub(super) page_pools: HashMap<(i32, usize), super::PagePool>,
     pub(super) prefix_mappings: HashMap<(i32, String), Weak<DeviceAllocation>>,
 }
@@ -132,7 +135,7 @@ impl Store {
             #[cfg(test)]
             temporary_plan: None,
             published_blocks: VecDeque::new(),
-            weight_pages: HashMap::new(),
+            weight_pages: RefCell::default(),
             page_pools: HashMap::new(),
             prefix_mappings: HashMap::new(),
         })
@@ -204,7 +207,7 @@ impl Store {
         exclusive(&self.directory, name)
     }
 
-    pub(super) fn resolve(&mut self, key: &str) -> Result<Option<usize>> {
+    pub(super) fn resolve(&self, key: &str) -> Result<Option<usize>> {
         let name = CString::new(key)?;
         let mut offset = 0;
         let status = unsafe {
@@ -226,7 +229,7 @@ impl Store {
         Ok(self.resolve(key)?.is_some())
     }
 
-    fn body(&mut self, key: &str) -> Result<(*mut u8, usize)> {
+    fn body(&self, key: &str) -> Result<(*mut u8, usize)> {
         let offset = self
             .resolve(key)?
             .with_context(|| format!("missing {key}"))?;
@@ -240,7 +243,7 @@ impl Store {
         Ok((header.wrapping_add(16), length))
     }
 
-    pub(crate) fn bind_body(&mut self, key: &str) -> Result<NonNull<[u8]>> {
+    pub(crate) fn bind_body(&self, key: &str) -> Result<NonNull<[u8]>> {
         let (body, length) = self.body(key)?;
         Ok(NonNull::slice_from_raw_parts(
             NonNull::new(body).unwrap(),
@@ -248,13 +251,16 @@ impl Store {
         ))
     }
 
-    pub fn weight_page(&mut self, name: &str, page: usize) -> Result<&[u8]> {
-        let path = format!("/weights/{name}/{page}");
-        let address = match self.weight_pages.get(&path) {
+    pub fn weight_page(&self, name: &str, page: usize) -> Result<&[u8]> {
+        let mut weights = self.weight_pages.borrow_mut();
+        let address = match weights.get(name).and_then(|pages| pages.get(&page)) {
             Some(&address) => address,
             None => {
-                let address = self.bind_body(&path)?;
-                self.weight_pages.insert(path, address);
+                let address = self.bind_body(&format!("/weights/{name}/{page}"))?;
+                weights
+                    .entry(name.to_owned())
+                    .or_default()
+                    .insert(page, address);
                 address
             }
         };
@@ -279,7 +285,7 @@ impl Store {
         langtype: &str,
     ) -> Result<&mut [u8]> {
         let attributes = langtype_attribute(langtype, length)?;
-        self.weight_pages.remove(key);
+        self.forget_weight(key);
         ensure!(
             length <= i32::MAX as usize - 16 - attributes.len(),
             "{key} exceeds one KVSpace value"
@@ -312,7 +318,7 @@ impl Store {
     }
 
     pub fn invalidate(&mut self, key: &str) -> Result<()> {
-        self.weight_pages.remove(key);
+        self.forget_weight(key);
         let name = CString::new(key)?;
         let status = unsafe { kvspaceFree(self.handle.as_ptr(), name.as_ptr(), ptr::null()) };
         ensure!(status == 0, "release {key} returned {status}");
@@ -366,9 +372,18 @@ impl Store {
         }
     }
 
+    fn forget_weight(&mut self, key: &str) {
+        if let Some((name, _)) = key
+            .strip_prefix("/weights/")
+            .and_then(|path| path.rsplit_once('/'))
+        {
+            self.weight_pages.get_mut().remove(name);
+        }
+    }
+
     fn forget_weight_pages(&mut self, path: &str) {
         if path.starts_with("/weights/") || "/weights/".starts_with(path) {
-            self.weight_pages.retain(|key, _| !key.starts_with(path));
+            self.weight_pages.get_mut().clear();
         }
     }
 
@@ -540,9 +555,9 @@ mod tests {
         store.put_slice("/sessions/sample/cache/tokens", &[4u32; 128])?;
         store.delete_tree("/sessions/sample/")?;
         assert_eq!(store.weight_page("embedding", 0)?.as_ptr(), address);
-        assert_eq!(store.weight_pages.len(), 1);
+        assert_eq!(store.weight_pages.borrow().len(), 1);
         store.put_slice(path, &[8u8; 8192])?;
-        assert!(store.weight_pages.is_empty());
+        assert!(store.weight_pages.borrow().is_empty());
         assert_eq!(store.weight_page("embedding", 0)?, &[8; 8192]);
         store.delete_tree("/weights/embedding/")?;
         assert!(store.weight_page("embedding", 0).is_err());

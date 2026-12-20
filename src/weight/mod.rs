@@ -1,4 +1,5 @@
 mod embedding;
+pub(crate) use embedding::ScaledEmbedding;
 mod encoding;
 #[cfg(test)]
 pub(crate) use encoding::float8_e4_m3;
@@ -17,7 +18,7 @@ use std::rc::Rc;
 
 pub(crate) const PAGE_BYTES: usize = 64 << 20;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Tensor {
     columns: usize,
     rows: usize,

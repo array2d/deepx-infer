@@ -22,7 +22,7 @@ pub(crate) use text::Decoder;
 
 use crate::{
     storage::Store,
-    weight::{Source, Weights},
+    weight::{ScaledEmbedding, Source, Weights},
 };
 use anyhow::Result;
 use half::bf16 as Float16E8M7;
@@ -186,6 +186,7 @@ fn publish_tables(store: &mut Store, directory: &Path) -> Result<()> {
 
 pub struct Engram {
     weights: Weights,
+    embeddings: Vec<ScaledEmbedding>,
     mapping: Vec<u32>,
     history: engram::History,
 }
@@ -196,8 +197,13 @@ impl Engram {
         let weights = Weights::load_catalog(store, CATALOG)?;
         let mapping = store.array::<u32>(TOKEN_MAP)?.to_vec();
         let history = engram::History::new(&mapping);
+        let embeddings = engram::LAYERS
+            .into_iter()
+            .map(|layer| weights.scaled_embedding(&format!("layers/{layer}/engram/embedding")))
+            .collect::<Result<_>>()?;
         Ok(Self {
             weights,
+            embeddings,
             mapping,
             history,
         })
@@ -213,8 +219,10 @@ impl Engram {
         layer: usize,
         rows: &[usize; 24],
     ) -> Result<Vec<Float16E8M7>> {
-        self.weights
-            .gather_scaled(store, &format!("layers/{layer}/engram/embedding"), rows)
+        let index = engram::LAYERS
+            .binary_search(&layer)
+            .map_err(|_| anyhow::anyhow!("invalid Engram layer {layer}"))?;
+        self.embeddings[index].gather(store, rows)
     }
 }
 
