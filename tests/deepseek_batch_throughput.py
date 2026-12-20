@@ -12,14 +12,14 @@ batches = (1, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32)
 binary = Path("target/release/deepx-infer")
 
 
-def read_trials(path):
+def read_trials(path, requested=batches):
     trials = [json.loads(line.removeprefix("batch-throughput ")) for line in path.read_text().splitlines()
               if line.startswith("batch-throughput ")]
-    assert [(row["batch"], row["trial"]) for row in trials] == [(batch, trial) for batch in batches for trial in range(4)]
+    assert [(row["batch"], row["trial"]) for row in trials] == [(batch, trial) for batch in requested for trial in range(4)]
     for row in trials:
         assert len(row["tokens"]) == row["batch"] and all(len(tokens) == 16 for tokens in row["tokens"])
-        assert row["tokens"] == trials[4 * batches.index(row["batch"])]["tokens"]
-    return {batch: [row for row in trials if row["batch"] == batch and row["trial"]] for batch in batches}
+        assert row["tokens"] == trials[4 * requested.index(row["batch"])]["tokens"]
+    return {batch: [row for row in trials if row["batch"] == batch and row["trial"]] for batch in requested}
 
 
 def compare(baseline, tensor):
@@ -28,7 +28,7 @@ def compare(baseline, tensor):
                 ("first_seconds", "decode_tokens_per_second", "tokens_per_second")}
 
     results = []
-    for batch in batches:
+    for batch in tensor:
         before = baseline[batch]
         after = tensor[batch]
         assert all(row["prompt_tokens"] == before[0]["prompt_tokens"] for row in before + after)
@@ -77,6 +77,41 @@ def measurements(path, devices):
     return results
 
 
+def improves(row):
+    return row["token_differences"] == 0 and min(row["speedup"], row["decode_speedup"]) > 1
+
+
+def isolate(selection, summary, evaluate):
+    by_batch = {row["batch"]: [] for row in summary}
+    for choice in selection:
+        by_batch[choice["batch"]].append(choice)
+    keep = []
+    probes = {}
+    for row in summary:
+        choices = by_batch[row["batch"]]
+        if improves(row):
+            keep.extend(choices)
+        elif len(choices) > 1:
+            for choice in choices:
+                shape = (choice["rows"], choice["columns"], choice["groups"])
+                probes.setdefault(shape, []).append(choice)
+    exact = {batch: [] for batch in by_batch}
+    for shape, choices in probes.items():
+        results = evaluate("isolate-" + "x".join(map(str, shape)), choices)
+        for choice, row in zip(choices, results, strict=True):
+            assert choice["batch"] == row["batch"]
+            if row["token_differences"] == 0:
+                exact[row["batch"]].append((choice, row))
+    for batch, matches in exact.items():
+        if len(matches) == len(by_batch[batch]) and matches:
+            choice, row = max(matches, key=lambda item: min(item[1]["speedup"], item[1]["decode_speedup"]))
+            if improves(row):
+                keep.append(choice)
+        else:
+            keep.extend(choice for choice, row in matches)
+    return [choice for choice in selection if choice in keep]
+
+
 def run(store, directory, calibrate, trial):
     directory.mkdir()
     private = directory / "projection-store"
@@ -94,9 +129,13 @@ def run(store, directory, calibrate, trial):
     def configuration():
         return json.loads(subprocess.check_output([binary, "configuration", store]))
 
-    def sweep(minimum):
-        subprocess.run([binary, "configure", private, threshold, str(minimum)], check=True)
-        output = directory / f"minimum-{minimum}.log"
+    def configure(policy):
+        subprocess.run([binary, "configure", private, threshold, str(policy)], check=True)
+
+    def sweep(minimum, label, requested=batches):
+        configure(minimum)
+        environment["DEEPX_INFER_BENCHMARK_BATCHES"] = ",".join(map(str, requested))
+        output = directory / f"{label}.log"
         with output.open("xb") as stream:
             result = subprocess.run(command, env=environment, stdout=stream, stderr=subprocess.STDOUT)
         output.with_suffix(".exit").write_text(str(result.returncode))
@@ -121,11 +160,11 @@ def run(store, directory, calibrate, trial):
         if isinstance(minimum, int):
             assert not selection
             assert plan[f"{graph}/multiply/float16/e8m7"] == ([8, 16, 32] if minimum == 8 else [])
-        return read_trials(output), devices, selection
+        return read_trials(output, requested), devices, selection
 
     original = configuration()
     assert original[threshold] == "auto"
-    baseline, devices, _ = sweep(0)
+    baseline, devices, _ = sweep(0, "minimum-0")
     evaluate = trial or calibrate
     if evaluate:
         evidence = directory / "projections.jsonl"
@@ -134,7 +173,7 @@ def run(store, directory, calibrate, trial):
                             "--calibrate", *devices], stdout=stream, check=True)
         samples = measurements(evidence, devices)
         record("measurements.json", dict(devices=devices, measurements=samples))
-    candidate, placement, selection = sweep("trial" if evaluate else 8)
+    candidate, placement, selection = sweep("trial", "minimum-trial") if evaluate else sweep(8, "minimum-8")
     assert placement == devices
     if evaluate:
         assert selection and any(row["minimum"] for row in selection), "no Tensor Core candidates measured"
@@ -142,18 +181,36 @@ def run(store, directory, calibrate, trial):
     (directory / "summary.json").write_text(json.dumps(summary, indent=2))
     for row in summary:
         print(json.dumps(row), flush=True)
-    if calibrate:
-        record("validation.json", dict(devices=devices, selection=selection, trials=summary))
-        verified, placement, active = sweep("auto")
-        assert placement == devices
-        passed = {row["batch"] for row in summary if row["token_differences"] == 0
-                  and row["decode_speedup"] > 1 and row["speedup"] > 1}
-        assert active == [row for row in selection if row["batch"] in passed]
-        replay = compare(baseline, verified)
-        (directory / "replay.json").write_text(json.dumps(replay, indent=2))
-        assert not any(row["token_differences"] for row in replay), "auto replay token mismatch"
+    if not calibrate:
+        assert configuration() == original
+        assert not any(row["token_differences"] for row in summary), "trial token mismatch"
+        return
+
+    def probe(label, choices, requested=None):
+        configure(0)
+        subset = [sample for sample in samples if any(choice.items() <= sample.items() for choice in choices)]
+        assert len(subset) == len(choices)
+        record(f"{label}-measurements.json", dict(devices=devices, measurements=subset))
+        runs, placement, selected = sweep("trial", label, requested or sorted({item["batch"] for item in choices}))
+        assert placement == devices and selected == choices
+        results = compare(baseline, runs)
+        (directory / f"{label}-comparison.json").write_text(json.dumps(results, indent=2))
+        return results
+
+    combined = isolate(selection, summary, probe)
+    if not combined:
+        raise RuntimeError("no candidate survived projection isolation")
+    checked = probe("combined", combined, batches)
+    record("validation.json", dict(devices=devices, selection=combined, trials=checked))
+    verified, placement, active = sweep("auto", "minimum-auto")
+    assert placement == devices
+    passed = {row["batch"] for row in checked if improves(row)}
+    assert active == [row for row in combined if row["batch"] in passed]
+    replay = compare(baseline, verified)
+    (directory / "replay.json").write_text(json.dumps(replay, indent=2))
     assert configuration() == original
-    assert not any(row["token_differences"] for row in summary), "trial token mismatch"
+    assert not any(row["token_differences"] for row in replay), "auto replay token mismatch"
+    assert active, "no validated Tensor Core selection"
 
 
 if __name__ == "__main__":

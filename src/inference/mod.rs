@@ -401,7 +401,22 @@ mod tests {
         let path = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
         let mut engine = Engine::load(Store::open(std::path::Path::new(&path))?)?;
         let run = rand::random::<u64>();
-        for batch in crate::nn::linear::float8::BATCHES {
+        let supported = crate::nn::linear::float8::BATCHES;
+        let batches = match std::env::var_os("DEEPX_INFER_BENCHMARK_BATCHES") {
+            Some(value) => value
+                .to_str()
+                .context("invalid batch list")?
+                .split(',')
+                .map(str::parse::<usize>)
+                .collect::<Result<Vec<_>, _>>()?,
+            None => supported.to_vec(),
+        };
+        ensure!(
+            batches.windows(2).all(|pair| pair[0] < pair[1])
+                && batches.iter().all(|batch| supported.contains(batch)),
+            "invalid benchmark batches"
+        );
+        for batch in batches {
             for trial in 0..4 {
                 let names: Vec<_> = (0..batch)
                     .map(|index| format!("throughput-{run}-{batch}-{trial}-{index}"))
