@@ -8,6 +8,8 @@ page_rows = 128
 
 
 def residual_normalization(dtype):
+    threads = 512 if dtype == "float16" else 32
+
     @language.prim_func
     def apply(
         hidden: language.Tensor((batch, columns), "float32"),
@@ -19,22 +21,30 @@ def residual_normalization(dtype):
         accumulate: language.int32,
         select_rows: language.int32,
     ):
-        with language.Kernel(batch, threads=32) as sample:
+        with language.Kernel(batch, threads=threads) as sample:
             lane = language.get_thread_binding()
             destination = language.if_then_else(select_rows != 0, language.Cast("int32", records[sample, 2]), sample)
             if destination >= 0:
                 total = language.alloc_local((1,), "float32")
                 total[0] = 0.0
-                for block in language.serial(language.ceildiv(columns, 32)):
-                    column = block * 32 + lane
+                for block in language.serial(language.ceildiv(columns, threads)):
+                    column = block * threads + lane
                     if column < columns:
                         if accumulate != 0:
                             hidden[sample, column] += residual[sample, column]
                         value = hidden[sample, column]
                         total[0] += value * value
-                factor = 1.0 / language.sqrt(language.warp_reduce_sum(total[0]) / columns + epsilon)
-                for block in language.serial(language.ceildiv(columns, 32)):
-                    column = block * 32 + lane
+                total[0] = language.warp_reduce_sum(total[0])
+                if threads > 32:
+                    sums = language.alloc_shared((threads // 32,), "float32")
+                    if lane % 32 == 0:
+                        sums[lane // 32] = total[0]
+                    language.sync_threads()
+                    total[0] = language.if_then_else(lane % 32 < threads // 32, sums[lane % 32], 0.0)
+                    total[0] = language.warp_reduce_sum(total[0])
+                factor = 1.0 / language.sqrt(total[0] / columns + epsilon)
+                for block in language.serial(language.ceildiv(columns, threads)):
+                    column = block * threads + lane
                     if column < columns:
                         output[destination, column] = hidden[sample, column] * factor * weight[column]
     return apply.with_attr("global_symbol", f"residual_normalization_{dtype}")
@@ -122,8 +132,12 @@ def prepare_heads(width, dtype):
     return prepare.with_attr("global_symbol", f"prepare_heads{width}_{dtype}")
 
 
-def attention(width, dtype, draft=False):
+def attention_partitions(width, dtype):
+    return 16 if dtype == "float16" and width == 128 else 1
 
+
+def attention(width, dtype, draft=False):
+    partitions = attention_partitions(width, dtype)
     element_bytes = 2 if dtype == "float16" else 4
 
     @language.prim_func
@@ -134,11 +148,12 @@ def attention(width, dtype, draft=False):
         groups: language.int32,
         layer: language.int32,
     ):
-        with language.Kernel(heads, batch, threads=32) as (head, sample):
+        with language.Kernel(heads, batch, threads=32 * partitions) as (head, sample):
             length = language.Cast("int32", records[sample, 1]) + 1
             table = language.make_tensor_from_addr(records[sample, 0], (language.ceildiv(length, page_rows),), "uint64")
             offset = language.Cast("uint64", layer) * (page_rows * 2 * width * element_bytes) * language.Cast("uint64", groups)
-            lane = language.get_thread_binding()
+            lane = language.get_thread_binding() % 32
+            partition = language.get_thread_binding() // 32
             group = language.truncdiv(head, language.truncdiv(heads, groups))
             maximum = language.alloc_local((1,), "float32")
             score = language.alloc_local((1,), "float32")
@@ -149,7 +164,8 @@ def attention(width, dtype, draft=False):
             for index in language.unroll(width // 32):
                 output[index] = 0.0
             start = language.Cast("int32", records[sample, 2]) if draft else 0
-            for absolute in language.serial(start, length):
+            for step in language.serial(language.ceildiv(language.max(length - start - partition, 0), partitions)):
+                absolute = start + step * partitions + partition
                 position = absolute % (17 * page_rows) if draft else absolute
                 history = language.make_tensor_from_addr(
                     table[language.truncdiv(position, page_rows)] + offset, (page_rows, 2, groups, width), dtype
@@ -167,8 +183,34 @@ def attention(width, dtype, draft=False):
                 for index in language.unroll(width // 32):
                     output[index] = previous * output[index] + current * language.Cast("float32", history[row, 1, group, index * 32 + lane])
                 maximum[0] = peak
-            for index in language.unroll(width // 32):
-                result[sample, head, index * 32 + lane] = output[index] / denominator[0]
+            if partitions == 1:
+                for index in language.unroll(width // 32):
+                    result[sample, head, index * 32 + lane] = output[index] / denominator[0]
+            else:
+                peaks = language.alloc_shared((partitions,), "float32")
+                sums = language.alloc_shared((partitions,), "float32")
+                partial = language.alloc_shared((partitions, width), "float32")
+                if lane == 0:
+                    peaks[partition] = maximum[0]
+                    sums[partition] = denominator[0]
+                for index in language.unroll(width // 32):
+                    partial[partition, index * 32 + lane] = output[index]
+                language.sync_threads()
+                if language.get_thread_binding() < width:
+                    column = language.get_thread_binding()
+                    peak_value = language.alloc_local((1,), "float32")
+                    numerator = language.alloc_local((1,), "float32")
+                    mass = language.alloc_local((1,), "float32")
+                    peak_value[0] = peaks[0]
+                    for part in language.unroll(1, partitions):
+                        peak_value[0] = language.max(peak_value[0], peaks[part])
+                    numerator[0] = 0.0
+                    mass[0] = 0.0
+                    for part in language.unroll(partitions):
+                        factor = language.exp(peaks[part] - peak_value[0])
+                        numerator[0] += factor * partial[part, column]
+                        mass[0] += factor * sums[part]
+                    result[sample, head, column] = numerator[0] / mass[0]
 
     return attend.with_attr("global_symbol", "draft_attention" if draft else f"attention{width}_{dtype}")
 

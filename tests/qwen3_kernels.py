@@ -68,6 +68,44 @@ def attention():
         torch.testing.assert_close(result.float(), torch.cat(reference), atol=1.5e-3, rtol=2e-3)
 
 
+def decode_attention():
+    library.resolve_paged_attention.argtypes = [integer] * 3
+    library.resolve_paged_attention.restype = ctypes.CFUNCTYPE(integer, *([pointer] * 3 + [integer] * 4 + [pointer]))
+    attend = library.resolve_paged_attention(128, 128, 1)
+    heads, groups = 8, 2
+    lengths = [1, 2, 15, 16, 17, 127, 128, 129, 4099]
+    query = torch.randn(len(lengths), heads, 128, device="cuda").half()
+    pages = torch.randn(33, 128, 2, groups, 128, device="cuda").half()
+    table = torch.tensor([page.data_ptr() for page in pages], device="cuda", dtype=torch.int64)
+    records = torch.tensor([[table.data_ptr(), length - 1, 0] for length in lengths], device="cuda", dtype=torch.int64)
+    result = torch.empty_like(query)
+    assert attend(query.data_ptr(), records.data_ptr(), result.data_ptr(), heads, groups, 0, len(lengths), None) == 0
+    for row, length in enumerate(lengths):
+        history = pages.flatten(0, 1)[:length].float().repeat_interleave(heads // groups, dim=2)
+        keys, values = history.unbind(1)
+        scores = torch.einsum("hd,khd->hk", query[row].float(), keys) / 128**0.5
+        expected = torch.einsum("hk,khd->hd", scores.softmax(-1), values)
+        torch.testing.assert_close(result[row].float(), expected, atol=8e-4, rtol=1e-3)
+
+
+def normalization():
+    normalize = library.residual_normalization
+    normalize.argtypes = [pointer] * 5 + [integer, integer, ctypes.c_float, integer, integer, integer, pointer]
+    for columns in (128, 1024, 2560, 4096):
+        hidden = torch.randn(4, columns, device="cuda")
+        residual = torch.randn_like(hidden)
+        weight = torch.randn(columns, device="cuda")
+        output = torch.empty_like(hidden, dtype=torch.float16)
+        records = torch.tensor([[0, 0, row] for row in [-1, 1, 0, -1]], device="cuda", dtype=torch.int64)
+        original = hidden.clone()
+        for accumulate, select in [(0, 0), (1, 1)]:
+            source = (original + residual * accumulate)[[2, 1]] if select else original
+            expected = source * torch.rsqrt(source.square().mean(-1, keepdim=True) + 1e-6) * weight
+            assert normalize(hidden.data_ptr(), residual.data_ptr(), weight.data_ptr(), records.data_ptr(), output.data_ptr(),
+                             4, columns, 1e-6, accumulate, select, 1, None) == 0
+            torch.testing.assert_close(output[:len(source)].float(), expected, atol=1e-5, rtol=6e-4)
+
+
 def greedy():
     select = library.select_greedy_tokens
     select.argtypes = [pointer, pointer, integer, integer]
@@ -86,6 +124,6 @@ def greedy():
 if __name__ == "__main__":
     torch.manual_seed(117)
     torch.backends.cuda.matmul.allow_tf32 = False
-    for test in (projection, attention, greedy):
+    for test in (projection, attention, decode_attention, normalization, greedy):
         test()
         print(test.__name__, "passed", flush=True)

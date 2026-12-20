@@ -11,7 +11,7 @@ from experts import expert_functions, expert_launches
 
 from dspark import dspark_functions, dspark_launches
 from dflash2 import convolution, launch_draft
-from decoder import attention, flash_attention, silu_multiply, page_rows, prepare_heads, residual_normalization
+from decoder import attention, attention_partitions, flash_attention, silu_multiply, page_rows, prepare_heads, residual_normalization
 
 rows = language.dynamic("rows")
 columns = language.dynamic("columns")
@@ -229,9 +229,11 @@ extern "C" int project_quantized8_{dtype}(const unsigned char* weight, const hal
 }}
 """)
     for width in widths:
+        partitions = attention_partitions(width, dtype)
+        shared_bytes = partitions * (width + 2) * 4 if partitions > 1 else 0
         sources.append(f"""
 extern "C" int attend{width}_{dtype}(const void* query, const uint64_t* records, void* result, int heads, int groups, int layer, int batch, cudaStream_t stream) {{
-    attention{width}_{dtype}_kernel<<<dim3(heads, batch), 32, 0, stream>>>((const {scalar}*)query, records, ({scalar}*)result, batch, groups, heads, layer);
+    attention{width}_{dtype}_kernel<<<dim3(heads, batch), {32 * partitions}, {shared_bytes}, stream>>>((const {scalar}*)query, records, ({scalar}*)result, batch, groups, heads, layer);
     return cudaGetLastError();
 }}
 """)
@@ -261,7 +263,7 @@ extern "C" int prepare_heads(void* query, const void* key, const void* value, co
 }}
 extern "C" int residual_normalization(float* hidden, const float* residual, const float* weight, const uint64_t* records,
     void* output, int batch, int columns, float epsilon, int accumulate, int select_rows, int half_precision, cudaStream_t stream) {{
-    if (half_precision) residual_normalization_float16_kernel<<<batch, 32, 0, stream>>>(hidden, (half_t*)output, records, residual, weight, accumulate, batch, columns, epsilon, select_rows);
+    if (half_precision) residual_normalization_float16_kernel<<<batch, 512, 16 * sizeof(float), stream>>>(hidden, (half_t*)output, records, residual, weight, accumulate, batch, columns, epsilon, select_rows);
     else residual_normalization_float32_kernel<<<batch, 32, 0, stream>>>(hidden, (float*)output, records, residual, weight, accumulate, batch, columns, epsilon, select_rows);
     return cudaGetLastError();
 }}
