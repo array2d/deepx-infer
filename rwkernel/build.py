@@ -19,7 +19,7 @@ attention = resolve(architecture, deepseek, "deepseek_v41/attention")
 mixing = resolve(architecture, deepseek, "deepseek_v41/mixing")
 experts = resolve(architecture, deepseek, "deepseek_v41/experts")
 dspark = resolve(architecture, deepseek, "deepseek_v41/dspark")
-float32 = resolve(architecture, deepseek, "deepseek_v41/float32")
+float32_projections, float32_launchers = resolve(architecture, deepseek, "deepseek_v41/float32").grouped_projections()
 float8 = resolve(architecture, deepseek, "float8")
 narrow = resolve(architecture, deepseek, "narrow")
 quantized8_tiles = resolve(architecture, dense, "geometry").quantized8_tiles
@@ -29,7 +29,7 @@ functions = [
     draft.convolution, sampling.greedy_tokens, *sampling.sampling_functions, decoder.attention(128, "float32", True),
     *(projection.projection(dtype, tile) for dtype in ("float32", "uint8", "uint16") for tile in (1, 4, 8)),
     *(quantization.embedding(format) for format in ("quantized8", "float16_e8m7", "float32")),
-    *float32.projections,
+    *float32_projections,
     *(projection.projection("uint8", tile, "float16", output) for output in formats for tile in (1, 4)),
     *(function(width, dtype) for dtype in formats for width in widths for function in (decoder.attention, decoder.prepare_heads)),
     *(function(dtype) for dtype in formats for function in (decoder.residual_normalization, decoder.silu_multiply)),
@@ -48,7 +48,7 @@ if capability >= 80:
 sources = [sampling.sampling_headers, f"#define RWKERNEL_BFLOAT16 {int(capability >= 80)}"]
 with target:
     sources.extend(tilelang.lower(function, target=target).kernel_source for function in functions)
-sources.extend([experts.expert_launches, *float32.launchers, mixing.mixing_launches, attention.launch_attention,
+sources.extend([experts.expert_launches, *float32_launchers, mixing.mixing_launches, attention.launch_attention,
                 draft.launch_draft, dspark.dspark_launches, sampling.sampling_launches])
 sources.append(projection.launchers(quantized8_tiles))
 

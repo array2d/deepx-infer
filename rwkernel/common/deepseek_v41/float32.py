@@ -30,24 +30,26 @@ def projection(name, rows, columns, tile, warps, unroll):
     return predict.with_attr("global_symbol", f"{name}_projection_{tile}")
 
 
-projections = []
-launchers = []
-for name, rows, columns, warps, limit, unroll in [
-    ("mixing", 24, 20480, 1, 4, 32),
-    ("router", 384, 5120, 1, 8, 4),
-    ("vocabulary", 129280, 5120, 4, 32, 4),
-]:
-    tiles = range(1, limit + 1)
-    for tile in tiles:
-        factor = 2 if name == "vocabulary" and tile <= 9 else unroll
-        projections.append(projection(name, rows, columns, tile, warps, factor))
-    kernels = ", ".join(f"reinterpret_cast<const void*>({name}_projection_{tile}_kernel)" for tile in tiles)
-    launchers.append(f"""
+def grouped_projections(vocabulary_tile=32, vocabulary_limit=32, short_unroll_limit=9):
+    projections = []
+    launchers = []
+    for name, rows, columns, warps, width, limit, unroll in [
+        ("mixing", 24, 20480, 1, 4, 4, 32),
+        ("router", 384, 5120, 1, 8, 8, 4),
+        ("vocabulary", 129280, 5120, 4, vocabulary_tile, vocabulary_limit, 4),
+    ]:
+        tiles = range(1, limit + 1)
+        for tile in tiles:
+            factor = 2 if name == "vocabulary" and tile <= short_unroll_limit else unroll
+            projections.append(projection(name, rows, columns, tile, warps, factor))
+        kernels = ", ".join(f"reinterpret_cast<const void*>({name}_projection_{tile}_kernel)" for tile in tiles)
+        launchers.append(f"""
 extern "C" int project_{name}(const float* weight, const float* vector, float* result, int batch) {{
     static const void* const kernels[] = {{{kernels}}};
     while (batch > 0) {{
-        int tile = min(batch, {limit});
-        int blocks = batch / tile;
+        int tile = batch <= {limit} ? batch : {width};
+        int tail = batch % tile;
+        int blocks = batch / tile - (tail && tile + tail <= {limit});
         int status = submit(kernels[tile - 1], dim3({rows // warps}, blocks), {warps * 32}, 0, result, vector, weight, blocks);
         if (status) return status;
         batch -= blocks * tile;
@@ -57,3 +59,4 @@ extern "C" int project_{name}(const float* weight, const float* vector, float* r
     return cudaSuccess;
 }}
 """)
+    return projections, launchers

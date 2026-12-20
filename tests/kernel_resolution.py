@@ -22,6 +22,10 @@ class KernelResolution(TestCase):
 
     def test_family_fallback_stays_in_its_namespace(self):
         root = Path("rwkernel")
+        self.assertEqual(source(root, "sm80", "deepseek_v41", "deepseek_v41/float32"),
+                         root / "sm80/deepseek_v41/float32.py")
+        self.assertEqual(source(root, "sm75", "deepseek_v41", "deepseek_v41/float32"),
+                         root / "common/deepseek_v41/float32.py")
         self.assertEqual(source(root, "sm80", "deepseek_v41", "narrow"), root / "sm80/deepseek_v41/narrow.py")
         self.assertEqual(source(root, "sm80", "deepseek_v41", "float8"), root / "sm80/common/float8.py")
         self.assertEqual(source(root, "sm90", "deepseek_v41", "deepseek_v41/attention"),
