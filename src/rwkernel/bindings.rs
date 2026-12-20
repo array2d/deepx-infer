@@ -77,12 +77,6 @@ bindings! {
         tensor_core_minimum: i32,
         narrow_tile: i32,
     ) -> i32;
-    fn append_quantization(
-        chain: &mut KernelChain,
-        source: *const f32,
-        result: *mut f32,
-        columns: i32,
-    ) -> i32;
     fn append_rotation(
         chain: &mut KernelChain,
         values: *mut f32,
@@ -109,9 +103,11 @@ bindings! {
         inputs: *mut f32,
         requests: i32,
     ) -> i32;
-    fn cache_shared(
+    fn cache_attention_input(
         records: *const u64,
         keys: *const f32,
+        gain: *const f32,
+        rotations: *const f32,
         compressed: *const f32,
         history: *mut u64,
         selected: *const i32,
@@ -174,6 +170,13 @@ bindings! {
         batch: i32,
         partitions: i32,
         rank: i32,
+    ) -> i32;
+    fn distribute_queries(
+        values: *mut f32,
+        gain: *const f32,
+        destinations: *const u64,
+        batch: i32,
+        partitions: i32,
     ) -> i32;
     fn draft_prefix_confidence(
         embedding: *const f32,

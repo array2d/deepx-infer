@@ -399,7 +399,7 @@ struct KernelChain {
 static thread_local KernelChain recording{};
 static thread_local int ordered_reduction;
 extern "C" void set_reduction_order(int ordered) { ordered_reduction = ordered; }
-static unsigned reduction_storage() { return (ordered_reduction ? 5120 : 4) * sizeof(float); }
+static unsigned reduction_storage(unsigned width = 5120) { return (ordered_reduction ? width : 4) * sizeof(float); }
 extern "C" void record_kernels(cudaGraph_t graph, cudaGraphNode_t previous) {
     recording = {graph, previous};
     if (!graph) ordered_reduction = 0;
@@ -427,10 +427,6 @@ extern "C" int route_experts(const float* logits, const float* bias, float* resu
 }
 extern "C" int quantize_vector(const float* source, float* result, int columns) {
     return submit(quantize_activation_kernel, columns / 32, 32, 0, result, source, columns);
-}
-extern "C" int append_quantization(KernelChain* chain, const float* source, float* result, int columns) {
-    void* arguments[] = {&result, &source, &columns};
-    return chain->append(reinterpret_cast<const void*>(quantize_activation_kernel), dim3(columns / 32), 32, arguments);
 }
 static int eight_row_blocks(int batch) {
     return batch / 8 - (batch > 8 && batch % 8 == 1);

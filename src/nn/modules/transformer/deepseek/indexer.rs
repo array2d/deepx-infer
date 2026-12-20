@@ -1,6 +1,5 @@
 use super::{
     attention::{HEAD, LATENT},
-    computation::quantize_vector,
     experts,
     index::{HEADS, WIDTH},
     projection::{Projections, SOURCES},
@@ -19,7 +18,6 @@ pub(super) struct Indexer {
     candidates: DeviceBuffer<i32>,
     pub(super) selected: DeviceBuffer<i32>,
     scores: DeviceBuffer,
-    latent: DeviceBuffer,
     projected: DeviceBuffer,
 }
 
@@ -42,7 +40,6 @@ impl Indexer {
             candidates: DeviceBuffer::new(batch * 2048)?,
             selected: DeviceBuffer::new(batch * super::index::SELECTED_ROWS)?,
             scores: DeviceBuffer::new(batch * (CONTEXT / 8))?,
-            latent: DeviceBuffer::new(batch * LATENT)?,
             projected: DeviceBuffer::new(batch * WIDTH)?,
         })
     }
@@ -76,13 +73,9 @@ impl Indexer {
     ) -> Result<()> {
         let root = format!("layers/{}/attn/indexer", inputs.layer);
         let elements = inputs.batch * LATENT;
-        check(unsafe { quantize_vector(latent.address, self.latent.address, elements as i32) })?;
-        inputs.projections.project(
-            &format!("{root}/wq_b"),
-            &self.latent,
-            &mut self.queries,
-            elements,
-        )?;
+        inputs
+            .projections
+            .project(&format!("{root}/wq_b"), latent, &mut self.queries, elements)?;
         inputs.projections.project(
             &format!("{root}/weights_proj"),
             hidden,

@@ -133,8 +133,8 @@ def main():
     torch.manual_seed(257)
     torch.backends.cuda.matmul.allow_tf32 = False
     library = ctypes.CDLL(str(kernel_library().resolve()))
-    cache = library.cache_shared
-    cache.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5
+    cache = library.cache_attention_input
+    cache.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 5
     append = library.append_attention
     append.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3
     verify_partial_stripes(append)
@@ -154,6 +154,10 @@ def main():
     sink = torch.linspace(-12, 12, 64, device="cuda")
     result = torch.empty_like(query)
     history = torch.empty(batch, 641, device="cuda", dtype=torch.int64)
+    from deepseek_indexer import rotate, rounded
+    angles = torch.randn(512, 32, device="cuda")
+    rotations = torch.stack((angles.sin(), angles.cos()), dim=-1)
+    gain = rounded(torch.randn(512, device="cuda"))
     maximum_error = 0.0
     layers = [(0, 0), (1, 0), (2, 40), (7, 40), (8, 41), (14, 42), (19, 42), (20, 43), (39, 43)]
     for layer, source in layers:
@@ -161,10 +165,13 @@ def main():
         write = layer in (2, 8, 14, 20)
         keys, compressed = torch.randn(2, batch, 512, device="cuda").bfloat16().float()
         compressed[0, :16] = torch.tensor([0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5, -6, -1.25, 1, 2, 3, 4, 6, -5])
-        expected_keys = quantized_keys(keys)
+        normalized = rounded(keys * (keys.square().mean(1, keepdim=True) + 1e-20).sqrt().reciprocal() * gain)
+        rotate(normalized, rotations[records[:, 1]])
+        expected_keys = quantized_keys(normalized)
         expected_compressed = quantized_compression(compressed)
         previous = pages[:, :, source].clone()
-        assert cache(records.data_ptr(), keys.data_ptr(), compressed.data_ptr(), history.data_ptr(), None,
+        assert cache(records.data_ptr(), keys.data_ptr(), gain.data_ptr(), rotations.data_ptr(),
+                     compressed.data_ptr(), history.data_ptr(), None,
                      batch, layer, ratio, source, write) == 0
         assert attention(query.data_ptr(), history.data_ptr(), sink.data_ptr(), result.data_ptr(), batch) == 0
         for grouped in (0, 1):

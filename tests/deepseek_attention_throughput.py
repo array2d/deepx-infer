@@ -90,6 +90,116 @@ def compare_rotation(libraries, batch, heads):
           f"speedup={before / after:.4f}", flush=True)
 
 
+def compare_inputs(libraries, devices, batch, indexed, ordered):
+    from deepseek_mixing import recording
+
+    layers = 40
+    limit = 1048576 if indexed else 512
+    page_count = 2 if indexed else 4
+    pages = torch.empty(page_count, 40 if indexed else 44, 128, 512, device="cuda")
+    table = torch.zeros(258, dtype=torch.int64, device="cuda")
+    table[:page_count] = torch.tensor([page.data_ptr() for page in pages], device="cuda")
+    selected = torch.arange(512, dtype=torch.int32, device="cuda").repeat(batch, 1) if indexed else None
+    compressed = torch.randn(batch, 512, device="cuda")
+    storage = torch.empty(32768, 512, device="cuda") if indexed else None
+    if indexed:
+        table[2:130] = storage.data_ptr()
+    records = torch.empty(batch, 2, dtype=torch.int64, device="cuda")
+    records[:, 0] = table.data_ptr()
+    records[:, 1] = limit - batch + torch.randperm(batch, device="cuda")
+    rotations = torch.empty(limit, 32, 2, device="cuda")
+    angles = torch.randn(batch, 32, device="cuda")
+    rotations[-batch:] = torch.stack((angles.sin(), angles.cos()), dim=-1)
+    key_gain = torch.randn(layers, 512, device="cuda")
+    query_gain = torch.randn(layers, 1280, device="cuda")
+    sources = torch.empty(layers, batch, 1792, device="cuda")
+    keys = torch.empty(layers, batch, 512, device="cuda")
+    queries = torch.empty(layers, batch, 1280, device="cuda")
+    output = torch.empty_like(queries)
+    peers = [torch.empty_like(queries, device=device) for device in devices[1:]]
+    destinations = torch.tensor([[buffer[layer].data_ptr() for buffer in [queries, *peers]]
+                                 for layer in range(layers)], dtype=torch.int64, pin_memory=True)
+    history = torch.empty(layers, batch, 641, device="cuda", dtype=torch.int64)
+    original, candidate = libraries
+    pointer = ctypes.c_void_p
+    integer = ctypes.c_int
+    original.normalize_projection.argtypes = [pointer, pointer, integer, integer]
+    original.rotate_heads.argtypes = [pointer] * 3 + [integer, integer, ctypes.c_float, integer]
+    original.append_quantization.argtypes = [pointer, pointer, pointer, integer]
+    original.last_kernel.restype = pointer
+    runtime = ctypes.CDLL("libcudart.so.12")
+    original.cache_shared.argtypes = [pointer] * 5 + [integer] * 5
+    candidate.distribute_queries.argtypes = [pointer] * 3 + [integer] * 2
+    candidate.cache_attention_input.argtypes = [pointer] * 7 + [integer] * 5
+
+    def build(index, graph):
+        with recording(libraries[index], graph):
+            libraries[index].set_reduction_order(ordered)
+            source = 0
+            for layer in range(layers):
+                write = layer in (2, 8, 14, 20)
+                if write:
+                    source = max(40, source + 1)
+                cache = (compressed.data_ptr(), history[layer].data_ptr(), selected.data_ptr() if indexed else None,
+                         batch, layer, 2 if layer < 20 else 1, source, write)
+                query = queries[layer].data_ptr()
+                key = keys[layer].data_ptr()
+                if index:
+                    assert candidate.distribute_queries(query, query_gain[layer].data_ptr(),
+                                                        destinations[layer].data_ptr(), batch, len(devices)) == 0
+                    assert candidate.cache_attention_input(records.data_ptr(), key, key_gain[layer].data_ptr(),
+                                                           rotations.data_ptr(), *cache) == 0
+                else:
+                    assert original.normalize_projection(key, key_gain[layer].data_ptr(), batch, 512) == 0
+                    assert original.rotate_heads(key, rotations.data_ptr(), records.data_ptr(), batch, 1, 1., 0) == 0
+                    assert original.normalize_projection(query, query_gain[layer].data_ptr(), batch, 1280) == 0
+                    assert original.cache_shared(records.data_ptr(), key, *cache) == 0
+                    dependency = original.last_kernel()
+                    finished = (pointer * len(devices))()
+                    for rank, buffer in enumerate([output, *peers]):
+                        with torch.cuda.device(buffer.device):
+                            chain = (pointer * 2)(graph, dependency)
+                            assert original.append_quantization(chain, query, buffer[layer].data_ptr(), batch * 1280) == 0
+                            finished[rank] = chain[1]
+                    previous = pointer(finished[0])
+                    if len(devices) > 1:
+                        assert runtime.cudaGraphAddEmptyNode(ctypes.byref(previous), graph, finished, ctypes.c_size_t(len(devices))) == 0
+                    original.record_kernels(graph, previous)
+
+    def prepare():
+        keys.copy_(sources[:, :, :512])
+        queries.copy_(sources[:, :, 512:])
+
+    sources.normal_()
+    with paired_replay(build, prepare) as (graphs, (before, after)):
+        for scale in [1., 0., 1e-10, 100.]:
+            sources.normal_().mul_(scale)
+            records[:, 1] = records[:, 1].roll(1)
+            for index, replay in enumerate(graphs):
+                prepare()
+                for peer in peers:
+                    peer.fill_(torch.nan)
+                    torch.cuda.synchronize(peer.device)
+                pages.fill_(17)
+                history.zero_()
+                if indexed:
+                    storage.fill_(17)
+                replay()
+                torch.cuda.synchronize()
+                for peer in peers:
+                    assert torch.equal(peer.view(torch.int32), output.to(peer.device).view(torch.int32))
+                if not index:
+                    reference = pages.clone(), history.clone(), storage.clone() if indexed else None
+                else:
+                    assert torch.equal(output.view(torch.int32), queries.view(torch.int32)), (batch, ordered, scale, "query")
+                    assert torch.equal(pages.view(torch.int32), reference[0].view(torch.int32)), (batch, ordered, scale, "pages")
+                    assert torch.equal(history, reference[1]), (batch, ordered, scale, "history")
+                    if indexed:
+                        assert torch.equal(storage.view(torch.int32), reference[2].view(torch.int32))
+    print(f"workload=input devices={len(devices)} batch={batch} indexed={int(indexed)} ordered={ordered} layers={layers} "
+          f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("assertions required")
@@ -101,6 +211,8 @@ if __name__ == "__main__":
     devices = range(arguments.devices)
     runtime = ctypes.CDLL("libcudart.so.12")
     for device in devices[1:]:
+        assert torch.cuda.can_device_access_peer(0, device)
+        assert runtime.cudaDeviceEnablePeerAccess(device, 0) == 0
         with torch.cuda.device(device):
             assert torch.cuda.can_device_access_peer(device, 0)
             assert runtime.cudaDeviceEnablePeerAccess(0, 0) == 0
@@ -117,3 +229,8 @@ if __name__ == "__main__":
         compare_rotation(libraries, size, 8)
     for size in (5, 20, 40, 80, 160):
         compare_rotation(libraries, size, 64)
+
+    for ordered in (0, 1):
+        for indexed in (False, True):
+            for size in (1, 4, 8, 16, 32, 64):
+                compare_inputs(libraries, devices, size, indexed, ordered)

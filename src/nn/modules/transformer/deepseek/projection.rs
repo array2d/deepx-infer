@@ -471,6 +471,8 @@ mod tests {
         assert_eq!(shared_history_minimum(&mut store)?.get(), 4);
         assert!(configure(&mut store, SHARED_HISTORY_MINIMUM, "0").is_err());
         configure(&mut store, SHARED_HISTORY_MINIMUM, "33")?;
+        let mut gain = DeviceBuffer::new(1280)?;
+        gain.upload(0, &[1.; 1280])?;
         let mut single = ParallelAttention::load(&mut store, vec![0], 1)?;
         configure(&mut store, SHARED_HISTORY_MINIMUM, "4")?;
         let mut parallel = ParallelAttention::load(&mut store, devices.to_vec(), 1)?;
@@ -483,8 +485,9 @@ mod tests {
                 .collect();
             let evaluate = |worker: &mut ParallelAttention| -> Result<Vec<f32>> {
                 worker.reserve(batch)?;
-                worker.latent.upload(0, &latent)?;
+                worker.latent().upload(0, &latent)?;
                 let graph = crate::storage::cuda_graph::Graph::define(|recording| {
+                    worker.prepare_queries(gain.address, batch as i32)?;
                     worker.forward(
                         recording,
                         Inputs {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     nn::modules::transformer::deepseek::{
-        cache_shared,
+        cache_attention_input,
         index::{SELECTED_ROWS, reference::encode_key},
         select_index_history,
     },
@@ -79,7 +79,9 @@ fn fill(session: &mut Session, start: usize, end: usize) -> Result<()> {
 }
 
 fn window_value(request: usize, position: usize) -> f32 {
-    (position % WINDOW / 32 + 1 + request) as f32
+    let page = position % WINDOW / PAGE_ROWS;
+    let boundary = request * (PAGE_ROWS / REQUESTS) + 4 * page;
+    1. - 2. * u8::from(position % PAGE_ROWS < boundary) as f32
 }
 
 fn verify(sessions: &mut [Session]) -> Result<()> {
@@ -103,6 +105,9 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
     let selected = DeviceBuffer::new(batch * SELECTED_ROWS)?;
     let mut zero = DeviceBuffer::new(batch * HEADS * WIDTH)?;
     zero.upload(0, &vec![0.; zero.size])?;
+    let mut gain = DeviceBuffer::new(WIDTH)?;
+    gain.upload(0, &[1.; WIDTH])?;
+    let mut rotations = DeviceBuffer::new(CONTEXT * 64)?;
     let mut keys = DeviceBuffer::new(batch * WIDTH)?;
     let history = DeviceBuffer::new(batch * (1 + PAGE_ROWS + SELECTED_ROWS))?;
     let result = DeviceBuffer::new(batch * HEADS * WIDTH)?;
@@ -138,6 +143,7 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
         }
         records.upload(0, addresses.as_flattened())?;
         keys.upload(0, &values)?;
+        rotations.upload((length - 1) * 64, &[0., 1.].repeat(32))?;
         for (source, base) in SOURCES.into_iter().enumerate() {
             let visible = length / ratio(source);
             let mut eligible: Vec<_> = (0..visible).collect();
@@ -160,9 +166,11 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
                         (base == layer).into(),
                         length as i32,
                     ))?;
-                    check(cache_shared(
+                    check(cache_attention_input(
                         records.address,
                         keys.address,
+                        gain.address,
+                        rotations.address,
                         zero.address,
                         history.address,
                         selected.address,

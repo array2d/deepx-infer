@@ -1,6 +1,6 @@
 import tilelang.language as language
 from rwkernel.common.layout import page_rows
-from .mixing import squared_norm
+from .mixing import product, rounded, squared_norm
 from .experts import quantized_lane
 from rwkernel.common.quantization import decode_float4_e2m1
 
@@ -173,6 +173,14 @@ def select_index_rows(
                     allowance[0] -= language.Cast("int32", order == state[0])
 
 
+@language.macro
+def normalization_factor(values, sample, channels, ordered):
+    total = squared_norm(values, sample, channels, ordered != 0)
+    mean = language.call_extern("float32", "__fdiv_rn", total, language.Cast("float32", channels))
+    root = language.call_extern("float32", "__fsqrt_rn", mean + 1.0e-20)
+    return language.call_extern("float32", "__fdiv_rn", language.float32(1.0), root)
+
+
 @language.prim_func
 def normalize_projection(
     values: language.Tensor((batch, width), "float32"),
@@ -181,10 +189,7 @@ def normalize_projection(
 ):
     with language.Kernel(batch, threads=128) as sample:
         lane = language.get_thread_binding()
-        total = squared_norm(values, sample, width, ordered != 0)
-        mean = language.call_extern("float32", "__fdiv_rn", total, language.Cast("float32", width))
-        root = language.call_extern("float32", "__fsqrt_rn", mean + 1.0e-20)
-        factor = language.call_extern("float32", "__fdiv_rn", language.float32(1.0), root)
+        factor = normalization_factor(values, sample, width, ordered)
         for part in language.serial(width // 128):
             column = part * 128 + lane
             normalized = values[sample, column] * factor * gain[column]
@@ -219,6 +224,41 @@ def rotation(channels):
     return rotate_heads.with_attr("global_symbol", "rotate_heads" if channels == 512 else "rotate_index_heads")
 
 
+partitions = language.dynamic("partitions")
+
+
+@language.prim_func
+def distribute_queries(
+    values: language.Tensor((batch, 1280), "float32"),
+    gain: language.Tensor((1280,), "float32"),
+    destinations: language.Tensor((partitions,), "uint64"),
+    ordered: language.int32,
+):
+    with language.Kernel(batch, threads=128) as sample:
+        lane = language.get_thread_binding()
+        factor = normalization_factor(values, sample, 1280, ordered)
+        quantized = language.alloc_local((10,), "float32")
+        for part in language.unroll(10):
+            column = part * 128 + lane
+            quantized[part] = quantized_lane(values[sample, column] * factor * gain[column])
+            values[sample, column] = quantized[part]
+        for rank in language.serial(1, partitions):
+            peer = language.make_tensor_from_addr(destinations[rank], (batch, 1280), "float32")
+            for part in language.unroll(10):
+                peer[sample, part * 128 + lane] = quantized[part]
+
+
+@language.macro
+def rotated_lane(value, rotations, position, column, direction):
+    pair = (column - 448) // 2
+    sine = rotations[position, pair, 0] * direction
+    cosine = rotations[position, pair, 1]
+    other = language.shfl_xor(value, 1, 32)
+    diagonal = product(value, cosine)
+    cross = product(other, sine)
+    return language.if_then_else(column % 2 == 0, diagonal - cross, diagonal + cross)
+
+
 @language.prim_func
 def quantize_attention_output(
     source: language.Tensor((batch, heads, 512), "float32"),
@@ -233,13 +273,7 @@ def quantize_attention_output(
         value[0] = source[sample, head, column]
         if group >= 14:
             position = language.Cast("int32", records[sample, 1])
-            pair = (column - 448) // 2
-            sine = rotations[position, pair, 0]
-            cosine = rotations[position, pair, 1]
-            other = language.shfl_xor(value[0], 1, 32)
-            diagonal = language.call_extern("float32", "__fmul_rn", value[0], cosine)
-            cross = language.call_extern("float32", "__fmul_rn", other, sine)
-            value[0] = language.if_then_else(lane % 2 == 0, diagonal + cross, diagonal - cross)
+            value[0] = rotated_lane(value[0], rotations, position, column, -1.0)
         result[sample, head, column] = quantized_lane(value[0])
 
 
@@ -382,6 +416,9 @@ def history_cache(indexed):
     def cache_shared(
         records: language.Tensor((batch, 2), "uint64"),
         keys: language.Tensor((batch, 512), "float32"),
+        gain: language.Tensor((512,), "float32"),
+        rotations: language.Tensor((1048576, 32, 2), "float32"),
+        ordered: language.int32,
         compressed: language.Tensor((batch, 512), "float32"),
         history: language.Tensor((batch, 641), "uint64"),
         selected: language.Tensor((batch, 512), "int32"),
@@ -390,7 +427,7 @@ def history_cache(indexed):
         source: language.int32,
         write_compressed: language.int32,
     ):
-        with language.Kernel(batch, threads=256) as sample:
+        with language.Kernel(6, batch, threads=128) as (section, sample):
             lane = language.get_thread_binding()
             position = language.Cast("int32", records[sample, 1])
             length = position + 1
@@ -400,25 +437,31 @@ def history_cache(indexed):
             else:
                 table = language.make_tensor_from_addr(records[sample, 0], (language.ceildiv(length, page_rows),), "uint64")
                 page = language.make_tensor_from_addr(table[position // page_rows], (44, page_rows, 512), "float32")
-            for side in language.unroll(2):
-                channel = side * 256 + lane
-                page[layer, position % page_rows, channel] = quantized_lane(keys[sample, channel])
-                if indexed:
-                    if write_compressed != 0 and length % ratio == 0:
-                        row = language.truncdiv(position, ratio)
-                        address = segment_address(records, sample, 2, source - 40, row)
-                        segment = language.make_tensor_from_addr(address, (32768, 512), "float32")
-                        segment[row % 32768, channel] = compressed_lane(compressed[sample, channel])
-                else:
-                    if write_compressed != 0:
-                        page[source, position % page_rows, channel] = compressed_lane(compressed[sample, channel])
-            window = language.min(length, 128)
-            visible = language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
-            count = window + language.min(visible, 512)
-            if lane == 0:
-                history[sample, 0] = language.Cast("uint64", count)
-            for part in language.unroll(3):
-                index = part * 256 + lane
+            if section == 0:
+                factor = normalization_factor(keys, sample, 512, ordered)
+                for side in language.unroll(4):
+                    channel = side * 128 + lane
+                    value = language.alloc_local((1,), "float32")
+                    value[0] = rounded(keys[sample, channel] * factor * gain[channel])
+                    if channel >= 448:
+                        value[0] = rotated_lane(value[0], rotations, position, channel, 1.0)
+                    page[layer, position % page_rows, channel] = quantized_lane(value[0])
+            else:
+                index = (section - 1) * 128 + lane
+                if write_compressed != 0 and index < 512:
+                    if indexed:
+                        if length % ratio == 0:
+                            row = language.truncdiv(position, ratio)
+                            address = segment_address(records, sample, 2, source - 40, row)
+                            segment = language.make_tensor_from_addr(address, (32768, 512), "float32")
+                            segment[row % 32768, index] = compressed_lane(compressed[sample, index])
+                    else:
+                        page[source, position % page_rows, index] = compressed_lane(compressed[sample, index])
+                window = language.min(length, 128)
+                visible = language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
+                count = window + language.min(visible, 512)
+                if index == 0:
+                    history[sample, 0] = language.Cast("uint64", count)
                 if index < count:
                     if indexed:
                         if index < window:
@@ -534,9 +577,6 @@ def history_attention(grouped):
     return attend.with_attr("global_symbol", "shared_attention" if grouped else "direct_attention")
 
 
-partitions = language.dynamic("partitions")
-
-
 @language.prim_func
 def gather_projection(
     source: language.Tensor((batch, width), "float32"),
@@ -612,9 +652,14 @@ extern "C" int project_pair(const float* inputs, const float* weights, const flo
 extern "C" int pool_projection(const uint64_t* pairs, const uint64_t* records, float* result, int batch, int source) {
     return submit(pool_projection_kernel, dim3(2, batch), 256, 0, pairs, records, result, batch, source);
 }
-extern "C" int cache_shared(const uint64_t* records, const float* keys, const float* compressed, uint64_t* history, const int* selected, int batch, int layer, int ratio, int source, int write_compressed) {
-    if (selected) return submit(cache_indexed_kernel, batch, 256, 0, compressed, history, keys, records, selected, batch, layer, ratio, source, write_compressed);
-    return submit(cache_shared_kernel, batch, 256, 0, compressed, history, keys, records, batch, layer, ratio, source, write_compressed);
+extern "C" int distribute_queries(float* values, const float* gain, const uint64_t* destinations, int batch, int partitions) {
+    return submit(distribute_queries_kernel, batch, 128, reduction_storage(1280), destinations, gain, values, batch, ordered_reduction, partitions);
+}
+extern "C" int cache_attention_input(const uint64_t* records, const float* keys, const float* gain, const float* rotations,
+                                     const float* compressed, uint64_t* history, const int* selected,
+                                     int batch, int layer, int ratio, int source, int write_compressed) {
+    if (selected) return submit(cache_indexed_kernel, dim3(6, batch), 128, reduction_storage(512), compressed, gain, history, keys, records, rotations, selected, batch, layer, ordered_reduction, ratio, source, write_compressed);
+    return submit(cache_shared_kernel, dim3(6, batch), 128, reduction_storage(512), compressed, gain, history, keys, records, rotations, batch, layer, ordered_reduction, ratio, source, write_compressed);
 }
 static constexpr unsigned shared_attention_bytes = (16 * 512 + 8 * 64) * sizeof(float);
 extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int batch) {

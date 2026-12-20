@@ -20,7 +20,7 @@ pub(crate) const PAIRED_WIDTH: usize = (SOURCES.len() - 1) * 2 * HEAD;
 pub(super) const LATENT: usize = 1280;
 const HISTORY: usize = 1 + 128 + super::index::SELECTED_ROWS;
 
-pub(crate) use crate::rwkernel::cache_shared;
+pub(crate) use crate::rwkernel::cache_attention_input;
 pub(super) use crate::rwkernel::{normalize_projection, rotate_heads};
 use crate::rwkernel::{pool_projection, project_pair};
 
@@ -281,48 +281,26 @@ impl Attention {
         projections.project(
             &format!("{root}/wq_a"),
             &work.input,
-            &mut self.parallel.latent,
+            self.parallel.latent(),
             elements,
         )?;
-        check(unsafe {
-            normalize_projection(
-                self.keys.address,
-                self.key_gain.address.add(layer * HEAD),
-                count,
-                HEAD as i32,
-            )
-        })?;
-        check(unsafe {
-            rotate_heads(
-                self.keys.address,
-                rotations,
-                self.records.address,
-                count,
-                1,
-                1.0,
-                0,
-            )
-        })?;
-        check(unsafe {
-            normalize_projection(
-                self.parallel.latent.address,
-                self.query_gain.address.add(layer * LATENT),
-                count,
-                LATENT as i32,
-            )
-        })?;
+        let latent = self
+            .parallel
+            .prepare_queries(self.query_gain.address.wrapping_add(layer * LATENT), count)?;
         if let Some(indexer) = &mut self.indexer
             && self.extent / ratio as usize > index::SELECTED_ROWS
             && index::LAYERS.contains(&layer)
         {
-            indexer.query(&inputs, &work.output, &self.parallel.latent)?;
+            indexer.query(&inputs, &work.output, latent)?;
         }
         {
             measure!("cache_batch");
             check(unsafe {
-                cache_shared(
+                cache_attention_input(
                     self.records.address,
                     self.keys.address,
+                    self.key_gain.address.add(layer * HEAD),
+                    rotations,
                     self.compressed.address,
                     self.addresses.address,
                     self.indexer
