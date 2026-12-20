@@ -10,6 +10,24 @@ from deepseek_indexer import kernel
 from deepseek_mixing import recording
 
 
+def group_routes(selected):
+    groups = {}
+    for item, expert in enumerate(selected.flatten().tolist(), 1):
+        groups.setdefault(expert, []).append(item)
+    records = [[0, 0] for _ in range(selected.numel())]
+    for group in groups.values():
+        for start in range(0, len(group), 4):
+            items = group[start:start + 4]
+            if len(items) >= 2:
+                records[items[0] - 1][1] = records[items[1] - 1][1] = items[1]
+            if len(items) == 4:
+                records[items[0] - 1][0] = items[2]
+                records[items[1] - 1][0] = items[3]
+                for item in items[2:]:
+                    records[item - 1][1] = item
+    return torch.tensor(records, device=selected.device, dtype=torch.int64).reshape(-1, 2).T
+
+
 def verify(libraries, batch, count, pairs, routes=6):
     assignments = batch * routes
     elements = 5120 * 2304
@@ -30,25 +48,15 @@ def verify(libraries, batch, count, pairs, routes=6):
     vector = torch.randn(batch, 5120, device="cuda", dtype=torch.bfloat16)
     storage = [torch.full((2, assignments + 2, columns), torch.nan, device="cuda")
                for columns in (2304, 2304, 2304, 5120)]
-    baseline = kernel(libraries[0], "project_routed", 3, 3)
-    project = kernel(libraries[1], "project_routed_gate_up", 4, 1)
-    down = kernel(libraries[1], "project_routed_down", 3, 1)
 
     def build(index, graph):
         gate, up, activated, partial = (tensor[index, 1:-1] for tensor in storage)
         library = libraries[index]
-        activate = kernel(library, "gate_expert", 4, 2)
+        family = "grouped" if index else "routed"
         with recording(library, graph):
-            if index:
-                project(records, vector, gate, up, assignments)
-            else:
-                baseline(records, vector, gate, 0, assignments, batch)
-                baseline(records, vector, up, 2, assignments, batch)
-            activate(gate, up, records, activated, assignments, 0)
-            if index:
-                down(records, activated, partial, assignments)
-            else:
-                baseline(records, activated, partial, 1, assignments, assignments)
+            kernel(library, f"project_{family}_gate_up", 4, 1)(records, vector, gate, up, assignments)
+            kernel(library, "gate_expert", 4, 2)(gate, up, records, activated, assignments, 0)
+            kernel(library, f"project_{family}_down", 3, 1)(records, activated, partial, assignments)
 
     def check(valid):
         for tensor in storage:
@@ -74,7 +82,6 @@ def verify(libraries, batch, count, pairs, routes=6):
 
 
 def compare_draft(libraries, weights, requests, positions, pattern):
-    from deepseek_dspark import draft_groups
     batch = positions * requests
     assignments = batch * 3
     inputs = torch.randn(batch, 5120, device="cuda")
@@ -95,10 +102,9 @@ def compare_draft(libraries, weights, requests, positions, pattern):
     def build(index, graph):
         library = libraries[index]
         gate, up, activated, partial = (tensor[index, 1:-1] for tensor in storage)
-        dispatch = "dispatch_draft_groups" if index else "dispatch_draft"
-        family = "draft" if index else "routed"
+        family = "grouped" if index else "draft"
         with recording(library, graph):
-            kernel(library, dispatch, 9, 1)(
+            kernel(library, "dispatch_draft_groups", 9, 1)(
                 inputs, logits, bias, weights, routes[index], records[index], indices[index], routed[index], result[index], batch)
             kernel(library, f"project_{family}_gate_up", 4, 1)(records[index], routed[index], gate, up, assignments)
             kernel(library, "gate_expert", 4, 2)(gate, up, records[index], activated, assignments, 0)
@@ -116,18 +122,18 @@ def compare_draft(libraries, weights, requests, positions, pattern):
             records.zero_()
             for replay in graphs:
                 replay()
-            extra, partners = draft_groups(routes[0, :, :, 0])
+            extra, partners = group_routes(routes[0, :, :, 0])
             assert torch.equal(*routes) and torch.equal(*indices) and torch.equal(*routed)
             assert (records[:, 0, 0] == assignments).all()
             assert torch.equal(*records[:, 1:, 0])
-            assert torch.equal(records[1, 1:, 1], extra)
+            assert torch.equal(records[1, 1:, 1], (extra << 32) | (torch.arange(assignments, device="cuda") // 3))
             assert torch.equal(records[1, 1:, 2], (records[0, 1:, 2] & 0xffffffff) | (partners << 32))
             for tensor in storage:
                 assert tensor[:, [0, -1]].isnan().all() and tensor[:, 1:-1].isfinite().all()
                 assert torch.equal(*tensor[:, 1:-1].view(torch.int32)), (requests, positions, pattern, turn)
             assert result.isfinite().all() and torch.equal(*result.view(torch.int32))
             if not turn:
-                groups_of_four = extra.count_nonzero().item()
+                groups_of_four = extra.count_nonzero().item() // 2
                 pairs = partners.count_nonzero().item() // 2 - groups_of_four * 2
     print(json.dumps(dict(requests=requests, positions=positions, pattern=pattern, assignments=assignments,
                           groups_of_four=groups_of_four, pairs=pairs,

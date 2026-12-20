@@ -1,6 +1,6 @@
 import tilelang.language as language
 from .attention import cache_row_bytes, history_attention, normalize_row, rotated_lane, rotation_rows, store_key_row
-from .experts import quantized_lane, routed_launches, routed_projection, routing
+from .experts import quantized_lane, routing
 
 batch = language.dynamic("batch")
 
@@ -135,9 +135,9 @@ def dispatch_draft_groups(
             if column % 32 == 0:
                 follower = ordinal % 2 == 1 or (ordinal == 2 and peers[0] != 0)
                 paired = language.if_then_else(follower, item + 1, peers[0])
-                extra = (language.Cast("uint64", peers[1]) << 32) | language.Cast("uint64", peers[2])
+                extra = language.if_then_else(ordinal == 1 or (ordinal == 0 and peers[2] != 0), peers[1], 0)
                 records[item + 1, 0] = experts + language.Cast("uint64", expert) * (3 * 2304 * 5120 * 17 // 32)
-                records[item + 1, 1] = language.if_then_else(ordinal == 0 and peers[2] != 0, extra, language.uint64(0))
+                records[item + 1, 1] = (language.Cast("uint64", extra) << 32) | language.Cast("uint64", sample)
                 records[item + 1, 2] = ((language.Cast("uint64", paired) << 32)
                                          | language.Cast("uint64", language.reinterpret("uint32", routes[sample, pick, 1])))
                 indices[sample, pick] = item
@@ -219,7 +219,7 @@ def draft_confidence(
 
 
 dspark_functions = [history_attention(True, draft=True), prepare_draft_inputs, capture_streams, store_draft_keys, index_draft_history, routing(128, 3, "route_draft"),
-                    dispatch_draft_groups, routed_projection(False, True), routed_projection(True, True), normalize_draft, markov_bias(1, 1), markov_bias(8, 2), draft_confidence]
+                    dispatch_draft_groups, normalize_draft, markov_bias(1, 1), markov_bias(8, 2), draft_confidence]
 dspark_launches = """
 extern "C" int capture_streams(const float* hidden, float* result, int batch, int layer) {
     return submit(capture_streams_kernel, dim3(20, batch), 256, 0, hidden, result, batch, layer);
@@ -241,7 +241,7 @@ extern "C" int attend_draft_positions(const float* query, const uint64_t* histor
                                        const uint64_t* positions, float* result, int batch, int projected) {
     return submit(dspark_attention_kernel, dim3(8, batch), 512, shared_attention_bytes, history, positions, query, result, rotations, sink, batch, projected);
 }
-""" + routed_launches("draft") + """extern "C" int dispatch_draft_groups(const float* inputs, const float* logits, const float* bias, const void* experts,
+extern "C" int dispatch_draft_groups(const float* inputs, const float* logits, const float* bias, const void* experts,
                               float* routes, uint64_t* records, int* indices, void* routed, float* shared, int batch) {
     int status = submit(route_draft_kernel, batch, 128, (2 * 128 + 3) * sizeof(float), bias, logits, routes, batch, 1.5f);
     if (status) return status;

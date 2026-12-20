@@ -11,8 +11,7 @@ use anyhow::{Context, Result, ensure};
 
 pub(super) use crate::rwkernel::quantize_vector;
 use crate::rwkernel::{
-    gate_expert, project_draft_down, project_draft_gate_up, project_routed_down,
-    project_routed_gate_up, project_router, sum_experts,
+    gate_expert, project_grouped_down, project_grouped_gate_up, project_router, sum_experts,
 };
 
 pub(super) struct ExpertWorkspace<const ROUTES: usize = ACTIVE> {
@@ -149,18 +148,8 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         const { assert!(ROUTES == dspark::ROUTES || ROUTES == ACTIVE) }
         let assignments = batch * ROUTES;
         let count = assignments.try_into()?;
-        let gate_up = if ROUTES == dspark::ROUTES {
-            project_draft_gate_up
-        } else {
-            project_routed_gate_up
-        };
-        let down = if ROUTES == dspark::ROUTES {
-            project_draft_down
-        } else {
-            project_routed_down
-        };
         check(unsafe {
-            gate_up(
+            project_grouped_gate_up(
                 self.records.address,
                 self.input.address,
                 self.gate.address,
@@ -170,7 +159,7 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         })?;
         self.activate(assignments, false)?;
         check(unsafe {
-            down(
+            project_grouped_down(
                 self.records.address,
                 self.activated.address,
                 self.partial.address,

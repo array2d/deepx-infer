@@ -372,26 +372,13 @@ bindings! {
         batch: i32,
         source: i32,
     ) -> i32;
-    fn project_draft_down(
+    fn project_grouped_down(
         records: *const u64,
         input: *const f32,
         output: *mut f32,
         assignments: i32,
     ) -> i32;
-    fn project_draft_gate_up(
-        records: *const u64,
-        input: *const u16,
-        gate: *mut f32,
-        up: *mut f32,
-        assignments: i32,
-    ) -> i32;
-    fn project_routed_down(
-        records: *const u64,
-        input: *const f32,
-        output: *mut f32,
-        assignments: i32,
-    ) -> i32;
-    fn project_routed_gate_up(
+    fn project_grouped_gate_up(
         records: *const u64,
         input: *const u16,
         gate: *mut f32,
