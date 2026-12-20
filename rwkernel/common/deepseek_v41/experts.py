@@ -319,12 +319,17 @@ def dispatch(balanced):
             if section == 0:
                 records = language.make_tensor_from_addr(addresses[rank, 40], (batch * 6 + 1, 3), "uint64")
                 indices = language.make_tensor_from_addr(addresses[rank, 41], (batch * 6,), "int32")
+                partners = language.view(records, (batch * 6 + 1, 6), "uint32")
+                pending = language.alloc_shared((384,), "int32")
+                for block in language.unroll(384 // 32):
+                    pending[block * 32 + lane] = 0
                 total = language.alloc_local((1,), "int32")
                 invalid = language.alloc_local((1,), "int32")
                 total[0] = 0
                 invalid[0] = 0
                 base = addresses[rank, 45 if balanced else layer]
                 for group in language.serial(language.ceildiv(batch * 6, 32)):
+                    language.sync_threads()
                     slot = group * 32 + lane
                     index = language.min(slot, batch * 6 - 1)
                     expert = language.Cast("int32", routes[index // 6, index % 6, 0])
@@ -347,7 +352,15 @@ def dispatch(balanced):
                     later = matches & ~(lower | (language.uint32(1) << lane))
                     neighbor = language.call_extern("int32", "__ffs", later)
                     partner = language.call_extern("int32", "__shfl_sync", language.uint32(4294967295), item + 1, language.max(0, neighbor - 1))
-                    paired = language.if_then_else(second != 0, item + 1, language.if_then_else(neighbor == 0, 0, partner))
+                    paired = language.alloc_local((1,), "int32")
+                    paired[0] = language.if_then_else(second != 0, item + 1, language.if_then_else(neighbor == 0, 0, partner))
+                    previous = pending[expert]
+                    language.sync_threads()
+                    if assigned and paired[0] == 0:
+                        if previous != 0:
+                            partners[previous, 5] = language.Cast("uint32", item + 1)
+                            paired[0] = item + 1
+                        pending[expert] = language.if_then_else(previous == 0, item + 1, 0)
                     if balanced:
                         if assigned:
                             if collect != 0:
@@ -359,7 +372,7 @@ def dispatch(balanced):
                     if assigned:
                         records[item + 1, 0] = destination[0]
                         records[item + 1, 1] = language.Cast("uint64", slot // 6)
-                        records[item + 1, 2] = ((language.Cast("uint64", paired) << 32)
+                        records[item + 1, 2] = ((language.Cast("uint64", paired[0]) << 32)
                                                  | language.Cast("uint64", language.reinterpret("uint32", coefficient)))
                     if language.isinf(coefficient) or language.isnan(coefficient):
                         invalid[0] = 1
@@ -486,12 +499,12 @@ static int submit(Kernel kernel, dim3 grid, int threads, unsigned shared, Values
 }
 extern "C" int dispatch_experts(const float* routes, const uint64_t* addresses, int* statistics,
                                  int batch, int partitions, int layer, int experts, int stride) {
-    return submit(dispatch_experts_kernel, dim3(partitions, 2), 32, 0, addresses, routes, statistics, batch, experts, layer, partitions, stride);
+    return submit(dispatch_experts_kernel, dim3(partitions, 2), 32, 384 * sizeof(int), addresses, routes, statistics, batch, experts, layer, partitions, stride);
 }
 extern "C" int dispatch_balanced(const float* routes, const uint64_t* addresses, int* statistics,
                                  int batch, int partitions, int experts, const uint64_t* placement,
                                  int* histogram, uint64_t* outputs, int shared_rows) {
-    return submit(dispatch_balanced_kernel, dim3(partitions, 2), 32, 0, addresses, histogram, outputs, placement, routes, statistics, batch, int(histogram != nullptr), experts, partitions, shared_rows);
+    return submit(dispatch_balanced_kernel, dim3(partitions, 2), 32, 384 * sizeof(int), addresses, histogram, outputs, placement, routes, statistics, batch, int(histogram != nullptr), experts, partitions, shared_rows);
 }
 extern "C" int combine_balanced(const uint64_t* outputs, float* result, int batch, int partitions, int rank) {
     return submit(combine_balanced_kernel, dim3(160 / partitions, batch), 32, 0, outputs, result, batch, partitions, rank);
