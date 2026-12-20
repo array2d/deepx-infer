@@ -170,6 +170,18 @@ impl Budget {
     }
 }
 
+fn model_draft_depth(available: usize, limits: impl Iterator<Item = usize> + Clone) -> usize {
+    let mut rows = 0;
+    for depth in 0..PROPOSAL_LIMIT {
+        let active = limits.clone().filter(|&limit| limit > depth).count();
+        if rows >= available || active == 0 {
+            return depth;
+        }
+        rows += active;
+    }
+    PROPOSAL_LIMIT
+}
+
 pub(super) fn schedule<'a>(
     prompts: &'a mut [Prompt],
     draft_limits: &[u8; super::configuration::BATCH_LIMIT],
@@ -208,6 +220,16 @@ pub(super) fn schedule<'a>(
         }
     }
     if !requests.is_empty() {
+        let depth = model_draft_depth(
+            available,
+            requests.iter().map(|request| request.candidates.len()),
+        );
+        for request in &mut requests {
+            let limit = depth.min(request.candidates.len());
+            request.candidates = &mut std::mem::take(&mut request.candidates)[..limit];
+            request.conditional_acceptance =
+                &mut std::mem::take(&mut request.conditional_acceptance)[..limit];
+        }
         measure!("draft");
         propose(&mut requests)?;
         for request in requests {
@@ -313,14 +335,33 @@ mod tests {
     fn full_batch_spends_only_spare_rows_on_drafts() -> Result<()> {
         for (budget, expected) in [(32, 1), (64, 2), (96, 3)] {
             let mut rows = [1; 32];
+            let depth = model_draft_depth(budget - 32, [5; 32].into_iter());
+            assert_eq!(depth, expected - 1);
             let mut candidates = Budget::default();
             for index in 0..rows.len() {
-                candidates.offer(index, &[0.9; 5])?;
+                candidates.offer(index, &[0.9; 5][..depth])?;
             }
             candidates.assign(&mut rows, budget - 32);
             assert_eq!(rows, [expected; 32]);
         }
         Ok(())
+    }
+
+    #[test]
+    fn shortest_model_prefix_fills_the_budget_with_mixed_limits() {
+        for limits in [&[1, 2, 5, 5][..], &[8], &[1, 3, 8], &[5; 8]] {
+            let demand = |depth: usize| {
+                limits
+                    .iter()
+                    .map(|&length| length.min(depth))
+                    .sum::<usize>()
+            };
+            for available in 1..=64 {
+                let depth = model_draft_depth(available, limits.iter().copied());
+                let expected = available.min(demand(PROPOSAL_LIMIT));
+                assert!(demand(depth) >= expected && demand(depth - 1) < expected);
+            }
+        }
     }
 
     #[test]

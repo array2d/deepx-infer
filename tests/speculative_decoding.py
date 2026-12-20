@@ -6,7 +6,7 @@ from statistics import median
 from struct import calcsize
 
 
-DSPARK_OUTPUT_BYTES = 5 * calcsize('<If')
+DSPARK_PREDICTION_BYTES = calcsize('<If')
 
 
 def reports(path):
@@ -65,8 +65,10 @@ def summarize(paths, normal, serial=None):
                     if "dspark_graph" in stages:
                         graph = stages["dspark_graph"]
                         assert stages["draft"]["calls"] == graph["calls"] == 1
-                        assert 0 < graph["bytes"] <= step["requests"] * DSPARK_OUTPUT_BYTES
-                        assert graph["bytes"] % DSPARK_OUTPUT_BYTES == 0
+                        assert graph["bytes"] % DSPARK_PREDICTION_BYTES == 0
+                        predictions = graph["bytes"] // DSPARK_PREDICTION_BYTES
+                        assert 0 < predictions <= 5 * step["requests"]
+                        assert step["verification_positions"] <= predictions
             if result["trial"] == 0:
                 continue
             by_run[run].append(measurement)
@@ -79,7 +81,7 @@ def summarize(paths, normal, serial=None):
                 assert schedule >= 0 and total >= draft + schedule + verify
                 shape = (*run, max(result["prompt_tokens"]), step["requests"], step["positions"])
                 graph = stages.get("dspark_graph", {})
-                by_shape[shape + (graph.get("bytes", 0) // DSPARK_OUTPUT_BYTES,)].append(
+                by_shape[shape + (graph.get("bytes", 0) // DSPARK_PREDICTION_BYTES,)].append(
                     (draft, schedule, verify, total, graph.get("nanoseconds", 0)))
     assert not trials and not baseline, "missing profile trials"
     assert by_run, "no measured trials"
@@ -100,9 +102,9 @@ def summarize(paths, normal, serial=None):
             step_p95_ms=median(row["step_p95_ms"] for row in runs),
             tokens_per_second=rate, **comparison)))
     for key, samples in sorted(by_shape.items()):
-        batch, width, temperature, grammar, prompt, requests, positions, drafted = key
+        batch, width, temperature, grammar, prompt, requests, positions, predictions = key
         data = dict(batch=batch, width=width, temperature=temperature, grammar=grammar,
-                    prompt_max=prompt, requests=requests, positions=positions, draft_requests=drafted, samples=len(samples))
+                    prompt_max=prompt, requests=requests, positions=positions, draft_predictions=predictions, samples=len(samples))
         for index, stage in enumerate(("draft", "schedule", "verify", "total", "dspark_graph")):
             data[stage + "_ms"] = median(row[index] for row in samples) / 1e6
         print("draft-cost", json.dumps(data))
