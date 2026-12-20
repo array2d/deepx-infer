@@ -4,7 +4,7 @@ pub use loader::publish;
 
 use super::super::{DraftRequest, TokenBlock, select_greedy_tokens};
 use super::{
-    attention::{HEAD, LATENT, normalize_projection, rotate_heads, rotations},
+    attention::{HEAD, LATENT, normalize_projection, rotations},
     computation::{ExpertWorkspace, quantize_vector},
     experts::{INTERMEDIATE, WIDTH},
     mixing::Streams,
@@ -33,7 +33,7 @@ const WINDOW: usize = 128;
 const NOISE: u32 = 128799;
 
 use crate::rwkernel::{
-    attend_shared, begin_draft, dispatch_draft, draft_prefix_confidence, markov_bias,
+    attend_draft_queries, begin_draft, dispatch_draft, draft_prefix_confidence, markov_bias,
     pack_draft_history, quantize_attention_output,
 };
 
@@ -179,75 +179,69 @@ impl Batch {
         })
     }
 
-    fn rotate(&self, values: &DeviceBuffer, heads: i32, rows: usize) -> Result<()> {
-        check(unsafe {
-            rotate_heads(
-                values.address,
-                self.angles.address,
-                self.positions.address,
-                rows.try_into()?,
-                heads,
-                1.,
-                0,
-            )
-        })
-    }
-
-    fn attention(&mut self, parameters: &Parameters, layer: usize, requests: usize) -> Result<()> {
-        let context_rows = requests * BLOCK;
+    fn attention(
+        &mut self,
+        parameters: &Parameters,
+        layer: usize,
+        requests: usize,
+        projected: usize,
+    ) -> Result<()> {
         let root = format!("mtp.{layer}.attn");
-        quantize(&self.input, context_rows * WIDTH)?;
+        quantize(&self.input, projected * WIDTH)?;
         parameters.project(
             &format!("{root}.wkv.weight"),
             &self.input,
             &mut self.first,
-            context_rows,
+            projected,
         )?;
         normalize(
             &self.first,
             parameters.address(&format!("{root}.kv_norm.weight")),
-            context_rows,
+            projected,
             HEAD,
         )?;
-        self.rotate(&self.first, 1, context_rows)?;
         check(unsafe {
             pack_draft_history(
                 self.metadata.address,
                 self.addresses.address,
                 self.first.address,
+                self.angles.address,
                 self.keys.address,
                 layer as i32,
                 requests.try_into()?,
+                projected.try_into()?,
             )
         })?;
         let rows = self.streams.batch;
+        let queries = projected.min(rows);
         parameters.project(
             &format!("{root}.wq_a.weight"),
             &self.input,
             &mut self.first,
-            rows,
+            queries,
         )?;
         normalize(
             &self.first,
             parameters.address(&format!("{root}.q_norm.weight")),
-            rows,
+            queries,
             LATENT,
         )?;
-        quantize(&self.first, rows * LATENT)?;
+        quantize(&self.first, queries * LATENT)?;
         parameters.project(
             &format!("{root}.wq_b.weight"),
             &self.first,
             &mut self.second,
-            rows,
+            queries,
         )?;
-        self.rotate(&self.second, 64, rows)?;
         check(unsafe {
-            attend_shared(
+            attend_draft_queries(
                 self.second.address,
                 self.addresses.address,
                 parameters.address(&format!("{root}.attn_sink")),
+                self.angles.address,
                 self.first.address,
-                rows as i32,
+                rows.try_into()?,
+                queries.try_into()?,
             )
         })?;
         check(unsafe {
@@ -333,6 +327,11 @@ impl Batch {
         for layer in 0..LAYERS {
             let root = format!("mtp.{layer}");
             let final_layer = layer + 1 == LAYERS;
+            let projected = if layer == 0 {
+                requests + 1
+            } else {
+                context_rows
+            };
             let rows = if final_layer {
                 predictions
             } else {
@@ -353,11 +352,11 @@ impl Batch {
                 normalize(
                     &self.input,
                     parameters.address(&format!("{root}.{branch}_norm.weight")),
-                    if branch == "attn" { context_rows } else { rows },
+                    if branch == "attn" { projected } else { rows },
                     WIDTH,
                 )?;
                 let output = if branch == "attn" {
-                    self.attention(parameters, layer, requests)?;
+                    self.attention(parameters, layer, requests, projected)?;
                     &self.second
                 } else {
                     self.experts(parameters, layer)?;

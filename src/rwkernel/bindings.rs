@@ -87,12 +87,14 @@ bindings! {
         direction: f32,
     ) -> i32;
     fn attend_draft(query: *const f32, records: *const u64, output: *mut f32, layer: i32) -> i32;
-    fn attend_shared(
+    fn attend_draft_queries(
         query: *const f32,
         history: *const u64,
         sink: *const f32,
+        rotations: *const f32,
         result: *mut f32,
         batch: i32,
+        projected: i32,
     ) -> i32;
     fn begin_draft(
         anchors: *const f32,
@@ -207,9 +209,11 @@ bindings! {
         records: *const u64,
         history: *mut u64,
         source: *const f32,
+        rotations: *const f32,
         keys: *mut u16,
         layer: i32,
         requests: i32,
+        projected: i32,
     ) -> i32;
     fn expand_and_collapse_streams(
         hidden: *mut f32,

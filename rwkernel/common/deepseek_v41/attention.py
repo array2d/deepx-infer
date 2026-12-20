@@ -500,7 +500,7 @@ def history_cache(indexed):
     return cache_shared.with_attr("global_symbol", "cache_indexed" if indexed else "cache_shared")
 
 
-def history_attention(grouped):
+def history_attention(grouped, draft=False):
     group = 8 if grouped else 1
     tile = 16 if grouped else 8
     warps_per_head = tile // group
@@ -508,14 +508,9 @@ def history_attention(grouped):
     stripes = 64 // tile
     slots = language.serial if grouped else language.unroll
 
-    @language.prim_func
-    def attend(
-        query: language.Tensor((batch, heads, 512), "float32"),
-        history: language.Tensor((batch, 641), "uint64"),
-        sink: language.Tensor((heads,), "float32"),
-        result: language.Tensor((batch, heads, 512), "float32"),
-    ):
-        with language.Kernel(heads // group, batch, threads=tile * 32) as (shard, sample):
+    @language.macro
+    def apply(query, history, sink, result, rotations):
+        with language.Kernel(query.shape[1] // group, history.shape[0], threads=tile * 32) as (shard, sample):
             length = language.Cast("int32", history[sample, 0])
             thread = language.get_thread_binding()
             warp = thread // 32
@@ -533,10 +528,21 @@ def history_attention(grouped):
             denominator[0] = 0.0
             for index in language.unroll(channels):
                 output[index] = 0.0
+            if draft:
+                rotated = language.alloc_local((channels,), "float32")
+                source = language.min(sample, query.shape[0] - 1)
+                for index in language.unroll(channels):
+                    channel = start + index * 32 + lane
+                    rotated[index] = query[source, head, channel]
+                    if channel >= 448:
+                        rotated[index] = rounded(rotated_lane(rotated[index], rotations, sample, channel, 1.0))
             for block in language.serial(language.ceildiv(length, 64)):
                 for index in language.unroll(channels):
                     channel = start + index * 32 + lane
-                    rows[owner, channel] = query[sample, head, channel]
+                    if draft:
+                        rows[owner, channel] = rotated[index]
+                    else:
+                        rows[owner, channel] = query[sample, head, channel]
                 count = language.min(length - block * 64, 64)
                 for stripe in language.unroll(stripes):
                     row = stripe * tile + warp
@@ -593,6 +599,28 @@ def history_attention(grouped):
             for index in language.unroll(channels):
                 result[sample, head, start + index * 32 + lane] = language.Cast("float32", language.Cast("bfloat16", output[index] / denominator[0]))
 
+    if draft:
+        projected = language.dynamic("projected")
+
+        @language.prim_func
+        def dspark_attention(
+            query: language.Tensor((projected, 64, 512), "float32"),
+            history: language.Tensor((batch, 641), "uint64"),
+            sink: language.Tensor((64,), "float32"),
+            result: language.Tensor((batch, 64, 512), "float32"),
+            rotations: language.Tensor((batch, 32, 2), "float32"),
+        ):
+            apply(query, history, sink, result, rotations)
+        return dspark_attention
+
+    @language.prim_func
+    def attend(
+        query: language.Tensor((batch, heads, 512), "float32"),
+        history: language.Tensor((batch, 641), "uint64"),
+        sink: language.Tensor((heads,), "float32"),
+        result: language.Tensor((batch, heads, 512), "float32"),
+    ):
+        apply(query, history, sink, result, None)
     return attend.with_attr("global_symbol", "shared_attention" if grouped else "direct_attention")
 
 

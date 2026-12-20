@@ -5,7 +5,9 @@ use crate::{
         index::{SELECTED_ROWS, reference::encode_key},
         select_index_history,
     },
+    rwkernel::append_attention,
     storage::{
+        cuda_graph::KernelChain,
         cuda_memory::check,
         session::{Session, fork, release},
     },
@@ -17,8 +19,6 @@ const CONTEXT: usize = SEGMENT_ROWS * SEGMENTS;
 const HEADS: usize = 64;
 const REQUESTS: usize = 8;
 const DIRECTORY: &str = "DEEPX_INFER_LONG_CONTEXT_TEST_DIRECTORY";
-
-use crate::rwkernel::attend_shared;
 
 fn signal(layer: usize, row: usize) -> f32 {
     let mixed = (row as u32 ^ ((layer as u32) << 20)).wrapping_mul(2654435761);
@@ -88,6 +88,10 @@ fn window_value(request: usize, position: usize) -> f32 {
 
 fn verify(sessions: &mut [Session]) -> Result<()> {
     let batch = sessions.len();
+    let mut chain = KernelChain {
+        graph: std::ptr::null_mut(),
+        previous: std::ptr::null_mut(),
+    };
     let mut addresses = Vec::with_capacity(batch);
     for (request, session) in sessions.iter_mut().enumerate() {
         addresses.push([session.attention_table(CONTEXT, &[])?, 0]);
@@ -188,12 +192,15 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
                         (LAYERS + source) as i32,
                         0,
                     ))?;
-                    check(attend_shared(
+                    check(append_attention(
+                        &mut chain,
                         zero.address,
                         history.address,
                         zero.address,
                         result.address,
                         batch as i32,
+                        HEADS as i32,
+                        1,
                     ))?;
                 }
                 let reference: Vec<_> = eligible

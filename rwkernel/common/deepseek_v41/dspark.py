@@ -1,5 +1,5 @@
 import tilelang.language as language
-from .attention import cache_row_bytes, normalize_row
+from .attention import cache_row_bytes, history_attention, normalize_row, rotated_lane
 from .experts import quantized_lane, routing
 
 batch = language.dynamic("batch")
@@ -44,12 +44,13 @@ def begin_draft(
     metadata: language.Tensor((requests, 3), "uint64"),
     tokens: language.Tensor((requests,), "uint32"),
     hidden: language.Tensor((5, requests, 4, 5120), "float32"),
-    inputs: language.Tensor((5, requests, 5120), "float32"),
+    inputs: language.Tensor((requests + 1, 5120), "float32"),
 ):
     with language.Kernel(20, requests, 5, threads=256) as (group, request, position):
         column = group * 256 + language.get_thread_binding()
         value = language.if_then_else(position == 0, anchors[request, column], noise[column])
-        inputs[position, request, column] = value
+        if position * requests + request <= requests:
+            inputs[position * requests + request, column] = value
         for stream in language.unroll(4):
             hidden[position, request, stream, column] = value
         if position == 0 and column == 0:
@@ -60,16 +61,22 @@ def begin_draft(
 def pack_draft_history(
     records: language.Tensor((requests, 3), "uint64"),
     history: language.Tensor((5, requests, 641), "uint64"),
-    source: language.Tensor((5, requests, 512), "float32"),
+    source: language.Tensor((batch, 512), "float32"),
+    rotations: language.Tensor((5 * requests, 32, 2), "float32"),
     keys: language.uint64,
     layer: language.int32,
 ):
     with language.Kernel(5, requests, threads=256) as (sample, request):
         index = language.get_thread_binding()
         packed = language.make_tensor_from_addr(keys, (5, requests, 512), "bfloat16")
+        row = language.min(sample * requests + request, batch - 1)
         for part in language.unroll(2):
             column = part * 256 + index
-            packed[sample, request, column] = language.Cast("bfloat16", quantized_lane(source[sample, request, column]))
+            value = language.alloc_local((1,), "float32")
+            value[0] = source[row, column]
+            if column >= 448:
+                value[0] = rotated_lane(value[0], rotations, sample * requests + request, column, 1.0)
+            packed[sample, request, column] = language.Cast("bfloat16", quantized_lane(value[0]))
         position = language.Cast("int32", records[request, 1])
         count = language.min(128, position)
         if index == 0:
@@ -199,7 +206,7 @@ def draft_confidence(
             result[request, position, 1] = language.reinterpret("uint32", 1.0 / (1.0 + language.exp(-total)))
 
 
-dspark_functions = [begin_draft, capture_streams, store_draft_keys, pack_draft_history, routing(128, 3, "route_draft"),
+dspark_functions = [history_attention(True, draft=True), begin_draft, capture_streams, store_draft_keys, pack_draft_history, routing(128, 3, "route_draft"),
                     dispatch_draft, normalize_draft, markov_bias(1, 1), markov_bias(8, 2), draft_confidence]
 dspark_launches = """
 extern "C" int capture_streams(const float* hidden, float* result, int batch, int layer) {
@@ -212,8 +219,14 @@ extern "C" int begin_draft(const float* anchors, const float* noise, const uint6
                            float* hidden, float* inputs, int requests) {
     return submit(begin_draft_kernel, dim3(20, requests, 5), 256, 0, anchors, hidden, inputs, metadata, noise, tokens, requests);
 }
-extern "C" int pack_draft_history(const uint64_t* records, uint64_t* history, const float* source, uint16_t* keys, int layer, int requests) {
-    return submit(pack_draft_history_kernel, dim3(5, requests), 256, 0, history, records, source, reinterpret_cast<uint64_t>(keys), layer, requests);
+extern "C" int pack_draft_history(const uint64_t* records, uint64_t* history, const float* source, const float* rotations,
+                                  uint16_t* keys, int layer, int requests, int projected) {
+    return submit(pack_draft_history_kernel, dim3(5, requests), 256, 0, history, records, rotations, source,
+                  projected, reinterpret_cast<uint64_t>(keys), layer, requests);
+}
+extern "C" int attend_draft_queries(const float* query, const uint64_t* history, const float* sink, const float* rotations,
+                                     float* result, int batch, int projected) {
+    return submit(dspark_attention_kernel, dim3(8, batch), 512, shared_attention_bytes, history, query, result, rotations, sink, batch, projected);
 }
 extern "C" int dispatch_draft(const float* inputs, const float* logits, const float* bias, const void* experts,
                               float* routes, uint64_t* records, int* indices, void* routed, float* shared, int batch) {

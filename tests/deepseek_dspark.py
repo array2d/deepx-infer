@@ -45,19 +45,39 @@ def fixture(source, directory):
 def verify_history(library, requests):
     import torch
     from deepseek_attention import quantized_keys
-    from deepseek_indexer import kernel
-    pack = kernel(library, "pack_draft_history", 4, 2)
+    from deepseek_indexer import kernel, rotate
+    pack = kernel(library, "pack_draft_history", 5, 3)
+    attend = kernel(library, "attend_draft_queries", 5, 2)
+    reference = kernel(library, "attend_shared", 4, 1)
     store = kernel(library, "store_draft_keys", 2, 2)
-    pages = torch.zeros(requests, 3, 256, 512, dtype=torch.bfloat16, device="cuda")
+    pages = torch.randn(requests, 3, 256, 512, dtype=torch.bfloat16, device="cuda")
     records = torch.tensor([[page.data_ptr(), (0, 1, 127, 128, 129, 255, 256, 1048575)[index % 8], 0]
                             for index, page in enumerate(pages)], dtype=torch.int64, device="cuda")
     history = torch.zeros(5, requests, 641, dtype=torch.int64, device="cuda")
-    keys = torch.randn(5, requests, 512, device="cuda")
-    expected = quantized_keys(keys.bfloat16().float())
-    candidates = torch.empty_like(keys, dtype=torch.bfloat16)
-    store(keys[0], records[:, :2].contiguous(), requests, 2)
-    pack(records, history, keys, candidates, 2, requests)
-    assert torch.equal(candidates.float().view(torch.int32), expected.view(torch.int32))
+    rows = requests * 5
+    angles = torch.randn(rows, 32, device="cuda")
+    rotations = torch.stack((angles.sin(), angles.cos()), -1)
+    sink = torch.linspace(-8, 8, 64, device="cuda")
+    candidates = torch.empty(5, requests, 512, device="cuda", dtype=torch.bfloat16)
+    for layer, projected in enumerate((requests + 1, rows, rows)):
+        keys = torch.randn(projected, 512, device="cuda").bfloat16().float()
+        sources = torch.arange(rows, device="cuda").clamp_max(projected - 1)
+        expanded = keys[sources]
+        rotate(expanded, rotations)
+        expected = quantized_keys(expanded).view_as(candidates)
+        store(expanded[:requests], records[:, :2].contiguous(), requests, layer)
+        pack(records, history, keys, rotations, candidates, layer, requests, projected)
+        assert torch.equal(candidates.float().view(torch.int32), expected.view(torch.int32))
+        for count in ([1, 3, 5] if layer == 2 else [5]):
+            active = count * requests
+            queries = torch.randn(min(projected, active), 64, 512, device="cuda").bfloat16().float()
+            full = queries[sources[:active]]
+            rotate(full, rotations[:active, None])
+            original = torch.empty_like(full)
+            result = torch.empty_like(full)
+            reference(full, history, sink, original, active)
+            attend(queries, history, sink, rotations, result, active, len(queries))
+            assert torch.equal(result.view(torch.int32), original.view(torch.int32))
     for index, position in enumerate(records[:, 1].tolist()):
         window = pages[index, 2]
         assert torch.equal(window[position % 256].float().view(torch.int32), expected[0, index].view(torch.int32))
@@ -173,7 +193,7 @@ def kernels(checkpoint, requests, baseline):
     library = ctypes.CDLL(str(kernel_library().resolve()))
     rows = 5 * requests
     dispatch = kernel(library, "dispatch_draft", 9, 1)
-    inputs = torch.randn((rows, 5120), device="cuda")
+    inputs = torch.full((rows, 5120), torch.nan, device="cuda")
     begin = kernel(library, "begin_draft", 6, 1)
     anchors = torch.randn((requests, 5120), device="cuda")
     noise = torch.randn(5120, device="cuda")
@@ -183,8 +203,10 @@ def kernels(checkpoint, requests, baseline):
     begin(anchors, noise, metadata, first, hidden, inputs, requests)
     assert torch.equal(first, metadata[:, 2])
     assert torch.equal(inputs[:requests], anchors)
-    assert torch.equal(inputs[requests:], noise.expand(4 * requests, -1))
-    assert torch.equal(hidden, inputs[:, None, :].expand_as(hidden))
+    assert torch.equal(inputs[requests], noise)
+    assert inputs[requests + 1:].isnan().all()
+    assert torch.equal(hidden[:requests], anchors[:, None, :].expand_as(hidden[:requests]))
+    assert torch.equal(hidden[requests:], noise.expand_as(hidden[requests:]))
     inputs.normal_()
     scores = torch.randn((rows, 128), device="cuda")
     bias = torch.randn(128, device="cuda")

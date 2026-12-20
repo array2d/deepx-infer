@@ -1,4 +1,4 @@
-use super::{DSpark, HEAD, LAYERS, TokenBlock, WIDTH, WINDOW, normalize, quantize, rotate_heads};
+use super::{DSpark, HEAD, LAYERS, TokenBlock, WIDTH, WINDOW, normalize, quantize};
 use crate::{
     nn::modules::{activation::DeviceHistory, transformer::DraftHistory},
     storage::{
@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::Result;
 
-use crate::rwkernel::{capture_streams, store_draft_keys};
+use crate::rwkernel::{capture_streams, rotate_heads, store_draft_keys};
 
 pub(in super::super) struct History {
     records: DeviceBuffer<u64>,
