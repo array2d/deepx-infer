@@ -37,6 +37,9 @@ def score_index_history(
         restricted = visible > limit * 8
         count = language.min(groups, language.ceildiv(visible, 8))
         if visible > 512 and (peaks == 0 or restricted) and stripe * 8 < count:
+            factors = language.alloc_shared((32,), "float32")
+            if thread < 32:
+                factors[thread] = weights[sample, thread]
             query_tile = language.alloc_shared((32, 4, 8, 4), "float32")
             for head in language.unroll(32):
                 query_tile[head, thread // 32, lane, thread % 32 // 8] = queries[sample, head, thread]
@@ -76,7 +79,7 @@ def score_index_history(
                                     + (products[row, 1] + products[row, 3]))
                         for stage in language.unroll(3):
                             total[0] += language.shfl_xor(total[0], 4 >> stage, 32)
-                        scores_by_row[row] += weights[sample, head] * language.max(0.0, total[0])
+                        scores_by_row[row] += factors[head] * language.max(0.0, total[0])
                 for row in language.unroll(4):
                     scores_by_row[row] = language.Cast("float32", language.Cast("bfloat16", scores_by_row[row]))
                 if peaks != 0:
@@ -654,7 +657,7 @@ extern "C" int select_index_history(const uint64_t* records, const float* querie
     int limit = source == 3 ? 2048 : 512;
     for (int peaks = write_candidates && blocks > limit; peaks >= 0; --peaks) {
         int groups = peaks ? blocks : std::min(blocks, limit);
-        int status = submit(score_index_history_kernel, dim3(std::min((groups + 7) / 8, %d), batch), 128, 32 * 128 * sizeof(float), candidates, queries, records, scores, weights, batch, groups, peaks, ratio, source);
+        int status = submit(score_index_history_kernel, dim3(std::min((groups + 7) / 8, %d), batch), 128, 32 * (128 + 1) * sizeof(float), candidates, queries, records, scores, weights, batch, groups, peaks, ratio, source);
         if (status) return status;
         status = submit(select_index_rows_kernel, batch, 256, 266 * sizeof(int), candidates, records, scores, selected, batch, peaks, ratio, source);
         if (status) return status;
