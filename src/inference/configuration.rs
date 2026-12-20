@@ -16,71 +16,57 @@ pub const REJECT_DOWNLOADS: &str = "/inference/device/transfers/reject_inference
 pub const PAGE_LIMIT: &str = "/inference/cache/maximum_device_pages";
 
 trait Parameter: Sized {
-    const LANGTYPE: &'static str;
     type Binding;
-    fn publish(&self, store: &mut Store, path: &str) -> Result<()> {
-        let bytes = self.bytes();
-        store
-            .allocate_typed(path, bytes.len(), Self::LANGTYPE)?
-            .copy_from_slice(bytes);
-        Ok(())
-    }
+    fn publish(&self, store: &mut Store, path: &str) -> Result<()>;
     fn bind(store: &mut Store, path: &'static str) -> Result<Self::Binding>;
     fn read(store: &mut Store, binding: &Self::Binding) -> Result<Self>;
     fn update(&self, store: &mut Store, binding: &mut Self::Binding) -> Result<()>;
-    fn bytes(&self) -> &[u8];
 }
 
-macro_rules! numbers {
-    ($($kind:ty => $langtype:literal),+) => {$(
-        impl Parameter for $kind {
-            const LANGTYPE: &'static str = $langtype;
-            type Binding = NonNull<[u8]>;
+impl<T: crate::storage::Scalar> Parameter for T {
+    type Binding = NonNull<[u8]>;
 
-            fn bind(store: &mut Store, path: &'static str) -> Result<Self::Binding> {
-                store.bind_body(path)
-            }
+    fn publish(&self, store: &mut Store, path: &str) -> Result<()> {
+        store.put(path, *self)
+    }
 
-            fn read(_: &mut Store, binding: &Self::Binding) -> Result<Self> {
-                bytemuck::checked::try_from_bytes::<Self>(unsafe { binding.as_ref() })
-                    .copied().map_err(|error| anyhow::anyhow!("invalid parameter: {error:?}"))
-            }
+    fn bind(store: &mut Store, path: &'static str) -> Result<Self::Binding> {
+        ensure!(
+            store.langtype(path)? == T::KIND,
+            "invalid parameter type at {path}"
+        );
+        store.bind_body(path)
+    }
 
-            fn update(&self, _: &mut Store, binding: &mut Self::Binding) -> Result<()> {
-                unsafe { binding.as_mut() }.copy_from_slice(self.bytes());
-                Ok(())
-            }
+    fn read(_: &mut Store, binding: &Self::Binding) -> Result<Self> {
+        bytemuck::checked::try_from_bytes::<Self>(unsafe { binding.as_ref() })
+            .copied()
+            .map_err(|error| anyhow::anyhow!("invalid parameter: {error:?}"))
+    }
 
-            fn bytes(&self) -> &[u8] {
-                bytemuck::bytes_of(self)
-            }
-        }
-    )+};
+    fn update(&self, _: &mut Store, binding: &mut Self::Binding) -> Result<()> {
+        unsafe { binding.as_mut() }.copy_from_slice(bytemuck::bytes_of(self));
+        Ok(())
+    }
 }
-
-numbers!(
-    usize => "uint64", u64 => "uint64", u16 => "uint16",
-    f32 => "float32", f64 => "float64", bool => "bool"
-);
 
 impl Parameter for String {
-    const LANGTYPE: &'static str = "[]char/utf8";
     type Binding = &'static str;
+
+    fn publish(&self, store: &mut Store, path: &str) -> Result<()> {
+        store.put_text(path, self)
+    }
 
     fn bind(_: &mut Store, path: &'static str) -> Result<Self::Binding> {
         Ok(path)
     }
 
     fn read(store: &mut Store, path: &Self::Binding) -> Result<Self> {
-        Ok(std::str::from_utf8(store.read(path)?)?.to_owned())
+        Ok(store.text(path)?.to_owned())
     }
 
     fn update(&self, store: &mut Store, path: &mut Self::Binding) -> Result<()> {
         self.publish(store, path)
-    }
-
-    fn bytes(&self) -> &[u8] {
-        self.as_bytes()
     }
 }
 
@@ -146,7 +132,7 @@ macro_rules! parameters {
                 if path == DRAFT_LIMITS {
                     let limits = input.split(',').map(str::parse::<u8>).collect::<Result<Vec<_>,_>>()?;
                     ensure!(limits.len() == BATCH_LIMIT && limits.iter().all(|&limit| usize::from(limit) <= PROPOSAL_LIMIT), "expected 32 draft limits in 0..=8");
-                    self.store.allocate_typed(path, BATCH_LIMIT, "[32]uint8")?.copy_from_slice(&limits);
+                    self.store.put_slice(path, &limits)?;
                     return Ok(());
                 }
                 if path == REJECT_DOWNLOADS {
@@ -396,6 +382,7 @@ mod tests {
         let layout = Layout {
             layers: 1,
             stride: 128,
+            element: crate::storage::session::CacheElement::Float32E8M23,
             restoration: Restoration::CommonPrefix,
         };
         let page = 128 * 128 * size_of::<f32>();
@@ -415,6 +402,7 @@ mod tests {
         let layout = Layout {
             layers: 44,
             stride: 512,
+            element: crate::storage::session::CacheElement::Float32E8M23,
             restoration: Restoration::Checkpoint {
                 resident_rows: 512,
                 paired_width: 3072,
@@ -491,7 +479,7 @@ mod tests {
         let mut store = Store::open(directory.path())?;
         Configuration::default().write(&mut store)?;
         assert!(Configuration::initialize_decoding(&mut store).is_err());
-        store.write("/model/published", &[1])?;
+        store.put("/model/published", true)?;
         store.invalidate("/inference/decoding/min_p")?;
         0.75f32.publish(&mut store, "/inference/decoding/temperature")?;
         Configuration::initialize_decoding(&mut store)?;

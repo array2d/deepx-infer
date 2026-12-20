@@ -40,6 +40,7 @@ impl TransformerDecoder for Parameters {
             layout: Layout {
                 layers: 10,
                 stride: 1024,
+                element: crate::storage::session::CacheElement::Float32E8M23,
                 restoration: Restoration::Checkpoint {
                     paired_width: 0,
                     resident_rows: sparse_attention::WINDOW,

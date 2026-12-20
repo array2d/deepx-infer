@@ -1,3 +1,5 @@
+pub(crate) mod fields;
+mod tokenizer;
 use crate::nn::modules::transformer::deepseek;
 use crate::storage::Store;
 use crate::{
@@ -6,12 +8,11 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use memmap2::Mmap;
-use serde::{Deserialize, Serialize};
+
 use std::{fs::File, path::Path};
 
 use tokenizers::Tokenizer;
 
-#[derive(Serialize, Deserialize)]
 pub struct Catalog {
     pub architecture: Architecture,
     pub weights: Weights,
@@ -34,25 +35,30 @@ impl Catalog {
         source: Source<'_>,
         tokenizer: &Path,
     ) -> Result<()> {
-        let tokenizer = std::fs::read(tokenizer)?;
-        Tokenizer::from_bytes(&tokenizer).map_err(anyhow::Error::from_boxed)?;
-        let catalog = Self {
-            architecture,
-            weights: source.publish(store)?,
-        };
-        store.write("/model/tokenizer", &tokenizer)?;
-        store.write("/model/config", &serde_json::to_vec(&catalog)?)?;
-        crate::inference::configuration::Configuration::publish(store, &catalog.architecture)?;
-        store.write("/model/published", &[])
+        tokenizer::publish(store, tokenizer)?;
+        let weights = source.publish(store)?;
+        weights.publish_catalog(store, "/model/weights")?;
+        fields::publish(
+            store,
+            "/model/config",
+            &serde_json::to_value(&architecture)?,
+        )?;
+        crate::inference::configuration::Configuration::publish(store, &architecture)?;
+        store.put("/model/published", true)
     }
 
     pub fn load(store: &mut Store) -> Result<(Self, Tokenizer)> {
         let _guard = store.lock("catalog")?;
         ensure!(store.contains("/model/published")?, "no published model");
-        let catalog = serde_json::from_slice(store.read("/model/config")?)?;
-        let tokenizer = Tokenizer::from_bytes(store.read("/model/tokenizer")?)
-            .map_err(anyhow::Error::from_boxed)?;
-        Ok((catalog, tokenizer))
+        let architecture = serde_json::from_value(fields::read(store, "/model/config")?)?;
+        let weights = Weights::load_catalog(store, "/model/weights")?;
+        Ok((
+            Self {
+                architecture,
+                weights,
+            },
+            tokenizer::load(store)?,
+        ))
     }
 }
 

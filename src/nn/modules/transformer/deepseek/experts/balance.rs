@@ -83,7 +83,7 @@ pub fn record(store: &mut Store, bytes: &[u8]) -> Result<()> {
     );
     let _guard = store.lock("inference")?;
     store
-        .allocate_typed(LOAD, bytes.len(), "[40][384]uint32")?
+        .allocate_typed(LOAD, bytes.len(), "[40,384]uint32")?
         .copy_from_slice(bytes);
     Ok(())
 }
@@ -382,13 +382,13 @@ impl Balance {
         let owners = settings.allocate_typed(
             OWNERS,
             table.len() * STRIPES,
-            &format!("[{layers}][{COUNT}][{STRIPES}]uint8"),
+            &format!("[{layers},{COUNT},{STRIPES}]uint8"),
         )?;
         for (owner, &tagged) in owners.iter_mut().zip(table.as_flattened()) {
             *owner = (tagged & 7) as u8;
         }
         if self.slots > 0 {
-            let kind = format!("[{layers}][{devices}][{}]uint16", self.slots);
+            let kind = format!("[{layers},{devices},{}]uint16", self.slots);
             settings
                 .allocate_typed(PLACEMENT, self.previous.len() * 2, &kind)?
                 .copy_from_slice(bytemuck::cast_slice(&self.previous));

@@ -89,6 +89,7 @@ mod tests {
     const LAYOUT: Layout = Layout {
         layers: 1,
         stride: 128,
+        element: crate::storage::session::CacheElement::Float32E8M23,
         restoration: Restoration::Checkpoint {
             paired_width: 0,
             resident_rows: WINDOW,

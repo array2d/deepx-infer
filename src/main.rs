@@ -31,7 +31,7 @@ fn main() -> Result<()> {
             deepseek::experts::snapshot(&mut store, &mut plan)?;
             if store.contains(deepseek::SHARED_HISTORY_PLAN)? {
                 plan[deepseek::SHARED_HISTORY_PLAN] =
-                    serde_json::from_slice(store.read(deepseek::SHARED_HISTORY_PLAN)?)?;
+                    store.scalar::<u32>(deepseek::SHARED_HISTORY_PLAN)?.into();
             }
             println!("{}", serde_json::to_string_pretty(&plan)?);
             Ok(())
@@ -44,7 +44,7 @@ fn main() -> Result<()> {
             let placement = if store.contains(deepseek::READY)? {
                 let _guard = store.lock("inference")?;
                 Some((
-                    deepseek::experts::placement(store.read(deepseek::PLACEMENT)?)?,
+                    deepseek::experts::devices(&mut store)?,
                     float8::policy(&mut store)?,
                     deepseek::reduction_order(&mut store)?,
                     deepseek::shared_history_minimum(&mut store)?,

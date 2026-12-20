@@ -8,6 +8,13 @@ use std::ptr::{self, NonNull};
 use std::rc::Weak;
 
 unsafe extern "C" {
+    fn kvspaceXvalueGetAttr(
+        wire: *const u8,
+        length: u64,
+        tag: u8,
+        value: *mut *const u8,
+        size: *mut u16,
+    ) -> c_int;
     fn kvspaceConnect(address: *const c_char) -> *mut c_void;
     fn kvspaceFree(handle: *mut c_void, key: *const c_char, anchor: *const c_void) -> c_int;
     fn kvspaceCpdir(
@@ -49,7 +56,48 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-pub(super) fn langtype_attribute(langtype: &str) -> Result<Vec<u8>> {
+pub trait Scalar: bytemuck::NoUninit + bytemuck::CheckedBitPattern {
+    const KIND: &'static str;
+}
+
+macro_rules! scalars {
+    ($($type:ty => $kind:literal),+) => {$(
+        impl Scalar for $type { const KIND: &'static str = $kind; }
+    )+};
+}
+
+scalars!(bool => "bool", u8 => "uint8", u16 => "uint16", u32 => "uint32", u64 => "uint64",
+    usize => "uint64", i32 => "int32", i64 => "int64", f32 => "float32", f64 => "float64");
+
+pub(super) fn langtype_attribute(langtype: &str, bytes: usize) -> Result<Vec<u8>> {
+    let (shape, kind) = langtype
+        .split_once(']')
+        .map_or((None, langtype), |(shape, kind)| (Some(shape), kind));
+    let width = match kind {
+        "uint8" | "int8" | "bool" | "float8/e4m3" | "float8/e5m2" | "float8/e8m0" => 1,
+        "uint16" | "int16" | "float16" | "bfloat16" => 2,
+        "float32" | "int32" | "uint32" => 4,
+        "float64" | "int64" | "uint64" => 8,
+        "char/utf8" if shape == Some("[") => 1,
+        "lib" if shape.is_none() => 0,
+        _ => anyhow::bail!("invalid langtype {langtype}"),
+    };
+    let expected = match shape {
+        Some("[") => bytes / width * width,
+        Some(shape) => shape
+            .strip_prefix('[')
+            .context("array shape")?
+            .split(',')
+            .try_fold(width, |size, field| {
+                size.checked_mul(field.parse::<usize>()?)
+                    .context("array size")
+            })?,
+        None => width,
+    };
+    ensure!(
+        bytes == expected,
+        "{langtype} requires {expected} bytes, received {bytes}"
+    );
     let length = u16::try_from(langtype.len())?.to_le_bytes();
     Ok([&[1, length[0], length[1]], langtype.as_bytes()].concat())
 }
@@ -141,7 +189,7 @@ impl Store {
             let oldest = self.published_blocks.pop_front().unwrap();
             self.invalidate(&oldest)?;
         }
-        mapping.publish(self, &key)?;
+        mapping.publish_typed(self, &key, &format!("[{}]float32", mapping.elements()))?;
         self.published_blocks.push_back(key);
         Ok(())
     }
@@ -224,25 +272,13 @@ impl Store {
         Ok(unsafe { std::slice::from_raw_parts_mut(body, length) })
     }
 
-    pub fn allocate(&mut self, key: &str, length: usize) -> Result<&mut [u8]> {
-        self.allocate_with_attributes(key, length, &[])
-    }
-
     pub(crate) fn allocate_typed(
         &mut self,
         key: &str,
         length: usize,
         langtype: &str,
     ) -> Result<&mut [u8]> {
-        self.allocate_with_attributes(key, length, &langtype_attribute(langtype)?)
-    }
-
-    fn allocate_with_attributes(
-        &mut self,
-        key: &str,
-        length: usize,
-        attributes: &[u8],
-    ) -> Result<&mut [u8]> {
+        let attributes = langtype_attribute(langtype, length)?;
         self.weight_pages.remove(key);
         ensure!(
             length <= i32::MAX as usize - 16 - attributes.len(),
@@ -271,7 +307,7 @@ impl Store {
             )
         };
         let (body, tail) = value.split_at_mut(length);
-        tail.copy_from_slice(attributes);
+        tail.copy_from_slice(&attributes);
         Ok(body)
     }
 
@@ -354,9 +390,79 @@ impl Store {
         Ok(())
     }
 
-    pub fn write(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.allocate(key, bytes.len())?.copy_from_slice(bytes);
+    pub(crate) fn write_typed(&mut self, key: &str, bytes: &[u8], langtype: &str) -> Result<()> {
+        self.allocate_typed(key, bytes.len(), langtype)?
+            .copy_from_slice(bytes);
         Ok(())
+    }
+
+    pub(crate) fn put_text(&mut self, key: &str, value: &str) -> Result<()> {
+        self.write_typed(key, value.as_bytes(), "[]char/utf8")
+    }
+
+    pub(crate) fn text(&mut self, key: &str) -> Result<&str> {
+        ensure!(
+            self.langtype(key)? == "[]char/utf8",
+            "expected text at {key}"
+        );
+        Ok(std::str::from_utf8(self.read(key)?)?)
+    }
+
+    pub(crate) fn put<T: Scalar>(&mut self, key: &str, value: T) -> Result<()> {
+        self.write_typed(key, bytemuck::bytes_of(&value), T::KIND)
+    }
+
+    pub(crate) fn put_slice<T: Scalar>(&mut self, key: &str, values: &[T]) -> Result<()> {
+        self.write_typed(
+            key,
+            bytemuck::cast_slice(values),
+            &format!("[{}]{}", values.len(), T::KIND),
+        )
+    }
+
+    pub fn scalar<T: Scalar>(&mut self, key: &str) -> Result<T> {
+        ensure!(
+            self.langtype(key)? == T::KIND,
+            "expected {} at {key}",
+            T::KIND
+        );
+        bytemuck::checked::try_pod_read_unaligned(self.read(key)?)
+            .map_err(|error| anyhow::anyhow!("invalid {key}: {error}"))
+    }
+
+    pub(crate) fn array<T: Scalar>(&mut self, key: &str) -> Result<&[T]> {
+        let kind = self.langtype(key)?;
+        ensure!(
+            kind.starts_with('[') && kind.ends_with(&format!("]{}", T::KIND)),
+            "expected array of {} at {key}",
+            T::KIND
+        );
+        bytemuck::checked::try_cast_slice(self.read(key)?)
+            .map_err(|error| anyhow::anyhow!("invalid {key}: {error}"))
+    }
+
+    pub fn langtype(&mut self, key: &str) -> Result<&str> {
+        let offset = self
+            .resolve(key)?
+            .with_context(|| format!("missing {key}"))?;
+        let header = self.base.as_ptr().wrapping_add(offset);
+        let length = unsafe { header.cast::<u64>().read_unaligned() };
+        let attributes = unsafe { header.add(8).cast::<u16>().read_unaligned() };
+        let mut value = ptr::null();
+        let mut size = 0;
+        let status = unsafe {
+            kvspaceXvalueGetAttr(
+                header,
+                16 + length + u64::from(attributes),
+                1,
+                &mut value,
+                &mut size,
+            )
+        };
+        ensure!(status == 0 && size > 0, "missing langtype at {key}");
+        Ok(std::str::from_utf8(unsafe {
+            std::slice::from_raw_parts(value, usize::from(size))
+        })?)
     }
 }
 
@@ -408,12 +514,11 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
         let key = "/sessions/one/cache/index/20/0";
-        store.allocate_typed(key, 68, "[1][68]uint8")?.fill(5);
-        let offset = store.resolve(key)?.unwrap();
-        let wire =
-            unsafe { std::slice::from_raw_parts(store.base.as_ptr().add(offset), 16 + 68 + 15) };
-        assert_eq!(&wire[8..10], &15u16.to_le_bytes());
-        assert_eq!(&wire[84..], b"\x01\x0c\x00[1][68]uint8");
+        store.allocate_typed(key, 68, "[1,68]uint8")?.fill(5);
+        assert_eq!(store.langtype(key)?, "[1,68]uint8");
+        for kind in ["", "json", "[67]uint8", "[1][68]uint8", "int32"] {
+            assert!(store.allocate_typed(key, 68, kind).is_err());
+        }
         assert_eq!(store.read(key)?, &[5; 68]);
         Ok(())
     }
@@ -423,18 +528,18 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
         let path = "/weights/embedding/0";
-        store.write(path, &[7; 32])?;
+        store.put_slice(path, &[7u8; 32])?;
         let address = store.weight_page("embedding", 0)?.as_ptr();
-        store.write("/sessions/sample/cache/tokens", &[4; 128])?;
+        store.put_slice("/sessions/sample/cache/tokens", &[4u32; 128])?;
         store.delete_tree("/sessions/sample/")?;
         assert_eq!(store.weight_page("embedding", 0)?.as_ptr(), address);
         assert_eq!(store.weight_pages.len(), 1);
-        store.write(path, &[8; 8192])?;
+        store.put_slice(path, &[8u8; 8192])?;
         assert!(store.weight_pages.is_empty());
         assert_eq!(store.weight_page("embedding", 0)?, &[8; 8192]);
         store.delete_tree("/weights/embedding/")?;
         assert!(store.weight_page("embedding", 0).is_err());
-        store.write(path, &[5; 16])?;
+        store.put_slice(path, &[5u8; 16])?;
         assert_eq!(store.weight_page("embedding", 0)?, &[5; 16]);
         store.invalidate(path)?;
         assert!(store.weight_page("embedding", 0).is_err());

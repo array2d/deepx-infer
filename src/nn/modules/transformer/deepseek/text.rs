@@ -131,11 +131,12 @@ impl Decoder {
             )?;
             gates.push(gate);
         }
-        let reduction = super::graph_setting(
-            store,
-            "/execution/graphs/reductions/float32/e8m23/order",
-            super::reduction_order,
-        )?;
+        let reduction = super::graph_setting(store, super::reduction_order, |plan, order| {
+            plan.put_text(
+                "/execution/graphs/reductions/float32/e8m23/order",
+                order.name(),
+            )
+        })?;
         Ok(Self {
             reduction,
             draft: DSpark::open(store, experts.primary(), experts.plan.clone())?,
@@ -275,6 +276,7 @@ impl TransformerDecoder for Decoder {
                 Layout {
                     layers: LAYERS + SOURCES.len(),
                     stride: super::attention::HEAD,
+                    element: crate::storage::session::CacheElement::Float32E8M23,
                     restoration: Restoration::Checkpoint {
                         resident_rows: CONTEXT,
                         paired_width: super::attention::PAIRED_WIDTH,

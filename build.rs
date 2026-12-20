@@ -4,26 +4,16 @@ use std::{
     path::{Path, PathBuf},
 };
 use syn::{
-    Attribute, Ident,
+    Ident,
     visit::{self, Visit},
 };
 
-struct Downloads {
+struct Transfers {
     file: PathBuf,
     modules: PathBuf,
 }
 
-fn tests(attributes: &[Attribute]) -> bool {
-    attributes.iter().any(|attribute| {
-        attribute.path().is_ident("test")
-            || (attribute.path().is_ident("cfg")
-                && attribute
-                    .parse_args::<Ident>()
-                    .is_ok_and(|name| name == "test"))
-    })
-}
-
-impl Downloads {
+impl Transfers {
     fn inspect(file: PathBuf, modules: PathBuf) {
         let tree = syn::parse_file(&fs::read_to_string(&file).unwrap()).unwrap();
         Self { file, modules }.visit_file(&tree);
@@ -31,27 +21,43 @@ impl Downloads {
 
     fn check(&self, name: &Ident) {
         let symbol = name.to_string();
-        let raw = symbol.starts_with("cudaMemcpy") || symbol.starts_with("cuMemcpy");
-        let readback = symbol == "download" || symbol.starts_with("download_");
-        if self.file == Path::new("src/storage/cuda_memory.rs")
-            && (readback || matches!(symbol.as_str(), "cudaMemcpy" | "cudaMemcpy2D"))
+        let operation = if symbol.starts_with("cudaMemcpy")
+            || symbol.starts_with("cuMemcpy")
+            || ((symbol.starts_with("cudaGraph") || symbol.starts_with("cuGraph"))
+                && symbol.contains("Memcpy"))
         {
+            "CUDA memcpy"
+        } else if symbol == "download"
+            || symbol.starts_with("download_")
+            || matches!(symbol.as_str(), "read_device" | "DeviceToHost" | "d2h")
+        {
+            "possible CUDA D2H"
+        } else if matches!(
+            symbol.as_str(),
+            "memcpy"
+                | "__builtin_memcpy"
+                | "__builtin_memmove"
+                | "memmove"
+                | "copy"
+                | "copy_from"
+                | "copy_to"
+                | "copy_nonoverlapping"
+                | "copy_from_slice"
+                | "copy_within"
+                | "copy_to_nonoverlapping"
+                | "copy_from_nonoverlapping"
+        ) {
+            "memory copy"
+        } else {
             return;
-        }
-        if raw || readback || symbol == "DeviceToHost" {
-            let location = name.span().start();
-            let operation = if raw {
-                "unclassified CUDA copy, possible CUDA D2H"
-            } else {
-                "possible CUDA D2H"
-            };
-            println!(
-                "cargo:warning={}:{}:{} {operation} via {name}",
-                self.file.display(),
-                location.line,
-                location.column + 1
-            );
-        }
+        };
+        let location = name.span().start();
+        println!(
+            "cargo:warning={}:{}:{} {operation} via {name}",
+            self.file.display(),
+            location.line,
+            location.column + 1
+        );
     }
 
     fn tokens(&self, tokens: TokenStream) {
@@ -65,11 +71,8 @@ impl Downloads {
     }
 }
 
-impl<'tree> Visit<'tree> for Downloads {
+impl<'tree> Visit<'tree> for Transfers {
     fn visit_item_mod(&mut self, module: &'tree syn::ItemMod) {
-        if tests(&module.attrs) {
-            return;
-        }
         let modules = self.modules.join(module.ident.to_string());
         if let Some((_, items)) = &module.content {
             let mut nested = Self {
@@ -89,23 +92,6 @@ impl<'tree> Visit<'tree> for Downloads {
                 },
                 modules,
             );
-        }
-    }
-
-    fn visit_item_fn(&mut self, function: &'tree syn::ItemFn) {
-        if function.sig.ident == "read_device"
-            && self.file == Path::new("src/storage/cuda_memory.rs")
-        {
-            return;
-        }
-        if !tests(&function.attrs) {
-            visit::visit_item_fn(self, function);
-        }
-    }
-
-    fn visit_impl_item_fn(&mut self, function: &'tree syn::ImplItemFn) {
-        if !tests(&function.attrs) {
-            visit::visit_impl_item_fn(self, function);
         }
     }
 
@@ -131,7 +117,7 @@ impl<'tree> Visit<'tree> for Downloads {
 fn main() {
     println!("cargo:rerun-if-changed=src");
     for entry in ["src/lib.rs", "src/main.rs"] {
-        Downloads::inspect(entry.into(), "src".into());
+        Transfers::inspect(entry.into(), "src".into());
     }
     let cuda = PathBuf::from(env::var("CUDA_HOME").unwrap()).join("lib64");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");

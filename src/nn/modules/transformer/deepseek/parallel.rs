@@ -91,7 +91,7 @@ pub(super) fn publish(store: &mut Store, devices: &[i32], layers: usize) -> Resu
     assert_eq!(offset, size);
     for (device, key, mapping) in shards {
         cuda_memory::select(device)?;
-        mapping.publish(store, &key)?;
+        mapping.publish_typed(store, &key, &format!("[{size}]uint8"))?;
     }
     cuda_memory::select(primary)?;
     Ok(size * (count - 1))
@@ -286,11 +286,7 @@ pub(super) struct ParallelAttention {
 impl ParallelAttention {
     pub fn load(store: &mut Store, devices: Vec<i32>, layers: usize) -> Result<Self> {
         let count = devices.len();
-        let shared_history_minimum = super::graph_setting(
-            store,
-            super::SHARED_HISTORY_PLAN,
-            super::shared_history_minimum,
-        )?;
+        let shared_history_minimum = super::history_plan(store)?;
         let _guard = store.lock("device-weights")?;
         let mut workers = Vec::new();
         for (rank, &device) in devices.iter().enumerate() {

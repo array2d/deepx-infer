@@ -44,25 +44,45 @@ pub enum ReductionOrder {
 
 pub fn shared_history_minimum(store: &mut Store) -> Result<std::num::NonZeroU32> {
     if !store.contains(SHARED_HISTORY_MINIMUM)? {
-        store.write(SHARED_HISTORY_MINIMUM, b"4")?;
+        store.put(SHARED_HISTORY_MINIMUM, 4u32)?;
     }
-    Ok(serde_json::from_slice(store.read(SHARED_HISTORY_MINIMUM)?)?)
+    Ok(store.scalar::<u32>(SHARED_HISTORY_MINIMUM)?.try_into()?)
+}
+
+impl ReductionOrder {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ordered => "ordered",
+            Self::Parallel => "parallel",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "ordered" => Ok(Self::Ordered),
+            "parallel" => Ok(Self::Parallel),
+            _ => anyhow::bail!("invalid reduction order"),
+        }
+    }
 }
 
 pub fn reduction_order(store: &mut Store) -> Result<ReductionOrder> {
     if !store.contains(REDUCTION_ORDER)? {
-        store.write(REDUCTION_ORDER, br#""ordered""#)?;
+        store.put_text(REDUCTION_ORDER, ReductionOrder::Ordered.name())?;
     }
-    Ok(serde_json::from_slice(store.read(REDUCTION_ORDER)?)?)
+    ReductionOrder::parse(store.text(REDUCTION_ORDER)?)
 }
 
 pub const PARALLEL_VOCABULARY: &str = "/inference/device/projections/vocabulary/parallel";
 
-fn graph_setting<T: serde::Serialize>(
+fn graph_setting<T>(
     store: &mut Store,
-    key: &str,
     read: fn(&mut Store) -> Result<T>,
-) -> Result<T> {
+    publish: impl FnOnce(&mut Store, T) -> Result<()>,
+) -> Result<T>
+where
+    T: Copy,
+{
     let mut private = store.private_plan()?;
     let value = {
         let _guard = store.lock("inference")?;
@@ -70,8 +90,14 @@ fn graph_setting<T: serde::Serialize>(
     };
     let plan = private.as_mut().unwrap_or(store);
     let _guard = plan.lock("inference")?;
-    plan.write(key, &serde_json::to_vec(&value)?)?;
+    publish(plan, value)?;
     Ok(value)
+}
+
+fn history_plan(store: &mut Store) -> Result<std::num::NonZeroU32> {
+    graph_setting(store, shared_history_minimum, |plan, minimum| {
+        plan.put(SHARED_HISTORY_PLAN, minimum.get())
+    })
 }
 
 pub(super) fn parallel_vocabulary(store: &mut Store) -> Result<bool> {
@@ -92,18 +118,9 @@ pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
         experts::REPLICAS | experts::INTERVAL | experts::SHARED_MINIMUM => {
             experts::configure(store, path, value)
         }
-        SHARED_HISTORY_MINIMUM => {
-            let minimum = value.parse::<std::num::NonZeroU32>()?;
-            store.write(path, &serde_json::to_vec(&minimum)?)
-        }
-        REDUCTION_ORDER => {
-            let order: ReductionOrder = serde_json::from_value(value.into())?;
-            store.write(path, &serde_json::to_vec(&order)?)
-        }
-        PLACEMENT => store.write(
-            path,
-            &serde_json::to_vec(&experts::placement(value.as_bytes())?)?,
-        ),
+        SHARED_HISTORY_MINIMUM => store.put(path, value.parse::<std::num::NonZeroU32>()?.get()),
+        REDUCTION_ORDER => store.put_text(path, ReductionOrder::parse(value)?.name()),
+        PLACEMENT => store.put_slice(path, &experts::placement(value.as_bytes())?),
         crate::nn::linear::float8::MINIMUM => crate::nn::linear::float8::configure(store, value),
         _ => anyhow::bail!("unknown DeepSeek setting {path}"),
     }
@@ -167,8 +184,8 @@ fn publish_tables(store: &mut Store, directory: &Path) -> Result<()> {
         }
     }
     let weights = source.publish(store)?;
-    store.write(TOKEN_MAP, bytemuck::cast_slice(&mapping))?;
-    store.write(CATALOG, &serde_json::to_vec(&weights)?)
+    store.put_slice(TOKEN_MAP, &mapping)?;
+    weights.publish_catalog(store, CATALOG)
 }
 
 pub struct Engram {
@@ -180,8 +197,8 @@ pub struct Engram {
 impl Engram {
     pub fn load(store: &mut Store) -> Result<Self> {
         let _guard = store.lock("catalog")?;
-        let weights = serde_json::from_slice(store.read(CATALOG)?)?;
-        let mapping: Vec<u32> = bytemuck::cast_slice(store.read(TOKEN_MAP)?).to_vec();
+        let weights = Weights::load_catalog(store, CATALOG)?;
+        let mapping = store.array::<u32>(TOKEN_MAP)?.to_vec();
         let history = engram::History::new(&mapping);
         Ok(Self {
             weights,
@@ -211,14 +228,14 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut model = Store::isolated_benchmark(directory.path())?;
     configure(&mut model, SHARED_HISTORY_MINIMUM, "9")?;
-    model.write(SHARED_HISTORY_PLAN, b"4")?;
-    model.write("/execution/devices", b"resident")?;
+    model.put(SHARED_HISTORY_PLAN, 4u32)?;
+    model.put_text("/execution/devices", "resident")?;
     float8::bind(&mut model, &[0])?;
-    graph_setting(&mut model, SHARED_HISTORY_PLAN, shared_history_minimum)?;
+    history_plan(&mut model)?;
     let mut plan = model.private_plan()?.unwrap();
-    assert_eq!(plan.read(SHARED_HISTORY_PLAN)?, b"9");
+    assert_eq!(plan.scalar::<u32>(SHARED_HISTORY_PLAN)?, 9);
     assert_ne!(plan.read("/execution/devices")?, b"resident");
-    assert_eq!(model.read(SHARED_HISTORY_PLAN)?, b"4");
+    assert_eq!(model.scalar::<u32>(SHARED_HISTORY_PLAN)?, 4);
     assert_eq!(model.read("/execution/devices")?, b"resident");
     assert!(!model.contains(float8::MINIMUM)?);
     Ok(())

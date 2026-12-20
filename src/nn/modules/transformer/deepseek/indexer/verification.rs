@@ -169,11 +169,8 @@ fn published_projection_graph() -> Result<()> {
                 dtype,
                 shape,
             };
-            store.write(
-                &format!("/model/deepseek/{name}"),
-                &serde_json::to_vec(&tensor)?,
-            )?;
-            store.write(&format!("/weights/deepseek/{name}/0"), &data)
+            tensor.publish(&mut store, &format!("/model/deepseek/{name}"))?;
+            tensor.publish_page(&mut store, &format!("/weights/deepseek/{name}/0"), &data)
         };
         write("wq_b/weight", Dtype::F8_E4M3, vec![4096, 1280], &[56])?;
         write("wq_b/scale", Dtype::F8_E8M0, vec![128, 40], &[126])?;

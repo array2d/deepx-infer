@@ -70,7 +70,7 @@ impl Session {
                                 Restoration::Indexed { .. } => unreachable!(),
                             };
                             let mapping = load_page(store, &source, layout, rows, pool.as_ref())?;
-                            mapping.publish(store, &key)?;
+                            mapping.publish_typed(store, &key, &layout.page_type())?;
                             Ok(mapping)
                         })?;
                     activity.device_page_hits += usize::from(hit);
@@ -107,18 +107,17 @@ impl Session {
             let page = start / PAGE_ROWS;
             let offset = start % PAGE_ROWS;
             let count = (end - start).min(PAGE_ROWS - offset);
-            let rows = crate::storage::cuda_memory::download_layers(
+            let key = format!("{}/pages/{page}/values", self.lock.cache);
+            let destination = self.layout.page(store, &key, offset == 0)?;
+            crate::storage::cuda_memory::download_page_rows(
                 &self.history.pages[page],
-                self.stride,
+                self.layout.stride,
                 offset,
                 count,
                 layers,
+                destination,
             )?;
-            for (layer, data) in rows.chunks_exact(self.stride * count).enumerate() {
-                let key = format!("{}/pages/{page}/{layer}", self.lock.cache);
-                let allocated = write_rows(store, &key, start, self.stride, data)?;
-                self.activity.page_allocation_calls += usize::from(allocated);
-            }
+            self.activity.page_allocation_calls += usize::from(offset == 0);
             self.activity.written_rows += count * layers;
             start += count;
         }
@@ -128,15 +127,18 @@ impl Session {
 
     pub fn append(&mut self, store: &mut Store, layer: usize, row: &[f32]) -> Result<()> {
         ensure!(
-            row.len() == self.stride && self.speculative_start == usize::MAX,
+            row.len() == self.layout.stride && self.speculative_start == usize::MAX,
             "expected committed cache row"
         );
         let position = self.position();
         if position < self.resident {
             self.history.upload(layer, position, row)?;
         }
-        let key = format!("{}/pages/{}/{layer}", self.lock.cache, position / PAGE_ROWS);
-        let allocated = write_rows(store, &key, position, row.len(), row)?;
+        let key = format!("{}/pages/{}/values", self.lock.cache, position / PAGE_ROWS);
+        let allocated = position.is_multiple_of(PAGE_ROWS) && layer == 0;
+        let page = self.layout.page(store, &key, allocated)?;
+        let start = (layer * PAGE_ROWS + position % PAGE_ROWS) * row.len();
+        bytemuck::cast_slice_mut::<_, f32>(page)[start..start + row.len()].copy_from_slice(row);
         self.activity.written_rows += 1;
         self.activity.page_allocation_calls += usize::from(allocated);
         Ok(())
@@ -174,23 +176,23 @@ impl Session {
         block_rows: usize,
     ) -> Result<usize> {
         assert!(PAGE_ROWS.is_multiple_of(block_rows));
-        let mut selected = Vec::with_capacity(self.resident * self.stride);
+        let mut selected = Vec::with_capacity(self.resident * self.layout.stride);
         for block in blocks {
             let position = block * block_rows;
             let page = store.read(&format!(
-                "{}/pages/{}/{layer}",
+                "{}/pages/{}/values",
                 self.lock.cache,
                 position / PAGE_ROWS
             ))?;
-            let offset = position % PAGE_ROWS * self.stride;
-            let count = (self.position() + 1 - position).min(block_rows) * self.stride;
+            let offset = (layer * PAGE_ROWS + position % PAGE_ROWS) * self.layout.stride;
+            let count = (self.position() + 1 - position).min(block_rows) * self.layout.stride;
             selected
                 .extend_from_slice(&bytemuck::cast_slice::<_, f32>(page)[offset..offset + count]);
         }
-        for (page, data) in selected.chunks(PAGE_ROWS * self.stride).enumerate() {
+        for (page, data) in selected.chunks(PAGE_ROWS * self.layout.stride).enumerate() {
             self.history.upload(layer, page * PAGE_ROWS, data)?;
         }
-        Ok(selected.len() / self.stride)
+        Ok(selected.len() / self.layout.stride)
     }
 }
 
@@ -201,17 +203,26 @@ fn load_page(
     rows: usize,
     pool: Option<&PagePool>,
 ) -> Result<DeviceMapping> {
-    let layer_size = PAGE_ROWS * layout.stride;
-    let mut mapping = DeviceMapping::cache_page(pool, layer_size * layout.layers)?;
-    for layer in 0..layout.layers {
-        let bytes = store.read(&format!("{path}/{layer}"))?;
-        ensure!(bytes.len() == layer_size * 4, "invalid cache page");
-        mapping.upload(
-            layer * layer_size,
-            bytemuck::cast_slice(&bytes[..rows * layout.stride * 4]),
-        )?;
-    }
+    let key = format!("{path}/values");
+    ensure!(
+        store.langtype(&key)? == layout.page_type(),
+        "invalid cache page {key}"
+    );
+    let bytes = store.read(&key)?;
+    let mut mapping = DeviceMapping::cache_page(pool, PAGE_ROWS * layout.stride * layout.layers)?;
+    mapping.upload_page_rows(bytes, layout.stride, rows, layout.layers)?;
     Ok(mapping)
+}
+
+impl Layout {
+    fn page<'a>(self, store: &'a mut Store, key: &str, allocate: bool) -> Result<&'a mut [u8]> {
+        let length = self.page_bytes(1);
+        if allocate {
+            store.allocate_typed(key, length, &self.page_type())
+        } else {
+            store.existing_mut(key, length)
+        }
+    }
 }
 
 fn write_rows(
@@ -224,7 +235,11 @@ fn write_rows(
     let offset = position % PAGE_ROWS;
     let size = stride * 4;
     let page = if offset == 0 {
-        store.allocate(key, PAGE_ROWS * size)?
+        store.allocate_typed(
+            key,
+            PAGE_ROWS * size,
+            &format!("[{PAGE_ROWS},{stride}]float32"),
+        )?
     } else {
         store.existing_mut(key, PAGE_ROWS * size)?
     };

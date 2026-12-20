@@ -124,15 +124,27 @@ impl DeviceMapping {
         unsafe { upload(self.address().cast::<u8>().wrapping_add(offset), values) }
     }
 
-    pub fn publish(&self, store: &Store, key: &str) -> Result<()> {
-        self.publish_attributes(store, key, &[])
+    pub(super) fn upload_page_rows(
+        &mut self,
+        source: &[u8],
+        stride: usize,
+        rows: usize,
+        layers: usize,
+    ) -> Result<()> {
+        ensure!(source.len() == self.bytes(), "cache page size");
+        Rc::get_mut(&mut self.0).expect("sealed prefix is immutable");
+        unsafe {
+            super::cuda_memory::upload_layers(
+                self.address(),
+                source,
+                stride * rows * size_of::<f32>(),
+                layers,
+            )
+        }
     }
 
     pub(crate) fn publish_typed(&self, store: &Store, key: &str, langtype: &str) -> Result<()> {
-        self.publish_attributes(store, key, &super::kvspace::langtype_attribute(langtype)?)
-    }
-
-    fn publish_attributes(&self, store: &Store, key: &str, attributes: &[u8]) -> Result<()> {
+        let attributes = super::kvspace::langtype_attribute(langtype, self.bytes())?;
         let name = CString::new(key)?;
         let status = unsafe {
             kvspaceDevicePublish(

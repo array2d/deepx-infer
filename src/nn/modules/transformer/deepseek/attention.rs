@@ -459,6 +459,7 @@ mod tests {
         let layout = Layout {
             layers: 1,
             stride: HEAD,
+            element: crate::storage::session::CacheElement::Float32E8M23,
             restoration: Restoration::Checkpoint {
                 resident_rows: CONTEXT,
                 paired_width: PAIRED_WIDTH,

@@ -33,7 +33,7 @@ fn parse(value: &str) -> Result<Policy> {
 
 pub(crate) fn configure(store: &mut Store, value: &str) -> Result<()> {
     parse(value)?;
-    store_bytes(store, MINIMUM, value.as_bytes(), "[]char/utf8")
+    store.put_text(MINIMUM, value)
 }
 
 fn requested(store: &mut Store) -> Result<Policy> {
@@ -284,7 +284,11 @@ impl Plan {
                 ]
             })
             .collect();
-        store_bytes(store, key, bytemuck::cast_slice(&records), "[][6]uint32")
+        store.write_typed(
+            key,
+            bytemuck::cast_slice(&records),
+            &format!("[{},6]uint32", records.len()),
+        )
     }
 
     fn read(store: &mut Store, key: &str) -> Result<Self> {
@@ -408,13 +412,6 @@ fn select(store: &mut Store, policy: Policy, available: bool, devices: &[String]
     }
 }
 
-fn store_bytes(store: &mut Store, key: &str, value: &[u8], kind: &str) -> Result<()> {
-    store
-        .allocate_typed(key, value.len(), kind)?
-        .copy_from_slice(value);
-    Ok(())
-}
-
 fn identities(store: &mut Store) -> Result<Vec<String>> {
     Ok(std::str::from_utf8(store.read(DEVICES)?)?
         .split('\0')
@@ -428,32 +425,20 @@ fn publish(store: &mut Store, measured: Vec<KernelPlan>) -> Result<Vec<String>> 
         plan.publish(store)?;
         let identity = &plan.identity;
         let device = format!("/device/cuda/{identity}");
-        store_bytes(
-            store,
-            &format!("{device}/compute/capability"),
-            &plan.capability.to_le_bytes(),
-            "int32",
-        )?;
-        store_bytes(
-            store,
+        store.put(&format!("{device}/compute/capability"), plan.capability)?;
+        store.put_slice(
             &tiles(identity, "float32/e8m23"),
-            &[1, 2, 3, 4, 5, 6, 7, 8, 9],
-            "[]uint8",
+            &[1u8, 2, 3, 4, 5, 6, 7, 8, 9],
         )?;
         let verified: &[u8] = if plan.supports_bfloat16() {
             &TILES
         } else {
             &[]
         };
-        store_bytes(store, &tiles(identity, "float16/e8m7"), verified, "[]uint8")?;
+        store.put_slice(&tiles(identity, "float16/e8m7"), verified)?;
         identities.push(plan.identity);
     }
-    store_bytes(
-        store,
-        DEVICES,
-        identities.join("\0").as_bytes(),
-        "[]char/utf8",
-    )?;
+    store.put_text(DEVICES, &identities.join("\0"))?;
     Ok(identities)
 }
 
@@ -496,37 +481,17 @@ pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<Plan> {
         ("tensor_core", qualified && !selected.is_empty()),
         ("shapes", qualified),
     ] {
-        store_bytes(
-            store,
-            &format!("{GRAPH}/{name}/qualified"),
-            &[u8::from(value)],
-            "bool",
-        )?;
+        store.put(&format!("{GRAPH}/{name}/qualified"), value)?;
     }
     plan.publish(store, &format!("{GRAPH}/shapes/selection"))?;
-    store_bytes(
-        store,
-        &format!("{GRAPH}/accumulator"),
-        b"float32/e8m23",
-        "[]char/utf8",
-    )?;
-    store_bytes(
-        store,
-        &format!("{GRAPH}/multiply/float16/e8m7"),
-        &selected,
-        "[]uint8",
-    )?;
+    store.put_text(&format!("{GRAPH}/accumulator"), "float32/e8m23")?;
+    store.put_slice(&format!("{GRAPH}/multiply/float16/e8m7"), &selected)?;
     let scalar: &[u8] = if plan.minimum == 8 {
         &[1, 2, 3, 4, 5, 6, 7]
     } else {
         &[1, 2, 3, 4, 5, 6, 7, 8, 9]
     };
-    store_bytes(
-        store,
-        &format!("{GRAPH}/multiply/float32/e8m23"),
-        scalar,
-        "[]uint8",
-    )?;
+    store.put_slice(&format!("{GRAPH}/multiply/float32/e8m23"), scalar)?;
     Ok(plan)
 }
 

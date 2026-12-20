@@ -17,7 +17,51 @@ pub struct Tensor {
 
 impl Tensor {
     pub fn read(store: &mut Store, path: &str) -> Result<Self> {
-        Ok(serde_json::from_slice(store.read(path)?)?)
+        Ok(Self {
+            shard: store.text(&format!("{path}/shard"))?.to_owned(),
+            offset: store.scalar(&format!("{path}/offset"))?,
+            bytes: store.scalar(&format!("{path}/bytes"))?,
+            dtype: serde_json::from_value(store.text(&format!("{path}/dtype"))?.into())?,
+            shape: store.array::<usize>(&format!("{path}/shape"))?.to_vec(),
+        })
+    }
+
+    pub(super) fn publish(&self, store: &mut Store, path: &str) -> Result<()> {
+        store.put_text(&format!("{path}/shard"), &self.shard)?;
+        store.put(&format!("{path}/offset"), self.offset)?;
+        store.put(&format!("{path}/bytes"), self.bytes)?;
+        store.put_text(
+            &format!("{path}/dtype"),
+            serde_json::to_value(self.dtype)?
+                .as_str()
+                .context("tensor dtype")?,
+        )?;
+        store.put_slice(&format!("{path}/shape"), &self.shape)?;
+        store.write_typed(path, &[], "lib")
+    }
+
+    pub(super) fn publish_page(&self, store: &mut Store, path: &str, bytes: &[u8]) -> Result<()> {
+        let kind = match self.dtype {
+            Dtype::F32 => "float32",
+            Dtype::BF16 => "bfloat16",
+            Dtype::F16 => "float16",
+            Dtype::I8 => "int8",
+            Dtype::U8 => "uint8",
+            Dtype::F8_E4M3 => "float8/e4m3",
+            Dtype::F8_E8M0 => "float8/e8m0",
+            other => anyhow::bail!("unsupported page dtype {other:?} for {path}"),
+        };
+        let length = bytes.len() * 8 / self.dtype.bitsize();
+        let shape = if bytes.len() == self.bytes && !self.shape.is_empty() {
+            self.shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        } else {
+            length.to_string()
+        };
+        store.write_typed(path, bytes, &format!("[{shape}]{kind}"))
     }
 
     pub fn data<'a>(
@@ -69,10 +113,7 @@ pub fn publish(
         ) && !name.ends_with(".bias_vl")
     })?;
     for (name, value) in parameters.as_object().unwrap() {
-        store.write(
-            &format!("/model/deepseek/parameters/{name}"),
-            &serde_json::to_vec(value)?,
-        )?;
+        catalog::fields::publish(store, &format!("/model/deepseek/parameters/{name}"), value)?;
     }
     for layer in 0..experts::LAYERS {
         loader::publish_bias(store, &directory, layer)?;
@@ -97,16 +138,12 @@ pub fn publish(
         )?;
     }
     super::execution::publish(store)?;
-    store.write(PLACEMENT, b"[0,1,2,3,4,5,6,7]")?;
-    store.write(loader::SOURCE, &serde_json::to_vec(&directory)?)?;
-    store.write(
-        READY,
-        if complete {
-            b"\"text\""
-        } else {
-            b"\"experts\""
-        },
+    store.put_slice(PLACEMENT, &[0i32, 1, 2, 3, 4, 5, 6, 7])?;
+    store.put_text(
+        loader::SOURCE,
+        directory.to_str().context("model path must be UTF-8")?,
     )?;
+    store.put_text(READY, if complete { "text" } else { "experts" })?;
     Ok(count)
 }
 
@@ -162,10 +199,14 @@ pub(super) fn index_tensors(
             {
                 let data = tensor.data(shard, &mapping, tensor.dtype, &tensor.shape)?;
                 for (page, bytes) in data.chunks(crate::weight::PAGE_BYTES).enumerate() {
-                    store.write(&format!("/weights/deepseek/{path}/{page}"), bytes)?;
+                    tensor.publish_page(
+                        store,
+                        &format!("/weights/deepseek/{path}/{page}"),
+                        bytes,
+                    )?;
                 }
             }
-            store.write(&key, &serde_json::to_vec(&tensor)?)?;
+            tensor.publish(store, &key)?;
             count += 1;
         }
     }
@@ -183,7 +224,7 @@ pub fn inspect(store: &mut Store, path: &str) -> Result<Value> {
         children.sort();
         Ok(serde_json::to_value(children)?)
     } else {
-        Ok(serde_json::from_slice(store.read(path)?)?)
+        catalog::fields::read(store, path)
     }
 }
 
@@ -200,6 +241,13 @@ mod tests {
             dtype: Dtype::I8,
             shape: vec![2, 2],
         };
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let key = "/model/deepseek/layers/0/ffn/gate/weight";
+        tensor.publish(&mut store, key)?;
+        store.put_text(READY, "experts")?;
+        assert_eq!(inspect(&mut store, key)?, serde_json::to_value(&tensor)?);
+        let tensor = Tensor::read(&mut store, key)?;
         let data = [1, 2, 3, 4, 5, 6, 7, 8];
         assert_eq!(
             tensor.data("layer", &data, Dtype::I8, &[2, 2])?,

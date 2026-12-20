@@ -25,7 +25,14 @@ const ROUTED_BYTES: usize = 3 * (MATRIX / 2 + MATRIX / 32);
 const SHARED_BYTES: usize = 3 * (MATRIX + MATRIX / 1024);
 
 pub fn placement(bytes: &[u8]) -> Result<Vec<i32>> {
-    let devices: Vec<i32> = serde_json::from_slice(bytes)?;
+    validate_placement(serde_json::from_slice(bytes)?)
+}
+
+pub fn devices(store: &mut Store) -> Result<Vec<i32>> {
+    validate_placement(store.array::<i32>(PLACEMENT)?.to_vec())
+}
+
+fn validate_placement(devices: Vec<i32>) -> Result<Vec<i32>> {
     ensure!(
         matches!(devices.len(), 1 | 2 | 4 | 8)
             && devices.iter().all(|&device| device >= 0)
@@ -65,9 +72,8 @@ pub(super) fn partitions(
 ) -> Result<(Vec<Partition>, std::ops::Range<usize>)> {
     ensure!(store.contains(READY)?, "no published DeepSeek model");
     let _guard = store.lock("inference")?;
-    let devices = placement(store.read(PLACEMENT)?)?;
-    let layers: usize =
-        serde_json::from_slice(store.read("/model/deepseek/parameters/num_hidden_layers")?)?;
+    let devices = devices(store)?;
+    let layers: usize = store.scalar("/model/deepseek/parameters/num_hidden_layers")?;
     let range = match only {
         Some(layer) => {
             ensure!(layer < layers, "invalid layer");
@@ -172,9 +178,7 @@ impl Experts {
         let placement: Vec<_> = devices.iter().map(|part| part.device).collect();
         let plan = crate::nn::linear::float8::bind(store, &placement)?;
         let primary = devices[0].device;
-        let scale = serde_json::from_slice(
-            store.read("/model/deepseek/parameters/routed_scaling_factor")?,
-        )?;
+        let scale = store.scalar::<f64>("/model/deepseek/parameters/routed_scaling_factor")? as f32;
         let _guard = store.lock("device-weights")?;
         let mut workers = Vec::new();
         cuda_memory::connect(&placement)?;

@@ -22,13 +22,29 @@ pub enum Restoration {
 }
 
 #[derive(Clone, Copy)]
+pub enum CacheElement {
+    Float16E5M10,
+    Float32E8M23,
+}
+
+#[derive(Clone, Copy)]
 pub struct Layout {
+    pub element: CacheElement,
     pub layers: usize,
     pub stride: usize,
     pub restoration: Restoration,
 }
 
 impl Layout {
+    fn page_type(self) -> String {
+        let layers = self.layers;
+        let stride = self.stride;
+        match self.element {
+            CacheElement::Float16E5M10 => format!("[{layers},{PAGE_ROWS},2,{stride}]float16"),
+            CacheElement::Float32E8M23 => format!("[{layers},{PAGE_ROWS},{stride}]float32"),
+        }
+    }
+
     fn resident_rows(self, capacity: usize) -> usize {
         match self.restoration {
             Restoration::CommonPrefix => capacity,
@@ -111,7 +127,7 @@ pub fn fork(store: &mut Store, source: &str, destination: &str) -> Result<()> {
         &format!("{}/", source.cache),
         &format!("{}/", destination.cache),
     )?;
-    store.write(&destination.committed, &[])
+    store.put(&destination.committed, true)
 }
 
 pub struct Session {
@@ -124,11 +140,10 @@ pub struct Session {
     lock: SessionLock,
     activity: CacheActivity,
     pub history: DeviceHistory,
-    stride: usize,
+    layout: Layout,
     resident: usize,
     tokens: Vec<u32>,
     shared: Option<Vec<PageHash>>,
-    restoration: Restoration,
 }
 
 impl Session {
@@ -256,11 +271,10 @@ impl Session {
             lock,
             activity,
             history,
-            stride: layout.stride,
+            layout,
             resident,
             tokens: consumed[..position].to_vec(),
             shared,
-            restoration: layout.restoration,
         })
     }
 
@@ -329,7 +343,7 @@ impl Session {
         assert_eq!(self.speculative_start, usize::MAX);
         let path = format!("{}/state/{name}", self.lock.cache);
         let bytes = if self.position() == 0 {
-            let bytes = store.allocate(&path, size * 4)?;
+            let bytes = store.allocate_typed(&path, size * 4, &format!("[{size}]float32"))?;
             bytes.fill(0);
             bytes
         } else {
@@ -352,13 +366,9 @@ impl Session {
         self.flush_device_rows(store, self.position() / PAGE_ROWS * PAGE_ROWS)?;
         if let Some(pages) = &mut self.shared {
             self.history.seal(self.tokens.len() / PAGE_ROWS);
-            self.activity.published_pages += self.lock.publish_prefix(
-                store,
-                &self.tokens,
-                pages,
-                &self.history,
-                self.restoration,
-            )?;
+            self.activity.published_pages +=
+                self.lock
+                    .publish_prefix(store, &self.tokens, pages, &self.history, self.layout)?;
         }
         Ok(())
     }
@@ -388,15 +398,8 @@ impl Session {
                 bytemuck::cast_slice_mut(bytes),
             )?;
         }
-        let tokens = bytemuck::cast_slice(&self.tokens);
-        store
-            .allocate_typed(
-                &format!("{}/tokens", self.lock.cache),
-                tokens.len(),
-                &format!("[{}]uint32", self.tokens.len()),
-            )?
-            .copy_from_slice(tokens);
-        store.write(&self.lock.committed, &[])?;
+        store.put_slice(&format!("{}/tokens", self.lock.cache), &self.tokens)?;
+        store.put(&self.lock.committed, true)?;
         Ok(self.activity)
     }
 }
@@ -409,15 +412,15 @@ mod tests {
     fn release_is_scoped_to_one_session() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
-        store.write("/sessions/example/cache/pages/0/0", &[5; 8192])?;
-        store.write("/sessions/example2/cache/pages/0/0", &[3; 8192])?;
-        store.write("/weights/embedding", &[7; 8192])?;
+        store.put_slice("/sessions/example/cache/pages/0/values", &[5u8; 8192])?;
+        store.put_slice("/sessions/example2/cache/pages/0/values", &[3u8; 8192])?;
+        store.put_slice("/weights/embedding", &[7u8; 8192])?;
         assert!(release(&mut store, "").is_err());
         assert!(release(&mut store, "../weights").is_err());
         release(&mut store, "example")?;
-        assert!(!store.contains("/sessions/example/cache/pages/0/0")?);
+        assert!(!store.contains("/sessions/example/cache/pages/0/values")?);
         assert_eq!(
-            store.read("/sessions/example2/cache/pages/0/0")?,
+            store.read("/sessions/example2/cache/pages/0/values")?,
             &[3; 8192]
         );
         assert_eq!(store.read("/weights/embedding")?, &[7; 8192]);
@@ -427,6 +430,7 @@ mod tests {
     const LAYOUT: Layout = Layout {
         layers: 1,
         stride: 128,
+        element: crate::storage::session::CacheElement::Float32E8M23,
         restoration: Restoration::CommonPrefix,
     };
 
@@ -458,8 +462,8 @@ mod tests {
         shorter.append(&mut store, 0, &[0.0; 128])?;
         shorter.advance(2);
         shorter.commit(&mut store)?;
-        assert!(!store.contains("/sessions/parent/cache/pages/1/0")?);
-        assert!(store.contains("/sessions/branch/cache/pages/1/0")?);
+        assert!(!store.contains("/sessions/parent/cache/pages/1/values")?);
+        assert!(store.contains("/sessions/branch/cache/pages/1/values")?);
         release(&mut store, "parent")?;
         fork(&mut store, "branch", "sibling")?;
         let sibling = Session::start(&mut store, "sibling", &[1; 130], 130, LAYOUT, true)?;
@@ -541,14 +545,14 @@ mod tests {
         session.append(&mut store, 0, &[1.0; 128])?;
         session.advance(7);
         session.commit(&mut store)?;
-        store.invalidate("/sessions/broken/cache/pages/0/0")?;
+        store.invalidate("/sessions/broken/cache/pages/0/values")?;
         let error = Session::start(&mut store, "broken", &[7, 8], 2, LAYOUT, true)
             .err()
             .unwrap();
         assert!(
             error
                 .to_string()
-                .contains("missing /sessions/broken/cache/pages/0/0")
+                .contains("missing /sessions/broken/cache/pages/0/values")
         );
         Ok(())
     }
@@ -574,7 +578,7 @@ mod tests {
         session.accept(PAGE_ROWS);
         session.publish_completed(&mut store)?;
         assert_eq!(session.activity.written_rows, PAGE_ROWS * layout.layers);
-        assert!(!store.contains("/sessions/device/cache/pages/1/0")?);
+        assert!(!store.contains("/sessions/device/cache/pages/1/values")?);
         for layer in 0..layout.layers {
             session
                 .history
@@ -585,12 +589,12 @@ mod tests {
             session.commit(&mut store)?.written_rows,
             (PAGE_ROWS + 1) * layout.layers
         );
+        let key = "/sessions/device/cache/pages/1/values";
+        assert_eq!(store.langtype(key)?, "[2,128,128]float32");
+        let values = store.array::<f32>(key)?;
         for layer in 0..layout.layers {
-            let bytes = store.read(&format!("/sessions/device/cache/pages/1/{layer}"))?;
-            assert_eq!(
-                &bytemuck::cast_slice::<_, f32>(bytes)[..128],
-                &[layer as f32 + 4.0; 128]
-            );
+            let start = layer * PAGE_ROWS * layout.stride;
+            assert_eq!(&values[start..start + 128], &[layer as f32 + 4.0; 128]);
         }
         Ok(())
     }
@@ -600,6 +604,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
         let layout = Layout {
+            element: crate::storage::session::CacheElement::Float32E8M23,
             restoration: Restoration::Checkpoint {
                 resident_rows: 512,
                 paired_width: 1,

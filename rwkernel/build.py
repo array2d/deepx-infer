@@ -133,7 +133,7 @@ extern "C" int silu_multiply(void* gate, const void* up, int columns, int half_p
 """)
 
 source = "\n".join(sources)
-for match in re.finditer(r"\b(?:cuda|cu)Memcpy\w*\s*\(", source):
+for match in re.finditer(r"\b(?:(?:cuda|cu)(?:Graph\w*)?Memcpy\w*|(?:__builtin_)?mem(?:cpy|move)\w*)\s*\(", source):
     line = source.count("\n", 0, match.start()) + 1
-    print(f"{destination}:{line}: warning: possible CUDA D2H outside cuda_memory via {match[0][:-1]}", file=sys.stderr)
+    print(f"{destination}:{line}: warning: memory copy via {match[0][:-1]}", file=sys.stderr)
 Path(destination).write_text(source)

@@ -82,16 +82,17 @@ fn with_layer<T>(
 
 pub fn publish_bias(store: &mut Store, directory: &Path, layer: usize) -> Result<()> {
     with_layer(store, directory, layer, |store, source| {
-        store.write(
+        store.write_typed(
             &format!("/weights/deepseek/layers/{layer}/ffn/gate/bias/0"),
             source.bias,
+            &format!("[{COUNT}]float32"),
         )
     })
 }
 
 pub fn resident(store: &mut Store, only: Option<usize>) -> Result<serde_json::Value> {
     let (devices, layers) = partitions(store, only)?;
-    let directory: PathBuf = serde_json::from_slice(store.read(SOURCE)?)?;
+    let directory = PathBuf::from(store.text(SOURCE)?);
     let _guard = store.lock("device-weights")?;
     for layer in layers.clone() {
         with_layer(store, &directory, layer, |store, source| {
@@ -127,7 +128,7 @@ pub fn resident(store: &mut Store, only: Option<usize>) -> Result<serde_json::Va
                     offset += router.len() * 4;
                 }
                 ensure!(offset == bytes, "expert layout size");
-                mapping.publish(store, &key)?;
+                mapping.publish_typed(store, &key, &format!("[{bytes}]uint8"))?;
             }
             Ok(())
         })?;
@@ -136,7 +137,7 @@ pub fn resident(store: &mut Store, only: Option<usize>) -> Result<serde_json::Va
         .iter()
         .map(|partition| partition.report(layers.len(), 0))
         .collect();
-    let projection_bytes = if only.is_none() && store.read(super::READY)? == br#""text""# {
+    let projection_bytes = if only.is_none() && store.text(super::READY)? == "text" {
         super::projection::Projections::resident(store, devices[0].device)?
     } else {
         0

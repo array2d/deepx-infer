@@ -26,6 +26,7 @@ impl Layout {
     pub(crate) const DEEPSEEK_INDEXED: Self = Self {
         layers: LAYERS,
         stride: WIDTH,
+        element: crate::storage::session::CacheElement::Float32E8M23,
         restoration: Restoration::Indexed {
             paired_width: PAIRED_WIDTH,
         },
@@ -63,12 +64,12 @@ fn objects(rows: usize) -> [(&'static str, usize, String); 2] {
         (
             "compressed",
             rows * COMPRESSED_ROW_BYTES,
-            format!("[{rows}][{WIDTH}]float32"),
+            format!("[{rows},{WIDTH}]float32"),
         ),
         (
             "index",
             rows * KEY_BYTES,
-            format!("[{rows}][{KEY_BYTES}]uint8"),
+            format!("[{rows},{KEY_BYTES}]uint8"),
         ),
     ]
 }
@@ -326,7 +327,7 @@ impl IndexedHistory {
             let bytes = store.allocate_typed(
                 &format!("{root}/window/{piece}"),
                 LAYERS * count * WIDTH * size_of::<f32>(),
-                &format!("[{LAYERS}][{count}][{WIDTH}]float32"),
+                &format!("[{LAYERS},{count},{WIDTH}]float32"),
             )?;
             download_layers_into(
                 &history.pages[start / PAGE_ROWS],

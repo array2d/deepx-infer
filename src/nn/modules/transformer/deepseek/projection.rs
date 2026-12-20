@@ -232,7 +232,7 @@ impl Projections {
             );
             let mut mapping = DeviceMapping::allocate_bytes(matrix.bytes())?;
             matrix.upload(store, &name, &mut mapping)?;
-            mapping.publish(store, &key)?;
+            mapping.publish_typed(store, &key, &matrix.langtype())?;
             total += matrix.bytes();
         }
         Ok(total)
@@ -328,6 +328,14 @@ impl Projections {
 }
 
 impl Matrix {
+    fn langtype(&self) -> String {
+        if self.dtype == Dtype::F8_E4M3 {
+            format!("[{}]uint8", self.bytes())
+        } else {
+            format!("[{},{}]float32", self.rows, self.columns)
+        }
+    }
+
     pub(super) fn forward(
         &self,
         plan: &Plan,
@@ -426,7 +434,11 @@ mod tests {
                 .map(|index| 124 + (index % 5) as u8)
                 .collect();
             mapping.upload_bytes(rows * columns, &scale)?;
-            mapping.publish(&store, &format!("/device/deepseek/{identity}/{path}"))?;
+            mapping.publish_typed(
+                &store,
+                &format!("/device/deepseek/{identity}/{path}"),
+                &matrix.langtype(),
+            )?;
             projections.matrices.insert(path, (matrix, mapping));
         }
         let mut readers = devices.to_vec();
@@ -560,11 +572,9 @@ mod tests {
                 dtype,
                 shape,
             };
-            store.write(
-                &format!("/model/deepseek/{name}/{part}"),
-                &serde_json::to_vec(&tensor)?,
-            )?;
-            store.write(
+            tensor.publish(&mut store, &format!("/model/deepseek/{name}/{part}"))?;
+            tensor.publish_page(
+                &mut store,
                 &format!("/weights/layers/1/engram/projection/{part}/0"),
                 &data,
             )?;

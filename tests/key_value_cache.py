@@ -33,7 +33,7 @@ def generate(session, text, cached):
         "restored_pages": layers * ((cached + 127) // 128),
         "restored_bytes": layers * cached * row_bytes,
         "written_rows": layers * (consumed - cached),
-        "page_allocation_calls": layers * ((consumed + 127) // 128 - (cached + 127) // 128),
+        "page_allocation_calls": ((consumed + 127) // 128 - (cached + 127) // 128),
     }, result
     if parameters["model_type"] == "qwen3":
         transfers = [dict(field.split("=", 1) for field in line.split()[3:])

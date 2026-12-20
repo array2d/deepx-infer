@@ -195,6 +195,11 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
             layout: Layout {
                 layers: parameters.hidden_layers,
                 stride: parameters.cache_width() * 2 * size_of::<T>() / size_of::<f32>(),
+                element: if T::HALF == 1 {
+                    crate::storage::session::CacheElement::Float16E5M10
+                } else {
+                    crate::storage::session::CacheElement::Float32E8M23
+                },
                 restoration: Restoration::CommonPrefix,
             },
             template: parameters.template,

@@ -102,7 +102,25 @@ impl<'a> Source<'a> {
         let mut tensors = BTreeMap::new();
         for (name, (tensor, data)) in self.0 {
             for (page, chunk) in data.chunks(tensor.page_rows() * tensor.stride).enumerate() {
-                store.write(&format!("/weights/{name}/{page}"), chunk)?;
+                let rows = chunk.len() / tensor.stride;
+                let kind = match tensor.format {
+                    Encoding::Float32E8M23 => "float32",
+                    Encoding::Float16E5M10 => "float16",
+                    Encoding::Float16E8M7 => "bfloat16",
+                    Encoding::Float8E4M3 => "float8/e4m3",
+                    Encoding::Float8E8M0 => "float8/e8m0",
+                    _ => "uint8",
+                };
+                let columns = if kind == "uint8" {
+                    tensor.stride
+                } else {
+                    tensor.columns
+                };
+                store.write_typed(
+                    &format!("/weights/{name}/{page}"),
+                    chunk,
+                    &format!("[{rows},{columns}]{kind}"),
+                )?;
             }
             tensors.insert(name, tensor);
         }
@@ -116,6 +134,16 @@ pub struct Weights {
 }
 
 impl Weights {
+    pub(crate) fn publish_catalog(&self, store: &mut Store, root: &str) -> Result<()> {
+        crate::catalog::fields::publish(store, root, &serde_json::to_value(&self.tensors)?)
+    }
+
+    pub(crate) fn load_catalog(store: &mut Store, root: &str) -> Result<Self> {
+        Ok(Self {
+            tensors: serde_json::from_value(crate::catalog::fields::read(store, root)?)?,
+        })
+    }
+
     pub fn projection_matrices(&self, store: &mut Store) -> Result<BTreeMap<String, Linear>> {
         let _guard = store.lock("device-weights")?;
         let directory = "/device/projections/";
@@ -164,7 +192,11 @@ impl Weights {
                 mapping
             }
         };
-        mapping.publish(store, &format!("{directory}{:016x}", rand::random::<u64>()))?;
+        mapping.publish_typed(
+            store,
+            &format!("{directory}{:016x}", rand::random::<u64>()),
+            &format!("[{bytes}]uint8"),
+        )?;
         let mapping = Rc::new(mapping);
         layout
             .into_iter()

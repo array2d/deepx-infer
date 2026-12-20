@@ -181,6 +181,28 @@ pub(crate) unsafe fn upload<T>(destination: *mut T, source: &[T]) -> Result<()> 
     })
 }
 
+pub(super) unsafe fn upload_layers(
+    destination: *mut f32,
+    source: &[u8],
+    width: usize,
+    layers: usize,
+) -> Result<()> {
+    let pitch = source.len() / layers;
+    ensure!(width <= pitch, "cache upload exceeds page");
+    measure!("upload", width * layers);
+    check(unsafe {
+        cudaMemcpy2D(
+            destination.cast(),
+            pitch,
+            source.as_ptr().cast(),
+            pitch,
+            width,
+            layers,
+            Transfer::HostToDevice,
+        )
+    })
+}
+
 pub struct DeviceBuffer<T = f32> {
     pub(crate) address: *mut T,
     host: Option<ptr::NonNull<T>>,
@@ -223,7 +245,16 @@ impl<T: bytemuck::Pod> DeviceBuffer<T> {
             "device download exceeds allocation"
         );
         let bytes = bytemuck::cast_slice_mut(values);
-        unsafe { read_device(self.address.add(offset).cast(), bytes.len(), bytes, 1) }
+        unsafe {
+            read_device(
+                self.address.add(offset).cast(),
+                bytes.len(),
+                bytes,
+                1,
+                bytes.len(),
+                bytes.len(),
+            )
+        }
     }
 
     pub(crate) fn mapped(size: usize) -> Result<Self> {
@@ -270,9 +301,16 @@ unsafe fn read_device(
     pitch: usize,
     destination: &mut [u8],
     rows: usize,
+    width: usize,
+    destination_pitch: usize,
 ) -> Result<()> {
-    let bytes = destination.len();
-    let width = bytes / rows;
+    ensure!(
+        width <= pitch
+            && width <= destination_pitch
+            && (rows - 1) * destination_pitch + width <= destination.len(),
+        "readback bounds"
+    );
+    let bytes = width * rows;
     let phase = READBACK.get();
     let caller = Location::caller();
     eprintln!("warning CUDA D2H phase={phase:?} bytes={bytes} rows={rows} caller={caller}");
@@ -283,12 +321,12 @@ unsafe fn read_device(
     measure!("download", bytes);
     let target = destination.as_mut_ptr();
     check(unsafe {
-        if pitch == width {
+        if pitch == width && destination_pitch == width {
             cudaMemcpy(target.cast(), source.cast(), bytes, Transfer::DeviceToHost)
         } else {
             cudaMemcpy2D(
                 target.cast(),
-                width,
+                destination_pitch,
                 source.cast(),
                 pitch,
                 width,
@@ -305,7 +343,16 @@ pub(crate) fn download_bytes(mapping: &super::DeviceMapping, destination: &mut [
         destination.len() <= mapping.bytes(),
         "mapping download range"
     );
-    unsafe { read_device(mapping.address().cast(), destination.len(), destination, 1) }
+    unsafe {
+        read_device(
+            mapping.address().cast(),
+            destination.len(),
+            destination,
+            1,
+            destination.len(),
+            destination.len(),
+        )
+    }
 }
 
 #[track_caller]
@@ -331,10 +378,41 @@ pub(crate) fn download_layers_into(
             pitch,
             destination,
             layers,
+            destination.len() / layers,
+            destination.len() / layers,
         )
     }
 }
 
+#[track_caller]
+pub(crate) fn download_page_rows(
+    page: &super::DeviceMapping,
+    stride: usize,
+    start: usize,
+    count: usize,
+    layers: usize,
+    destination: &mut [u8],
+) -> Result<()> {
+    let pitch = page.bytes() / layers;
+    let offset = start * stride * size_of::<f32>();
+    let width = count * stride * size_of::<f32>();
+    ensure!(
+        destination.len() == page.bytes() && offset + width <= pitch,
+        "cache page range"
+    );
+    unsafe {
+        read_device(
+            page.address().cast::<u8>().add(offset),
+            pitch,
+            &mut destination[offset..],
+            layers,
+            width,
+            pitch,
+        )
+    }
+}
+
+#[cfg(test)]
 #[track_caller]
 pub(crate) fn download_layers(
     page: &super::DeviceMapping,

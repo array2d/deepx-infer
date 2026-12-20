@@ -235,6 +235,7 @@ mod tests {
         let layout = Layout {
             layers: 1,
             stride: 128,
+            element: crate::storage::session::CacheElement::Float32E8M23,
             restoration: Restoration::CommonPrefix,
         };
         let mut session = Session::start(&mut store, "boundary", &[1], 6, layout, false)?;

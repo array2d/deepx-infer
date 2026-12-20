@@ -5,4 +5,4 @@ mod kvspace;
 pub use device_memory::DeviceMapping;
 pub(crate) use device_memory::PagePool;
 pub mod session;
-pub use kvspace::Store;
+pub use kvspace::{Scalar, Store};
