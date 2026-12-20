@@ -6,10 +6,25 @@ from statistics import median
 import subprocess
 from uuid import uuid4
 
+from speculative_decoding import draft_predictions, reports
+
 
 prompt = "<｜begin▁of▁sentence｜><｜User｜>用中文简要解释为什么月亮有圆缺。<｜Assistant｜></think>"
 prefill = "/inference/batch/prefill_tokens"
 speculation = "/inference/decoding/speculative_tokens"
+
+
+def stage_times(step):
+    times = Counter({name: record["nanoseconds"] for name, record in step["inclusive"].items()})
+    stages = {name: times[name] for name in ("graph_definition", "graph_execution")}
+    stages["other_forward"] = times["forward"] - sum(stages.values())
+    stages["dspark_definition"] = times["dspark_definition"]
+    stages["dspark_graph"] = times["dspark_graph"]
+    stages["other_draft"] = times["draft"] - times["dspark_definition"] - times["dspark_graph"]
+    stages["schedule"] = times["schedule"] - times["draft"]
+    stages["outside_forward_and_schedule"] = step["nanoseconds"] - times["forward"] - times["schedule"]
+    assert min(stages.values()) >= 0 and sum(stages.values()) == step["nanoseconds"]
+    return stages
 
 
 def summarize(steps):
@@ -17,41 +32,42 @@ def summarize(steps):
     times = Counter()
     calls = Counter()
     transfers = Counter()
+    stages = Counter()
     for step in steps:
+        stages.update(stage_times(step))
         for name, measurement in step["inclusive"].items():
             times[name] += measurement["nanoseconds"]
             calls[name] += measurement["calls"]
             if measurement["bytes"]:
                 transfers[name] += measurement["bytes"]
     elapsed = sum(step["nanoseconds"] for step in steps)
-    stages = {name: times[name] for name in ("graph_definition", "graph_execution")}
-    stages["other_forward"] = times["forward"] - sum(stages.values())
-    stages["outside_forward"] = elapsed - times["forward"]
-    assert min(stages.values()) >= 0
     return dict(steps=len(steps), positions=positions, milliseconds=elapsed / 1e6,
+                stage_milliseconds_per_step={key: value / len(steps) / 1e6 for key, value in stages.items()},
                 stage_microseconds_per_position={key: value / positions / 1000 for key, value in stages.items()},
                 inclusive_milliseconds={key: value / 1e6 for key, value in times.items()},
                 calls=calls, transfer_bytes=transfers)
 
 
-def verify_transfers(step):
+def verify_transfers(step, shared_minimum=0):
     positions = step["positions"]
     scored = step["scores"]
     measurements = step["inclusive"]
     calls = Counter({name: record["calls"] for name, record in measurements.items()})
     assert measurements.keys().isdisjoint({"peer_copy", "upload", "download"})
-    assert calls["expert_schedule"] == calls["graph_execution"] == 1
+    assert calls["schedule"] == calls["forward"] == calls["expert_schedule"] == calls["graph_execution"] == 1
     assert calls["graph_definition"] in (0, 1)
-    for name in ("attention", "cache_batch", "experts", "shared_expert"):
+    for name in ("attention", "cache_batch", "experts"):
         assert calls[name] == 40 * calls["graph_definition"]
     partitions, remainder = divmod(measurements["expert_schedule"]["bytes"], 40 * 2 * 4)
-    assert remainder == 0
+    assert remainder == 0 and partitions in (1, 2, 4, 8)
+    distributed = 0 < shared_minimum <= positions and positions % partitions == 0
+    workers = partitions if distributed else 1
+    assert calls["shared_expert"] == 40 * calls["graph_definition"] * workers + 3 * calls["dspark_definition"]
     assert measurements["position_records"]["bytes"] == positions * 3 * 8
     assert measurements["embedding_input"]["bytes"] == positions * 5120 * 4
     assert measurements["engram_input"]["bytes"] == positions * 2 * 6144 * 4
     assert measurements["score_indices"]["bytes"] == scored * 4
     assert measurements.get("logits_output", {}).get("bytes", 0) == scored * 4
-    assert partitions in (1, 2, 4, 8)
     stripe = 5120 * 4 // partitions
     for name in ("source_stripe_read", "shared_stripe_read", "result_stripe_write"):
         assert measurements[name]["bytes"] == stripe * positions * 40 * (partitions - 1)
@@ -61,6 +77,39 @@ def verify_transfers(step):
     if partitions > 1:
         assert routed % ((partitions - 1) * stripe) == 0
         assert measurements["dispatch_metadata_write"]["bytes"] > 0
+
+
+def fixed_batch_profile(path, normal, shared_minimum):
+    expected = (row for batch in normal.values() for row in batch)
+    trials = ((row, steps) for row, steps in reports(path, "batch-throughput ") if row["trial"])
+    for (row, steps), reference in zip(trials, expected, strict=True):
+        for key in ("batch", "trial", "workload", "decoding", "readback", "width", "decode_budget",
+                    "prompt_tokens", "tokens", "steps", "request_steps", "proposed", "accepted"):
+            assert row[key] == reference[key], (path, key)
+        predictions = 0
+        for step in steps:
+            verify_transfers(step, shared_minimum)
+            assert step["requests"] == step["decode_positions"] and not step["prefill_positions"]
+            assert step["positions"] == step["requests"] + step["verification_positions"]
+            assert step["scores"] == step["positions"] <= row["decode_budget"]
+            count = draft_predictions(step)
+            assert count <= step["requests"] * row["width"]
+            predictions += count
+        total = summarize(steps)
+        assert total["positions"] == row["request_steps"] + row["proposed"]
+        times = total["inclusive_milliseconds"]
+        print("batch-profile", json.dumps(dict(
+            batch=row["batch"], trial=row["trial"], width=row["width"], steps=row["steps"],
+            normal_decode_tokens_per_second=reference["decode_tokens_per_second"],
+            normal_step_p95_ms=reference["step_p95_ms"],
+            request_steps=row["request_steps"], predictions=predictions, proposed=row["proposed"],
+            accepted=row["accepted"], target_positions=total["positions"],
+            graph_definitions=total["calls"]["graph_definition"],
+            dspark_definitions=total["calls"]["dspark_definition"],
+            draft_ms_per_request_step=times.get("draft", 0) / row["request_steps"],
+            forward_ms_per_position=times["forward"] / total["positions"],
+            profile_ms_per_step=total["milliseconds"] / row["steps"],
+            stages_ms_per_step=total["stage_milliseconds_per_step"])), flush=True)
 
 
 def attention_logical_bytes(positions, partitions, history_read):

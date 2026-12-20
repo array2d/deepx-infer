@@ -9,21 +9,35 @@ from struct import calcsize
 DSPARK_PREDICTION_BYTES = calcsize('<If')
 
 
-def reports(path):
+def reports(path, prefix="draft-comparison "):
     steps = []
     for line in path.read_text().splitlines():
         if "inference-profile {" in line:
             step = json.loads(line.split("inference-profile ", 1)[1])
             if step["decode_positions"]:
                 steps.append(step)
-        elif "draft-comparison {" in line:
-            result = json.loads(line.split("draft-comparison ", 1)[1])
+        elif prefix + "{" in line:
+            result = json.loads(line.split(prefix, 1)[1])
             assert len(steps) == result["steps"]
             assert sum(step["requests"] for step in steps) == result["request_steps"]
             assert sum(step["verification_positions"] for step in steps) == result["proposed"]
             yield result, steps
             steps = []
     assert not steps
+
+
+def draft_predictions(step):
+    stages = step["inclusive"]
+    assert ("draft" in stages) == ("dspark_graph" in stages)
+    graph = stages.get("dspark_graph")
+    if not graph:
+        assert step["verification_positions"] == 0
+        return 0
+    assert stages["draft"]["calls"] == graph["calls"] == 1
+    predictions, remainder = divmod(graph["bytes"], DSPARK_PREDICTION_BYTES)
+    assert remainder == 0 and 0 < predictions <= 5 * step["requests"]
+    assert step["verification_positions"] <= predictions
+    return predictions
 
 
 def normal_trials(path):
@@ -58,17 +72,7 @@ def summarize(paths, normal, serial=None):
                     assert measurement[field] == reference[field], (batch, width, field)
                 measurement["serial_tokens_per_second"] = reference["tokens_per_second"]
                 for step in steps:
-                    stages = step["inclusive"]
-                    assert ("draft" in stages) == ("dspark_graph" in stages)
-                    if step["verification_positions"]:
-                        assert "dspark_graph" in stages
-                    if "dspark_graph" in stages:
-                        graph = stages["dspark_graph"]
-                        assert stages["draft"]["calls"] == graph["calls"] == 1
-                        assert graph["bytes"] % DSPARK_PREDICTION_BYTES == 0
-                        predictions = graph["bytes"] // DSPARK_PREDICTION_BYTES
-                        assert 0 < predictions <= 5 * step["requests"]
-                        assert step["verification_positions"] <= predictions
+                    draft_predictions(step)
             if result["trial"] == 0:
                 continue
             by_run[run].append(measurement)

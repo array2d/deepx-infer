@@ -9,6 +9,7 @@ import tempfile
 import time
 
 from deepseek_batch_throughput import binary, compare, read_trials, threshold
+from deepseek_batch_profile import fixed_batch_profile
 
 
 replicas = "/inference/device/experts/replicas_per_device"
@@ -51,8 +52,15 @@ def histogram(path):
     return struct.pack("<15360I", *counts)
 
 
-def run(name, directory, calibration, batches, workload, width, budget):
+def run(name, directory, calibration, batches, workload, width, budget, profile):
     settings = cases[name]
+    label = f"{name}-draft-{width}" if width else name
+    features = []
+    if profile:
+        normal = read_trials(directory / f"{label}.log", batches)
+        plan_reference = json.loads((directory / f"{label}.json").read_text())
+        features = ["--features", "inference-profile"]
+        label = "profile-" + label
     with tempfile.TemporaryDirectory() as store:
         for key, value in {threshold: 0, **settings}.items():
             subprocess.run([binary, "configure", store, key, str(value)], check=True)
@@ -66,11 +74,10 @@ def run(name, directory, calibration, batches, workload, width, budget):
         environment.pop("DEEPX_INFER_BENCHMARK_TOKEN_BUDGET", None)
         if budget:
             environment["DEEPX_INFER_BENCHMARK_TOKEN_BUDGET"] = str(budget)
-        label = f"{name}-draft-{width}" if width else name
         log = directory / f"{label}.log"
         with log.open("x") as output:
             start = time.monotonic()
-            subprocess.run(["cargo", "test", "--release", "--locked", "--lib",
+            subprocess.run(["cargo", "test", "--release", "--locked", "--lib", *features,
                             "inference::tests::fixed_batch_throughput", "--", "--ignored", "--exact", "--nocapture"],
                            env=environment, stdout=output, stderr=subprocess.STDOUT, check=True)
             elapsed = time.monotonic() - start
@@ -90,6 +97,9 @@ def run(name, directory, calibration, batches, workload, width, budget):
                 assert row["accepted"] + row["request_steps"] == 15 * batch
                 assert 0 <= row["accepted"] <= row["proposed"] <= row["request_steps"] * width
                 assert bool(row["proposed"]) == bool(width)
+        if profile:
+            assert plan == plan_reference
+            fixed_batch_profile(log, normal, settings.get(shared, 0))
         return trials
 
 
@@ -102,6 +112,7 @@ if __name__ == "__main__":
     parser.add_argument("--batches", nargs="+", type=int, default=[1, 8, 16, 32])
     parser.add_argument("--draft-widths", nargs="+", type=int, choices=range(6), default=[0])
     parser.add_argument("--token-budget", type=int, choices=range(1, 65))
+    parser.add_argument("--profile", action="store_true", help="Replay and verify existing trials with separate stage timings")
     arguments = parser.parse_args()
     if any(arguments.draft_widths):
         assert arguments.token_budget and arguments.token_budget > max(arguments.batches)
@@ -113,8 +124,8 @@ if __name__ == "__main__":
     for width in arguments.draft_widths:
         for case in arguments.cases:
             trials = run(case, arguments.directory, load, arguments.batches, arguments.workload,
-                         width, arguments.token_budget)
-            if case == "baseline" and not width:
+                         width, arguments.token_budget, arguments.profile)
+            if arguments.profile or (case == "baseline" and not width):
                 continue
             baseline = read_trials(arguments.directory / "baseline.log", arguments.batches)
             assert all(row["workload"] == arguments.workload and not row["width"]

@@ -436,6 +436,7 @@ impl Batch {
             }
         }
         if !self.graphs.contains_key(&shape) {
+            measure!("dspark_definition");
             let graph = Graph::define(|recording| self.record(parameters, recording, shape, head))?;
             self.graphs.insert(shape, graph);
         }
