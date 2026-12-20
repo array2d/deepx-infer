@@ -1,22 +1,58 @@
-import { readRuns, compareRuns, metrics, ranking, seriesName, workloadKey, requestTimings } from './benchmarks.js'
+import { readRuns, compareRuns, metrics as measurements, ranking, seriesName, workloadKey, requestTimings } from './benchmarks.js'
 
 const byId = id => document.getElementById(id)
+const chinese = new URLSearchParams(location.search).get('lang') === 'zh'
+const language = (english, translation) => chinese ? translation : english
+
+const metrics = measurements.map((metric, index) => {
+  const [name, short, label] = [
+    ['吞吐量', '吞吐量', '每秒输出的 token 总数'],
+    ['解码速度', '解码速度', '单请求解码速度中位数'],
+    ['首个 token 延迟', '首字延迟', '单请求首个 token 延迟中位数'],
+    ['请求延迟', '请求延迟', '单请求端到端延迟中位数']
+  ][index]
+  return chinese ? { ...metric, name, short, label } : metric
+})
+
+function preferences() {
+  const root = document.documentElement
+  if (chinese) {
+    root.lang = 'zh-CN'
+    document.title = '推理性能测试 · deepx-infer'
+    for (const node of document.querySelectorAll('[data-zh]')) node.textContent = node.dataset.zh
+    Object.assign(byId('language'), { href: './', lang: 'en', textContent: 'English' })
+    byId('search').placeholder = '搜索引擎、后端或提交'
+    byId('database').ariaLabel = '下载 SQLite'
+    byId('theme').ariaLabel = '切换明暗主题'
+    byId('close').ariaLabel = '关闭测试详情'
+    byId('status').textContent = '正在读取测试数据…'
+  }
+  const system = matchMedia('(prefers-color-scheme: dark)')
+  byId('theme').onclick = () => {
+    const current = root.dataset.theme || (system.matches ? 'dark' : 'light')
+    root.dataset.theme = current === 'dark' ? 'light' : 'dark'
+    localStorage.setItem('kvspace-theme', root.dataset.theme)
+  }
+  const saved = localStorage.getItem('kvspace-theme')
+  if (saved) root.dataset.theme = saved
+}
+
 const whole = new Intl.NumberFormat('en-US')
 const number = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const numericOrder = new Intl.Collator('en', { numeric: true })
 const colors = new Map([
-  ['deepx-infer', '#5a4def'], ['vLLM', '#149e90'], ['SGLang · Triton', '#ef9146'], ['SGLang · torch_native', '#6997d9']
+  ['deepx-infer', 'var(--chart-1)'], ['vLLM', 'var(--chart-2)'], ['SGLang · Triton', 'var(--chart-3)'], ['SGLang · torch_native', 'var(--chart-4)']
 ])
 const versions = run => run.engine_tag || run.engine_commit?.slice(0, 7) || '—'
-const displayTime = run => new Date(run.started_at_utc).toLocaleString('en-US', {
+const displayTime = run => new Date(run.started_at_utc).toLocaleString(language('en-US', 'zh-CN'), {
   timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
 })
 const color = run => colors.get(seriesName(run))
 const format = value => Number.isFinite(value) ? number.format(value) : '—'
 const hardware = run => run.graphics_processor_count + ' × ' + run.graphics_processor.replace(/^NVIDIA (GeForce )?/, '') +
   (run.device_memory_mebibytes ? ' · ' + Math.round(run.device_memory_mebibytes / 1024) + ' GiB' : '')
-const workload = run => [run.input_tokens_per_request + ' in / ' + run.output_tokens_per_request + ' out', run.weight_format,
-  run.prefix_reuse_enabled ? 'prefix reuse' : '', run.speculative_tokens ? 'draft ' + run.speculative_tokens : '',
+const workload = run => [run.input_tokens_per_request + language(' in / ', ' 输入 / ') + run.output_tokens_per_request + language(' out', ' 输出'), run.weight_format,
+  run.prefix_reuse_enabled ? language('prefix reuse', '前缀复用') : '', run.speculative_tokens ? language('draft ', '草稿 ') + run.speculative_tokens : '',
   run.temperature ? 'T ' + run.temperature : ''].filter(Boolean).join(' · ')
 
 function element(tag, className, text) {
@@ -77,15 +113,15 @@ function showDetails(run) {
       timeline.append(line)
     }
     const legend = element('div', 'legend')
-    legend.append(element('i', 'waiting'), 'Time to first token', element('i', 'decoding'), 'Decode')
-    content.append(element('h3', '', 'Request timeline'), legend, timeline)
+    legend.append(element('i', 'waiting'), metrics[2].name, element('i', 'decoding'), metrics[1].short)
+    content.append(element('h3', '', language('Request timeline', '请求时间线')), legend, timeline)
   }
   const fields = element('dl')
   for (const [name, value] of Object.entries(run)) {
     if (value == null || metrics.some(metric => metric.key === name)) continue
     fields.append(element('dt', '', name.replaceAll('_', ' ')), element('dd', '', value))
   }
-  content.append(element('h3', '', 'Run details'), fields)
+  content.append(element('h3', '', language('Run details', '测试详情')), fields)
   byId('details').showModal()
   content.scrollTop = 0
 }
@@ -93,11 +129,11 @@ function showDetails(run) {
 function drawRanking(rows, metric) {
   const chart = byId('ranking')
   const lower = metric.unit === 'ms'
-  byId('direction').textContent = lower ? '↓ Lower is better' : '↑ Higher is better'
+  byId('direction').textContent = lower ? language('↓ Lower is better', '↓ 越低越好') : language('↑ Higher is better', '↑ 越高越好')
   byId('ranking-caption').textContent = metric.label + ' (' + metric.unit + ')'
   chart.replaceChildren()
   if (!rows.length) {
-    chart.textContent = 'No complete measurements for this selection.'
+    chart.textContent = language('No complete measurements for this selection.', '该条件下没有完整测试。')
     return
   }
   const maximum = Math.max(...rows.map(run => run[metric.key]))
@@ -123,7 +159,7 @@ function drawScaling(series, loads, metric, active, select) {
     return order.indexOf(a) - order.indexOf(b)
   })
   byId('unit').textContent = metric.unit
-  byId('scaling-caption').textContent = 'Latest complete runs by concurrent requests'
+  byId('scaling-caption').textContent = language('Latest complete runs by concurrent requests', '每个并发数下最近一次完整测试的结果')
   chart.replaceChildren()
   if (!entries.length) return
   const values = entries.flatMap(([, points]) => Array.from(points.values(), run => run[metric.key]))
@@ -171,9 +207,8 @@ function drawScaling(series, loads, metric, active, select) {
 }
 
 const columns = [
-  ['Engine', 'engine'], ['Version', 'engine_commit'], ['Throughput', metrics[0].key],
-  ['Decode', metrics[1].key], ['First token', metrics[2].key], ['Latency', metrics[3].key],
-  ['Started (UTC)', 'started_at_utc']
+  [language('Engine', '引擎'), 'engine'], [language('Version', '版本'), 'engine_commit'],
+  ...metrics.map(metric => [metric.short, metric.key]), [language('Started (UTC)', '开始时间 (UTC)'), 'started_at_utc']
 ]
 
 function historyTable() {
@@ -257,8 +292,8 @@ function dashboard(runs) {
     if (!colors.has(name)) colors.set(name, 'hsl(' + colors.size * 137.5 % 360 + ' 57% 48%)')
   }
   const requests = runs.reduce((total, run) => total + run.requests, 0)
-  byId('summary').textContent = whole.format(runs.length) + ' runs  ·  ' + whole.format(requests) + ' requests'
-  byId('updated').textContent = 'Latest run  ·  ' + displayTime(runs[0]) + ' UTC'
+  byId('summary').textContent = whole.format(runs.length) + language(' runs · ', ' 次测试 · ') + whole.format(requests) + language(' requests', ' 个请求')
+  byId('updated').textContent = language('Latest run · ', '最近测试 · ') + displayTime(runs[0]) + ' UTC'
 
   function changeConcurrency(value) {
     concurrency = value
@@ -315,6 +350,7 @@ async function start() {
   dashboard(runs)
 }
 
+preferences()
 window.addEventListener('DOMContentLoaded', () => start().catch(error => {
-  byId('status').textContent = 'Could not load benchmarks. ' + error.message
+  byId('status').textContent = language('Could not load benchmarks. ', '读取测试数据失败。') + error.message
 }))
