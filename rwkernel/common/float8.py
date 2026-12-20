@@ -94,9 +94,10 @@ def tensor_core_projection(tile):
     return multiply.with_attr("global_symbol", f"project_float8_tensor_core_{tile}")
 
 
-def grouped_projections(minimum_blocks=64):
+def grouped_projections(minimum_blocks=64, single_tile_minimum_blocks=(64,) * 7):
     single = [projection_float8(tile) for tile in range(1, 10)]
     paired = [projection_float8(tile, rows_per_warp=2) for tile in range(3, 10)]
+    thresholds = ", ".join(str(count) for _, count in zip(paired, single_tile_minimum_blocks, strict=True))
     wide = projection_float8(8, rows_per_warp=4)
 
     def addresses(functions):
@@ -114,6 +115,7 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
     int column_blocks = columns / 32;
     static const void* const single[] = {""" + addresses(single) + """};
     static const void* const paired[] = {""" + addresses(paired) + """};
+    static constexpr int single_tile_minimum_blocks[] = {""" + thresholds + """};
     for (int start = 0; start < batch;) {
         int remaining = batch - start;
         int tile = remaining <= 9 ? remaining : 8;
@@ -145,7 +147,7 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
             if (tile == 8 && blocks >= 2 && work >= 16 * minimum_blocks) {
                 kernel = """ + addresses([wide]) + """;
                 rows_per_warp = 4;
-            } else if (tile >= 3 && work >= 8 * minimum_blocks) {
+            } else if (tile >= 3 && work >= 8 * (blocks == 1 ? single_tile_minimum_blocks[tile - 3] : minimum_blocks)) {
                 kernel = paired[tile - 3];
                 rows_per_warp = 2;
             } else {
