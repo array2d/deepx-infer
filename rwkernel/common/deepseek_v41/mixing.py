@@ -39,7 +39,7 @@ def collapse_streams(
 
 
 @language.macro
-def squared_norm(values, sample, width, ordered):
+def squared_norm(values, sample, width, ordered, round_input=False):
     lane = language.get_thread_binding()
     total = language.alloc_local((1,), "float32")
     sums = language.alloc_shared((5120,), "float32")
@@ -50,7 +50,8 @@ def squared_norm(values, sample, width, ordered):
             for part in language.serial(length // 128):
                 index = part * 128 + lane
                 value = values[sample, section * 5120 + index]
-                sums[index] = product(value, value)
+                operand = rounded(value) if round_input else value
+                sums[index] = product(operand, operand)
             language.sync_threads()
             if lane == 0:
                 for group in language.serial(length // 16):
@@ -64,7 +65,8 @@ def squared_norm(values, sample, width, ordered):
     else:
         for block in language.serial(width // 128):
             value = values[sample, block * 128 + lane]
-            total[0] += product(value, value)
+            operand = rounded(value) if round_input else value
+            total[0] += product(operand, operand)
         subtotal = language.warp_reduce_sum(total[0])
         if lane % 32 == 0:
             sums[lane // 32] = subtotal

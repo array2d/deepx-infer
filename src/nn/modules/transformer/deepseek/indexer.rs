@@ -8,7 +8,7 @@ use crate::storage::cuda_memory::{DeviceBuffer, check};
 use anyhow::Result;
 
 pub(crate) use crate::rwkernel::select_index_history;
-use crate::rwkernel::{prepare_index_keys, prepare_index_queries};
+use crate::rwkernel::{prepare_index_queries, store_index_keys};
 
 pub(super) const CONTEXT: usize = 1 << 20;
 
@@ -53,13 +53,12 @@ impl Indexer {
             inputs.batch * HEAD,
         )?;
         check(unsafe {
-            prepare_index_keys(
+            store_index_keys(
                 self.projected.address,
                 inputs.projections.index_gain(layer),
                 inputs.rotations,
                 inputs.records,
                 inputs.batch as i32,
-                inputs.ratio - 1,
                 inputs.source,
             )
         })

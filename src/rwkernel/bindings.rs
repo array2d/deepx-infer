@@ -322,13 +322,12 @@ bindings! {
         half_precision: i32,
         stream: Stream,
     ) -> i32;
-    fn prepare_index_keys(
-        keys: *mut f32,
+    fn store_index_keys(
+        keys: *const f32,
         gain: *const f32,
         rotations: *const f32,
         records: *const u64,
         batch: i32,
-        offset: i32,
         source: i32,
     ) -> i32;
     fn prepare_index_queries(

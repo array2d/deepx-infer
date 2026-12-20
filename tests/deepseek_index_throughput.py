@@ -10,6 +10,56 @@ from cuda_graph import paired_replay
 from deepseek_indexer import kernel, quantize
 
 
+def compare_inputs(libraries, rotations, batch, ordered):
+    from deepseek_mixing import recording
+
+    gains = torch.randn(4, 128, device="cuda").bfloat16().float()
+    packed = torch.empty(2, 4, 2, 32768, 68, dtype=torch.uint8, device="cuda")
+    tables = torch.zeros(2, 258, dtype=torch.int64, device="cuda")
+    records = torch.empty(2, batch, 2, dtype=torch.int64, pin_memory=True)
+    for index, table in enumerate(tables):
+        records[index, :, 0] = table.data_ptr()
+        for source in range(4):
+            pages = [page.data_ptr() for page in packed[index, source]]
+            table[130 + source * 32:162 + source * 32] = torch.tensor(pages * 16)
+    original = (torch.randn(4, batch, 128, device="cuda"), torch.randn(8, batch, 32, 128, device="cuda"),
+                torch.randn(8, batch, 32, device="cuda"))
+    keys, queries, weights = (torch.empty(2, *tensor.shape, device="cuda") for tensor in original)
+
+    def prepare():
+        for data, reference in zip((keys, queries, weights), original, strict=True):
+            data.copy_(reference)
+        packed.fill_(255)
+
+    def build(index, graph):
+        library = libraries[index]
+        store = kernel(library, "store_index_keys", 4, 2) if index else kernel(library, "prepare_index_keys", 4, 3)
+        encode = kernel(library, "prepare_index_queries", 4, 1)
+        with recording(library, graph):
+            library.set_reduction_order(ordered)
+            for layer in range(8):
+                if layer < 4:
+                    arguments = (layer,) if index else (int(layer < 3), layer)
+                    store(keys[index, layer], gains[layer], rotations, records[index], batch, *arguments)
+                encode(queries[index, layer], weights[index, layer], rotations, records[index], batch)
+
+    positions = torch.arange(batch)
+    records[:, :, 1] = positions + 1048576 - batch
+    with paired_replay(build, prepare) as (graphs, (before, after)):
+        for start in (1048576 - batch, 65536 - batch // 2, 32768 - batch // 2, 0, 1):
+            records[:, :, 1] = positions + start
+            prepare()
+            for replay in graphs:
+                replay()
+            assert torch.equal(*packed) and torch.equal(keys[1], original[0])
+            for data in (queries, weights):
+                assert torch.equal(*data.view(torch.int32)), (batch, ordered, start)
+            for tensor in original:
+                tensor.neg_()
+    print(f"index inputs batch={batch} ordered={ordered} baseline_ms={before:.6f} candidate_ms={after:.6f} "
+          f"speedup={before / after:.4f}", flush=True)
+
+
 def compare(libraries, table, lengths):
     batch = len(lengths)
     length = max(lengths)
@@ -63,9 +113,16 @@ if __name__ == "__main__":
         raise RuntimeError("assertions required")
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
+    parser.add_argument("--inputs", action="store_true")
     arguments = parser.parse_args()
     torch.manual_seed(33451)
     libraries = [ctypes.CDLL(str(path.resolve())) for path in (arguments.baseline, kernel_library())]
+    if arguments.inputs:
+        rotations = torch.randn(1048576, 32, 2, device="cuda")
+        for ordered in (0, 1):
+            for count in (1, 8, 32, 64, 160):
+                compare_inputs(libraries, rotations, count, ordered)
+        raise SystemExit
     packed = torch.randint(0, 256, (4, 1048576, 68), dtype=torch.uint8, device="cuda")
     packed[:, :, 64:].random_(110, 136)
     addresses = [segment.data_ptr() for segment in packed.flatten(0, 1).split(32768)]

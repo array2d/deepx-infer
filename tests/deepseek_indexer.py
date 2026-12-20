@@ -42,7 +42,7 @@ def kernel(library, name, pointers, integers):
 
 
 def projections(library):
-    prepare_keys = kernel(library, "prepare_index_keys", 4, 3)
+    store = kernel(library, "store_index_keys", 4, 2)
     prepare_queries = kernel(library, "prepare_index_queries", 4, 1)
     positions = torch.tensor([0, 1, 126, 127, 510, 511, 512, 1023, 1024, 1025, 4095], device="cuda")
     batch = len(positions)
@@ -60,12 +60,14 @@ def projections(library):
         expected = rounded(expected * (expected.square().mean(1, keepdim=True) + 1e-20).sqrt().reciprocal() * gain)
         rotate(expected, angles[(positions - offset).clamp_min(0)])
         table[130 + source * 32] = storage[source].data_ptr()
-        prepare_keys(keys, gain, angles, records, batch, offset, source)
-        torch.testing.assert_close(keys, expected, atol=0, rtol=0)
+        original = keys.clone()
+        store(keys, gain, angles, records, batch, source)
+        assert torch.equal(keys, original)
         complete = (positions + 1) % (offset + 1) == 0
         rows = positions[complete] // (offset + 1)
-        torch.testing.assert_close(storage[source, rows], quantize(expected)[1][complete], atol=0, rtol=0)
-    assert (storage[:, 2] == 255).all()
+        packed = torch.full_like(storage[source], 255)
+        packed[rows] = quantize(expected)[1][complete]
+        assert torch.equal(storage[source], packed)
     queries = rounded(torch.randn(batch, 32, 128, device="cuda"))
     queries[0, 0, :32] = 0
     queries[0, 1, :8] = torch.tensor([0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5., -6.])
