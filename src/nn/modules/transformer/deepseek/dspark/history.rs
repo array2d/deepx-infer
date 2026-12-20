@@ -8,10 +8,7 @@ use crate::{
 };
 use anyhow::Result;
 
-unsafe extern "C" {
-    fn capture_streams(hidden: *const f32, result: *mut f32, batch: i32, layer: i32) -> i32;
-    fn store_draft_keys(keys: *const f32, records: *const u64, batch: i32, layer: i32) -> i32;
-}
+use crate::rwkernel::{capture_streams, store_draft_keys};
 
 pub(in super::super) struct History {
     records: DeviceBuffer<u64>,

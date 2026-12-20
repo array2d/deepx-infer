@@ -7,7 +7,7 @@ use crate::{
     nn::{
         Linear, RMSNorm, Workspace,
         modules::{
-            activation::{Activation, attention_kernel},
+            activation::{Activation, Attention as PagedAttention, attention_kernel},
             normalization::Residual,
         },
     },
@@ -112,7 +112,10 @@ impl Parameters {
         if let Some(draft) = &self.draft {
             draft.validate(source, self)?;
         }
-        attention_kernel::<f32>(self.head_width())?;
+        ensure!(
+            matches!(self.head_width(), 64 | 128 | 256),
+            "unsupported attention width"
+        );
         let hidden = self.hidden_size;
         source.require("model.embed_tokens.weight", hidden, self.vocabulary_size)?;
         if !self.tie_word_embeddings {
@@ -237,9 +240,7 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
         let mut inputs = Vec::with_capacity(batch);
         let mut rotations = Vec::with_capacity(batch * parameters.head_width());
         let mut records = Vec::with_capacity(batch * 3);
-        let tiled = T::HALF != 0
-            && parameters.head_width() == 128
-            && blocks.iter().any(|block| block.tokens.len() >= 8);
+        let tiled = self.kernels.flash && blocks.iter().any(|block| block.tokens.len() >= 8);
         let mut spans = Vec::new();
         let mut scores = 0;
         for block in blocks.iter_mut() {
@@ -294,7 +295,7 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
                     stream,
                 )?;
                 for (index, layer) in self.layers.iter().enumerate() {
-                    layer.forward(buffers, parameters, index, tiles, stream)?;
+                    layer.forward(buffers, parameters, &self.kernels, index, tiles, stream)?;
                 }
                 self.normalization
                     .forward(&mut buffers.state, true, true, stream)?;
@@ -349,53 +350,7 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
     }
 }
 
-unsafe extern "C" {
-    fn select_greedy_stream(
-        logits: *const f32,
-        selected: *mut u32,
-        tokens: *mut u32,
-        scored: i32,
-        vocabulary: i32,
-        stream: Stream,
-    ) -> i32;
-    fn flash_attention(
-        query: *const u16,
-        records: *const u64,
-        result: *mut u16,
-        spans: *const [i32; 2],
-        batch: i32,
-        groups: i32,
-        heads: i32,
-        layer: i32,
-        tiles: i32,
-        stream: Stream,
-    ) -> i32;
-    fn prepare_heads(
-        query: *mut std::ffi::c_void,
-        key: *const std::ffi::c_void,
-        value: *const std::ffi::c_void,
-        weight: *const f32,
-        rotations: *const f32,
-        records: *const u64,
-        batch: i32,
-        heads: i32,
-        groups: i32,
-        width: i32,
-        layer: i32,
-        coefficients: i32,
-        epsilon: f32,
-        bias: i32,
-        half_precision: i32,
-        stream: Stream,
-    ) -> i32;
-    fn silu_multiply(
-        gate: *mut std::ffi::c_void,
-        up: *const std::ffi::c_void,
-        columns: i32,
-        half_precision: i32,
-        stream: Stream,
-    ) -> i32;
-}
+use crate::rwkernel::{flash_attention, prepare_heads, select_greedy_stream, silu_multiply};
 
 struct Buffers<T = f32> {
     capacity: usize,
@@ -506,6 +461,7 @@ impl TransformerDecoderLayer {
         &self,
         buffers: &mut Buffers<T>,
         parameters: &Parameters,
+        kernels: &AttentionPlan,
         index: usize,
         tiles: usize,
         stream: Stream,
@@ -571,7 +527,7 @@ impl TransformerDecoderLayer {
                     stream,
                 )
             } else {
-                attention_kernel::<T>(width)?(
+                (kernels.paged)(
                     buffers.query.address.cast(),
                     state.records.address,
                     buffers.attended.address.cast(),
@@ -605,7 +561,23 @@ impl TransformerDecoderLayer {
     }
 }
 
+struct AttentionPlan {
+    paged: PagedAttention,
+    flash: bool,
+}
+
+impl AttentionPlan {
+    fn bind<T: Activation>(parameters: &Parameters) -> Result<Self> {
+        let width = parameters.head_width();
+        Ok(Self {
+            paged: attention_kernel::<T>(width)?,
+            flash: T::HALF != 0 && width == 128,
+        })
+    }
+}
+
 struct DenseQwen<T> {
+    kernels: AttentionPlan,
     step: u64,
     draft: Option<dflash2::Draft>,
     sampling: Option<DeviceSampling>,
@@ -618,7 +590,7 @@ struct DenseQwen<T> {
     output: Linear,
 }
 
-impl<T> DenseQwen<T> {
+impl<T: Activation> DenseQwen<T> {
     pub(super) fn load(
         store: &mut Store,
         weights: &Weights,
@@ -647,6 +619,7 @@ impl<T> DenseQwen<T> {
             matrix(&mut matrices, "lm_head")?
         };
         Ok(Self {
+            kernels: AttentionPlan::bind::<T>(&parameters)?,
             step: 0,
             sampling: None,
             draft: parameters

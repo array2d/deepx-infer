@@ -20,51 +20,9 @@ pub(crate) const PAIRED_WIDTH: usize = (SOURCES.len() - 1) * 2 * HEAD;
 pub(super) const LATENT: usize = 1280;
 const HISTORY: usize = 1 + 128 + super::index::SELECTED_ROWS;
 
-unsafe extern "C" {
-    fn project_pair(
-        inputs: *const f32,
-        weights: *const f32,
-        gates: *const f32,
-        pairs: *const u64,
-        records: *const u64,
-        batch: i32,
-        source: i32,
-    ) -> i32;
-    fn pool_projection(
-        pairs: *const u64,
-        records: *const u64,
-        result: *mut f32,
-        batch: i32,
-        source: i32,
-    ) -> i32;
-    pub(crate) fn cache_shared(
-        records: *const u64,
-        keys: *const f32,
-        compressed: *const f32,
-        history: *mut u64,
-        selected: *const i32,
-        batch: i32,
-        layer: i32,
-        ratio: i32,
-        source: i32,
-        write_compressed: i32,
-    ) -> i32;
-    pub(super) fn normalize_projection(
-        values: *mut f32,
-        gain: *const f32,
-        batch: i32,
-        width: i32,
-    ) -> i32;
-    pub(super) fn rotate_heads(
-        values: *mut f32,
-        rotations: *const f32,
-        records: *const u64,
-        batch: i32,
-        heads: i32,
-        direction: f32,
-        offset: i32,
-    ) -> i32;
-}
+pub(crate) use crate::rwkernel::cache_shared;
+pub(super) use crate::rwkernel::{normalize_projection, rotate_heads};
+use crate::rwkernel::{pool_projection, project_pair};
 
 pub(super) fn rotations(position: usize, compressed: bool) -> [f32; 64] {
     let base: f32 = if compressed { 160000.0 } else { 10000.0 };

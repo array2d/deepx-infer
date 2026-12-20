@@ -8,37 +8,8 @@ use super::{
 use crate::storage::cuda_memory::{DeviceBuffer, check};
 use anyhow::Result;
 
-unsafe extern "C" {
-    fn prepare_index_keys(
-        keys: *mut f32,
-        gain: *const f32,
-        rotations: *const f32,
-        records: *const u64,
-        batch: i32,
-        offset: i32,
-        source: i32,
-    ) -> i32;
-    pub(crate) fn select_index_history(
-        records: *const u64,
-        queries: *const f32,
-        weights: *const f32,
-        scores: *mut f32,
-        candidates: *mut i32,
-        selected: *mut i32,
-        batch: i32,
-        ratio: i32,
-        source: i32,
-        write_candidates: i32,
-        extent: i32,
-    ) -> i32;
-    fn prepare_index_queries(
-        queries: *mut f32,
-        weights: *mut f32,
-        rotations: *const f32,
-        records: *const u64,
-        batch: i32,
-    ) -> i32;
-}
+pub(crate) use crate::rwkernel::select_index_history;
+use crate::rwkernel::{prepare_index_keys, prepare_index_queries};
 
 pub(super) const CONTEXT: usize = 1 << 20;
 

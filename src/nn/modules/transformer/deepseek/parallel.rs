@@ -5,7 +5,7 @@ use super::{
 };
 use crate::storage::{
     DeviceMapping, Store,
-    cuda_graph::{Handle, Recording},
+    cuda_graph::{Handle, KernelChain, Recording},
     cuda_memory::{self, DeviceBuffer, check},
 };
 use anyhow::{Context, Result, ensure};
@@ -97,62 +97,9 @@ pub(super) fn publish(store: &mut Store, devices: &[i32], layers: usize) -> Resu
     Ok(size * (count - 1))
 }
 
-#[repr(C)]
-struct Chain {
-    graph: Handle,
-    previous: Handle,
-}
-
-unsafe extern "C" {
-    fn append_quantization(
-        chain: &mut Chain,
-        source: *const f32,
-        result: *mut f32,
-        columns: i32,
-    ) -> i32;
-    fn append_grouped(
-        chain: &mut Chain,
-        weight: *const u8,
-        scale: *const u8,
-        input: *const f32,
-        output: *mut f32,
-        rows: i32,
-        columns: i32,
-        groups: i32,
-        batch: i32,
-        partitions: i32,
-        tensor_core_minimum: i32,
-        narrow_tile: i32,
-    ) -> i32;
-    fn append_rotation(
-        chain: &mut Chain,
-        values: *mut f32,
-        rotations: *const f32,
-        records: *const u64,
-        batch: i32,
-        heads: i32,
-        direction: f32,
-    ) -> i32;
-    fn append_attention(
-        chain: &mut Chain,
-        query: *const f32,
-        history: *const u64,
-        sink: *const f32,
-        result: *mut f32,
-        batch: i32,
-        heads: i32,
-        grouped: i32,
-    ) -> i32;
-    fn append_gather(
-        chain: &mut Chain,
-        source: *const f32,
-        destinations: *const u64,
-        batch: i32,
-        partitions: i32,
-        rank: i32,
-        width: i32,
-    ) -> i32;
-}
+use crate::rwkernel::{
+    append_attention, append_gather, append_grouped, append_quantization, append_rotation,
+};
 
 struct Worker {
     device: i32,
@@ -187,7 +134,7 @@ impl Worker {
 
     fn project(
         &self,
-        chain: &mut Chain,
+        chain: &mut KernelChain,
         input: &Inputs<'_>,
         matrix: usize,
         vector: &DeviceBuffer,
@@ -252,7 +199,7 @@ impl Worker {
         grouped: bool,
     ) -> Result<Handle> {
         cuda_memory::select(self.device)?;
-        let mut chain = Chain {
+        let mut chain = KernelChain {
             graph: recording.graph,
             previous: recording.last(),
         };
@@ -444,7 +391,7 @@ impl ParallelAttention {
         let mut outputs = Vec::with_capacity(self.workers.len());
         for worker in &self.workers {
             cuda_memory::select(worker.device)?;
-            let mut chain = Chain {
+            let mut chain = KernelChain {
                 graph: recording.graph,
                 previous: recording.last(),
             };

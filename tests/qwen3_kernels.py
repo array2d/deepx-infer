@@ -1,16 +1,23 @@
+from kernel_library import kernel_library
 import ctypes
 from pathlib import Path
 
 import torch
 
 
-library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
+library = ctypes.CDLL(str(kernel_library().resolve()))
 pointer = ctypes.c_void_p
 integer = ctypes.c_int
 
 
 def projection():
+    execute = ctypes.CFUNCTYPE(integer, pointer, pointer, pointer, integer, integer, integer, pointer)
+    resolve = library.resolve_projection
+    resolve.argtypes = [integer, integer, integer, ctypes.POINTER(ctypes.c_size_t)]
+    resolve.restype = ctypes.POINTER(execute * 3)
     for rows, columns in [(64, 96), (192, 512), (73, 160), (256, 2560), (128, 4096)]:
+        count = ctypes.c_size_t()
+        plan = resolve(1, rows, columns, ctypes.byref(count))
         scales = (torch.randn(rows, columns // 32, 1, device="cuda") / 1024).half()
         codes = torch.randint(-128, 128, (rows, columns // 32, 32), dtype=torch.int8, device="cuda")
         packed = torch.cat((scales.view(torch.uint8), codes.view(torch.uint8)), dim=2)
@@ -20,8 +27,7 @@ def projection():
             decoded = weights.half().float() if batch >= 8 and rows % 64 == 0 else weights
             expected = activation.double() @ decoded.double().T
             for precision in (torch.float16, torch.float32):
-                multiply = getattr(library, f"project_quantized8_{str(precision).split('.')[-1]}")
-                multiply.argtypes = [pointer] * 3 + [integer] * 3 + [pointer]
+                multiply = plan[min(batch, count.value) - 1][2 if precision == torch.float16 else 1]
                 result = torch.empty((batch, rows), device="cuda", dtype=precision)
                 assert multiply(packed.data_ptr(), activation.data_ptr(), result.data_ptr(), rows, columns, batch, None) == 0
                 tolerance = 1e-3 if precision == torch.float16 else 1e-5

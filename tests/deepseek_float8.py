@@ -1,3 +1,4 @@
+from kernel_library import kernel_library
 import argparse
 import ctypes
 from pathlib import Path
@@ -105,7 +106,7 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     arguments = parser.parse_args()
     torch.manual_seed(1320)
-    library = Path("target/libinference.so")
+    library = kernel_library()
     libraries = [load(path, 0) for path in (arguments.baseline, library)]
     for batch in (1, 4, 8, 9, 10, 16, 17, 24, 25, 32):
         compare(libraries, batch)

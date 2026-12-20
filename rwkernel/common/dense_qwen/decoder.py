@@ -1,10 +1,10 @@
 import tilelang.language as language
+from rwkernel.common.layout import page_rows
 
 batch = language.dynamic("batch")
 columns = language.dynamic("columns")
 heads = language.dynamic("heads")
 groups = language.dynamic("groups")
-page_rows = 128
 
 
 def residual_normalization(dtype):

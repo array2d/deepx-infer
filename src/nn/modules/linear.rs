@@ -8,79 +8,11 @@ use crate::{
         cuda_memory::{DeviceBuffer, check},
     },
 };
-use anyhow::{Result, ensure};
-use std::{ffi::c_int, rc::Rc};
+use anyhow::{Context, Result, ensure};
+use std::rc::Rc;
 
-unsafe extern "C" {
-    fn gather_embedding(
-        weight: *const u8,
-        inputs: *const i32,
-        previous: *const u32,
-        output: *mut f32,
-        format: i32,
-        batch: i32,
-        capacity: i32,
-        columns: i32,
-        vocabulary: i32,
-        stream: Stream,
-    ) -> i32;
-
-    pub(crate) fn project(
-        weight: *const f32,
-        vector: *const f32,
-        result: *mut f32,
-        rows: c_int,
-        columns: c_int,
-        batch: c_int,
-    ) -> c_int;
-
-    fn project_stream(
-        weight: *const f32,
-        vector: *const f32,
-        result: *mut f32,
-        rows: i32,
-        columns: i32,
-        batch: i32,
-        stream: Stream,
-    ) -> i32;
-    fn project_float16_e8m7_stream(
-        weight: *const u16,
-        vector: *const f32,
-        result: *mut f32,
-        rows: i32,
-        columns: i32,
-        batch: i32,
-        stream: Stream,
-    ) -> i32;
-    fn project_quantized8_float16(
-        weight: *const u8,
-        input: *const u16,
-        result: *mut u16,
-        rows: i32,
-        columns: i32,
-        batch: i32,
-        stream: Stream,
-    ) -> i32;
-    fn project_quantized8_float32(
-        weight: *const u8,
-        input: *const u16,
-        result: *mut f32,
-        rows: i32,
-        columns: i32,
-        batch: i32,
-        stream: Stream,
-    ) -> i32;
-    fn project_signed8_stream(
-        weight: *const u8,
-        vector: *const f32,
-        result: *mut f32,
-        rows: i32,
-        columns: i32,
-        batch: i32,
-        stream: Stream,
-    ) -> i32;
-
-}
+pub(crate) use crate::rwkernel::project;
+use crate::rwkernel::{Precision, gather_embedding, resolve_projection};
 
 #[derive(Clone, Copy)]
 #[repr(i32)]
@@ -102,6 +34,7 @@ impl ProjectionFormat {
 
 #[derive(Clone)]
 pub struct Linear {
+    kernels: &'static [Precision],
     format: ProjectionFormat,
     data: Rc<DeviceMapping>,
     offset: usize,
@@ -131,7 +64,17 @@ impl Linear {
                 && offset + format.stride(columns) * rows <= data.bytes(),
             "invalid matrix"
         );
+        let mut length = 0;
+        let table = unsafe {
+            resolve_projection(
+                format as i32,
+                rows.try_into()?,
+                columns.try_into()?,
+                &mut length,
+            )
+        };
         Ok(Self {
+            kernels: unsafe { std::slice::from_raw_parts(table, length) },
             data,
             offset,
             format,
@@ -196,69 +139,20 @@ impl Linear {
             "projection buffers"
         );
         let weight = self.data.address().cast::<u8>().wrapping_add(self.offset);
-        let rows = self.rows as i32;
-        let columns = self.columns as i32;
-        let batch = batch.try_into()?;
-        if Input::HALF != 0 {
-            ensure!(
-                matches!(self.format, ProjectionFormat::Quantized8),
-                "float16/e5m10 activation requires Q8_0"
-            );
-            return check(unsafe {
-                if Output::HALF != 0 {
-                    project_quantized8_float16(
-                        weight,
-                        input.address.cast(),
-                        output.address.cast(),
-                        rows,
-                        columns,
-                        batch,
-                        stream,
-                    )
-                } else {
-                    project_quantized8_float32(
-                        weight,
-                        input.address.cast(),
-                        output.address.cast(),
-                        rows,
-                        columns,
-                        batch,
-                        stream,
-                    )
-                }
-            });
-        }
-        assert_eq!(Output::HALF, 0);
+        ensure!(Output::HALF <= Input::HALF, "unsupported projection output");
+        let precision = (Input::HALF + Output::HALF) as usize;
+        let project = self.kernels[batch.min(self.kernels.len()) - 1][precision]
+            .context("float16/e5m10 activation requires Q8_0")?;
         check(unsafe {
-            match self.format {
-                ProjectionFormat::Float32E8M23 => project_stream(
-                    weight.cast(),
-                    input.address.cast(),
-                    output.address.cast(),
-                    rows,
-                    columns,
-                    batch,
-                    stream,
-                ),
-                ProjectionFormat::Float16E8M7 => project_float16_e8m7_stream(
-                    weight.cast(),
-                    input.address.cast(),
-                    output.address.cast(),
-                    rows,
-                    columns,
-                    batch,
-                    stream,
-                ),
-                ProjectionFormat::Quantized8 => project_signed8_stream(
-                    weight,
-                    input.address.cast(),
-                    output.address.cast(),
-                    rows,
-                    columns,
-                    batch,
-                    stream,
-                ),
-            }
+            project(
+                weight.cast(),
+                input.address.cast(),
+                output.address.cast(),
+                self.rows as i32,
+                self.columns as i32,
+                batch.try_into()?,
+                stream,
+            )
         })
     }
 }

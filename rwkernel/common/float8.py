@@ -87,3 +87,7 @@ def tensor_core_projection(tile):
                 result[block, index, 0, group, row, offset] = language.Cast("float32", language.Cast("bfloat16", total[offset, index]))
 
     return multiply.with_attr("global_symbol", f"project_float8_tensor_core_{tile}")
+
+
+def grouped_projections():
+    return [projection_float8(tile) for tile in range(1, 10)]

@@ -22,7 +22,7 @@ impl Activation for half::f16 {
     const HALF: i32 = 1;
 }
 
-type Attention = unsafe extern "C" fn(
+pub(crate) type Attention = unsafe extern "C" fn(
     *const c_void,
     *const u64,
     *mut c_void,
@@ -32,13 +32,7 @@ type Attention = unsafe extern "C" fn(
     c_int,
     Stream,
 ) -> c_int;
-unsafe extern "C" {
-    fn resolve_paged_attention(
-        width: c_int,
-        page_rows: c_int,
-        half_precision: c_int,
-    ) -> Option<Attention>;
-}
+use crate::rwkernel::resolve_paged_attention;
 
 pub(crate) fn attention_kernel<T: Activation>(width: usize) -> Result<Attention> {
     unsafe { resolve_paged_attention(width.try_into()?, PAGE_ROWS.try_into()?, T::HALF) }

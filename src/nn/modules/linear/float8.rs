@@ -1,3 +1,4 @@
+use crate::rwkernel::KernelPlan;
 use crate::storage::{
     Store,
     cuda_memory::{self, DeviceBuffer, check},
@@ -5,19 +6,7 @@ use crate::storage::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-unsafe extern "C" {
-    pub(crate) fn project_grouped_float8(
-        weight: *const u8,
-        scale: *const u8,
-        input: *const f32,
-        output: *mut f32,
-        rows: i32,
-        columns: i32,
-        groups: i32,
-        batch: i32,
-        tensor_core_minimum: i32,
-    ) -> i32;
-}
+pub(crate) use crate::rwkernel::project_grouped_float8;
 
 pub const MINIMUM: &str = "/inference/device/projections/float8/e4m3/tensor_core/minimum_batch";
 const DEVICES: &str = "/execution/devices";
@@ -60,9 +49,8 @@ pub fn policy(store: &mut Store) -> Result<Value> {
     Ok(serde_json::to_value(requested(store)?)?)
 }
 
-fn probe(device: i32) -> Result<(String, i32)> {
-    cuda_memory::select(device)?;
-    let capability = cuda_memory::compute_capability(device)?;
+fn probe(family: &'static str, device: i32) -> Result<KernelPlan> {
+    let plan = KernelPlan::bind(family, device)?;
     const COLUMNS: usize = 256;
     let mut weight = DeviceBuffer::<u8>::new(32 * COLUMNS)?;
     let mut scale = DeviceBuffer::<u8>::new(COLUMNS / 32)?;
@@ -104,12 +92,12 @@ fn probe(device: i32) -> Result<(String, i32)> {
     for batch in 1..=9 {
         verify(batch, 0)?;
     }
-    if capability >= 80 {
+    if plan.supports_bfloat16() {
         for batch in TILES {
             verify(batch, 8)?;
         }
     }
-    Ok((cuda_memory::identity(device)?, capability))
+    Ok(plan)
 }
 
 fn tiles(identity: &str, format: &str) -> String {
@@ -157,8 +145,9 @@ impl Plan {
     ) -> (i32, i32) {
         match self
             .selected
-            .iter()
-            .find(|sample| sample.shape() == (rows, columns, groups, batch))
+            .binary_search_by_key(&(rows, columns, groups, batch), Measurement::shape)
+            .ok()
+            .map(|index| &self.selected[index])
         {
             Some(sample) if sample.narrow_tile == 0 => (8, 0),
             Some(sample) => (0, sample.narrow_tile),
@@ -311,28 +300,34 @@ fn select(
     }
 }
 
-fn publish(store: &mut Store, measured: Vec<(String, i32)>) -> Result<Vec<String>> {
+fn publish(store: &mut Store, measured: Vec<KernelPlan>) -> Result<Vec<String>> {
     let mut identities = Vec::new();
-    for (identity, capability) in measured {
+    for plan in measured {
+        plan.publish(store)?;
+        let identity = &plan.identity;
         let device = format!("/device/cuda/{identity}");
         store.write(
             &format!("{device}/compute/capability"),
-            &serde_json::to_vec(&capability)?,
+            &serde_json::to_vec(&plan.capability)?,
         )?;
-        store.write(&tiles(&identity, "float32/e8m23"), b"[1,2,3,4,5,6,7,8,9]")?;
-        let verified: &[i32] = if capability >= 80 { &TILES } else { &[] };
+        store.write(&tiles(identity, "float32/e8m23"), b"[1,2,3,4,5,6,7,8,9]")?;
+        let verified: &[i32] = if plan.supports_bfloat16() {
+            &TILES
+        } else {
+            &[]
+        };
         store.write(
-            &tiles(&identity, "float16/e8m7"),
+            &tiles(identity, "float16/e8m7"),
             &serde_json::to_vec(verified)?,
         )?;
-        identities.push(identity);
+        identities.push(plan.identity);
     }
     store.write(DEVICES, &serde_json::to_vec(&identities)?)?;
     Ok(identities)
 }
 
-pub(crate) fn detect_current(store: &mut Store) -> Result<()> {
-    let measurement = probe(cuda_memory::current_device()?)?;
+pub(crate) fn detect_current(store: &mut Store, family: &'static str) -> Result<()> {
+    let measurement = probe(family, cuda_memory::current_device()?)?;
     let _guard = store.lock("inference")?;
     publish(store, vec![measurement])?;
     Ok(())
@@ -342,17 +337,12 @@ pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<Plan> {
     let measured = devices
         .iter()
         .copied()
-        .map(probe)
+        .map(|device| probe("deepseek_v41", device))
         .collect::<Result<Vec<_>>>()?;
     cuda_memory::select(devices[0])?;
     let _guard = store.lock("inference")?;
+    let available = measured.iter().all(KernelPlan::supports_bfloat16);
     let identities = publish(store, measured)?;
-    let mut available = true;
-    for identity in &identities {
-        let verified: Vec<i32> =
-            serde_json::from_slice(store.read(&tiles(identity, "float16/e8m7"))?)?;
-        available &= verified == TILES;
-    }
     let policy = requested(store)?;
     let key = if policy == Policy::Trial {
         CANDIDATES
@@ -415,10 +405,10 @@ pub fn snapshot(store: &mut Store) -> Result<Value> {
         Ok(())
     };
     collect(DEVICES.into())?;
-    for identity in identities {
+    for identity in &identities {
         collect(format!("/device/cuda/{identity}/compute/capability"))?;
         for format in ["float32/e8m23", "float16/e8m7"] {
-            collect(tiles(&identity, format))?;
+            collect(tiles(identity, format))?;
         }
     }
     if has_graph {
@@ -431,6 +421,11 @@ pub fn snapshot(store: &mut Store) -> Result<Value> {
             "multiply/float32/e8m23",
         ] {
             collect(format!("{GRAPH}/{key}"))?;
+        }
+    }
+    for identity in identities {
+        for key in store.children(&format!("/device/cuda/{identity}/kernels/plan/"))? {
+            values[&key] = Value::String(std::str::from_utf8(store.read(&key)?)?.to_owned());
         }
     }
     Ok(values)

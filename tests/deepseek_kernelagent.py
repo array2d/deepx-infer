@@ -28,7 +28,7 @@ class Projection:
 
 
 def candidate(tile, warps, unroll):
-    source = Path("tilelang_kernels/float8.py").read_text().split("def tensor_core_projection")[0]
+    source = Path("rwkernel/common/float8.py").read_text().split("def tensor_core_projection")[0]
     return source + f"""import tilelang
 import torch
 from functools import cache

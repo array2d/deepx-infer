@@ -5,22 +5,7 @@ use crate::storage::{
 };
 use anyhow::Result;
 
-unsafe extern "C" {
-    fn residual_normalization(
-        hidden: *mut f32,
-        residual: *const f32,
-        weight: *const f32,
-        records: *const u64,
-        output: *mut std::ffi::c_void,
-        batch: i32,
-        columns: i32,
-        epsilon: f32,
-        accumulate: i32,
-        select_rows: i32,
-        half_precision: i32,
-        stream: Stream,
-    ) -> i32;
-}
+use crate::rwkernel::residual_normalization;
 
 pub struct RMSNorm {
     weight: DeviceBuffer,

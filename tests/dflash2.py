@@ -1,3 +1,4 @@
+from kernel_library import kernel_library
 import argparse
 import ctypes
 import json
@@ -12,7 +13,7 @@ import torch
 
 def kernels():
     torch.manual_seed(127)
-    library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
+    library = ctypes.CDLL(str(kernel_library().resolve()))
     project = library.project_float16_e8m7
     project.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3
     convolution = library.draft_convolution

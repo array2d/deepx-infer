@@ -68,14 +68,7 @@ impl TokenBlock<'_> {
     }
 }
 
-unsafe extern "C" {
-    pub(crate) fn select_greedy_tokens(
-        logits: *const f32,
-        tokens: *mut u32,
-        scored: i32,
-        vocabulary: i32,
-    ) -> i32;
-}
+pub(crate) use crate::rwkernel::select_greedy_tokens;
 
 pub(crate) fn greedy_batch(blocks: &[TokenBlock<'_>]) -> bool {
     blocks
@@ -118,13 +111,16 @@ impl Architecture {
         weights: &Weights,
         context: usize,
     ) -> Result<Box<dyn TransformerDecoder>> {
-        if !matches!(self, Self::DeepSeekV41) {
-            super::linear::float8::detect_current(store)?;
-        }
         Ok(match self {
             Self::DeepSeekV41 => Box::new(deepseek::text::Decoder::with_context(store, context)?),
-            Self::DenseQwen(parameters) => parameters.load(store, weights)?,
-            Self::Qwen4(parameters) => parameters,
+            Self::DenseQwen(parameters) => {
+                super::linear::float8::detect_current(store, "dense_qwen")?;
+                parameters.load(store, weights)?
+            }
+            Self::Qwen4(parameters) => {
+                super::linear::float8::detect_current(store, "qwen4")?;
+                parameters
+            }
         })
     }
 }

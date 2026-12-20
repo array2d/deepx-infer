@@ -1,3 +1,4 @@
+from kernel_library import kernel_library
 import ctypes
 import json
 import os
@@ -9,7 +10,7 @@ import tilelang
 import torch
 from kernelagent.candidates.source_files import materialize, source_digest
 from kernelagent.execution.performance_measurement import compare_pairs, measure, summarize
-from tilelang_kernels.float8 import projection_float8
+from rwkernel.common.float8 import projection_float8
 from deepseek_float8 import load
 
 
@@ -80,11 +81,11 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("assertions required")
     directory = Path(sys.argv[1])
-    sources = {"float8.py": Path("tilelang_kernels/float8.py").read_text()}
+    sources = {"float8.py": Path("rwkernel/common/float8.py").read_text()}
     materialize(directory, sources)
     print(json.dumps(dict(source_digest=source_digest(sources), device=torch.cuda.get_device_name())), flush=True)
     candidates = compile_candidates(directory)
     torch.manual_seed(357)
     for rows, columns in shapes:
         for batch in [1, 8, 16, 32]:
-            search(candidates, load(Path("target/libinference.so"), 0), rows, columns, batch)
+            search(candidates, load(kernel_library(), 0), rows, columns, batch)

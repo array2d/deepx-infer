@@ -31,58 +31,9 @@ const BLOCK: usize = 5;
 const WINDOW: usize = 128;
 const NOISE: u32 = 128799;
 
-unsafe extern "C" {
-    fn begin_draft(
-        anchors: *const f32,
-        noise: *const f32,
-        metadata: *const u64,
-        tokens: *mut u32,
-        hidden: *mut f32,
-        inputs: *mut f32,
-        requests: i32,
-    ) -> i32;
-    fn draft_history(
-        records: *const u64,
-        history: *mut u64,
-        keys: *const f32,
-        layer: i32,
-        requests: i32,
-    ) -> i32;
-    fn attend_shared(
-        query: *const f32,
-        history: *const u64,
-        sink: *const f32,
-        result: *mut f32,
-        batch: i32,
-    ) -> i32;
-    fn dispatch_draft(
-        inputs: *const f32,
-        logits: *const f32,
-        bias: *const f32,
-        experts: *const f32,
-        routes: *mut f32,
-        records: *mut u64,
-        indices: *mut i32,
-        routed: *mut u16,
-        shared: *mut f32,
-        batch: i32,
-    ) -> i32;
-    fn markov_bias(
-        embedding: *const f32,
-        head: *const f32,
-        logits: *mut f32,
-        previous: *const u32,
-        requests: i32,
-    ) -> i32;
-    fn draft_confidence(
-        embedding: *const f32,
-        hidden: *const f32,
-        previous: *const u32,
-        weight: *const f32,
-        result: *mut u32,
-        requests: i32,
-    ) -> i32;
-}
+use crate::rwkernel::{
+    attend_shared, begin_draft, dispatch_draft, draft_confidence, draft_history, markov_bias,
+};
 
 fn normalize(values: &DeviceBuffer, gain: *const f32, batch: usize, width: usize) -> Result<()> {
     check(unsafe {

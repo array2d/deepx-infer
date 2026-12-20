@@ -1,3 +1,4 @@
+from kernel_library import kernel_library
 import argparse
 import ctypes
 import json
@@ -209,7 +210,7 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", type=Path)
     arguments = parser.parse_args()
     torch.manual_seed(975)
-    library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
+    library = ctypes.CDLL(str(kernel_library().resolve()))
     for size in [1, 2, 5, 8, 9, 32]:
         check(library, size)
         routing(library, size)

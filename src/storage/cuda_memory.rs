@@ -5,6 +5,7 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn cudaGetDeviceCount(count: *mut c_int) -> c_int;
     fn cudaDeviceGetAttribute(value: *mut c_int, attribute: c_int, device: c_int) -> c_int;
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
     fn cudaGetDevice(device: *mut c_int) -> c_int;
@@ -53,7 +54,15 @@ pub(crate) fn check(status: c_int) -> Result<()> {
 }
 
 pub fn select(device: i32) -> Result<()> {
-    check(unsafe { cudaSetDevice(device) })
+    check(unsafe { cudaSetDevice(device) })?;
+    crate::rwkernel::select(device);
+    Ok(())
+}
+
+pub(crate) fn device_count() -> Result<usize> {
+    let mut count = 0;
+    check(unsafe { cudaGetDeviceCount(&mut count) })?;
+    Ok(count.try_into()?)
 }
 
 pub(crate) fn compute_capability(device: i32) -> Result<i32> {

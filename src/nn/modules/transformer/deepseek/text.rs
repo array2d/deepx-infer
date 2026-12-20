@@ -66,9 +66,7 @@ pub(super) fn vector(store: &mut Store, path: &str, length: usize) -> Result<Vec
     Ok(decode(data))
 }
 
-unsafe extern "C" {
-    fn set_reduction_order(ordered: i32);
-}
+use crate::rwkernel::set_reduction_order;
 
 pub struct Decoder {
     reduction: super::ReductionOrder,

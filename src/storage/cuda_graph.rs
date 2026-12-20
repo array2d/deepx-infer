@@ -5,9 +5,14 @@ use std::{ffi::c_void, ptr::null_mut};
 pub(crate) type Stream = *mut c_void;
 pub(crate) type Handle = *mut c_void;
 
+#[repr(C)]
+pub(crate) struct KernelChain {
+    pub graph: Handle,
+    pub previous: Handle,
+}
+
+use crate::rwkernel::{last_kernel, record_kernels};
 unsafe extern "C" {
-    fn record_kernels(graph: Handle, previous: Handle);
-    fn last_kernel() -> Handle;
     fn cudaGraphAddEmptyNode(
         node: *mut Handle,
         graph: Handle,

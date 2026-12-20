@@ -27,14 +27,7 @@ use std::collections::BTreeMap;
 pub(super) const VOCABULARY: usize = 129280;
 pub(crate) const SOURCES: [usize; 4] = [2, 8, 14, 20];
 
-unsafe extern "C" {
-    fn project_vocabulary(
-        weight: *const f32,
-        input: *const f32,
-        output: *mut f32,
-        batch: i32,
-    ) -> i32;
-}
+use crate::rwkernel::project_vocabulary;
 
 pub(super) struct Matrix {
     pub(super) rows: usize,

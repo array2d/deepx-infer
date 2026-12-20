@@ -18,15 +18,7 @@ const HEADS: usize = 64;
 const REQUESTS: usize = 8;
 const DIRECTORY: &str = "DEEPX_INFER_LONG_CONTEXT_TEST_DIRECTORY";
 
-unsafe extern "C" {
-    fn attend_shared(
-        query: *const f32,
-        history: *const u64,
-        sink: *const f32,
-        result: *mut f32,
-        batch: i32,
-    ) -> i32;
-}
+use crate::rwkernel::attend_shared;
 
 fn signal(layer: usize, row: usize) -> f32 {
     let mixed = (row as u32 ^ ((layer as u32) << 20)).wrapping_mul(2654435761);

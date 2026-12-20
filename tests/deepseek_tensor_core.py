@@ -1,3 +1,4 @@
+from kernel_library import kernel_library
 import argparse
 import ctypes
 import json
@@ -100,7 +101,7 @@ if __name__ == "__main__":
     options = parser.parse_args()
     torch.manual_seed(1320)
     torch.backends.cuda.matmul.allow_tf32 = False
-    path = Path("target/libinference.so")
+    path = kernel_library()
     library = ctypes.CDLL(str(path.resolve()))
     devices = {}
     for index in range(torch.cuda.device_count()):

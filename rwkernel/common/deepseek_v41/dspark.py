@@ -1,5 +1,5 @@
 import tilelang.language as language
-from experts import quantized_lane, routing
+from .experts import quantized_lane, routing
 
 batch = language.dynamic("batch")
 

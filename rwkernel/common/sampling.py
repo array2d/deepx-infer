@@ -127,3 +127,35 @@ extern "C" int sample_token(float* logits, int vocabulary, const uint32_t* occur
     return cudaGetLastError();
 }
 """
+
+
+scored = language.dynamic("scored")
+
+
+@language.prim_func
+def greedy_tokens(
+    logits: language.Tensor((scored, vocabulary), "float32"),
+    tokens: language.Tensor((scored,), "uint32"),
+):
+    with language.Kernel(scored, threads=256) as sample:
+        thread = language.get_thread_binding()
+        best = language.alloc_local((1,), "uint64")
+        winners = language.alloc_shared((8,), "uint64")
+        best[0] = language.uint64(0)
+        for group in language.serial(language.ceildiv(vocabulary, 256)):
+            index = group * 256 + thread
+            bits = language.reinterpret("uint32", language.if_then_else(index < vocabulary, logits[sample, index], 0.0))
+            mask = language.Select(bits >= language.uint32(0x80000000),
+                                   language.uint32(0xFFFFFFFF), language.uint32(0x80000000))
+            key = (language.Cast("uint64", bits ^ mask) << 32) | language.Cast("uint64", vocabulary - index)
+            invalid = (bits & language.uint32(0x7FFFFFFF)) >= language.uint32(0x7F800000)
+            if index < vocabulary:
+                best[0] = language.max(best[0], language.Select(invalid, language.uint64(0xFFFFFFFF) << 32, key))
+        winner = language.warp_reduce_max(best[0])
+        if thread % 32 == 0:
+            winners[thread // 32] = winner
+        language.sync_threads()
+        if thread == 0:
+            for warp in language.unroll(8):
+                best[0] = language.max(best[0], winners[warp])
+            tokens[sample] = language.Cast("uint32", vocabulary) - language.Cast("uint32", best[0])

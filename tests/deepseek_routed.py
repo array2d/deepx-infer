@@ -1,3 +1,4 @@
+from kernel_library import kernel_library
 import argparse
 import ctypes
 import json
@@ -61,7 +62,7 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     arguments = parser.parse_args()
     torch.manual_seed(221)
-    functions = [project(path) for path in (arguments.baseline, Path("target/libinference.so"))]
+    functions = [project(path) for path in (arguments.baseline, kernel_library())]
     for shape in [(1, 0, 0), (1, 1, 0), (1, 6, 0), (8, 6, 0), (16, 14, 7), (32, 24, 0), (32, 24, 12),
                   (32, 39, 9)]:
         verify(functions, *shape)

@@ -1,0 +1,445 @@
+use super::Library;
+use crate::{
+    nn::modules::activation::Attention,
+    storage::cuda_graph::{Handle, KernelChain, Stream},
+};
+use anyhow::Result;
+use std::ffi::c_void;
+
+pub(crate) type Projection =
+    unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void, i32, i32, i32, Stream) -> i32;
+pub(crate) type Precision = [Option<Projection>; 3];
+
+macro_rules! bindings {
+    ($(fn $name:ident($($argument:ident: $kind:ty),* $(,)?) $(-> $result:ty)?;)*) => {
+        pub(super) struct Bindings {
+            $($name: unsafe extern "C" fn($($kind),*) $(-> $result)?,)*
+        }
+
+        impl Bindings {
+            pub(super) fn load(library: &Library) -> Result<Self> {
+                Ok(Self {
+                    $($name: unsafe {
+                        std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($kind),*) $(-> $result)?>(
+                            library.symbol(concat!(stringify!($name), "\0"))?
+                        )
+                    },)*
+                })
+            }
+        }
+
+        $(pub(crate) unsafe extern "C" fn $name($($argument: $kind),*) $(-> $result)? {
+            unsafe { (super::active().bindings.$name)($($argument),*) }
+        })*
+    }
+}
+
+bindings! {
+    fn append_attention(
+        chain: &mut KernelChain,
+        query: *const f32,
+        history: *const u64,
+        sink: *const f32,
+        result: *mut f32,
+        batch: i32,
+        heads: i32,
+        grouped: i32,
+    ) -> i32;
+    fn append_gather(
+        chain: &mut KernelChain,
+        source: *const f32,
+        destinations: *const u64,
+        batch: i32,
+        partitions: i32,
+        rank: i32,
+        width: i32,
+    ) -> i32;
+    fn append_grouped(
+        chain: &mut KernelChain,
+        weight: *const u8,
+        scale: *const u8,
+        input: *const f32,
+        output: *mut f32,
+        rows: i32,
+        columns: i32,
+        groups: i32,
+        batch: i32,
+        partitions: i32,
+        tensor_core_minimum: i32,
+        narrow_tile: i32,
+    ) -> i32;
+    fn append_quantization(
+        chain: &mut KernelChain,
+        source: *const f32,
+        result: *mut f32,
+        columns: i32,
+    ) -> i32;
+    fn append_rotation(
+        chain: &mut KernelChain,
+        values: *mut f32,
+        rotations: *const f32,
+        records: *const u64,
+        batch: i32,
+        heads: i32,
+        direction: f32,
+    ) -> i32;
+    fn attend_draft(query: *const f32, records: *const u64, output: *mut f32, layer: i32) -> i32;
+    fn attend_shared(
+        query: *const f32,
+        history: *const u64,
+        sink: *const f32,
+        result: *mut f32,
+        batch: i32,
+    ) -> i32;
+    fn begin_draft(
+        anchors: *const f32,
+        noise: *const f32,
+        metadata: *const u64,
+        tokens: *mut u32,
+        hidden: *mut f32,
+        inputs: *mut f32,
+        requests: i32,
+    ) -> i32;
+    fn cache_shared(
+        records: *const u64,
+        keys: *const f32,
+        compressed: *const f32,
+        history: *mut u64,
+        selected: *const i32,
+        batch: i32,
+        layer: i32,
+        ratio: i32,
+        source: i32,
+        write_compressed: i32,
+    ) -> i32;
+    fn capture_streams(hidden: *const f32, result: *mut f32, batch: i32, layer: i32) -> i32;
+    fn collapse_streams(
+        embedding: *const f32,
+        hidden: *mut f32,
+        coefficients: *const f32,
+        indices: *const i32,
+        output: *mut f32,
+        batch: i32,
+        rows: i32,
+        first: i32,
+        select_rows: i32,
+    ) -> i32;
+    fn combine_channels(
+        endpoints: *const u64,
+        result: *mut f32,
+        batch: i32,
+        partitions: i32,
+        rank: i32,
+    ) -> i32;
+    fn dispatch_draft(
+        inputs: *const f32,
+        logits: *const f32,
+        bias: *const f32,
+        experts: *const f32,
+        routes: *mut f32,
+        records: *mut u64,
+        indices: *mut i32,
+        routed: *mut u16,
+        shared: *mut f32,
+        batch: i32,
+    ) -> i32;
+    fn dispatch_experts(
+        routes: *const f32,
+        addresses: *const u64,
+        statistics: *mut i32,
+        batch: i32,
+        partitions: i32,
+        layer: i32,
+        experts: i32,
+        stride: i32,
+    ) -> i32;
+    fn distribute_channels(
+        inputs: *const f32,
+        endpoints: *const u64,
+        batch: i32,
+        partitions: i32,
+        rank: i32,
+    ) -> i32;
+    fn draft_confidence(
+        embedding: *const f32,
+        hidden: *const f32,
+        previous: *const u32,
+        weight: *const f32,
+        result: *mut u32,
+        requests: i32,
+    ) -> i32;
+    fn draft_convolution(
+        source: *const f32,
+        projection: *const f32,
+        weight: *const f32,
+        result: *mut f32,
+        side: i32,
+    ) -> i32;
+    fn draft_history(
+        records: *const u64,
+        history: *mut u64,
+        keys: *const f32,
+        layer: i32,
+        requests: i32,
+    ) -> i32;
+    fn expand_streams(
+        hidden: *mut f32,
+        coefficients: *const f32,
+        update: *const f32,
+        batch: i32,
+    ) -> i32;
+    fn flash_attention(
+        query: *const u16,
+        records: *const u64,
+        result: *mut u16,
+        spans: *const [i32; 2],
+        batch: i32,
+        groups: i32,
+        heads: i32,
+        layer: i32,
+        tiles: i32,
+        stream: Stream,
+    ) -> i32;
+    fn gate_expert(
+        gate: *const f32,
+        up: *const f32,
+        records: *const u64,
+        result: *mut f32,
+        assignments: i32,
+        shared: i32,
+    ) -> i32;
+    fn gather_embedding(
+        weight: *const u8,
+        inputs: *const i32,
+        previous: *const u32,
+        output: *mut f32,
+        format: i32,
+        batch: i32,
+        capacity: i32,
+        columns: i32,
+        vocabulary: i32,
+        stream: Stream,
+    ) -> i32;
+    fn inject_engram(
+        hidden: *mut f32,
+        projection: *const f32,
+        weights: *const f32,
+        batch: i32,
+    ) -> i32;
+    fn last_kernel() -> Handle;
+    fn markov_bias(
+        embedding: *const f32,
+        head: *const f32,
+        logits: *mut f32,
+        previous: *const u32,
+        requests: i32,
+    ) -> i32;
+    fn mix_coefficients(
+        norms: *const f32,
+        coefficients: *mut f32,
+        parameters: *const f32,
+        batch: i32,
+    ) -> i32;
+    fn mixing_squared_norm(hidden: *const f32, norms: *mut f32, batch: i32) -> i32;
+    fn normalize_projection(
+        values: *mut f32,
+        gain: *const f32,
+        batch: i32,
+        width: i32,
+    ) -> i32;
+    fn pool_projection(
+        pairs: *const u64,
+        records: *const u64,
+        result: *mut f32,
+        batch: i32,
+        source: i32,
+    ) -> i32;
+    fn prepare_heads(
+        query: *mut c_void,
+        key: *const c_void,
+        value: *const c_void,
+        weight: *const f32,
+        rotations: *const f32,
+        records: *const u64,
+        batch: i32,
+        heads: i32,
+        groups: i32,
+        width: i32,
+        layer: i32,
+        coefficients: i32,
+        epsilon: f32,
+        bias: i32,
+        half_precision: i32,
+        stream: Stream,
+    ) -> i32;
+    fn prepare_index_keys(
+        keys: *mut f32,
+        gain: *const f32,
+        rotations: *const f32,
+        records: *const u64,
+        batch: i32,
+        offset: i32,
+        source: i32,
+    ) -> i32;
+    fn prepare_index_queries(
+        queries: *mut f32,
+        weights: *mut f32,
+        rotations: *const f32,
+        records: *const u64,
+        batch: i32,
+    ) -> i32;
+    fn project(
+        weight: *const f32,
+        vector: *const f32,
+        result: *mut f32,
+        rows: i32,
+        columns: i32,
+        batch: i32,
+    ) -> i32;
+    fn project_grouped_float8(
+        weight: *const u8,
+        scale: *const u8,
+        input: *const f32,
+        output: *mut f32,
+        rows: i32,
+        columns: i32,
+        groups: i32,
+        batch: i32,
+        tensor_core_minimum: i32,
+    ) -> i32;
+    fn project_pair(
+        inputs: *const f32,
+        weights: *const f32,
+        gates: *const f32,
+        pairs: *const u64,
+        records: *const u64,
+        batch: i32,
+        source: i32,
+    ) -> i32;
+    fn project_routed(
+        records: *const u64,
+        input: *const c_void,
+        output: *mut f32,
+        part: i32,
+        assignments: i32,
+        batch: i32,
+    ) -> i32;
+    fn project_vocabulary(
+        weight: *const f32,
+        input: *const f32,
+        output: *mut f32,
+        batch: i32,
+    ) -> i32;
+    fn quantize_vector(source: *const f32, result: *mut f32, columns: i32) -> i32;
+    fn record_kernels(graph: Handle, previous: Handle);
+    fn residual_normalization(
+        hidden: *mut f32,
+        residual: *const f32,
+        weight: *const f32,
+        records: *const u64,
+        output: *mut c_void,
+        batch: i32,
+        columns: i32,
+        epsilon: f32,
+        accumulate: i32,
+        select_rows: i32,
+        half_precision: i32,
+        stream: Stream,
+    ) -> i32;
+    fn resolve_projection(format: i32, rows: i32, columns: i32, length: *mut usize) -> *const Precision;
+    fn resolve_paged_attention(
+        width: i32,
+        page_rows: i32,
+        half_precision: i32,
+    ) -> Option<Attention>;
+    fn rotate_heads(
+        values: *mut f32,
+        rotations: *const f32,
+        records: *const u64,
+        batch: i32,
+        heads: i32,
+        direction: f32,
+        offset: i32,
+    ) -> i32;
+    fn route_experts(
+        logits: *const f32,
+        bias: *const f32,
+        result: *mut f32,
+        batch: i32,
+        scale: f32,
+    ) -> i32;
+    fn sample_token(
+        logits: *mut f32,
+        vocabulary: i32,
+        occurrences: *const [u32; 2],
+        distinct: i32,
+        repetition: f32,
+        presence: f32,
+        frequency: f32,
+        allowed: *const u64,
+        constrained: i32,
+        count: i32,
+        limit: i32,
+        temperature: f32,
+        cutoff: f64,
+        mass: f64,
+        uniform: f64,
+        keys: *mut u64,
+        sorted: *mut u64,
+        cumulative: *mut f64,
+        result: *mut u32,
+        storage: *mut u8,
+        bytes: usize,
+    ) -> i32;
+    fn sampling_storage(vocabulary: i32, bytes: *mut usize) -> i32;
+    fn select_greedy_stream(
+        logits: *const f32,
+        selected: *mut u32,
+        tokens: *mut u32,
+        scored: i32,
+        vocabulary: i32,
+        stream: Stream,
+    ) -> i32;
+    fn select_greedy_tokens(
+        logits: *const f32,
+        tokens: *mut u32,
+        scored: i32,
+        vocabulary: i32,
+    ) -> i32;
+    fn select_index_history(
+        records: *const u64,
+        queries: *const f32,
+        weights: *const f32,
+        scores: *mut f32,
+        candidates: *mut i32,
+        selected: *mut i32,
+        batch: i32,
+        ratio: i32,
+        source: i32,
+        write_candidates: i32,
+        extent: i32,
+    ) -> i32;
+    fn set_reduction_order(ordered: i32);
+    fn share_device_mapping(
+        address: *const f32,
+        bytes: usize,
+        peers: *const i32,
+        count: i32,
+    ) -> i32;
+    fn silu_multiply(
+        gate: *mut c_void,
+        up: *const c_void,
+        columns: i32,
+        half_precision: i32,
+        stream: Stream,
+    ) -> i32;
+    fn store_draft_keys(keys: *const f32, records: *const u64, batch: i32, layer: i32) -> i32;
+    fn sum_experts(
+        partial: *const f32,
+        indices: *const i32,
+        result: *mut f32,
+        assignments: i32,
+        batch: i32,
+        shared: i32,
+    ) -> i32;
+}

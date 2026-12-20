@@ -1,6 +1,5 @@
 import tilelang.language as language
-from quantization import decode_float4_e2m1
-from float8 import projection_float8
+from rwkernel.common.quantization import decode_float4_e2m1
 
 rows = language.dynamic("rows")
 columns = language.dynamic("columns")
@@ -295,9 +294,7 @@ def dispatch_experts(
             statistics[rank, 1] = samples[0]
 
 
-narrow_projections = [projection_float8(tile, 1, unroll).with_attr("global_symbol", f"project_narrow_{tile}")
-                      for tile, unroll in [(1, 32), (4, 16), (8, 32)]]
-expert_functions = [*[projection_float8(tile) for tile in range(1, 10)], *narrow_projections, routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, gated_activation, routing(384, 6, "route_experts"), dispatch_experts, distribute_experts, combine_experts]
+expert_functions = [routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, gated_activation, routing(384, 6, "route_experts"), dispatch_experts, distribute_experts, combine_experts]
 
 
 expert_launches = """
@@ -366,7 +363,7 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
                    : tile == 4 ? reinterpret_cast<const void*>(project_narrow_4_kernel)
                                : reinterpret_cast<const void*>(project_narrow_8_kernel);
         }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if RWKERNEL_BFLOAT16
         if (minimum && remaining >= minimum) {
             tile = remaining >= 32 ? 32 : remaining >= 16 ? 16 : 8;
             kernel = tile == 32 ? reinterpret_cast<const void*>(project_float8_tensor_core_32_kernel)

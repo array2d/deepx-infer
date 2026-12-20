@@ -88,16 +88,7 @@ fn record(history: &DraftHistory, position: usize) -> [u64; 3] {
     [history.pages.table(), (position % ROWS) as u64, 0]
 }
 
-unsafe extern "C" {
-    fn draft_convolution(
-        source: *const f32,
-        projection: *const f32,
-        weight: *const f32,
-        result: *mut f32,
-        side: i32,
-    ) -> i32;
-    fn attend_draft(query: *const f32, records: *const u64, output: *mut f32, layer: i32) -> i32;
-}
+use crate::rwkernel::{attend_draft, draft_convolution};
 
 struct Convolution {
     kernel: DeviceBuffer,

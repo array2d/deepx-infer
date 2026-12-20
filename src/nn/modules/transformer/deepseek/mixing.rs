@@ -13,38 +13,9 @@ use anyhow::Result;
 
 const COEFFICIENTS: usize = 24;
 
-unsafe extern "C" {
-    fn collapse_streams(
-        embedding: *const f32,
-        hidden: *mut f32,
-        coefficients: *const f32,
-        indices: *const i32,
-        output: *mut f32,
-        batch: i32,
-        rows: i32,
-        first: i32,
-        select_rows: i32,
-    ) -> i32;
-    fn mixing_squared_norm(hidden: *const f32, norms: *mut f32, batch: i32) -> i32;
-    fn mix_coefficients(
-        norms: *const f32,
-        coefficients: *mut f32,
-        parameters: *const f32,
-        batch: i32,
-    ) -> i32;
-    fn expand_streams(
-        hidden: *mut f32,
-        coefficients: *const f32,
-        update: *const f32,
-        batch: i32,
-    ) -> i32;
-    fn inject_engram(
-        hidden: *mut f32,
-        projection: *const f32,
-        weights: *const f32,
-        batch: i32,
-    ) -> i32;
-}
+use crate::rwkernel::{
+    collapse_streams, expand_streams, inject_engram, mix_coefficients, mixing_squared_norm,
+};
 
 pub(super) struct Streams<Parameter = DeviceBuffer> {
     pub(super) hidden: DeviceBuffer,

@@ -11,34 +11,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 
-unsafe extern "C" {
-    pub(super) fn quantize_vector(source: *const f32, result: *mut f32, columns: i32) -> i32;
-    fn project_routed(
-        records: *const u64,
-        input: *const std::ffi::c_void,
-        output: *mut f32,
-        part: i32,
-        assignments: i32,
-        batch: i32,
-    ) -> i32;
-    fn gate_expert(
-        gate: *const f32,
-        up: *const f32,
-        records: *const u64,
-        result: *mut f32,
-        assignments: i32,
-        shared: i32,
-    ) -> i32;
-    fn sum_experts(
-        partial: *const f32,
-        indices: *const i32,
-        result: *mut f32,
-        assignments: i32,
-        batch: i32,
-        shared: i32,
-    ) -> i32;
-
-}
+pub(super) use crate::rwkernel::quantize_vector;
+use crate::rwkernel::{gate_expert, project_routed, sum_experts};
 
 pub(super) struct ExpertWorkspace {
     device: i32,

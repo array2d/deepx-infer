@@ -1,3 +1,4 @@
+from kernel_library import kernel_library
 import argparse
 import ctypes
 import json
@@ -59,7 +60,7 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--ordered", action="store_true")
     arguments = parser.parse_args()
-    binaries = [ctypes.CDLL(str(file.resolve())) for file in [arguments.baseline, Path("target/libinference.so")]]
+    binaries = [ctypes.CDLL(str(file.resolve())) for file in [arguments.baseline, kernel_library()]]
     binaries[1].mixing_squared_norm.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
     for binary in binaries:
         binary.set_reduction_order.restype = None

@@ -1,3 +1,4 @@
+from kernel_library import kernel_library
 import argparse
 import ctypes
 from functools import partial
@@ -64,7 +65,7 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     arguments = parser.parse_args()
     torch.manual_seed(33451)
-    libraries = [ctypes.CDLL(str(path.resolve())) for path in (arguments.baseline, Path("target/libinference.so"))]
+    libraries = [ctypes.CDLL(str(path.resolve())) for path in (arguments.baseline, kernel_library())]
     packed = torch.randint(0, 256, (4, 1048576, 68), dtype=torch.uint8, device="cuda")
     packed[:, :, 64:].random_(110, 136)
     addresses = [segment.data_ptr() for segment in packed.flatten(0, 1).split(32768)]

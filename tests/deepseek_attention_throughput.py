@@ -1,3 +1,4 @@
+from kernel_library import kernel_library
 import argparse
 import ctypes
 from pathlib import Path
@@ -62,7 +63,7 @@ if __name__ == "__main__":
         with torch.cuda.device(device):
             assert torch.cuda.can_device_access_peer(device, 0)
             assert runtime.cudaDeviceEnablePeerAccess(0, 0) == 0
-    libraries = [ctypes.CDLL(str(path.resolve())) for path in (arguments.baseline, Path("target/libinference.so"))]
+    libraries = [ctypes.CDLL(str(path.resolve())) for path in (arguments.baseline, kernel_library())]
     for mode in (0, 1):
         for start in range(1, 641, 32):
             compare(libraries, devices, range(start, start + 32), mode, "boundary")

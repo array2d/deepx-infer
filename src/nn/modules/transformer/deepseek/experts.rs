@@ -110,39 +110,7 @@ pub struct Route {
     pub coefficient: f32,
 }
 
-unsafe extern "C" {
-    fn distribute_channels(
-        inputs: *const f32,
-        endpoints: *const u64,
-        batch: i32,
-        partitions: i32,
-        rank: i32,
-    ) -> i32;
-    fn combine_channels(
-        endpoints: *const u64,
-        result: *mut f32,
-        batch: i32,
-        partitions: i32,
-        rank: i32,
-    ) -> i32;
-    fn dispatch_experts(
-        routes: *const f32,
-        addresses: *const u64,
-        statistics: *mut i32,
-        batch: i32,
-        partitions: i32,
-        layer: i32,
-        experts: i32,
-        stride: i32,
-    ) -> i32;
-    fn route_experts(
-        logits: *const f32,
-        bias: *const f32,
-        result: *mut f32,
-        batch: i32,
-        scale: f32,
-    ) -> i32;
-}
+use crate::rwkernel::{combine_channels, dispatch_experts, distribute_channels, route_experts};
 
 fn read_routes(output: &DeviceBuffer, batch: usize) -> Result<Vec<Route>> {
     output

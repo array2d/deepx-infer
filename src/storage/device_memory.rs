@@ -14,13 +14,8 @@ struct Mapping {
     length: u64,
 }
 
+use crate::rwkernel::share_device_mapping;
 unsafe extern "C" {
-    fn share_device_mapping(
-        address: *const f32,
-        bytes: usize,
-        peers: *const i32,
-        count: i32,
-    ) -> i32;
     fn kvspaceDeviceAllocate(length: u64, mapping: *mut *mut Mapping) -> c_int;
     fn kvspaceDevicePublish(
         store: *mut c_void,

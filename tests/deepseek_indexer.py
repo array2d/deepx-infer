@@ -1,3 +1,4 @@
+from kernel_library import kernel_library
 import ctypes
 from pathlib import Path
 
@@ -205,7 +206,7 @@ def segments(library):
 if __name__ == "__main__":
     torch.manual_seed(398)
     torch.backends.cuda.matmul.allow_tf32 = False
-    library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
+    library = ctypes.CDLL(str(kernel_library().resolve()))
     projections(library)
     selection(library)
     segments(library)

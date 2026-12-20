@@ -3,32 +3,7 @@ use crate::storage::cuda_memory::{DeviceBuffer, check};
 use anyhow::{Result, ensure};
 use rand::Rng;
 
-unsafe extern "C" {
-    fn sampling_storage(vocabulary: i32, bytes: *mut usize) -> i32;
-    fn sample_token(
-        logits: *mut f32,
-        vocabulary: i32,
-        occurrences: *const [u32; 2],
-        distinct: i32,
-        repetition: f32,
-        presence: f32,
-        frequency: f32,
-        allowed: *const u64,
-        constrained: i32,
-        count: i32,
-        limit: i32,
-        temperature: f32,
-        cutoff: f64,
-        mass: f64,
-        uniform: f64,
-        keys: *mut u64,
-        sorted: *mut u64,
-        cumulative: *mut f64,
-        result: *mut u32,
-        storage: *mut u8,
-        bytes: usize,
-    ) -> i32;
-}
+use crate::rwkernel::{sample_token, sampling_storage};
 
 pub struct DeviceSampling {
     occurrences: DeviceBuffer<[u32; 2]>,

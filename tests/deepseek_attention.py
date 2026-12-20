@@ -1,3 +1,4 @@
+from kernel_library import kernel_library
 import argparse
 import ctypes
 from pathlib import Path
@@ -114,7 +115,7 @@ def main():
     baseline = parser.parse_args().baseline
     torch.manual_seed(257)
     torch.backends.cuda.matmul.allow_tf32 = False
-    library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
+    library = ctypes.CDLL(str(kernel_library().resolve()))
     cache = library.cache_shared
     cache.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5
     append = library.append_attention

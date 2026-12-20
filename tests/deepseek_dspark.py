@@ -1,3 +1,4 @@
+from kernel_library import kernel_library
 import argparse
 import ctypes
 import json
@@ -42,7 +43,7 @@ def kernels(checkpoint, requests):
     import torch
     from deepseek_indexer import kernel
     torch.manual_seed(408)
-    library = ctypes.CDLL(str(Path("target/libinference.so").resolve()))
+    library = ctypes.CDLL(str(kernel_library().resolve()))
     rows = 5 * requests
     dispatch = kernel(library, "dispatch_draft", 9, 1)
     inputs = torch.randn((rows, 5120), device="cuda")

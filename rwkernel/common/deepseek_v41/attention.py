@@ -1,8 +1,8 @@
 import tilelang.language as language
-from decoder import page_rows
-from deepseek_mixing import squared_norm
-from experts import quantized_lane
-from quantization import decode_float4_e2m1
+from rwkernel.common.layout import page_rows
+from .mixing import squared_norm
+from .experts import quantized_lane
+from rwkernel.common.quantization import decode_float4_e2m1
 
 batch = language.dynamic("batch")
 heads = language.dynamic("heads")
