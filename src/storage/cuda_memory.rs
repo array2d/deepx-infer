@@ -182,7 +182,7 @@ pub(crate) unsafe fn upload<T>(destination: *mut T, source: &[T]) -> Result<()> 
 }
 
 pub(super) unsafe fn upload_layers(
-    destination: *mut f32,
+    destination: *mut u8,
     pitch: usize,
     source: &[u8],
     width: usize,
@@ -359,17 +359,15 @@ pub(crate) fn download_bytes(mapping: &super::DeviceMapping, destination: &mut [
 #[track_caller]
 pub(crate) fn download_layers_into(
     page: &super::DeviceMapping,
-    stride: usize,
+    row_bytes: usize,
     start: usize,
     layers: usize,
     destination: &mut [u8],
 ) -> Result<()> {
     let pitch = page.bytes() / layers;
-    let offset = start * stride * size_of::<f32>();
+    let offset = start * row_bytes;
     ensure!(
-        destination
-            .len()
-            .is_multiple_of(layers * stride * size_of::<f32>())
+        destination.len().is_multiple_of(layers * row_bytes)
             && offset + destination.len() / layers <= pitch,
         "cache page range"
     );
@@ -388,15 +386,15 @@ pub(crate) fn download_layers_into(
 #[track_caller]
 pub(crate) fn download_page_rows(
     page: &super::DeviceMapping,
-    stride: usize,
+    row_bytes: usize,
     start: usize,
     count: usize,
     layers: usize,
     destination: &mut [u8],
 ) -> Result<()> {
     let pitch = page.bytes() / layers;
-    let offset = start * stride * size_of::<f32>();
-    let width = count * stride * size_of::<f32>();
+    let offset = start * row_bytes;
+    let width = count * row_bytes;
     ensure!(
         destination.len() == page.bytes() && offset + width <= pitch,
         "cache page range"
@@ -421,11 +419,11 @@ pub(crate) fn download_layers(
     start: usize,
     count: usize,
     layers: usize,
-) -> Result<Vec<f32>> {
-    let mut values = vec![0.; layers * count * stride];
+) -> Result<Vec<u16>> {
+    let mut values = vec![0u16; layers * count * stride];
     download_layers_into(
         page,
-        stride,
+        stride * size_of::<u16>(),
         start,
         layers,
         bytemuck::cast_slice_mut(&mut values),
@@ -446,7 +444,7 @@ mod tests {
         let _step = Readback::RejectInference.enter();
         assert!(source.download(4).is_err());
         assert!(download_bytes(&page, &mut destination).is_err());
-        assert!(download_layers_into(&page, 1, 1, 2, &mut destination).is_err());
+        assert!(download_layers_into(&page, 4, 1, 2, &mut destination).is_err());
         assert_eq!(destination, [0; 16]);
         {
             let _checkpoint = Readback::Checkpoint.enter();

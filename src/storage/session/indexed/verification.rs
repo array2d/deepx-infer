@@ -61,14 +61,16 @@ fn fill(session: &mut Session, start: usize, end: usize) -> Result<()> {
             let offset = first % SEGMENT_ROWS;
             let stop = length.min(first + SEGMENT_ROWS - offset);
             let segment = &mut indexed.sources[source][first / SEGMENT_ROWS];
-            let mut values = vec![0.; (stop - first) * WIDTH];
+            let mut values = vec![0u16; (stop - first) * WIDTH];
             for (row, value) in (first..stop).zip(values.as_chunks_mut::<WIDTH>().0) {
-                value.fill(signal(layer, row));
+                value.fill(Float16E8M7::from_f32(signal(layer, row)).to_bits());
             }
             let keys: Vec<_> = (first..stop)
                 .map(|row| encode_key(&expand(features(layer, row))))
                 .collect();
-            segment.compressed.upload(offset * WIDTH, &values)?;
+            segment
+                .compressed
+                .upload_bytes(offset * COMPRESSED_ROW_BYTES, bytemuck::cast_slice(&values))?;
             segment
                 .index
                 .upload_bytes(offset * KEY_BYTES, keys.as_flattened())?;
@@ -92,9 +94,15 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
         fill(session, CONTEXT - 1, CONTEXT)?;
         for (page, mapping) in session.history.pages.iter_mut().enumerate() {
             let values: Vec<_> = (0..LAYERS * PAGE_ROWS)
-                .flat_map(|row| [window_value(request, page * PAGE_ROWS + row % PAGE_ROWS); WIDTH])
+                .flat_map(|row| {
+                    [Float16E8M7::from_f32(window_value(
+                        request,
+                        page * PAGE_ROWS + row % PAGE_ROWS,
+                    ))
+                    .to_bits(); WIDTH]
+                })
                 .collect();
-            mapping.upload(0, &values)?;
+            mapping.upload_bytes(0, bytemuck::cast_slice(&values))?;
         }
     }
     let mut records = DeviceBuffer::new(batch * 2)?;
@@ -308,7 +316,11 @@ fn million_token_page_addresses_across_processes() -> Result<()> {
                 count,
                 LAYERS,
             )?;
-            assert!(restored.iter().all(|&value| value == 7.));
+            assert!(
+                restored
+                    .iter()
+                    .all(|&value| value == Float16E8M7::from_f32(7.).to_bits())
+            );
         }
         println!(
             "reopened position={} mappings={}",
@@ -346,7 +358,13 @@ fn million_token_page_addresses_across_processes() -> Result<()> {
     fill(&mut writer, 0, CONTEXT - 1)?;
     writer.advance_device(&[3]);
     for mapping in &mut writer.history.pages {
-        mapping.upload(0, &vec![7.; PAGE_ROWS * WIDTH * LAYERS])?;
+        mapping.upload_bytes(
+            0,
+            bytemuck::cast_slice(&vec![
+                Float16E8M7::from_f32(7.).to_bits();
+                PAGE_ROWS * WIDTH * LAYERS
+            ]),
+        )?;
     }
     writer
         .paired

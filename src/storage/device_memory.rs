@@ -51,10 +51,10 @@ impl DeviceMapping {
         }))
     }
 
-    pub(crate) fn cache_page(pool: Option<&PagePool>, elements: usize) -> Result<Self> {
+    pub(crate) fn cache_page(pool: Option<&PagePool>, bytes: usize) -> Result<Self> {
         match pool.and_then(|pool| pool.borrow_mut().pop()) {
             Some(mapping) => Ok(mapping),
-            None => Self::allocate(elements),
+            None => Self::allocate_bytes(bytes),
         }
     }
 
@@ -127,23 +127,23 @@ impl DeviceMapping {
     pub(super) fn upload_page_rows(
         &mut self,
         source: &[u8],
-        stride: usize,
+        row_bytes: usize,
         start: usize,
         rows: usize,
         layers: usize,
     ) -> Result<()> {
         let pitch = self.bytes() / layers;
         ensure!(
-            (start + rows) * stride * size_of::<f32>() <= pitch,
+            (start + rows) * row_bytes <= pitch,
             "cache upload exceeds page"
         );
         Rc::get_mut(&mut self.0).expect("sealed prefix is immutable");
         unsafe {
             super::cuda_memory::upload_layers(
-                self.address().add(start * stride),
+                self.address().cast::<u8>().add(start * row_bytes),
                 pitch,
                 source,
-                stride * rows * size_of::<f32>(),
+                row_bytes * rows,
                 layers,
             )
         }

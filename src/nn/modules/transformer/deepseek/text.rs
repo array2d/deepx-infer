@@ -281,12 +281,11 @@ impl TransformerDecoder for Decoder {
             } else {
                 Layout {
                     layers: LAYERS + SOURCES.len(),
-                    stride: super::attention::HEAD,
-                    element: crate::storage::session::CacheElement::Float32E8M23,
                     restoration: Restoration::Checkpoint {
                         resident_rows: CONTEXT,
                         paired_width: super::attention::PAIRED_WIDTH,
                     },
+                    ..Layout::DEEPSEEK_INDEXED
                 }
             },
             template: Template::DeepSeekV41,

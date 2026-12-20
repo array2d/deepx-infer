@@ -431,8 +431,8 @@ mod tests {
     fn indexed_reservation_rounds_each_mapping_separately() -> Result<()> {
         let granularity = 2 * 1024 * 1024;
         let metadata = 64 * 3072 * size_of::<f32>() + 260 * size_of::<u64>();
-        let window = 10 * granularity;
-        let limit = 80 * 34 * granularity + window + metadata;
+        let window = 2 * 3 * granularity;
+        let limit = 80 * 18 * granularity + window + metadata;
         let budget = CacheBudget {
             layout: Layout::DEEPSEEK_INDEXED,
             granularity,

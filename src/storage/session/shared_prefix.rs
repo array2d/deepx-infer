@@ -13,6 +13,12 @@ pub(super) fn directory(hash: &PageHash) -> String {
     path
 }
 
+impl super::Layout {
+    pub(super) fn checkpoint_root(self) -> PageHash {
+        Sha256::digest(self.page_type()).into()
+    }
+}
+
 fn chain(parent: PageHash, tokens: &[u32]) -> impl Iterator<Item = (PageHash, &[u32; PAGE_ROWS])> {
     tokens
         .as_chunks::<PAGE_ROWS>()
@@ -153,7 +159,14 @@ impl SessionLock {
         if tokens.len() / PAGE_ROWS == start {
             return Ok(0);
         }
-        let parent = shared.last().copied().unwrap_or([0; 32]);
+        let parent = shared
+            .last()
+            .copied()
+            .unwrap_or_else(|| match layout.restoration {
+                Restoration::CommonPrefix => [0; 32],
+                Restoration::Checkpoint { .. } => layout.checkpoint_root(),
+                Restoration::Indexed { .. } => unreachable!(),
+            });
         let blocks = &tokens[start * PAGE_ROWS..];
         let mut next = shared.to_vec();
         next.extend(chain(parent, blocks).map(|(hash, _)| hash));
@@ -271,6 +284,42 @@ mod tests {
             release(&mut first, name)?;
         }
         assert_eq!(second.resolve(path)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_prefixes_separate_storage_types() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let layout = Layout {
+            restoration: Restoration::Checkpoint {
+                paired_width: 0,
+                resident_rows: 256,
+            },
+            stride: 512,
+            ..LAYOUT
+        };
+        let compact = Layout {
+            element: super::super::CacheElement::Float16E8M7,
+            ..layout
+        };
+        let tokens = [7; PAGE_ROWS + 1];
+        for (name, format) in [("wide", layout), ("compact", compact)] {
+            let mut session =
+                Session::start(&mut store, name, &tokens, tokens.len(), format, true)?;
+            session.history.pages[0].upload_bytes(0, &vec![0; format.page_bytes(1)])?;
+            session.advance_device(&tokens[..PAGE_ROWS]);
+            assert_eq!(session.commit(&mut store)?.published_pages, 1);
+        }
+        assert_eq!(store.children("/prefixes/")?.len(), 2);
+        assert!(Session::start(&mut store, "wide", &tokens, tokens.len(), compact, true).is_err());
+        for (name, format) in [("wide", layout), ("compact", compact)] {
+            let session = Session::start(&mut store, name, &tokens, tokens.len(), format, true)?;
+            assert_eq!(session.position(), PAGE_ROWS);
+            assert_eq!(session.history.pages[0].bytes(), format.page_bytes(1));
+            assert_eq!(session.activity.device_page_hits, 1);
+            session.commit(&mut store)?;
+        }
         Ok(())
     }
 

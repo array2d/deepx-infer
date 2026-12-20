@@ -79,7 +79,7 @@ fn draft_history(start: usize, layers: usize, target_pages: usize) -> Result<Dra
         .map(|_| DeviceMapping::allocate(layers * PAGE_ROWS * 2048))
         .collect::<Result<_>>()?;
     Ok(DraftHistory {
-        pages: DeviceHistory::new(pages, layers, 2048)?,
+        pages: DeviceHistory::new(pages, layers, 2048 * size_of::<f32>())?,
         ready_at: start,
     })
 }

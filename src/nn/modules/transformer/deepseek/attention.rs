@@ -437,7 +437,7 @@ mod tests {
         let layout = Layout {
             layers: 1,
             stride: HEAD,
-            element: crate::storage::session::CacheElement::Float32E8M23,
+            element: crate::storage::session::CacheElement::Float16E8M7,
             restoration: Restoration::Checkpoint {
                 resident_rows: CONTEXT,
                 paired_width: PAIRED_WIDTH,
@@ -485,7 +485,7 @@ mod tests {
         let result = output.download(HEAD * 3)?;
         assert_eq!(result[..HEAD], [0.; HEAD]);
         assert_eq!(result[HEAD..2 * HEAD], [3.; HEAD]);
-        session.history.upload(0, 0, &[0.; HEAD])?;
+        session.history.pages[0].upload_bytes(0, &[0; HEAD * size_of::<half::bf16>()])?;
         session.begin_verification();
         session.advance_device(&[12, 13, 14]);
         session.accept(1);

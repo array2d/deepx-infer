@@ -20,13 +20,13 @@ const SEGMENTS: usize = 32;
 const WINDOW_PAGES: usize = 2;
 pub(super) const WINDOW: usize = PAGE_ROWS * WINDOW_PAGES;
 const TABLE_SIZE: usize = WINDOW_PAGES + SOURCES.len() * SEGMENTS * 2;
-const COMPRESSED_ROW_BYTES: usize = WIDTH * size_of::<f32>();
+const COMPRESSED_ROW_BYTES: usize = Layout::DEEPSEEK_INDEXED.row_bytes();
 
 impl Layout {
     pub(crate) const DEEPSEEK_INDEXED: Self = Self {
         layers: LAYERS,
         stride: WIDTH,
-        element: crate::storage::session::CacheElement::Float32E8M23,
+        element: crate::storage::session::CacheElement::Float16E8M7,
         restoration: Restoration::Indexed {
             paired_width: PAIRED_WIDTH,
         },
@@ -64,7 +64,7 @@ fn objects(rows: usize) -> [(&'static str, usize, String); 2] {
         (
             "compressed",
             rows * COMPRESSED_ROW_BYTES,
-            format!("[{rows},{WIDTH}]float32"),
+            format!("[{rows},{WIDTH}]bfloat16"),
         ),
         (
             "index",
@@ -82,7 +82,7 @@ struct Segment {
 impl Segment {
     fn allocate(rows: usize) -> Result<Self> {
         Ok(Self {
-            compressed: DeviceMapping::allocate(rows * WIDTH)?,
+            compressed: DeviceMapping::allocate_bytes(rows * COMPRESSED_ROW_BYTES)?,
             index: DeviceMapping::allocate_bytes(rows * KEY_BYTES)?,
         })
     }
@@ -159,7 +159,7 @@ pub(super) struct IndexedHistory {
     shared: Vec<PageHash>,
 }
 
-fn window(position: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+pub(super) fn window(position: usize) -> impl Iterator<Item = (usize, usize, usize)> {
     let start = position.saturating_sub(PAGE_ROWS);
     (start / PAGE_ROWS..position.div_ceil(PAGE_ROWS))
         .enumerate()
@@ -209,7 +209,7 @@ impl IndexedHistory {
         for (piece, start, count) in window(position) {
             let path = format!("{}/window/{piece}", lock.cache);
             ensure!(
-                store.langtype(&path)? == format!("[{LAYERS},{count},{WIDTH}]float32"),
+                store.langtype(&path)? == Layout::DEEPSEEK_INDEXED.rows_type(count),
                 "window shape"
             );
             let data = store.read(&path)?;
@@ -219,7 +219,7 @@ impl IndexedHistory {
             );
             history.pages[start / PAGE_ROWS].upload_page_rows(
                 data,
-                WIDTH,
+                COMPRESSED_ROW_BYTES,
                 start % PAGE_ROWS,
                 count,
                 LAYERS,
@@ -288,7 +288,12 @@ impl IndexedHistory {
             let start = self.shared.len() * SEGMENT_ROWS;
             let block = &tokens[start..start + SEGMENT_ROWS];
             let mut digest = Sha256::new();
-            digest.update(self.shared.last().copied().unwrap_or([0; 32]));
+            digest.update(
+                self.shared
+                    .last()
+                    .copied()
+                    .unwrap_or_else(|| Layout::DEEPSEEK_INDEXED.checkpoint_root()),
+            );
             digest.update(bytemuck::cast_slice::<_, u8>(block));
             let hash = digest.finalize().into();
             let root = directory(&hash);
@@ -330,12 +335,12 @@ impl IndexedHistory {
         for (piece, start, count) in window(position) {
             let bytes = store.allocate_typed(
                 &format!("{root}/window/{piece}"),
-                LAYERS * count * WIDTH * size_of::<f32>(),
-                &format!("[{LAYERS},{count},{WIDTH}]float32"),
+                LAYERS * count * COMPRESSED_ROW_BYTES,
+                &Layout::DEEPSEEK_INDEXED.rows_type(count),
             )?;
             download_layers_into(
                 &history.pages[start / PAGE_ROWS],
-                WIDTH,
+                COMPRESSED_ROW_BYTES,
                 start % PAGE_ROWS,
                 LAYERS,
                 bytes,
@@ -370,13 +375,13 @@ mod tests {
         let capacity = SEGMENT_ROWS * 2 + 1;
         let initial = unallocated_segments(capacity, granularity, [0; 4]);
         let partial = unallocated_segments(capacity, granularity, [1; 4]);
-        assert_eq!(initial - partial, 4 * 34 * granularity);
-        assert_eq!(partial, 36 * granularity);
+        assert_eq!(initial - partial, 4 * 18 * granularity);
+        assert_eq!(partial, 20 * granularity);
         assert_eq!(unallocated_segments(capacity, granularity, [1, 1, 1, 3]), 0);
     }
 
     #[test]
-    #[ignore = "requires six GiB of free device memory"]
+    #[ignore = "requires three GiB of free device memory"]
     fn million_token_history_is_allocated_by_segment() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
@@ -405,10 +410,10 @@ mod tests {
                 bytes += segment.compressed.bytes() + segment.index.bytes();
             }
         }
-        assert_eq!(bytes, 5_546_967_040);
+        assert_eq!(bytes, 2_862_612_480);
         let window: usize = request.history.pages.iter().map(DeviceMapping::bytes).sum();
         let pairs = request.paired.as_ref().unwrap().0.size * 4;
-        assert_eq!((window, pairs), (20 * 1024 * 1024, 64 * 3072 * 4));
+        assert_eq!((window, pairs), (10 * 1024 * 1024, 64 * 3072 * 4));
         let tables = (history.addresses.size + request.history.capacity()) * size_of::<u64>();
         assert_eq!(
             LAYOUT.cache_bytes(limit, 1),
@@ -437,15 +442,20 @@ mod tests {
             segment
                 .index
                 .upload_bytes(0, &vec![source as u8 + 1; count * KEY_BYTES])?;
-            segment
-                .compressed
-                .upload(0, &vec![source as f32 + 1.; count * WIDTH])?;
+            segment.compressed.upload_bytes(
+                0,
+                bytemuck::cast_slice(&vec![
+                    half::bf16::from_f32(source as f32 + 1.).to_bits();
+                    count * WIDTH
+                ]),
+            )?;
         }
         for (number, page) in session.history.pages.iter_mut().enumerate() {
-            let rows: Vec<_> = (0..page.elements())
-                .map(|index| (number * page.elements() + index) as f32)
+            let elements = page.bytes() / size_of::<u16>();
+            let rows: Vec<_> = (0..elements)
+                .map(|index| ((number * elements + index) % 32749) as u16)
                 .collect();
-            page.upload(0, &rows)?;
+            page.upload_bytes(0, bytemuck::cast_slice(&rows))?;
         }
         session.paired.as_mut().unwrap().0.upload(0, &[8.; 3072])?;
         session.advance_device(&[7; 9]);
@@ -458,6 +468,13 @@ mod tests {
         assert_eq!(
             store.read("/sessions/original/cache/index/20/0")?.len(),
             1025 * KEY_BYTES
+        );
+        let compressed = "/sessions/original/cache/compressed/2/0";
+        assert_eq!(store.langtype(compressed)?, "[512,512]bfloat16");
+        assert_eq!(store.read(compressed)?.len(), 512 * 1024);
+        assert_eq!(
+            store.langtype("/sessions/original/cache/window/0")?,
+            "[40,127,512]bfloat16"
         );
         fork(&mut store, "original", "copy")?;
         release(&mut store, "original")?;
@@ -481,7 +498,7 @@ mod tests {
                     values
                         .iter()
                         .enumerate()
-                        .all(|(index, &value)| value == (offset + index) as f32),
+                        .all(|(index, &value)| value == ((offset + index) % 32749) as u16),
                     "window piece {piece} layer {layer}"
                 );
             }
@@ -515,19 +532,19 @@ mod tests {
                 restored,
                 PAGE_ROWS * LAYERS * COMPRESSED_ROW_BYTES + if live { 0 } else { sealed }
             );
-            let mut window = [0; 4];
+            let mut window = [0; 2];
             download_bytes(&copy.history.pages[1], &mut window)?;
-            assert_eq!(f32::from_ne_bytes(window), 7.);
+            assert_eq!(half::bf16::from_ne_bytes(window).to_f32(), 7.);
             println!("shared mappings {hits}, restored bytes {restored}");
             for (source, segments) in copy.indexed.as_ref().unwrap().sources.iter().enumerate() {
                 for (number, segment) in segments.iter().take(2 / ratio(source)).enumerate() {
                     let mut data = [0; KEY_BYTES];
                     download_bytes(&segment.index, &mut data)?;
                     assert_eq!(data, [1 + (source * 2 + number) as u8; KEY_BYTES]);
-                    let mut values = [0u8; 4];
+                    let mut values = [0u8; 2];
                     download_bytes(&segment.compressed, &mut values)?;
                     assert_eq!(
-                        f32::from_ne_bytes(values),
+                        half::bf16::from_ne_bytes(values).to_f32(),
                         1. + (source * 2 + number) as f32
                     );
                 }
@@ -558,13 +575,20 @@ mod tests {
                     0,
                     &vec![1 + (source * 2 + number) as u8; SEGMENT_ROWS * KEY_BYTES],
                 )?;
-                segment.compressed.upload(
+                let value = half::bf16::from_f32(1. + (source * 2 + number) as f32);
+                segment.compressed.upload_bytes(
                     0,
-                    &vec![1. + (source * 2 + number) as f32; SEGMENT_ROWS * WIDTH],
+                    bytemuck::cast_slice(&vec![value.to_bits(); SEGMENT_ROWS * WIDTH]),
                 )?;
             }
         }
-        session.history.pages[1].upload(0, &vec![7.; PAGE_ROWS * WIDTH * LAYERS])?;
+        session.history.pages[1].upload_bytes(
+            0,
+            bytemuck::cast_slice(&vec![
+                half::bf16::from_f32(7.).to_bits();
+                PAGE_ROWS * WIDTH * LAYERS
+            ]),
+        )?;
         session.advance_device(&[3]);
         assert_eq!(session.commit(&mut store)?.published_pages, 2);
         fork(&mut store, "writer", "copy")?;

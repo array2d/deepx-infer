@@ -364,7 +364,7 @@ impl ParallelAttention {
                     + 20 * length.min(super::index::SELECTED_ROWS)
             })
             .sum::<usize>();
-        rows * groups * HEAD * size_of::<f32>()
+        rows * groups * HEAD * size_of::<half::bf16>()
     }
 
     pub fn reserve(&mut self, batch: usize) -> Result<()> {

@@ -18,9 +18,10 @@ pub(in super::super) struct History {
 }
 
 fn window(start: usize) -> Result<DraftHistory> {
-    let cache = DeviceMapping::allocate(LAYERS * 2 * WINDOW * HEAD)?;
+    let row_bytes = HEAD * size_of::<half::bf16>();
+    let cache = DeviceMapping::allocate_bytes(LAYERS * 2 * WINDOW * row_bytes)?;
     Ok(DraftHistory {
-        pages: DeviceHistory::new(vec![cache], LAYERS, HEAD)?,
+        pages: DeviceHistory::new(vec![cache], LAYERS, row_bytes)?,
         ready_at: if start == 0 { 0 } else { start + WINDOW },
     })
 }
@@ -150,7 +151,7 @@ fn synthetic_checkpoint() -> Result<()> {
     let mut draft = DSpark::open(&mut store, 0, Plan::default())?.unwrap();
     let mut history = window(0)?;
     let cache = &mut history.pages.pages[0];
-    cache.upload(0, &vec![0.; cache.elements()])?;
+    cache.upload_bytes(0, &vec![0; cache.bytes()])?;
     let base = cache.address() as u64;
     let mut angles = DeviceBuffer::new(64)?;
     angles.upload(0, &super::rotations(0, false))?;
@@ -172,10 +173,11 @@ fn synthetic_checkpoint() -> Result<()> {
         draft.history.captured.download(3 * WIDTH)?,
         vec![1.; 3 * WIDTH]
     );
-    let mut values = vec![0f32; cache.elements()];
+    let mut values = vec![0u16; cache.bytes() / size_of::<u16>()];
     download_bytes(cache, bytemuck::cast_slice_mut(&mut values))?;
     for layer in values.as_chunks::<{ 2 * WINDOW * HEAD }>().0 {
-        assert!(layer[0] > 20. && layer[0] < 24. && layer[1..].iter().all(|&value| value == 0.));
+        let first = half::bf16::from_bits(layer[0]).to_f32();
+        assert!(first > 20. && first < 24. && layer[1..].iter().all(|&value| value == 0));
     }
     let matrix = Matrix {
         rows: VOCABULARY,
@@ -192,7 +194,7 @@ fn synthetic_checkpoint() -> Result<()> {
     for _ in 1..32 {
         let mut history = window(0)?;
         let cache = &mut history.pages.pages[0];
-        cache.upload(0, &vec![0.; cache.elements()])?;
+        cache.upload_bytes(0, &vec![0; cache.bytes()])?;
         histories.push(history);
     }
     let positions = [1usize, 127, 128, 129, 134, 130, 255, 256, 257, 1048570];
@@ -285,7 +287,9 @@ fn synthetic_checkpoint() -> Result<()> {
             {
                 assert_eq!(row[0] as usize, length + BLOCK);
                 for past in position - length..position {
-                    let offset = ((LAYERS - 1) * 2 * WINDOW + past % (2 * WINDOW)) * HEAD * 4;
+                    let offset = ((LAYERS - 1) * 2 * WINDOW + past % (2 * WINDOW))
+                        * HEAD
+                        * size_of::<half::bf16>();
                     assert_eq!(row[1 + past % WINDOW], base + offset as u64);
                 }
                 for item in 0..BLOCK {

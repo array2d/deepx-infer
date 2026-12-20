@@ -443,11 +443,11 @@ mod tests {
         }
         let mut readers = devices.to_vec();
         readers.dedup();
-        let mut page = DeviceMapping::allocate(128 * 512)?;
+        let mut page = DeviceMapping::allocate_bytes(128 * 512 * size_of::<half::bf16>())?;
         let values: Vec<_> = (0..128 * 512)
-            .map(|i| ((i * 37 % 157) as f32 - 78.) / 64.)
+            .map(|i| half::bf16::from_f32(((i * 37 % 157) as f32 - 78.) / 64.).to_bits())
             .collect();
-        page.upload(0, &values)?;
+        page.upload_bytes(0, bytemuck::cast_slice(&values))?;
         page.share(&readers)?;
         let mut history = DeviceBuffer::new(32 * 641)?;
         let mut addresses = vec![0u64; 32 * 641];
@@ -455,7 +455,8 @@ mod tests {
             let count = 61 + sample;
             addresses[sample * 641] = count as u64;
             for row in 0..count {
-                addresses[sample * 641 + 1 + row] = page.address().wrapping_add(row * 512) as u64;
+                addresses[sample * 641 + 1 + row] =
+                    page.address().cast::<half::bf16>().wrapping_add(row * 512) as u64;
             }
         }
         history.upload(0, &addresses)?;

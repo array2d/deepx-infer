@@ -32,8 +32,8 @@ const WINDOW: usize = 128;
 const NOISE: u32 = 128799;
 
 use crate::rwkernel::{
-    attend_shared, begin_draft, dispatch_draft, draft_history, draft_prefix_confidence,
-    markov_bias, quantize_attention_output,
+    attend_shared, begin_draft, dispatch_draft, draft_prefix_confidence, markov_bias,
+    pack_draft_history, quantize_attention_output,
 };
 
 fn normalize(values: &DeviceBuffer, gain: *const f32, batch: usize, width: usize) -> Result<()> {
@@ -63,7 +63,7 @@ struct Batch {
     angles: DeviceBuffer,
     addresses: DeviceBuffer<u64>,
     input: DeviceBuffer,
-    keys: DeviceBuffer,
+    keys: DeviceBuffer<u16>,
     first: DeviceBuffer,
     second: DeviceBuffer,
     routes: DeviceBuffer,
@@ -168,21 +168,21 @@ impl Batch {
         parameters.project(
             &format!("{root}.wkv.weight"),
             &self.input,
-            &mut self.keys,
+            &mut self.first,
             rows,
         )?;
         normalize(
-            &self.keys,
+            &self.first,
             parameters.address(&format!("{root}.kv_norm.weight")),
             rows,
             HEAD,
         )?;
-        self.rotate(&self.keys, 1)?;
-        quantize(&self.keys, rows * HEAD)?;
+        self.rotate(&self.first, 1)?;
         check(unsafe {
-            draft_history(
+            pack_draft_history(
                 self.metadata.address,
                 self.addresses.address,
+                self.first.address,
                 self.keys.address,
                 layer as i32,
                 (rows / BLOCK) as i32,

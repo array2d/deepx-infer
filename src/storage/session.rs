@@ -24,6 +24,7 @@ pub enum Restoration {
 #[derive(Clone, Copy)]
 pub enum CacheElement {
     Float16E5M10,
+    Float16E8M7,
     Float32E8M23,
 }
 
@@ -37,11 +38,16 @@ pub struct Layout {
 
 impl Layout {
     fn page_type(self) -> String {
+        self.rows_type(PAGE_ROWS)
+    }
+
+    fn rows_type(self, rows: usize) -> String {
         let layers = self.layers;
         let stride = self.stride;
         match self.element {
-            CacheElement::Float16E5M10 => format!("[{layers},{PAGE_ROWS},2,{stride}]float16"),
-            CacheElement::Float32E8M23 => format!("[{layers},{PAGE_ROWS},{stride}]float32"),
+            CacheElement::Float16E5M10 => format!("[{layers},{rows},2,{stride}]float16"),
+            CacheElement::Float16E8M7 => format!("[{layers},{rows},{stride}]bfloat16"),
+            CacheElement::Float32E8M23 => format!("[{layers},{rows},{stride}]float32"),
         }
     }
 
@@ -53,8 +59,17 @@ impl Layout {
         }
     }
 
+    pub(crate) const fn row_bytes(self) -> usize {
+        self.stride
+            * match self.element {
+                CacheElement::Float16E5M10 => 2 * size_of::<half::f16>(),
+                CacheElement::Float16E8M7 => size_of::<half::bf16>(),
+                CacheElement::Float32E8M23 => size_of::<f32>(),
+            }
+    }
+
     pub(crate) fn page_bytes(self, granularity: usize) -> usize {
-        (PAGE_ROWS * self.layers * self.stride * size_of::<f32>()).next_multiple_of(granularity)
+        (PAGE_ROWS * self.layers * self.row_bytes()).next_multiple_of(granularity)
     }
 
     pub(crate) fn cache_bytes(self, capacity: usize, granularity: usize) -> usize {
@@ -186,9 +201,15 @@ impl Session {
                 Restoration::Checkpoint { .. } | Restoration::Indexed { .. } => 0,
             };
             if length > 0 && !matches!(layout.restoration, Restoration::CommonPrefix) {
+                let (path, expected) = if indexed {
+                    let (_, _, rows) = indexed::window(length).next().unwrap();
+                    ("window/0", layout.rows_type(rows))
+                } else {
+                    ("pages/0/values", layout.page_type())
+                };
                 ensure!(
-                    store.contains(&format!("{}/window/0", lock.cache))? == indexed,
-                    "session window layout changed, start a new session"
+                    store.langtype(&format!("{}/{path}", lock.cache))? == expected,
+                    "session cache layout changed, start a new session"
                 );
             }
             store.invalidate(&lock.committed)?;

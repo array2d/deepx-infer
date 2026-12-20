@@ -110,7 +110,7 @@ def quantized_compression(values):
 
 
 def verify_partial_stripes(append):
-    rows = torch.zeros(2, 512, device="cuda")
+    rows = torch.zeros(2, 512, device="cuda", dtype=torch.bfloat16)
     rows[0, 0] = 2048
     rows[1, 1] = -1e-8
     history = torch.zeros(1, 641, dtype=torch.int64, device="cuda")
@@ -146,7 +146,7 @@ def main():
         original.argtypes = attention.argtypes
     samples = [(0, 0), (0, 1), (1, 126), (1, 127), (1, 128), (0, 510), (0, 511), (1, 1)]
     batch = len(samples)
-    pages = torch.randn(2, 4, 44, 128, 512, device="cuda").bfloat16().float()
+    pages = torch.randn(2, 4, 44, 128, 512, device="cuda").bfloat16()
     tables = torch.tensor([[page.data_ptr() for page in session] for session in pages], device="cuda", dtype=torch.int64)
     records = torch.tensor([[tables[session].data_ptr(), position] for session, position in samples],
                            device="cuda", dtype=torch.int64)
@@ -181,8 +181,11 @@ def main():
             torch.testing.assert_close(candidate, result, rtol=0, atol=0)
         if baseline:
             before = torch.empty_like(query)
-            assert original(query.data_ptr(), history.data_ptr(), sink.data_ptr(), before.data_ptr(), batch) == 0
-            torch.testing.assert_close(result, before, rtol=0, atol=0)
+            original_pages = pages.float()
+            original_history = history.clone()
+            original_history[:, 1:] = original_pages.data_ptr() + (history[:, 1:] - pages.data_ptr()) * 2
+            assert original(query.data_ptr(), original_history.data_ptr(), sink.data_ptr(), before.data_ptr(), batch) == 0
+            assert torch.equal(result.view(torch.int32), before.view(torch.int32))
         if source and not write:
             assert torch.equal(pages[:, :, source], previous)
         for sample, (session, position) in enumerate(samples):
@@ -196,7 +199,7 @@ def main():
             if source:
                 rows.extend(row(source, index) for index in range(ratio - 1, position + 1, ratio))
             assert history[sample, :len(rows) + 1].tolist() == [len(rows), *(value.data_ptr() for value in rows)]
-            expected = reference(query[sample], torch.stack(rows), sink)
+            expected = reference(query[sample], torch.stack(rows).float(), sink)
             error = ((result[sample] - expected).norm() / expected.norm()).item()
             assert error < 0.002, (layer, session, position, error)
             maximum_error = max(maximum_error, error)

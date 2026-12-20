@@ -46,19 +46,19 @@ pub struct DeviceHistory {
     readers: std::cell::OnceCell<Vec<i32>>,
     addresses: DeviceBuffer<u64>,
     pub(crate) layers: usize,
-    stride: usize,
+    row_bytes: usize,
 }
 
 impl DeviceHistory {
-    pub fn new(pages: Vec<DeviceMapping>, layers: usize, stride: usize) -> Result<Self> {
+    pub fn new(pages: Vec<DeviceMapping>, layers: usize, row_bytes: usize) -> Result<Self> {
         let capacity = pages.len();
-        Self::with_capacity(pages, layers, stride, capacity, None, 0)
+        Self::with_capacity(pages, layers, row_bytes, capacity, None, 0)
     }
 
     pub(crate) fn with_capacity(
         pages: Vec<DeviceMapping>,
         layers: usize,
-        stride: usize,
+        row_bytes: usize,
         capacity: usize,
         pool: Option<PagePool>,
         sealed: usize,
@@ -75,7 +75,7 @@ impl DeviceHistory {
             readers: std::cell::OnceCell::new(),
             addresses,
             layers,
-            stride,
+            row_bytes,
         })
     }
 
@@ -93,7 +93,7 @@ impl DeviceHistory {
         while self.pages.len() < count {
             let page = DeviceMapping::cache_page(
                 self.pool.as_ref(),
-                self.layers * self.stride * PAGE_ROWS,
+                self.layers * self.row_bytes * PAGE_ROWS,
             )?;
             if let Some(peers) = self.readers.get() {
                 page.share(peers)?;
@@ -127,8 +127,8 @@ impl DeviceHistory {
             "shared prefix is immutable"
         );
         self.grow(position + 1)?;
-        let offset = (layer * PAGE_ROWS + position % PAGE_ROWS) * self.stride;
-        self.pages[position / PAGE_ROWS].upload(offset, data)
+        let offset = (layer * PAGE_ROWS + position % PAGE_ROWS) * self.row_bytes;
+        self.pages[position / PAGE_ROWS].upload_bytes(offset, bytemuck::cast_slice(data))
     }
 }
 
@@ -170,7 +170,7 @@ impl MultiheadAttention {
                 && query.len() <= work.output.size
                 && layer < history.layers
                 && length > 0
-                && 2 * groups * width == history.stride
+                && 2 * groups * width * size_of::<f32>() == history.row_bytes
                 && length <= history.pages.len() * PAGE_ROWS,
             "attention shape"
         );
@@ -204,7 +204,7 @@ mod tests {
             let mut history = DeviceHistory::new(
                 vec![DeviceMapping::allocate(PAGE_ROWS * 4 * width)?],
                 1,
-                4 * width,
+                4 * width * size_of::<f32>(),
             )?;
             let mut data = vec![0.0; 8 * width];
             for (index, block) in data.chunks_exact_mut(width).enumerate() {

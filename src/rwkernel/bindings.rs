@@ -194,10 +194,11 @@ bindings! {
         result: *mut f32,
         side: i32,
     ) -> i32;
-    fn draft_history(
+    fn pack_draft_history(
         records: *const u64,
         history: *mut u64,
-        keys: *const f32,
+        source: *const f32,
+        keys: *mut u16,
         layer: i32,
         requests: i32,
     ) -> i32;

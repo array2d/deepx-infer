@@ -31,15 +31,14 @@ impl Session {
             shared_tokens: shared.len() * PAGE_ROWS,
             ..Default::default()
         };
-        let stride = layout.stride;
-        let elements = PAGE_ROWS * stride * layout.layers;
+        let page_bytes = layout.page_bytes(1);
         let capacity = resident.div_ceil(PAGE_ROWS);
         let (initial, pool) = match layout.restoration {
             Restoration::CommonPrefix => {
                 let device = crate::storage::cuda_memory::current_device()?;
                 let pool = store
                     .page_pools
-                    .entry((device, elements))
+                    .entry((device, page_bytes))
                     .or_default()
                     .clone();
                 (position, Some(pool))
@@ -51,28 +50,27 @@ impl Session {
             let page = start / PAGE_ROWS;
             let rows = position.min(resident).saturating_sub(start).min(PAGE_ROWS);
             if rows == 0 {
-                pages.push(DeviceMapping::allocate(elements)?);
+                pages.push(DeviceMapping::allocate_bytes(page_bytes)?);
                 continue;
             }
             activity.restored_pages += layout.layers;
-            activity.restored_bytes += layout.layers * rows * stride * 4;
+            activity.restored_bytes += layout.layers * rows * layout.row_bytes();
             let private = format!("{prefix}/pages/{page}");
             let memory = match shared.get(page) {
                 Some(hash) => {
                     let _guard = store.lock("prefixes")?;
                     let path = directory(hash);
                     let key = format!("{path}/device");
-                    let (mapping, hit) =
-                        store.prefix_device(&key, elements * size_of::<f32>(), |store| {
-                            let source = match layout.restoration {
-                                Restoration::CommonPrefix => format!("{path}/layers"),
-                                Restoration::Checkpoint { .. } => private,
-                                Restoration::Indexed { .. } => unreachable!(),
-                            };
-                            let mapping = load_page(store, &source, layout, rows, pool.as_ref())?;
-                            mapping.publish_typed(store, &key, &layout.page_type())?;
-                            Ok(mapping)
-                        })?;
+                    let (mapping, hit) = store.prefix_device(&key, page_bytes, |store| {
+                        let source = match layout.restoration {
+                            Restoration::CommonPrefix => format!("{path}/layers"),
+                            Restoration::Checkpoint { .. } => private,
+                            Restoration::Indexed { .. } => unreachable!(),
+                        };
+                        let mapping = load_page(store, &source, layout, rows, pool.as_ref())?;
+                        mapping.publish_typed(store, &key, &layout.page_type())?;
+                        Ok(mapping)
+                    })?;
                     activity.device_page_hits += usize::from(hit);
                     mapping
                 }
@@ -84,7 +82,7 @@ impl Session {
             DeviceHistory::with_capacity(
                 pages,
                 layout.layers,
-                stride,
+                layout.row_bytes(),
                 capacity,
                 pool,
                 shared.len(),
@@ -111,7 +109,7 @@ impl Session {
             let destination = self.layout.page(store, &key, offset == 0)?;
             crate::storage::cuda_memory::download_page_rows(
                 &self.history.pages[page],
-                self.layout.stride,
+                self.layout.row_bytes(),
                 offset,
                 count,
                 layers,
@@ -206,9 +204,9 @@ fn load_page(
         "invalid cache page {key}"
     );
     let bytes = store.read(&key)?;
-    let mut mapping = DeviceMapping::cache_page(pool, PAGE_ROWS * layout.stride * layout.layers)?;
+    let mut mapping = DeviceMapping::cache_page(pool, layout.page_bytes(1))?;
     ensure!(bytes.len() == mapping.bytes(), "cache page size");
-    mapping.upload_page_rows(bytes, layout.stride, 0, rows, layout.layers)?;
+    mapping.upload_page_rows(bytes, layout.row_bytes(), 0, rows, layout.layers)?;
     Ok(mapping)
 }
 

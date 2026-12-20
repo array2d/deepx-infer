@@ -1,4 +1,5 @@
 import tilelang.language as language
+from .attention import cache_row_bytes
 from .experts import quantized_lane, routing
 
 batch = language.dynamic("batch")
@@ -28,9 +29,9 @@ def store_draft_keys(
     with language.Kernel(2, batch, threads=256) as (group, sample):
         column = group * 256 + language.get_thread_binding()
         if records[sample, 0] != 0:
-            cache = language.make_tensor_from_addr(records[sample, 0], (3, 256, 512), "float32")
+            cache = language.make_tensor_from_addr(records[sample, 0], (3, 256, 512), "bfloat16")
             row = language.Cast("int32", records[sample, 1]) % 256
-            cache[layer, row, column] = quantized_lane(keys[sample, column])
+            cache[layer, row, column] = language.Cast("bfloat16", quantized_lane(keys[sample, column]))
 
 
 requests = language.dynamic("requests")
@@ -56,14 +57,19 @@ def begin_draft(
 
 
 @language.prim_func
-def draft_history(
+def pack_draft_history(
     records: language.Tensor((requests, 3), "uint64"),
     history: language.Tensor((5, requests, 641), "uint64"),
+    source: language.Tensor((5, requests, 512), "float32"),
     keys: language.uint64,
     layer: language.int32,
 ):
-    with language.Kernel(5, requests, threads=160) as (sample, request):
+    with language.Kernel(5, requests, threads=256) as (sample, request):
         index = language.get_thread_binding()
+        packed = language.make_tensor_from_addr(keys, (5, requests, 512), "bfloat16")
+        for part in language.unroll(2):
+            column = part * 256 + index
+            packed[sample, request, column] = language.Cast("bfloat16", quantized_lane(source[sample, request, column]))
         position = language.Cast("int32", records[request, 1])
         count = language.min(128, position)
         if index == 0:
@@ -71,9 +77,9 @@ def draft_history(
         if index < count:
             row = (position - 1) // 128 * 128 + index
             slot = language.if_then_else(row < position, row, row - 128) % 256
-            history[sample, request, 1 + index] = records[request, 0] + language.Cast("uint64", (layer * 256 + slot) * 2048)
+            history[sample, request, 1 + index] = records[request, 0] + language.Cast("uint64", (layer * 256 + slot) * cache_row_bytes)
         if index < 5:
-            history[sample, request, 1 + count + index] = keys + language.Cast("uint64", (index * requests + request) * 2048)
+            history[sample, request, 1 + count + index] = keys + language.Cast("uint64", (index * requests + request) * cache_row_bytes)
 
 
 @language.prim_func
@@ -161,7 +167,7 @@ def draft_confidence(
             result[request, position, 1] = language.reinterpret("uint32", 1.0 / (1.0 + language.exp(-total)))
 
 
-dspark_functions = [begin_draft, capture_streams, store_draft_keys, draft_history, routing(128, 3, "route_draft"),
+dspark_functions = [begin_draft, capture_streams, store_draft_keys, pack_draft_history, routing(128, 3, "route_draft"),
                     dispatch_draft, markov_bias(1), markov_bias(4), draft_confidence]
 dspark_launches = """
 extern "C" int capture_streams(const float* hidden, float* result, int batch, int layer) {
@@ -174,8 +180,8 @@ extern "C" int begin_draft(const float* anchors, const float* noise, const uint6
                            float* hidden, float* inputs, int requests) {
     return submit(begin_draft_kernel, dim3(20, requests, 5), 256, 0, anchors, hidden, inputs, metadata, noise, tokens, requests);
 }
-extern "C" int draft_history(const uint64_t* records, uint64_t* history, const float* keys, int layer, int requests) {
-    return submit(draft_history_kernel, dim3(5, requests), 160, 0, history, records, reinterpret_cast<uint64_t>(keys), layer, requests);
+extern "C" int pack_draft_history(const uint64_t* records, uint64_t* history, const float* source, uint16_t* keys, int layer, int requests) {
+    return submit(pack_draft_history_kernel, dim3(5, requests), 256, 0, history, records, source, reinterpret_cast<uint64_t>(keys), layer, requests);
 }
 extern "C" int dispatch_draft(const float* inputs, const float* logits, const float* bias, const void* experts,
                               float* routes, uint64_t* records, int* indices, void* routed, float* shared, int batch) {

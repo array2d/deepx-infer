@@ -8,6 +8,7 @@ batch = language.dynamic("batch")
 heads = language.dynamic("heads")
 width = language.dynamic("width")
 index_stripes = 2048
+cache_row_bytes = 512 * 2
 
 
 @language.macro
@@ -397,7 +398,7 @@ def pool_projection(
 
 
 @language.macro
-def compressed_lane(value: language.float32) -> language.float32:
+def compressed_lane(value: language.float32) -> language.bfloat16:
     peak = language.alloc_local((1,), "float32")
     peak[0] = language.abs(value)
     for stage in language.unroll(4):
@@ -408,7 +409,7 @@ def compressed_lane(value: language.float32) -> language.float32:
     scale = language.round(raw / step) * step
     scaled = language.min(6.0, language.max(-6.0, value / scale))
     spacing = language.if_then_else(language.abs(scaled) < 2.0, 0.5, language.if_then_else(language.abs(scaled) < 4.0, 1.0, 2.0))
-    return language.Cast("float32", language.Cast("bfloat16", language.round(scaled / spacing) * spacing * scale))
+    return language.Cast("bfloat16", language.round(scaled / spacing) * spacing * scale)
 
 
 def history_cache(indexed):
@@ -433,10 +434,10 @@ def history_cache(indexed):
             length = position + 1
             if indexed:
                 table = language.make_tensor_from_addr(records[sample, 0], (258,), "uint64")
-                page = language.make_tensor_from_addr(table[position // page_rows % 2], (40, page_rows, 512), "float32")
+                page = language.make_tensor_from_addr(table[position // page_rows % 2], (40, page_rows, 512), "bfloat16")
             else:
                 table = language.make_tensor_from_addr(records[sample, 0], (language.ceildiv(length, page_rows),), "uint64")
-                page = language.make_tensor_from_addr(table[position // page_rows], (44, page_rows, 512), "float32")
+                page = language.make_tensor_from_addr(table[position // page_rows], (44, page_rows, 512), "bfloat16")
             if section == 0:
                 factor = normalization_factor(keys, sample, 512, ordered)
                 for side in language.unroll(4):
@@ -445,7 +446,7 @@ def history_cache(indexed):
                     value[0] = rounded(keys[sample, channel] * factor * gain[channel])
                     if channel >= 448:
                         value[0] = rotated_lane(value[0], rotations, position, channel, 1.0)
-                    page[layer, position % page_rows, channel] = quantized_lane(value[0])
+                    page[layer, position % page_rows, channel] = language.Cast("bfloat16", quantized_lane(value[0]))
             else:
                 index = (section - 1) * 128 + lane
                 if write_compressed != 0 and index < 512:
@@ -453,7 +454,7 @@ def history_cache(indexed):
                         if length % ratio == 0:
                             row = language.truncdiv(position, ratio)
                             address = segment_address(records, sample, 2, source - 40, row)
-                            segment = language.make_tensor_from_addr(address, (32768, 512), "float32")
+                            segment = language.make_tensor_from_addr(address, (32768, 512), "bfloat16")
                             segment[row % 32768, index] = compressed_lane(compressed[sample, index])
                     else:
                         page[source, position % page_rows, index] = compressed_lane(compressed[sample, index])
@@ -466,17 +467,17 @@ def history_cache(indexed):
                     if indexed:
                         if index < window:
                             row = length - window + index
-                            offset = (layer * page_rows + row % page_rows) * 2048
+                            offset = (layer * page_rows + row % page_rows) * cache_row_bytes
                             history[sample, index + 1] = table[row // page_rows % 2] + language.Cast("uint64", offset)
                         else:
                             slot = index - window
                             row = language.if_then_else(visible > 512, selected[sample, slot], slot)
                             base = segment_address(records, sample, 2, source - 40, row)
-                            history[sample, index + 1] = base + language.Cast("uint64", (row % 32768) * 2048)
+                            history[sample, index + 1] = base + language.Cast("uint64", (row % 32768) * cache_row_bytes)
                     else:
                         row = language.if_then_else(index < window, length - window + index, (index - window + 1) * ratio - 1)
                         level = language.if_then_else(index < window, layer, source)
-                        offset = (level * page_rows + row % page_rows) * 2048
+                        offset = (level * page_rows + row % page_rows) * cache_row_bytes
                         history[sample, index + 1] = table[row // page_rows] + language.Cast("uint64", offset)
     return cache_shared.with_attr("global_symbol", "cache_indexed" if indexed else "cache_shared")
 
@@ -522,9 +523,9 @@ def history_attention(grouped):
                 for stripe in language.unroll(stripes):
                     row = stripe * tile + warp
                     if row < count:
-                        values = language.make_tensor_from_addr(history[sample, block * 64 + row + 1], (512,), "float32")
+                        values = language.make_tensor_from_addr(history[sample, block * 64 + row + 1], (512,), "bfloat16")
                         for index in language.unroll(16):
-                            keys[stripe, index] = values[index * 32 + lane]
+                            keys[stripe, index] = language.Cast("float32", values[index * 32 + lane])
                     else:
                         for index in language.unroll(16):
                             keys[stripe, index] = -0.0

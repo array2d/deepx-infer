@@ -39,6 +39,31 @@ def fixture(source, directory):
                     file.write(b"\x80\x3f" * 256)
 
 
+def verify_history(library, requests):
+    import torch
+    from deepseek_attention import quantized_keys
+    from deepseek_indexer import kernel
+    pack = kernel(library, "pack_draft_history", 4, 2)
+    store = kernel(library, "store_draft_keys", 2, 2)
+    pages = torch.zeros(requests, 3, 256, 512, dtype=torch.bfloat16, device="cuda")
+    records = torch.tensor([[page.data_ptr(), (0, 1, 127, 128, 129, 255, 256, 1048575)[index % 8], 0]
+                            for index, page in enumerate(pages)], dtype=torch.int64, device="cuda")
+    history = torch.zeros(5, requests, 641, dtype=torch.int64, device="cuda")
+    keys = torch.randn(5, requests, 512, device="cuda")
+    expected = quantized_keys(keys.bfloat16().float())
+    candidates = torch.empty_like(keys, dtype=torch.bfloat16)
+    store(keys[0], records[:, :2].contiguous(), requests, 2)
+    pack(records, history, keys, candidates, 2, requests)
+    assert torch.equal(candidates.float().view(torch.int32), expected.view(torch.int32))
+    for index, position in enumerate(records[:, 1].tolist()):
+        window = pages[index, 2]
+        assert torch.equal(window[position % 256].float().view(torch.int32), expected[0, index].view(torch.int32))
+        positions = sorted(range(max(0, position - 128), position), key=lambda row: row % 128)
+        previous = [window[row % 256].data_ptr() for row in positions]
+        pointers = previous + [sample[index].data_ptr() for sample in candidates]
+        assert history[:, index, :len(pointers) + 1].tolist() == [[len(pointers), *pointers]] * 5
+
+
 def kernels(checkpoint, requests):
     import torch
     from deepseek_indexer import kernel
@@ -78,6 +103,7 @@ def kernels(checkpoint, requests):
     assert torch.equal(records[1:, 0], inputs.data_ptr() + selected.flatten() * (3 * 2304 * 5120 * 17 // 32))
     assert torch.equal(records[1:, 1], torch.arange(rows * 3, device="cuda") // 3)
     assert torch.equal(records[1:, 2], routes[:, :, 1].contiguous().view(torch.int32).flatten())
+    verify_history(library, requests)
     if checkpoint:
         path = checkpoint / "model-00046-of-00048.safetensors"
         with path.open("rb") as file:
@@ -124,7 +150,7 @@ def kernels(checkpoint, requests):
     features = torch.cat((inputs.view(5, requests, 5120), embedding[tokens[:-1]]), 2)
     reference = torch.sigmoid(features @ projection).T
     torch.testing.assert_close(scores, reference, atol=2e-5, rtol=2e-5)
-    print("DSpark routing, Markov and confidence passed", requests,
+    print("DSpark history, routing, Markov and confidence passed", requests,
           (logits - expected).abs().max().item(), (scores - reference).abs().max().item())
 
 
