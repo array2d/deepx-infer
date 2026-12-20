@@ -9,7 +9,9 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 
 pub(super) use crate::rwkernel::quantize_vector;
-use crate::rwkernel::{gate_expert, project_routed, project_router, sum_experts};
+use crate::rwkernel::{
+    gate_expert, project_routed_down, project_routed_gate_up, project_router, sum_experts,
+};
 
 pub(super) struct ExpertWorkspace {
     device: i32,
@@ -140,46 +142,31 @@ impl ExpertWorkspace {
         ]
     }
 
-    pub(super) fn project_routes(&mut self, batch: usize, assignments: usize) -> Result<()> {
+    pub(super) fn project_routes(&mut self, assignments: usize) -> Result<()> {
         measure!("routed_experts");
         let count = assignments.try_into()?;
-        let rows = batch.try_into()?;
         check(unsafe {
-            project_routed(
+            project_routed_gate_up(
                 self.records.address,
-                self.input.address.cast(),
+                self.input.address,
                 self.gate.address,
-                0,
-                count,
-                rows,
-            )
-        })?;
-        check(unsafe {
-            project_routed(
-                self.records.address,
-                self.input.address.cast(),
                 self.up.address,
-                2,
                 count,
-                rows,
             )
         })?;
         self.activate(assignments, false)?;
         check(unsafe {
-            project_routed(
+            project_routed_down(
                 self.records.address,
-                self.activated.address.cast(),
+                self.activated.address,
                 self.partial.address,
-                1,
-                count,
                 count,
             )
-        })?;
-        Ok(())
+        })
     }
 
     pub(super) fn reduce(&mut self, batch: usize, shared: bool, assignments: usize) -> Result<()> {
-        self.project_routes(batch, assignments)?;
+        self.project_routes(assignments)?;
         check(unsafe {
             sum_experts(
                 self.partial.address,

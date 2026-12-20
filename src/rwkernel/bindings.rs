@@ -358,13 +358,18 @@ bindings! {
         batch: i32,
         source: i32,
     ) -> i32;
-    fn project_routed(
+    fn project_routed_down(
         records: *const u64,
-        input: *const c_void,
+        input: *const f32,
         output: *mut f32,
-        part: i32,
         assignments: i32,
-        batch: i32,
+    ) -> i32;
+    fn project_routed_gate_up(
+        records: *const u64,
+        input: *const u16,
+        gate: *mut f32,
+        up: *mut f32,
+        assignments: i32,
     ) -> i32;
     fn project_router(
         weight: *const f32,

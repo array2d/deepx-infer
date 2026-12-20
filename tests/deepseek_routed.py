@@ -6,13 +6,8 @@ from pathlib import Path
 
 import torch
 from cuda_graph import paired_replay
+from deepseek_indexer import kernel
 from deepseek_mixing import recording
-
-
-def project(path):
-    library = ctypes.CDLL(str(path.resolve()))
-    library.project_routed.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3
-    return library
 
 
 def verify(libraries, batch, count, pairs, routes=6):
@@ -31,41 +26,51 @@ def verify(libraries, batch, count, pairs, routes=6):
         if expert < pairs:
             records[item + 1, 2] = (expert + experts + 1) << 32
 
-    for part in (0, 2, 1):
-        down = part == 1
-        rows = assignments if down else batch
-        vector = torch.randn(rows, 2304 if down else 5120, device="cuda",
-                             dtype=torch.float32 if down else torch.bfloat16)
-        storage = torch.full((2, assignments + 2, 5120 if down else 2304), torch.nan, device="cuda")
-        outputs = storage[:, 1:-1]
+    records[1:count + 1, 2] |= torch.arange(count, device="cuda").remainder(7).float().div(8).view(torch.int32).long()
+    vector = torch.randn(batch, 5120, device="cuda", dtype=torch.bfloat16)
+    storage = [torch.full((2, assignments + 2, columns), torch.nan, device="cuda")
+               for columns in (2304, 2304, 2304, 5120)]
+    baseline = kernel(libraries[0], "project_routed", 3, 3)
+    project = kernel(libraries[1], "project_routed_gate_up", 4, 1)
+    down = kernel(libraries[1], "project_routed_down", 3, 1)
 
-        def build(index, graph):
-            library = libraries[index]
-            with recording(library, graph):
-                status = library.project_routed(records.data_ptr(), vector.data_ptr(), outputs[index].data_ptr(),
-                                                part, assignments, rows)
-                assert status == 0, (batch, count, pairs, part, index, status)
+    def build(index, graph):
+        gate, up, activated, partial = (tensor[index, 1:-1] for tensor in storage)
+        library = libraries[index]
+        activate = kernel(library, "gate_expert", 4, 2)
+        with recording(library, graph):
+            if index:
+                project(records, vector, gate, up, assignments)
+            else:
+                baseline(records, vector, gate, 0, assignments, batch)
+                baseline(records, vector, up, 2, assignments, batch)
+            activate(gate, up, records, activated, assignments, 0)
+            if index:
+                down(records, activated, partial, assignments)
+            else:
+                baseline(records, activated, partial, 1, assignments, assignments)
 
-        def check():
-            assert storage[:, 0].isnan().all() and storage[:, count + 1:].isnan().all()
-            assert outputs[:, :count].isfinite().all()
-            assert torch.equal(*outputs[:, :count].view(torch.int32)), (batch, count, pairs, part)
+    def check(valid):
+        for tensor in storage:
+            assert tensor[:, 0].isnan().all() and tensor[:, valid + 1:].isnan().all()
+            output = tensor[:, 1:valid + 1]
+            assert output.isfinite().all()
+            assert torch.equal(*output.view(torch.int32)), (batch, count, pairs, valid)
+        if valid > 1:
+            assert storage[-1][1, 1:valid + 1].count_nonzero()
 
-        with paired_replay(build) as (graphs, (baseline, candidate)):
-            check()
+    with paired_replay(build) as (graphs, (before, after)):
+        check(count)
+        for valid in (0, count):
             vector.neg_()
-            storage.fill_(torch.nan)
+            records[0, 0] = valid
+            for tensor in storage:
+                tensor.fill_(torch.nan)
             for replay in graphs:
                 replay()
-            check()
-            records[0, 0] = 0
-            storage.fill_(torch.nan)
-            for replay in graphs:
-                replay()
-            assert storage.isnan().all()
-            records[0, 0] = count
-        print(json.dumps(dict(batch=batch, routes=routes, count=count, pairs=pairs, part=part, baseline_ms=baseline,
-                              candidate_ms=candidate, speedup=baseline / candidate)), flush=True)
+            check(valid)
+    print(json.dumps(dict(batch=batch, routes=routes, count=count, pairs=pairs, baseline_ms=before,
+                          candidate_ms=after, speedup=before / after)), flush=True)
 
 
 if __name__ == "__main__":
@@ -75,7 +80,7 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     arguments = parser.parse_args()
     torch.manual_seed(221)
-    libraries = [project(path) for path in (arguments.baseline, kernel_library())]
+    libraries = [ctypes.CDLL(str(path.resolve())) for path in (arguments.baseline, kernel_library())]
     for shape in [(1, 0, 0), (1, 1, 0), (1, 6, 0), (8, 6, 0), (16, 14, 7), (32, 0, 0), (32, 24, 0),
                   (32, 24, 12), (32, 32, 0), (32, 33, 8), (32, 39, 9), (32, 96, 0, 3), (32, 192, 0),
                   (5, 5, 2, 3), (40, 40, 8, 3), (160, 160, 32, 3)]:
