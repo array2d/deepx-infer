@@ -318,6 +318,7 @@ impl Batch {
     ) -> Result<()> {
         let rows = self.streams.batch;
         let requests = rows / BLOCK;
+        let predictions = width * requests;
         check(unsafe {
             begin_draft(
                 self.streams.embedding.address,
@@ -330,7 +331,7 @@ impl Batch {
             )
         })?;
         for layer in 0..LAYERS {
-            for (index, branch) in ["attn", "ffn"].into_iter().enumerate() {
+            for branch in ["attn", "ffn"] {
                 let root = format!("mtp.{layer}");
                 let fork = recording.last();
                 self.streams.update(
@@ -348,7 +349,7 @@ impl Batch {
                     rows,
                     WIDTH,
                 )?;
-                let output = if index == 0 {
+                let output = if branch == "attn" {
                     self.attention(parameters, layer)?;
                     &self.second
                 } else {
@@ -356,18 +357,20 @@ impl Batch {
                     &self.experts.sum
                 };
                 recording.join(&[coefficients, recording.last()])?;
-                self.streams.expand(output, Some(&mut self.input))?;
+                if layer + 1 == LAYERS && branch == "ffn" {
+                    self.streams.draft_head_inputs(
+                        output,
+                        parameters.address("mtp.2.norm.weight"),
+                        &mut self.first,
+                        &mut self.input,
+                        predictions,
+                    )?;
+                } else {
+                    self.streams.expand(output, Some(&mut self.input))?;
+                }
             }
         }
-        let predictions = width * requests;
-        normalize(
-            &self.input,
-            parameters.address("mtp.2.norm.weight"),
-            predictions,
-            WIDTH,
-        )?;
         head(recording, self, predictions)?;
-        self.streams.combine(&mut self.input, false, false)?;
         let embedding = parameters.address("mtp.2.markov_head.embed.weight");
         let markov = parameters.address("mtp.2.markov_head.head.weight");
         for position in 0..width {
@@ -389,7 +392,7 @@ impl Batch {
         check(unsafe {
             draft_prefix_confidence(
                 embedding,
-                self.input.address,
+                self.first.address,
                 self.tokens.address,
                 parameters.address("mtp.2.confidence_head.proj.weight"),
                 self.results.address,

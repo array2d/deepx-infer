@@ -182,6 +182,15 @@ def normalization_factor(values, sample, channels, ordered):
     return language.call_extern("float32", "__fdiv_rn", language.float32(1.0), root)
 
 
+@language.macro
+def normalize_row(values, gain, output, sample, channels, ordered):
+    lane = language.get_thread_binding()
+    factor = normalization_factor(values, sample, channels, ordered)
+    for part in language.serial(channels // 128):
+        column = part * 128 + lane
+        output[sample, column] = rounded(values[sample, column] * factor * gain[column])
+
+
 @language.prim_func
 def normalize_projection(
     values: language.Tensor((batch, width), "float32"),
@@ -189,12 +198,7 @@ def normalize_projection(
     ordered: language.int32,
 ):
     with language.Kernel(batch, threads=128) as sample:
-        lane = language.get_thread_binding()
-        factor = normalization_factor(values, sample, width, ordered)
-        for part in language.serial(width // 128):
-            column = part * 128 + lane
-            normalized = values[sample, column] * factor * gain[column]
-            values[sample, column] = language.Cast("float32", language.Cast("bfloat16", normalized))
+        normalize_row(values, gain, values, sample, width, ordered)
 
 
 def rotation(channels):

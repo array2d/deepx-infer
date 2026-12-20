@@ -178,6 +178,15 @@ bindings! {
         batch: i32,
         partitions: i32,
     ) -> i32;
+    fn draft_head_inputs(
+        hidden: *const f32,
+        coefficients: *const f32,
+        update: *const f32,
+        gain: *const f32,
+        confidence: *mut f32,
+        vocabulary: *mut f32,
+        predictions: i32,
+    ) -> i32;
     fn draft_prefix_confidence(
         embedding: *const f32,
         hidden: *const f32,

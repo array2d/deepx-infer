@@ -129,7 +129,7 @@ def mix_coefficients(
 
 
 @language.macro
-def expand_column(hidden, coefficients, update, sample, column, expanded):
+def expand_column(hidden, coefficients, update, sample, column, expanded, store_hidden):
     previous = language.alloc_local((4,), "float32")
     for source in language.unroll(4):
         previous[source] = hidden[sample, source, column]
@@ -140,7 +140,8 @@ def expand_column(hidden, coefficients, update, sample, column, expanded):
             total[0] += product(coefficients[sample, 8 + source * 4 + stream], previous[source])
         delta = product(coefficients[sample, 4 + stream], rounded(update[sample, column]))
         expanded[stream] = rounded(delta + total[0])
-        hidden[sample, stream, column] = expanded[stream]
+        if store_hidden:
+            hidden[sample, stream, column] = expanded[stream]
 
 
 @language.prim_func
@@ -152,25 +153,27 @@ def expand_streams(
     with language.Kernel(20, batch, threads=256) as (block, sample):
         column = block * 256 + language.get_thread_binding()
         expanded = language.alloc_local((4,), "float32")
-        expand_column(hidden, coefficients, update, sample, column, expanded)
+        expand_column(hidden, coefficients, update, sample, column, expanded, True)
 
 
-@language.prim_func
-def expand_and_collapse_streams(
-    hidden: language.Tensor((batch, 4, 5120), "float32"),
-    coefficients: language.Tensor((batch, 24), "float32"),
-    update: language.Tensor((batch, 5120), "float32"),
-    output: language.Tensor((batch, 5120), "float32"),
-):
-    with language.Kernel(20, batch, threads=256) as (block, sample):
-        column = block * 256 + language.get_thread_binding()
-        expanded = language.alloc_local((4,), "float32")
-        expand_column(hidden, coefficients, update, sample, column, expanded)
-        total = language.alloc_local((1,), "float32")
-        total[0] = 0.0
-        for stream in language.unroll(4):
-            total[0] += product(expanded[stream], coefficients[sample, stream])
-        output[sample, column] = rounded(total[0])
+def expand_and_collapse_streams(store_hidden):
+    @language.prim_func
+    def apply(
+        hidden: language.Tensor((batch, 4, 5120), "float32"),
+        coefficients: language.Tensor((batch, 24), "float32"),
+        update: language.Tensor((batch, 5120), "float32"),
+        output: language.Tensor((batch, 5120), "float32"),
+    ):
+        with language.Kernel(20, batch, threads=256) as (block, sample):
+            column = block * 256 + language.get_thread_binding()
+            expanded = language.alloc_local((4,), "float32")
+            expand_column(hidden, coefficients, update, sample, column, expanded, store_hidden)
+            total = language.alloc_local((1,), "float32")
+            total[0] = 0.0
+            for stream in language.unroll(4):
+                total[0] += product(expanded[stream], coefficients[sample, stream])
+            output[sample, column] = rounded(total[0])
+    return apply.with_attr("global_symbol", "expand_and_collapse_streams" if store_hidden else "collapse_draft")
 
 
 @language.prim_func
@@ -213,7 +216,8 @@ def inject_engram(
             hidden[sample, stream, column] = rounded(hidden[sample, stream, column] + delta)
 
 
-mixing_functions = [collapse_streams, mixing_squared_norm, mix_coefficients, expand_streams, expand_and_collapse_streams, inject_engram]
+mixing_functions = [collapse_streams, mixing_squared_norm, mix_coefficients, expand_streams,
+                    expand_and_collapse_streams(True), expand_and_collapse_streams(False), inject_engram]
 mixing_launches = """
 extern "C" int collapse_streams(const float* embedding, float* hidden, const float* coefficients, const int* indices,
                               float* output, int batch, int rows, int first, int select_rows) {

@@ -15,8 +15,8 @@ use anyhow::Result;
 pub(super) const COEFFICIENTS: usize = 24;
 
 use crate::rwkernel::{
-    collapse_streams, expand_and_collapse_streams, expand_streams, inject_engram, mix_coefficients,
-    mixing_squared_norm,
+    collapse_streams, draft_head_inputs, expand_and_collapse_streams, expand_streams,
+    inject_engram, mix_coefficients, mixing_squared_norm,
 };
 
 pub(super) struct Streams<Parameter = DeviceBuffer> {
@@ -114,7 +114,19 @@ impl Streams {
         let final_stage = stage == LAYERS * 2;
         let rows = if final_stage { self.scored } else { self.batch };
         if !fused_input(stage) {
-            self.combine(output, stage == 0, final_stage)?;
+            check(unsafe {
+                collapse_streams(
+                    self.embedding.address,
+                    self.hidden.address,
+                    self.coefficients.address,
+                    self.indices.address,
+                    output.address,
+                    self.batch.try_into()?,
+                    rows.try_into()?,
+                    (stage == 0).into(),
+                    final_stage.into(),
+                )
+            })?;
         }
         let collapsed = recording.last();
         check(unsafe {
@@ -147,6 +159,29 @@ impl Streams {
     }
 }
 
+impl Streams<()> {
+    pub(super) fn draft_head_inputs(
+        &self,
+        update: &DeviceBuffer,
+        gain: *const f32,
+        confidence: &mut DeviceBuffer,
+        vocabulary: &mut DeviceBuffer,
+        predictions: usize,
+    ) -> Result<()> {
+        check(unsafe {
+            draft_head_inputs(
+                self.hidden.address,
+                self.coefficients.address,
+                update.address,
+                gain,
+                confidence.address,
+                vocabulary.address,
+                predictions.try_into()?,
+            )
+        })
+    }
+}
+
 impl<Parameter> Streams<Parameter> {
     pub(super) fn new(batch: usize, parameters: Parameter, gains: Parameter) -> Result<Self> {
         Ok(Self {
@@ -158,28 +193,6 @@ impl<Parameter> Streams<Parameter> {
             indices: DeviceBuffer::mapped(batch)?,
             batch,
             scored: 0,
-        })
-    }
-
-    pub(super) fn combine(
-        &self,
-        output: &mut DeviceBuffer,
-        first: bool,
-        select: bool,
-    ) -> Result<()> {
-        let rows = if select { self.scored } else { self.batch };
-        check(unsafe {
-            collapse_streams(
-                self.embedding.address,
-                self.hidden.address,
-                self.coefficients.address,
-                self.indices.address,
-                output.address,
-                self.batch.try_into()?,
-                rows.try_into()?,
-                (first).into(),
-                select.into(),
-            )
         })
     }
 

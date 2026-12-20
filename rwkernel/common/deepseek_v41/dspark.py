@@ -1,5 +1,5 @@
 import tilelang.language as language
-from .attention import cache_row_bytes
+from .attention import cache_row_bytes, normalize_row
 from .experts import quantized_lane, routing
 
 batch = language.dynamic("batch")
@@ -142,6 +142,17 @@ def markov_bias(tile):
 
 
 @language.prim_func
+def normalize_draft(
+    values: language.Tensor((batch, 5120), "float32"),
+    gain: language.Tensor((5120,), "float32"),
+    output: language.Tensor((batch, 5120), "float32"),
+    ordered: language.int32,
+):
+    with language.Kernel(batch, threads=128) as sample:
+        normalize_row(values, gain, output, sample, 5120, ordered)
+
+
+@language.prim_func
 def draft_confidence(
     embedding: language.Tensor((129280, 256), "float32"),
     hidden: language.Tensor((5, requests, 5120), "float32"),
@@ -168,7 +179,7 @@ def draft_confidence(
 
 
 dspark_functions = [begin_draft, capture_streams, store_draft_keys, pack_draft_history, routing(128, 3, "route_draft"),
-                    dispatch_draft, markov_bias(1), markov_bias(4), draft_confidence]
+                    dispatch_draft, normalize_draft, markov_bias(1), markov_bias(4), draft_confidence]
 dspark_launches = """
 extern "C" int capture_streams(const float* hidden, float* result, int batch, int layer) {
     return submit(capture_streams_kernel, dim3(20, batch), 256, 0, hidden, result, batch, layer);
@@ -189,6 +200,12 @@ extern "C" int dispatch_draft(const float* inputs, const float* logits, const fl
     if (status) return status;
     return submit(dispatch_draft_kernel, dim3(20, batch), 256, 0, indices, inputs, records,
                   static_cast<bfloat16_t*>(routed), routes, shared, batch, reinterpret_cast<uint64_t>(experts));
+}
+extern "C" int draft_head_inputs(const float* hidden, const float* coefficients, const float* update,
+                                 const float* gain, float* confidence, float* vocabulary, int predictions) {
+    int status = submit(collapse_draft_kernel, dim3(20, predictions), 256, 0, coefficients, hidden, confidence, update, predictions);
+    if (status) return status;
+    return submit(normalize_draft_kernel, predictions, 128, reduction_storage(), gain, vocabulary, confidence, predictions, ordered_reduction);
 }
 extern "C" int markov_bias(const float* embedding, const float* head, float* logits, const uint32_t* previous, int requests) {
     if (requests == 1) return submit(markov_bias_1_kernel, 32320, 128, 0, embedding, head, logits, previous, requests);

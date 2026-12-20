@@ -64,6 +64,55 @@ def verify_history(library, requests):
         assert history[:, index, :len(pointers) + 1].tolist() == [[len(pointers), *pointers]] * 5
 
 
+def verify_head_inputs(library, requests):
+    import torch
+    from cuda_graph import paired_replay
+    from deepseek_indexer import kernel
+    from deepseek_mixing import recording
+    rows = requests * 5
+    hidden = torch.randn(rows, 4, 5120, device="cuda")
+    previous = hidden.clone()
+    expanded = torch.empty_like(hidden)
+    coefficients = torch.randn(rows, 24, device="cuda")
+    update = torch.randn(rows, 5120, device="cuda")
+    gain = torch.randn(5120, device="cuda")
+    indices = torch.arange(rows, device="cuda", dtype=torch.int32)
+    confidence = torch.empty(2, rows + 1, 5120, device="cuda")
+    vocabulary = torch.empty_like(confidence)
+    expand = kernel(library, "expand_and_collapse_streams", 4, 1)
+    normalize = kernel(library, "normalize_projection", 2, 2)
+    collapse = kernel(library, "collapse_streams", 5, 4)
+    project = kernel(library, "draft_head_inputs", 6, 1)
+
+    def build(index, graph):
+        with recording(library, graph):
+            library.set_reduction_order(ordered)
+            if index:
+                project(hidden, coefficients, update, gain, confidence[1], vocabulary[1], predictions)
+            else:
+                expand(expanded, coefficients, update, vocabulary[0], rows)
+                normalize(vocabulary[0], gain, predictions, 5120)
+                collapse(update, expanded, coefficients, indices, confidence[0], rows, rows, 0, 0)
+
+    library.set_reduction_order.restype = None
+    for ordered in (1, 0):
+        for width in range(1, 6):
+            predictions = requests * width
+            confidence.fill_(torch.nan)
+            vocabulary.fill_(torch.nan)
+            with paired_replay(build, lambda: expanded.copy_(hidden)) as (graphs, (before, after)):
+                for _ in range(2):
+                    update.neg_()
+                    expanded.copy_(hidden)
+                    for replay in graphs:
+                        replay()
+                    assert torch.equal(hidden.view(torch.int32), previous.view(torch.int32))
+                    for values in (confidence, vocabulary):
+                        assert torch.equal(*values[:, :predictions].view(torch.int32))
+                        assert values[1, predictions:].isnan().all()
+            print("DSpark head inputs", requests, width, ordered, before, after, before / after)
+
+
 def kernels(checkpoint, requests):
     import torch
     from deepseek_indexer import kernel
@@ -104,6 +153,7 @@ def kernels(checkpoint, requests):
     assert torch.equal(records[1:, 1], torch.arange(rows * 3, device="cuda") // 3)
     assert torch.equal(records[1:, 2], routes[:, :, 1].contiguous().view(torch.int32).flatten())
     verify_history(library, requests)
+    verify_head_inputs(library, requests)
     if checkpoint:
         path = checkpoint / "model-00046-of-00048.safetensors"
         with path.open("rb") as file:
