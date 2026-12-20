@@ -15,20 +15,21 @@ def project(path):
     return function
 
 
-def verify(functions, batch, count, pairs):
-    assignments = batch * 6
+def verify(functions, batch, count, pairs, routes=6):
+    assignments = batch * routes
     elements = 5120 * 2304
-    weights = torch.randint(0, 256, (max(1, count - pairs), 3, elements * 17 // 32),
+    experts = count - pairs
+    weights = torch.randint(0, 256, (max(1, experts), 3, elements * 17 // 32),
                             device="cuda", dtype=torch.uint8)
     weights[:, :, elements // 2:].random_(115, 130)
     records = torch.zeros((assignments + 1, 3), device="cuda", dtype=torch.int64)
     records[0, 0] = count
     for item in range(count):
-        expert = item // 2 if item < pairs * 2 else item - pairs
+        expert = item % experts
         records[item + 1, 0] = weights[expert].data_ptr()
         records[item + 1, 1] = item % batch
-        if item < pairs * 2:
-            records[item + 1, 2] = (item // 2 * 2 + 2) << 32
+        if expert < pairs:
+            records[item + 1, 2] = (expert + experts + 1) << 32
 
     for part in (0, 2, 1):
         down = part == 1
@@ -51,7 +52,7 @@ def verify(functions, batch, count, pairs):
             for index in (rotation % 2, 1 - rotation % 2):
                 samples[index].append(measure(lambda: launch(index), max(4, 48 // max(1, count))))
         baseline, candidate = map(median, samples)
-        print(json.dumps(dict(batch=batch, count=count, pairs=pairs, part=part, baseline_ms=baseline,
+        print(json.dumps(dict(batch=batch, routes=routes, count=count, pairs=pairs, part=part, baseline_ms=baseline,
                               candidate_ms=candidate, speedup=baseline / candidate)), flush=True)
 
 
@@ -63,6 +64,6 @@ if __name__ == "__main__":
     arguments = parser.parse_args()
     torch.manual_seed(221)
     functions = [project(path) for path in (arguments.baseline, kernel_library())]
-    for shape in [(1, 0, 0), (1, 1, 0), (1, 6, 0), (8, 6, 0), (16, 14, 7), (32, 24, 0), (32, 24, 12),
-                  (32, 39, 9)]:
+    for shape in [(1, 0, 0), (1, 1, 0), (1, 6, 0), (8, 6, 0), (16, 14, 7), (32, 0, 0), (32, 24, 0),
+                  (32, 24, 12), (32, 32, 0), (32, 33, 8), (32, 39, 9), (32, 96, 0, 3), (32, 192, 0)]:
         verify(functions, *shape)

@@ -27,6 +27,7 @@ def quantize_activation(
         result[index] = quantized_lane(source[index])
 
 
+routed_blocks = 32
 assignments = language.dynamic("assignments")
 batch = language.dynamic("batch")
 
@@ -42,19 +43,24 @@ def routed_projection(down):
         result: language.Tensor((assignments, outputs), "float32"),
         part: language.int32,
     ):
-        with language.Kernel(outputs // 4, assignments, threads=128) as (block, item):
+        with language.Kernel(outputs // 4, language.min(assignments, routed_blocks), threads=128) as (block, first):
             thread = language.get_thread_binding()
             row = block * 4 + thread // 32
             lane = thread % 32
             count = language.Cast("int32", records[0, 0])
-            if item < count:
+            for item in language.serial(first, count, routed_blocks):
+                language.assume(item < assignments)
                 paired = language.Cast("int32", records[item + 1, 2] >> 32)
+                language.assume(paired <= assignments)
                 if paired != item + 1:
                     address = records[item + 1, 0] + language.Cast("uint64", part) * stride
                     weight = language.make_tensor_from_addr(address, (outputs, inputs // 2), "uint8")
                     scale = language.make_tensor_from_addr(address + inputs * outputs // 2, (outputs, inputs // 32), "uint8")
                     sample = item if down else language.Cast("int32", records[item + 1, 1])
                     peer = paired - 1 if down else language.Cast("int32", records[language.max(1, paired), 1])
+                    if not down:
+                        language.assume(0 <= sample and sample < batch)
+                        language.assume(0 <= peer and peer < batch)
                     total = language.alloc_local((2,), "float32")
                     total[0] = 0.0
                     total[1] = 0.0
@@ -387,8 +393,9 @@ extern "C" int project_grouped_float8(const unsigned char* weight, const unsigne
     return append_grouped(&recording, weight, scale, input, output, rows, columns, groups, batch, 1, minimum, 0);
 }
 extern "C" int project_routed(const uint64_t* records, const void* input, float* output, int part, int assignments, int batch) {
-    if (part == 1) return submit(routed_down_kernel, dim3(1280, assignments), 128, 0, records, output, static_cast<const float*>(input), assignments, part);
-    return submit(routed_input_kernel, dim3(576, assignments), 128, 0, records, output, static_cast<const bfloat16_t*>(input), assignments, batch, part);
+    int blocks = min(assignments, """ + str(routed_blocks) + """);
+    if (part == 1) return submit(routed_down_kernel, dim3(1280, blocks), 128, 0, records, output, static_cast<const float*>(input), assignments, part);
+    return submit(routed_input_kernel, dim3(576, blocks), 128, 0, records, output, static_cast<const bfloat16_t*>(input), assignments, part);
 }
 extern "C" int gate_expert(const float* gate, const float* up, const uint64_t* records, float* result, int assignments, int shared) {
     return submit(gated_activation_kernel, dim3(9, assignments), 256, 0, gate, records, result, up, assignments, shared);
