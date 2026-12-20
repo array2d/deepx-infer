@@ -39,92 +39,75 @@ def routed_projection(down):
     scale_offset = inputs * outputs // 2
     channels = down_channels if down else 1
     second_offset = 0 if down else 2 * stride
+    partial_unroll_threshold = 2 if down else 3
 
     @language.macro
-    def accumulate(weight, scales, other_weight, other_scales, vector, row, other_row, lane, sample, peer, third, fourth, count, total):
+    def project_group(records, vector, first_output, second_output, row, lane, items, count):
+        other_row = row + channels - 1
+        root = items[0]
+        language.assume(0 < root and root <= assignments)
+        address = records[root, 0] + language.uint64(stride if down else 0)
+        second_address = address + language.uint64(second_offset)
+        weight = language.make_tensor_from_addr(address, (outputs, inputs // 2), "uint8")
+        scales = language.make_tensor_from_addr(address + scale_offset, (outputs, inputs // 256), "uint64")
+        other_weight = language.make_tensor_from_addr(second_address, (outputs, inputs // 2), "uint8")
+        other_scales = language.make_tensor_from_addr(second_address + scale_offset, (outputs, inputs // 256), "uint64")
+        samples = language.alloc_local((count,), "int32")
+        total = language.alloc_local((2, count), "float32")
+        language.clear(total)
+        for index in language.unroll(count):
+            item = items[index]
+            language.assume(0 < item and item <= assignments)
+            samples[index] = item - 1 if down else language.Cast("int32", records[item, 1])
         for packet in language.unroll(inputs // 256, annotations={"pragma_unroll_factor": 1}):
             first_exponents = scales[row, packet]
             second_exponents = other_scales[other_row, packet]
-            for position in language.unroll(8, annotations={"pragma_unroll_factor": 4} if count == 4 else None):
+            for position in language.unroll(8, annotations={"pragma_unroll_factor": 4} if count >= partial_unroll_threshold else None):
                 column = (packet * 8 + position) * 32 + lane
                 first_exponent = language.Cast("uint8", first_exponents >> (position * 8))
                 second_exponent = language.Cast("uint8", second_exponents >> (position * 8))
                 first_value = decode_float4_e2m1(weight[row, column // 2], lane, first_exponent)
                 second_value = decode_float4_e2m1(other_weight[other_row, column // 2], lane, second_exponent)
-                value = language.Cast("float32", vector[sample, column])
-                total[0, 0] += first_value * value
-                total[1, 0] += second_value * value
-                if count >= 2:
-                    other = language.Cast("float32", vector[peer, column])
-                    total[0, 1] += first_value * other
-                    total[1, 1] += second_value * other
-                if count == 4:
-                    left = language.Cast("float32", vector[third, column])
-                    right = language.Cast("float32", vector[fourth, column])
-                    total[0, 2] += first_value * left
-                    total[1, 2] += second_value * left
-                    total[0, 3] += first_value * right
-                    total[1, 3] += second_value * right
+                for index in language.unroll(count):
+                    sample = samples[index]
+                    language.assume(0 <= sample and sample < (assignments if down else batch))
+                    value = language.Cast("float32", vector[sample, column])
+                    total[0, index] += first_value * value
+                    total[1, index] += second_value * value
+        for index in language.unroll(count):
+            first_total = language.warp_reduce_sum(total[0, index])
+            second_total = language.warp_reduce_sum(total[1, index])
+            if lane == 0:
+                destination = items[index] - 1
+                language.assume(0 <= destination and destination < assignments)
+                first_output[destination, row] = language.Cast("float32", language.Cast("bfloat16", first_total))
+                second_output[destination, other_row] = language.Cast("float32", language.Cast("bfloat16", second_total))
 
     @language.macro
     def project(records, vector, first_output, second_output, block, first):
         thread = language.get_thread_binding()
         row = (block * 4 + thread // 32) * channels
-        other_row = row + channels - 1
         lane = thread % 32
         count = language.Cast("int32", records[0, 0])
         for item in language.serial(first, count, routed_blocks):
             language.assume(item < assignments)
             paired = language.Cast("int32", records[item + 1, 2] >> 32)
-            language.assume(paired <= assignments)
+            language.assume(0 <= paired and paired <= assignments)
             if paired != item + 1:
-                address = records[item + 1, 0] + language.uint64(stride if down else 0)
-                second_address = address + language.uint64(second_offset)
-                weight = language.make_tensor_from_addr(address, (outputs, inputs // 2), "uint8")
-                scales = language.make_tensor_from_addr(address + scale_offset, (outputs, inputs // 256), "uint64")
-                other_weight = language.make_tensor_from_addr(second_address, (outputs, inputs // 2), "uint8")
-                other_scales = language.make_tensor_from_addr(second_address + scale_offset, (outputs, inputs // 256), "uint64")
-                partner = language.max(1, paired)
-                sample = item if down else language.Cast("int32", records[item + 1, 1])
-                peer = paired - 1 if down else language.Cast("int32", records[partner, 1])
-                if not down:
-                    language.assume(0 <= sample and sample < batch)
-                    language.assume(0 <= peer and peer < batch)
-                total = language.alloc_local((2, 4), "float32")
-                language.clear(total)
-                if records[item + 1, 1] >> 32 != 0:
-                    left = language.Cast("int32", records[item + 1, 1] >> 32) - 1
-                    right = language.Cast("int32", records[partner, 1] >> 32) - 1
-                    language.assume(0 <= left and left < assignments)
-                    language.assume(0 <= right and right < assignments)
-                    third = left if down else language.Cast("int32", records[left + 1, 1])
-                    fourth = right if down else language.Cast("int32", records[right + 1, 1])
-                    if not down:
-                        language.assume(0 <= third and third < batch)
-                        language.assume(0 <= fourth and fourth < batch)
-                    accumulate(weight, scales, other_weight, other_scales, vector, row, other_row, lane, sample, peer, third, fourth, 4, total)
-                    for index in language.unroll(2):
-                        total[index, 2] = language.warp_reduce_sum(total[index, 2])
-                        total[index, 3] = language.warp_reduce_sum(total[index, 3])
-                    if lane == 0:
-                        first_output[left, row] = language.Cast("float32", language.Cast("bfloat16", total[0, 2]))
-                        second_output[left, other_row] = language.Cast("float32", language.Cast("bfloat16", total[1, 2]))
-                        first_output[right, row] = language.Cast("float32", language.Cast("bfloat16", total[0, 3]))
-                        second_output[right, other_row] = language.Cast("float32", language.Cast("bfloat16", total[1, 3]))
-                elif paired > 0:
-                    accumulate(weight, scales, other_weight, other_scales, vector, row, other_row, lane, sample, peer, 0, 0, 2, total)
+                items = language.alloc_local((4,), "int32")
+                items[0] = item + 1
+                items[1] = paired
+                items[2] = language.Cast("int32", records[item + 1, 1] >> 32)
+                if paired == 0:
+                    project_group(records, vector, first_output, second_output, row, lane, items, 1)
+                elif items[2] == 0:
+                    project_group(records, vector, first_output, second_output, row, lane, items, 2)
                 else:
-                    accumulate(weight, scales, other_weight, other_scales, vector, row, other_row, lane, sample, peer, 0, 0, 1, total)
-                for index in language.unroll(2):
-                    total[index, 0] = language.warp_reduce_sum(total[index, 0])
-                    if paired > 0:
-                        total[index, 1] = language.warp_reduce_sum(total[index, 1])
-                if lane == 0:
-                    first_output[item, row] = language.Cast("float32", language.Cast("bfloat16", total[0, 0]))
-                    second_output[item, other_row] = language.Cast("float32", language.Cast("bfloat16", total[1, 0]))
-                    if paired > 0:
-                        first_output[paired - 1, row] = language.Cast("float32", language.Cast("bfloat16", total[0, 1]))
-                        second_output[paired - 1, other_row] = language.Cast("float32", language.Cast("bfloat16", total[1, 1]))
+                    items[3] = language.Cast("int32", records[paired, 1] >> 32)
+                    if items[3] == 0:
+                        project_group(records, vector, first_output, second_output, row, lane, items, 3)
+                    else:
+                        project_group(records, vector, first_output, second_output, row, lane, items, 4)
 
     if down:
         @language.prim_func
@@ -372,22 +355,18 @@ def dispatch(balanced):
                     while remaining[0] != 0:
                         before = (remaining[0] & (language.uint32(0) - remaining[0])) - language.uint32(1)
                         current = total[0] + language.call_extern("int32", "__popc", active & before) + 1
-                        first = waiting[0]
-                        if first == 0:
+                        ordinal = waiting[2]
+                        if ordinal == 0:
                             waiting[0] = current
                         else:
                             partners[current, 5] = language.Cast("uint32", current)
-                            previous = waiting[1]
-                            if previous == 0:
-                                partners[first, 5] = language.Cast("uint32", current)
-                                waiting[1] = first
-                                waiting[2] = current
+                            if ordinal == 1:
+                                partners[waiting[0], 5] = language.Cast("uint32", current)
+                                waiting[1] = current
                             else:
-                                partners[first, 5] = language.Cast("uint32", first)
-                                partners[previous, 3] = language.Cast("uint32", first)
-                                partners[waiting[2], 3] = language.Cast("uint32", current)
-                                waiting[1] = 0
-                            waiting[0] = 0
+                                owner = language.if_then_else(ordinal == 2, waiting[0], waiting[1])
+                                partners[owner, 3] = language.Cast("uint32", current)
+                        waiting[2] = (ordinal + 1) % 4
                         remaining[0] &= remaining[0] - language.uint32(1)
                     language.sync_threads()
                     if leader:

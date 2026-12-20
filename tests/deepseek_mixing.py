@@ -41,6 +41,26 @@ def coefficients_for(hidden, projection, parameters):
     return torch.cat((gates[:, 0] + 1e-6, gates[:, 1] * 2, weights.flatten(1)), dim=1)
 
 
+def group_routes(selected):
+    groups = {}
+    for item, expert in enumerate(selected.flatten().tolist(), 1):
+        groups.setdefault(expert, []).append(item)
+    records = [[0, 0] for _ in range(selected.numel())]
+    counts = [0] * 5
+    for group in groups.values():
+        for start in range(0, len(group), 4):
+            items = group[start:start + 4]
+            counts[len(items)] += 1
+            for owner, extra in zip(items, items[2:]):
+                records[owner - 1][0] = extra
+            if len(items) > 1:
+                records[items[0] - 1][1] = items[1]
+            for follower in items[1:]:
+                records[follower - 1][1] = follower
+    links = torch.tensor(records, device=selected.device, dtype=torch.int64).reshape(-1, 2)
+    return links, counts[2:]
+
+
 def dispatch(library, routes):
     batch = routes.shape[0]
     schedule = library.dispatch_experts
@@ -78,19 +98,9 @@ def dispatch(library, routes):
             assert torch.equal(indices[rank], expected)
             rows = records[rank, 1:len(selected) + 1]
             assert torch.equal(rows[:, 0], addresses[rank, 39] + slots[selected, 0].long() % experts * stride)
-            assert torch.equal(rows[:, 1], selected // 6)
-            assert torch.equal(rows[:, 2] & 0xffffffff, slots[selected, 1].contiguous().view(torch.int32).long())
-            pairs = rows[:, 2] >> 32
-            pending = {}
-            expected_pairs = torch.zeros_like(pairs)
-            for item, (slot, expert) in enumerate(zip(selected.tolist(), rows[:, 0].tolist())):
-                key = (slot // 32, expert)
-                if key in pending:
-                    expected_pairs[pending.pop(key)] = item + 1
-                    expected_pairs[item] = item + 1
-                else:
-                    pending[key] = item
-            assert torch.equal(pairs, expected_pairs)
+            links, _ = group_routes(rows[:, 0])
+            assert torch.equal(rows[:, 1], (links[:, 0] << 32) | (selected // 6))
+            assert torch.equal(rows[:, 2], (links[:, 1] << 32) | slots[selected, 1].contiguous().view(torch.int32).long())
 
 
 def router(library):
@@ -291,7 +301,7 @@ if __name__ == "__main__":
     arguments = parser.parse_args()
     torch.manual_seed(975)
     library = ctypes.CDLL(str(kernel_library().resolve()))
-    for size in [1, 2, 5, 8, 9, 32]:
+    for size in [1, 2, 3, 5, 7, 8, 9, 32]:
         check(library, size)
         routing(library, size)
         print("mixing and routing passed", size, flush=True)

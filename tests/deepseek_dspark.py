@@ -214,7 +214,7 @@ def compare_prediction_heads(libraries, embedding, head, inputs, projection, sou
 def kernels(checkpoint, requests, baseline):
     import torch
     from deepseek_indexer import kernel
-    from deepseek_routed import group_routes
+    from deepseek_mixing import group_routes
     torch.manual_seed(408)
     library = ctypes.CDLL(str(kernel_library().resolve()))
     rows = 5 * requests
@@ -254,10 +254,10 @@ def kernels(checkpoint, requests, baseline):
     assert records[0, 0] == rows * 3 and (indices[:, 3:] == -1).all()
     assert torch.equal(indices[:, :3].flatten(), torch.arange(rows * 3, device="cuda"))
     assert torch.equal(records[1:, 0], inputs.data_ptr() + selected.flatten() * (3 * 2304 * 5120 * 17 // 32))
-    extra, partners = group_routes(selected)
-    assert torch.equal(records[1:, 1], (extra << 32) | (torch.arange(rows * 3, device="cuda") // 3))
+    links, _ = group_routes(selected)
+    assert torch.equal(records[1:, 1], (links[:, 0] << 32) | (torch.arange(rows * 3, device="cuda") // 3))
     coefficients = routes[:, :, 1].contiguous().view(torch.int32).flatten().long()
-    assert torch.equal(records[1:, 2], coefficients | (partners << 32))
+    assert torch.equal(records[1:, 2], coefficients | (links[:, 1] << 32))
     verify_history(library, requests)
     verify_head_inputs(library, requests)
     if checkpoint:

@@ -6,17 +6,8 @@ import torch
 
 from cuda_graph import paired_replay
 from deepseek_mixing import recording
-from deepseek_routed import group_routes
+from deepseek_routed import compare_groups
 from kernel_library import kernel_library
-
-
-def verify_groups(records):
-    rows = records[1:records[0, 0].item() + 1]
-    extra, partners = group_routes(rows[:, 0])
-    assert torch.equal(rows[:, 1] >> 32, extra)
-    assert torch.equal(rows[:, 2] >> 32, partners)
-    groups = extra.count_nonzero().item() // 2
-    return partners.count_nonzero().item() // 2 - 2 * groups, groups
 
 
 def compare_projection(libraries, weights, batch, pattern):
@@ -65,8 +56,9 @@ def compare_projection(libraries, weights, batch, pattern):
                 replay()
                 tables.append(records[0].cpu())
             count = tables[0][0, 0].item()
-            pairs, groups = verify_groups(tables[1])
-            assert torch.equal(*(table[:count + 1] for table in tables))
+            pairs, triples, groups = compare_groups(*tables)
+            if pattern == "hot":
+                assert triples == 6 * (batch % 4 == 3)
             for tensor in storage:
                 assert tensor[:, 0].isnan().all() and tensor[:, count + 1:].isnan().all()
                 active = tensor[:, 1:count + 1]
@@ -76,7 +68,7 @@ def compare_projection(libraries, weights, batch, pattern):
             inputs.neg_()
             routes[:, :, 1].neg_()
     print(f"batch={batch} pattern={pattern} rank=0 assigned={count} pairs={pairs} "
-          f"groups_of_four={groups} "
+          f"triples={triples} groups_of_four={groups} "
           f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
 
 
@@ -142,10 +134,11 @@ def compare(libraries, devices, batch, balanced):
             if scenario == "invalid":
                 routes[-1, -1, 1] = torch.nan
             expected, actual = map(evaluate, graphs)
-            for table in expected[3:3 + partitions]:
-                verify_groups(table)
             for slot, (old, new) in enumerate(zip(expected, actual, strict=True)):
-                assert torch.equal(old, new), (partitions, batch, balanced, scenario, slot)
+                if 3 <= slot < 3 + partitions:
+                    compare_groups(old, new)
+                else:
+                    assert torch.equal(old, new), (partitions, batch, balanced, scenario, slot)
             if scenario == "invalid":
                 assert (statistics[:, :, 0] == -1).all()
             else:
@@ -179,7 +172,7 @@ if __name__ == "__main__":
         elements = 5120 * 2304
         weights = torch.randint(0, 256, (48, 3, elements * 17 // 32), device="cuda", dtype=torch.uint8)
         weights[:, :, elements // 2:].random_(115, 130)
-        for batch in (8, 32, 64, 1):
+        for batch in (8, 32, 64, 1, 3, 7, 24):
             for pattern in ("mixed", "clustered", "striped", "hot"):
                 compare_projection(libraries, weights, batch, pattern)
         raise SystemExit

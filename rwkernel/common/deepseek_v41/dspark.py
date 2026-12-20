@@ -117,7 +117,7 @@ def dispatch_draft_groups(
             item = sample * 3 + pick
             expert = routes[sample, pick, 0]
             earlier = language.alloc_local((1,), "int32")
-            peers = language.alloc_local((3,), "int32")
+            peers = language.alloc_local((2,), "int32")
             available = language.alloc_local((1,), "uint32")
             earlier[0] = 0
             language.clear(peers)
@@ -127,15 +127,14 @@ def dispatch_draft_groups(
                 matches = routes[source // 3, source % 3, 0] == expert
                 earlier[0] += language.Cast("int32", matches and slot < item)
                 available[0] = language.Cast("uint32", language.ballot_sync(matches and item < slot and slot < batch * 3))
-                for index in language.unroll(3):
+                for index in language.unroll(2):
                     if peers[index] == 0 and available[0] != 0:
                         peers[index] = block * 32 + language.call_extern("int32", "__ffs", available[0])
                         available[0] = available[0] & (available[0] - language.uint32(1))
             ordinal = language.warp_reduce_sum(earlier[0]) % 4
             if column % 32 == 0:
-                follower = ordinal % 2 == 1 or (ordinal == 2 and peers[0] != 0)
-                paired = language.if_then_else(follower, item + 1, peers[0])
-                extra = language.if_then_else(ordinal == 1 or (ordinal == 0 and peers[2] != 0), peers[1], 0)
+                paired = language.if_then_else(ordinal == 0, peers[0], item + 1)
+                extra = language.if_then_else(ordinal < 2, peers[1], 0)
                 records[item + 1, 0] = experts + language.Cast("uint64", expert) * (3 * 2304 * 5120 * 17 // 32)
                 records[item + 1, 1] = (language.Cast("uint64", extra) << 32) | language.Cast("uint64", sample)
                 records[item + 1, 2] = ((language.Cast("uint64", paired) << 32)

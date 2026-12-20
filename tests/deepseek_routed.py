@@ -7,25 +7,19 @@ from pathlib import Path
 import torch
 from cuda_graph import paired_replay
 from deepseek_indexer import kernel
-from deepseek_mixing import recording
+from deepseek_mixing import group_routes, recording
 
 
-def group_routes(selected):
-    groups = {}
-    for item, expert in enumerate(selected.flatten().tolist(), 1):
-        groups.setdefault(expert, []).append(item)
-    records = [[0, 0] for _ in range(selected.numel())]
-    for group in groups.values():
-        for start in range(0, len(group), 4):
-            items = group[start:start + 4]
-            if len(items) >= 2:
-                records[items[0] - 1][1] = records[items[1] - 1][1] = items[1]
-            if len(items) == 4:
-                records[items[0] - 1][0] = items[2]
-                records[items[1] - 1][0] = items[3]
-                for item in items[2:]:
-                    records[item - 1][1] = item
-    return torch.tensor(records, device=selected.device, dtype=torch.int64).reshape(-1, 2).T
+def compare_groups(previous, current):
+    count = current[0, 0].item()
+    assert 0 <= count < len(current)
+    assert torch.equal(previous[0], current[0]) and torch.equal(previous[count + 1:], current[count + 1:])
+    before, after = previous[1:count + 1], current[1:count + 1]
+    assert torch.equal(before[:, 0], after[:, 0])
+    assert torch.equal(before[:, 1:].int(), after[:, 1:].int())
+    links, counts = group_routes(after[:, 0])
+    assert torch.equal(after[:, 1:] >> 32, links)
+    return counts
 
 
 def verify(libraries, batch, count, pairs, routes=6):
@@ -120,21 +114,23 @@ def compare_draft(libraries, weights, requests, positions, pattern):
             records.zero_()
             for replay in graphs:
                 replay()
-            extra, partners = group_routes(routes[0, :, :, 0])
             assert torch.equal(*routes) and torch.equal(*indices) and torch.equal(*routed)
             assert (records[:, 0, 0] == assignments).all()
-            assert torch.equal(*records)
-            assert torch.equal(records[1, 1:, 1], (extra << 32) | (torch.arange(assignments, device="cuda") // 3))
-            assert torch.equal(records[1, 1:, 2] >> 32, partners)
+            counts = compare_groups(*records)
+            experts = routes[1, :, :, 0].long().flatten()
+            assert torch.equal(records[1, 1:, 0], weights.data_ptr() + experts * weights.stride(0))
+            assert torch.equal(records[1, 1:, 1].int(), torch.arange(assignments, device="cuda") // 3)
+            assert torch.equal(records[1, 1:, 2].int(), routes[1, :, :, 1].flatten().view(torch.int32))
             for tensor in storage:
                 assert tensor[:, [0, -1]].isnan().all() and tensor[:, 1:-1].isfinite().all()
                 assert torch.equal(*tensor[:, 1:-1].view(torch.int32)), (requests, positions, pattern, turn)
             assert result.isfinite().all() and torch.equal(*result.view(torch.int32))
             if not turn:
-                groups_of_four = extra.count_nonzero().item() // 2
-                pairs = partners.count_nonzero().item() // 2 - groups_of_four * 2
+                pairs, triples, groups_of_four = counts
+                if pattern == "hot":
+                    assert triples == 3 * (batch % 4 == 3)
     print(json.dumps(dict(requests=requests, positions=positions, pattern=pattern, assignments=assignments,
-                          groups_of_four=groups_of_four, pairs=pairs,
+                          groups_of_four=groups_of_four, triples=triples, pairs=pairs,
                           baseline_ms=before, candidate_ms=after, speedup=before / after)), flush=True)
 
 
@@ -143,7 +139,7 @@ def draft(libraries):
     weights = torch.randint(0, 256, (128, 3, elements * 17 // 32), device="cuda", dtype=torch.uint8)
     weights[:, :, elements // 2:].random_(115, 130)
     for positions in (5, 1):
-        for requests in (1, 8, 32):
+        for requests in (1, 8, 32, 3, 7):
             for pattern in ("round_robin", "random", "hot"):
                 compare_draft(libraries, weights, requests, positions, pattern)
 
