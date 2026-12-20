@@ -58,14 +58,24 @@ pub fn reduction_order(store: &mut Store) -> Result<ReductionOrder> {
 
 pub const PARALLEL_VOCABULARY: &str = "/inference/device/projections/vocabulary/parallel";
 
-pub(super) fn private_plan() -> Result<Option<Store>> {
-    std::env::var_os("DEEPX_INFER_PROJECTION_STORE")
-        .map(|path| Store::open(Path::new(&path)))
-        .transpose()
+fn graph_setting<T: serde::Serialize>(
+    store: &mut Store,
+    key: &str,
+    read: fn(&mut Store) -> Result<T>,
+) -> Result<T> {
+    let mut private = store.private_plan()?;
+    let value = {
+        let _guard = store.lock("inference")?;
+        read(store)?
+    };
+    let plan = private.as_mut().unwrap_or(store);
+    let _guard = plan.lock("inference")?;
+    plan.write(key, &serde_json::to_vec(&value)?)?;
+    Ok(value)
 }
 
 pub(super) fn parallel_vocabulary(store: &mut Store) -> Result<bool> {
-    let mut private = private_plan()?;
+    let mut private = store.private_plan()?;
     let store = private.as_mut().unwrap_or(store);
     let _guard = store.lock("inference")?;
     Ok(store.contains(PARALLEL_VOCABULARY)? && store.read(PARALLEL_VOCABULARY)? == [1])
@@ -193,4 +203,23 @@ impl Engram {
         self.weights
             .gather_scaled(store, &format!("layers/{layer}/engram/embedding"), rows)
     }
+}
+
+#[test]
+fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
+    use crate::nn::linear::float8;
+    let directory = tempfile::tempdir()?;
+    let mut model = Store::isolated_benchmark(directory.path())?;
+    configure(&mut model, SHARED_HISTORY_MINIMUM, "9")?;
+    model.write(SHARED_HISTORY_PLAN, b"4")?;
+    model.write("/execution/devices", b"resident")?;
+    float8::bind(&mut model, &[0])?;
+    graph_setting(&mut model, SHARED_HISTORY_PLAN, shared_history_minimum)?;
+    let mut plan = model.private_plan()?.unwrap();
+    assert_eq!(plan.read(SHARED_HISTORY_PLAN)?, b"9");
+    assert_ne!(plan.read("/execution/devices")?, b"resident");
+    assert_eq!(model.read(SHARED_HISTORY_PLAN)?, b"4");
+    assert_eq!(model.read("/execution/devices")?, b"resident");
+    assert!(!model.contains(float8::MINIMUM)?);
+    Ok(())
 }

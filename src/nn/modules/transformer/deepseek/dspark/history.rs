@@ -146,8 +146,7 @@ fn synthetic_checkpoint() -> Result<()> {
     use super::super::projection::Matrix;
     use super::{BLOCK, Batch, DraftRequest, Graph, Plan, Store, VOCABULARY};
     use crate::storage::cuda_memory::download_bytes;
-    let path = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
-    let mut store = Store::open(std::path::Path::new(&path))?;
+    let mut store = Store::benchmark()?;
     let mut draft = DSpark::open(&mut store, 0, Plan::default())?.unwrap();
     let mut history = window(0)?;
     let cache = &mut history.pages.pages[0];

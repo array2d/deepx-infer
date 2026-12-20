@@ -58,6 +58,8 @@ pub struct Store {
     pub(super) handle: NonNull<c_void>,
     base: NonNull<u8>,
     directory: PathBuf,
+    #[cfg(test)]
+    temporary_plan: Option<tempfile::TempDir>,
     published_blocks: VecDeque<String>,
     weight_pages: HashMap<String, NonNull<[u8]>>,
     pub(super) page_pools: HashMap<(i32, usize), super::PagePool>,
@@ -79,11 +81,54 @@ impl Store {
             handle,
             base,
             directory,
+            #[cfg(test)]
+            temporary_plan: None,
             published_blocks: VecDeque::new(),
             weight_pages: HashMap::new(),
             page_pools: HashMap::new(),
             prefix_mappings: HashMap::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn benchmark() -> Result<Self> {
+        let directory = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
+        let directory = Path::new(&directory);
+        match std::env::var_os("DEEPX_INFER_PROJECTION_STORE") {
+            Some(_) => Self::open(directory),
+            None => Self::isolated_benchmark(directory),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolated_benchmark(directory: &Path) -> Result<Self> {
+        let mut store = Self::open(directory)?;
+        store.temporary_plan = Some(tempfile::tempdir()?);
+        Ok(store)
+    }
+
+    fn separate_store(&self, directory: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let storage = directory.join("storage");
+        if storage.try_exists()? {
+            let model = self.directory.join("storage").metadata()?;
+            let plan = storage.metadata()?;
+            ensure!(
+                (model.dev(), model.ino()) != (plan.dev(), plan.ino()),
+                "execution plan must be separate from the model store"
+            );
+        }
+        Self::open(directory)
+    }
+
+    pub(crate) fn private_plan(&self) -> Result<Option<Self>> {
+        #[cfg(test)]
+        if let Some(directory) = &self.temporary_plan {
+            return Self::open(directory.path()).map(Some);
+        }
+        std::env::var_os("DEEPX_INFER_PROJECTION_STORE")
+            .map(|path| self.separate_store(Path::new(&path)))
+            .transpose()
     }
 
     pub fn publish_block(
@@ -346,6 +391,17 @@ impl Drop for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_cannot_alias_the_model_store() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path())?;
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink(directory.path(), &alias)?;
+        assert!(store.separate_store(&alias).is_err());
+        store.separate_store(&directory.path().join("plan"))?;
+        Ok(())
+    }
 
     #[test]
     fn langtype_follows_the_binary_body() -> Result<()> {

@@ -149,8 +149,7 @@ fn verify(store: &mut Store, device: i32) -> Result<()> {
 #[test]
 #[ignore = "requires the independent indexer publication"]
 fn published_weights() -> Result<()> {
-    let path = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
-    let mut store = Store::open(std::path::Path::new(&path))?;
+    let mut store = Store::benchmark()?;
     let device = experts::partitions(&mut store, None)?.0[0].device;
     verify(&mut store, device)
 }

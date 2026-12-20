@@ -131,15 +131,11 @@ impl Decoder {
             )?;
             gates.push(gate);
         }
-        let reduction = {
-            let _guard = store.lock("inference")?;
-            let order = super::reduction_order(store)?;
-            store.write(
-                "/execution/graphs/reductions/float32/e8m23/order",
-                &serde_json::to_vec(&order)?,
-            )?;
-            order
-        };
+        let reduction = super::graph_setting(
+            store,
+            "/execution/graphs/reductions/float32/e8m23/order",
+            super::reduction_order,
+        )?;
         Ok(Self {
             reduction,
             draft: DSpark::open(store, experts.primary(), experts.plan.clone())?,

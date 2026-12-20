@@ -180,7 +180,7 @@ pub(super) struct Balance {
 
 impl Balance {
     pub(super) fn load(store: &mut Store, workers: &[Worker]) -> Result<Option<Self>> {
-        let mut private = super::super::private_plan()?;
+        let mut private = store.private_plan()?;
         let settings = private.as_mut().unwrap_or(store);
         let _guard = settings.lock("inference")?;
         let slots = read(settings, REPLICAS)?;

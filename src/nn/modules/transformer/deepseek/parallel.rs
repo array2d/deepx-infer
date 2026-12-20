@@ -286,12 +286,11 @@ pub(super) struct ParallelAttention {
 impl ParallelAttention {
     pub fn load(store: &mut Store, devices: Vec<i32>, layers: usize) -> Result<Self> {
         let count = devices.len();
-        let shared_history_minimum = {
-            let _guard = store.lock("inference")?;
-            let minimum = super::shared_history_minimum(store)?;
-            store.write(super::SHARED_HISTORY_PLAN, &serde_json::to_vec(&minimum)?)?;
-            minimum
-        };
+        let shared_history_minimum = super::graph_setting(
+            store,
+            super::SHARED_HISTORY_PLAN,
+            super::shared_history_minimum,
+        )?;
         let _guard = store.lock("device-weights")?;
         let mut workers = Vec::new();
         for (rank, &device) in devices.iter().enumerate() {

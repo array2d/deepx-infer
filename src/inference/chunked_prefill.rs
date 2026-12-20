@@ -121,8 +121,7 @@ fn mixed(engine: &mut Engine, names: &[String; 2], references: &[Vec<u32>; 2]) -
 #[test]
 #[ignore = "requires an isolated benchmark on a published model"]
 fn throughput() -> Result<()> {
-    let path = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
-    let mut engine = Engine::load(Store::open(std::path::Path::new(&path))?)?;
+    let mut engine = Engine::load(Store::benchmark()?)?;
     let run = rand::random::<u64>();
     let names = [format!("prefill-{run}"), format!("decode-{run}")];
     let mut references = [Vec::new(), Vec::new()];
@@ -189,8 +188,7 @@ fn indexed_generation(
 
 fn indexed_engine(context: usize) -> Result<Engine> {
     use crate::nn::modules::transformer::deepseek;
-    let path = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
-    let mut store = Store::open(std::path::Path::new(&path))?;
+    let mut store = Store::benchmark()?;
     let (catalog, tokenizer) = Catalog::load(&mut store)?;
     let decoder = deepseek::Decoder::with_context(&mut store, context)?;
     Engine::from_decoder(
@@ -445,8 +443,7 @@ fn segmented_generation(
 #[test]
 #[ignore = "requires an isolated benchmark on a published model with at least 4096 positions"]
 fn replay_context() -> Result<()> {
-    let path = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
-    let mut engine = Engine::load(Store::open(std::path::Path::new(&path))?)?;
+    let mut engine = Engine::load(Store::benchmark()?)?;
     let result = segmented_generation(&mut engine, 4096, true)?;
     ensure!(!result.tokens.is_empty(), "empty comparison");
     Ok(())

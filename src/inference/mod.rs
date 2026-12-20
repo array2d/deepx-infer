@@ -419,8 +419,7 @@ mod tests {
     #[test]
     #[ignore = "requires an isolated benchmark on a published model"]
     fn fixed_batch_throughput() -> Result<()> {
-        let path = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
-        let mut engine = Engine::load(Store::open(std::path::Path::new(&path))?)?;
+        let mut engine = Engine::load(Store::benchmark()?)?;
         engine.readback = Readback::RejectInference;
         let run = rand::random::<u64>();
         let supported = crate::nn::linear::float8::BATCHES;

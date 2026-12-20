@@ -458,6 +458,8 @@ fn publish(store: &mut Store, measured: Vec<KernelPlan>) -> Result<Vec<String>> 
 }
 
 pub(crate) fn detect_current(store: &mut Store, family: &'static str) -> Result<()> {
+    let mut private = store.private_plan()?;
+    let store = private.as_mut().unwrap_or(store);
     let measurement = probe(family, cuda_memory::current_device()?)?;
     let _guard = store.lock("inference")?;
     publish(store, vec![measurement])?;
@@ -465,9 +467,7 @@ pub(crate) fn detect_current(store: &mut Store, family: &'static str) -> Result<
 }
 
 pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<Plan> {
-    let mut private = std::env::var_os("DEEPX_INFER_PROJECTION_STORE")
-        .map(|path| Store::open(std::path::Path::new(&path)))
-        .transpose()?;
+    let mut private = store.private_plan()?;
     let store = private.as_mut().unwrap_or(store);
     let measured = devices
         .iter()

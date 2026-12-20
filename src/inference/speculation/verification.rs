@@ -1,6 +1,6 @@
 use crate::inference::{Configuration, Engine, Message, Store};
 use anyhow::{Result, ensure};
-use std::{path::Path, time::Instant};
+use std::time::Instant;
 
 fn run(
     engine: &mut Engine,
@@ -107,8 +107,7 @@ fn compare(
 }
 
 fn engine() -> Result<Engine> {
-    let directory = std::env::var("DEEPX_INFER_BENCHMARK_STORE")?;
-    let mut engine = Engine::load(Store::open(Path::new(&directory))?)?;
+    let mut engine = Engine::load(Store::benchmark()?)?;
     engine.readback = crate::storage::cuda_memory::Readback::RejectInference;
     Ok(engine)
 }
