@@ -183,19 +183,20 @@ pub(crate) unsafe fn upload<T>(destination: *mut T, source: &[T]) -> Result<()> 
 
 pub(super) unsafe fn upload_layers(
     destination: *mut f32,
+    pitch: usize,
     source: &[u8],
     width: usize,
     layers: usize,
 ) -> Result<()> {
-    let pitch = source.len() / layers;
-    ensure!(width <= pitch, "cache upload exceeds page");
+    let source_pitch = source.len() / layers;
+    ensure!(width <= source_pitch, "cache upload exceeds source");
     measure!("upload", width * layers);
     check(unsafe {
         cudaMemcpy2D(
             destination.cast(),
             pitch,
             source.as_ptr().cast(),
-            pitch,
+            source_pitch,
             width,
             layers,
             Transfer::HostToDevice,

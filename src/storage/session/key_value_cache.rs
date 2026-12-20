@@ -162,10 +162,7 @@ impl Session {
         layer: usize,
         page: usize,
     ) -> Result<&'a [f32]> {
-        Ok(bytemuck::cast_slice(store.read(&format!(
-            "{}/index/{layer}/{page}",
-            self.lock.cache
-        ))?))
+        store.array(&format!("{}/index/{layer}/{page}", self.lock.cache))
     }
 
     pub fn gather(
@@ -210,7 +207,8 @@ fn load_page(
     );
     let bytes = store.read(&key)?;
     let mut mapping = DeviceMapping::cache_page(pool, PAGE_ROWS * layout.stride * layout.layers)?;
-    mapping.upload_page_rows(bytes, layout.stride, rows, layout.layers)?;
+    ensure!(bytes.len() == mapping.bytes(), "cache page size");
+    mapping.upload_page_rows(bytes, layout.stride, 0, rows, layout.layers)?;
     Ok(mapping)
 }
 

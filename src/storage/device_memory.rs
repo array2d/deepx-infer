@@ -128,14 +128,20 @@ impl DeviceMapping {
         &mut self,
         source: &[u8],
         stride: usize,
+        start: usize,
         rows: usize,
         layers: usize,
     ) -> Result<()> {
-        ensure!(source.len() == self.bytes(), "cache page size");
+        let pitch = self.bytes() / layers;
+        ensure!(
+            (start + rows) * stride * size_of::<f32>() <= pitch,
+            "cache upload exceeds page"
+        );
         Rc::get_mut(&mut self.0).expect("sealed prefix is immutable");
         unsafe {
             super::cuda_memory::upload_layers(
-                self.address(),
+                self.address().add(start * stride),
+                pitch,
                 source,
                 stride * rows * size_of::<f32>(),
                 layers,

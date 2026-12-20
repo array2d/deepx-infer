@@ -168,9 +168,7 @@ impl Session {
         let committed = store.contains(&lock.committed)?;
         let mut prior_tokens = Vec::new();
         let previous = if committed {
-            let bytes = store.read(&format!("{}/tokens", lock.cache))?;
-            let history: &[u32] = bytemuck::try_cast_slice(bytes)
-                .map_err(|_| anyhow::anyhow!("invalid token history"))?;
+            let history = store.array::<u32>(&format!("{}/tokens", lock.cache))?;
             if reuse_prompt {
                 prior_tokens.extend_from_slice(history);
             }
@@ -238,12 +236,9 @@ impl Session {
                 let slots = paired_slots(resident);
                 let mut rows = DeviceBuffer::new(slots * width)?;
                 if position % 2 == 1 {
-                    let bytes = store.read(&format!("{}/state/unpaired", lock.cache))?;
-                    ensure!(
-                        bytes.len() == width * size_of::<f32>(),
-                        "unpaired row width"
-                    );
-                    rows.upload((position - 1) % slots * width, bytemuck::cast_slice(bytes))?;
+                    let values = store.array::<f32>(&format!("{}/state/unpaired", lock.cache))?;
+                    ensure!(values.len() == width, "unpaired row width");
+                    rows.upload((position - 1) % slots * width, values)?;
                 }
                 Some((rows, width))
             }

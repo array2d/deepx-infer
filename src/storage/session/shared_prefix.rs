@@ -35,7 +35,7 @@ pub(super) fn published(store: &mut Store, path: &str, block: &[u32]) -> Result<
         return Ok(false);
     }
     ensure!(
-        store.read(&key)? == bytemuck::cast_slice::<u32, u8>(block),
+        store.array::<u32>(&key)? == block,
         "prefix token mismatch at {path}"
     );
     Ok(true)
@@ -51,7 +51,7 @@ impl SessionLock {
         if !store.contains(&key)? {
             return Ok(Vec::new());
         }
-        Ok(bytemuck::cast_slice(store.read(&key)?).to_vec())
+        Ok(bytemuck::cast_slice(store.array::<u8>(&key)?).to_vec())
     }
 
     pub(super) fn replace_owners(

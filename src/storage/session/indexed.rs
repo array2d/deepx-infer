@@ -121,6 +121,10 @@ impl Segment {
         let mut load = |(kind, bytes, langtype): (&str, usize, String)| -> Result<DeviceMapping> {
             let key = format!("{root}/{kind}/{source}/{number}");
             let mut restore = |store: &mut Store| -> Result<DeviceMapping> {
+                ensure!(
+                    store.langtype(&key)? == langtype,
+                    "invalid segment type at {key}"
+                );
                 let contents = store.read(&key)?;
                 ensure!(contents.len() == bytes, "invalid segment {key}");
                 let mut mapping = DeviceMapping::allocate_bytes(bytes / rows * capacity)?;
@@ -203,17 +207,23 @@ impl IndexedHistory {
             shared,
         };
         for (piece, start, count) in window(position) {
-            let data = store.read(&format!("{}/window/{piece}", lock.cache))?;
+            let path = format!("{}/window/{piece}", lock.cache);
             ensure!(
-                data.len() == count * LAYERS * WIDTH * 4,
+                store.langtype(&path)? == format!("[{LAYERS},{count},{WIDTH}]float32"),
+                "window shape"
+            );
+            let data = store.read(&path)?;
+            ensure!(
+                data.len() == count * LAYERS * COMPRESSED_ROW_BYTES,
                 "invalid window checkpoint"
             );
-            for (layer, rows) in bytemuck::cast_slice::<_, f32>(data)
-                .chunks_exact(count * WIDTH)
-                .enumerate()
-            {
-                history.upload(layer, start, rows)?;
-            }
+            history.pages[start / PAGE_ROWS].upload_page_rows(
+                data,
+                WIDTH,
+                start % PAGE_ROWS,
+                count,
+                LAYERS,
+            )?;
             activity.restored_bytes += data.len();
         }
         for (source, layer) in SOURCES.into_iter().enumerate() {
@@ -299,13 +309,7 @@ impl IndexedHistory {
                         )?;
                     }
                 }
-                store
-                    .allocate_typed(
-                        &format!("{root}/tokens"),
-                        SEGMENT_ROWS * 4,
-                        &format!("[{SEGMENT_ROWS}]uint32"),
-                    )?
-                    .copy_from_slice(bytemuck::cast_slice(block));
+                store.put_slice(&format!("{root}/tokens"), block)?;
                 created += 1;
             }
             self.shared = next;
@@ -437,8 +441,11 @@ mod tests {
                 .compressed
                 .upload(0, &vec![source as f32 + 1.; count * WIDTH])?;
         }
-        for page in &mut session.history.pages {
-            page.upload(0, &vec![7.; page.elements()])?;
+        for (number, page) in session.history.pages.iter_mut().enumerate() {
+            let rows: Vec<_> = (0..page.elements())
+                .map(|index| (number * page.elements() + index) as f32)
+                .collect();
+            page.upload(0, &rows)?;
         }
         session.paired.as_mut().unwrap().0.upload(0, &[8.; 3072])?;
         session.advance_device(&[7; 9]);
@@ -467,7 +474,17 @@ mod tests {
                 count,
                 LAYERS,
             )?;
-            assert!(data.iter().all(|&v| v == 7.), "window piece {piece}");
+            for (layer, values) in data.chunks_exact(count * WIDTH).enumerate() {
+                let offset =
+                    ((start / PAGE_ROWS * LAYERS + layer) * PAGE_ROWS + start % PAGE_ROWS) * WIDTH;
+                assert!(
+                    values
+                        .iter()
+                        .enumerate()
+                        .all(|(index, &value)| value == (offset + index) as f32),
+                    "window piece {piece} layer {layer}"
+                );
+            }
         }
         for source in 0..4 {
             let segment = &copy.indexed.as_ref().unwrap().sources[source][0];
