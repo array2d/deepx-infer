@@ -49,6 +49,47 @@ def compare(libraries, devices, lengths, grouped, workload):
           f"baseline_ms={before:.5f} candidate_ms={after:.5f} speedup={before / after:.3f}", flush=True)
 
 
+def compare_rotation(libraries, batch, heads):
+    layers = 40 if heads == 8 else 3
+    angles = torch.randn(batch, 32, device="cuda")
+    rotations = torch.stack((angles.sin(), angles.cos()), dim=-1)
+    records = torch.zeros(batch, 2, device="cuda", dtype=torch.int64)
+    records[:, 1] = torch.randperm(batch, device="cuda")
+    source = torch.randn(layers, batch, heads, 512, device="cuda").bfloat16().float()
+    inputs = torch.empty_like(source)
+    outputs = torch.empty(2, *source.shape, device="cuda")
+    rotate = libraries[0].append_rotation
+    rotate.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 2 + [ctypes.c_float]
+    quantize = libraries[0].append_quantization
+    quantize.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int]
+    fused = libraries[1].append_attention_output
+    fused.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 2
+
+    def build(index, graph):
+        chain = (ctypes.c_void_p * 2)(graph, None)
+        for layer in range(layers):
+            if index:
+                assert fused(chain, inputs[layer].data_ptr(), rotations.data_ptr(), records.data_ptr(),
+                             outputs[1, layer].data_ptr(), batch, heads) == 0
+            else:
+                assert rotate(chain, inputs[layer].data_ptr(), rotations.data_ptr(), records.data_ptr(),
+                              batch, heads, -1.) == 0
+                assert quantize(chain, inputs[layer].data_ptr(), outputs[0, layer].data_ptr(), batch * heads * 512) == 0
+
+    def prepare():
+        inputs.copy_(source)
+
+    with paired_replay(build, prepare) as (graphs, (before, after)):
+        for scale in [1., 0., 0.00001, 100., 0.5]:
+            source.normal_().mul_(scale)
+            for replay in graphs:
+                prepare()
+                replay()
+            assert torch.isfinite(outputs).all() and torch.equal(*outputs.view(torch.int32)), (batch, heads, scale)
+    print(f"workload=rotation devices=1 batch={batch} heads={heads} layers={layers} separate_ms={before:.6f} fused_ms={after:.6f} "
+          f"speedup={before / after:.4f}", flush=True)
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("assertions required")
@@ -72,3 +113,7 @@ if __name__ == "__main__":
             compare(libraries, devices, [length] * count, int(count >= 4), "decode")
     compare(libraries, devices, [640] * 32, 1, "prefill")
     compare(libraries, devices, [640, *range(98, 129)], 1, "mixed")
+    for size in (1, 4, 8, 16, 32, 64):
+        compare_rotation(libraries, size, 8)
+    for size in (5, 20, 40, 80, 160):
+        compare_rotation(libraries, size, 64)

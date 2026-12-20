@@ -45,6 +45,15 @@ bindings! {
         heads: i32,
         grouped: i32,
     ) -> i32;
+    fn append_attention_output(
+        chain: &mut KernelChain,
+        source: *const f32,
+        rotations: *const f32,
+        records: *const u64,
+        result: *mut f32,
+        batch: i32,
+        heads: i32,
+    ) -> i32;
     fn append_gather(
         chain: &mut KernelChain,
         source: *const f32,
@@ -375,6 +384,14 @@ bindings! {
         tokens: *mut u32,
         scored: i32,
         size: i32,
+    ) -> i32;
+    fn quantize_attention_output(
+        source: *const f32,
+        rotations: *const f32,
+        records: *const u64,
+        result: *mut f32,
+        batch: i32,
+        heads: i32,
     ) -> i32;
     fn quantize_vector(source: *const f32, result: *mut f32, columns: i32) -> i32;
     fn record_kernels(graph: Handle, previous: Handle);

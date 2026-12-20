@@ -220,6 +220,30 @@ def rotation(channels):
 
 
 @language.prim_func
+def quantize_attention_output(
+    source: language.Tensor((batch, heads, 512), "float32"),
+    rotations: language.Tensor((1048576, 32, 2), "float32"),
+    records: language.Tensor((batch, 2), "uint64"),
+    result: language.Tensor((batch, heads, 512), "float32"),
+):
+    with language.Kernel(16, heads, batch, threads=32) as (group, head, sample):
+        lane = language.get_thread_binding()
+        column = group * 32 + lane
+        value = language.alloc_local((1,), "float32")
+        value[0] = source[sample, head, column]
+        if group >= 14:
+            position = language.Cast("int32", records[sample, 1])
+            pair = (column - 448) // 2
+            sine = rotations[position, pair, 0]
+            cosine = rotations[position, pair, 1]
+            other = language.shfl_xor(value[0], 1, 32)
+            diagonal = language.call_extern("float32", "__fmul_rn", value[0], cosine)
+            cross = language.call_extern("float32", "__fmul_rn", other, sine)
+            value[0] = language.if_then_else(lane % 2 == 0, diagonal + cross, diagonal - cross)
+        result[sample, head, column] = quantized_lane(value[0])
+
+
+@language.prim_func
 def normalize_index_keys(
     keys: language.Tensor((batch, 128), "float32"),
     gain: language.Tensor((128,), "float32"),
@@ -607,6 +631,15 @@ extern "C" int append_attention(KernelChain* chain, const float* query, const ui
     void* arguments[] = {&history, &query, &result, &sink, &batch, &heads};
     if (!grouped) return chain->append(reinterpret_cast<const void*>(direct_attention_kernel), dim3(heads, batch), 256, arguments, (8 * 512 + 64) * sizeof(float));
     return chain->append(reinterpret_cast<const void*>(shared_attention_kernel), dim3(heads / 8, batch), 512, arguments, shared_attention_bytes);
+}
+extern "C" int append_attention_output(KernelChain* chain, const float* source, const float* rotations,
+                                      const uint64_t* records, float* result, int batch, int heads) {
+    void* arguments[] = {&records, &result, &rotations, &source, &batch, &heads};
+    return chain->append(reinterpret_cast<const void*>(quantize_attention_output_kernel), dim3(16, heads, batch), 32, arguments);
+}
+extern "C" int quantize_attention_output(const float* source, const float* rotations, const uint64_t* records,
+                                        float* result, int batch, int heads) {
+    return append_attention_output(&recording, source, rotations, records, result, batch, heads);
 }
 extern "C" int append_gather(KernelChain* chain, const float* source, const uint64_t* destinations,
                              int batch, int partitions, int rank, int width) {

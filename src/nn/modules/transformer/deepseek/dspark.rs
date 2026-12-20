@@ -32,7 +32,8 @@ const WINDOW: usize = 128;
 const NOISE: u32 = 128799;
 
 use crate::rwkernel::{
-    attend_shared, begin_draft, dispatch_draft, draft_history, draft_prefix_confidence, markov_bias,
+    attend_shared, begin_draft, dispatch_draft, draft_history, draft_prefix_confidence,
+    markov_bias, quantize_attention_output,
 };
 
 fn normalize(values: &DeviceBuffer, gain: *const f32, batch: usize, width: usize) -> Result<()> {
@@ -146,7 +147,7 @@ impl Batch {
         })
     }
 
-    fn rotate(&self, values: &DeviceBuffer, heads: i32, direction: f32) -> Result<()> {
+    fn rotate(&self, values: &DeviceBuffer, heads: i32) -> Result<()> {
         check(unsafe {
             rotate_heads(
                 values.address,
@@ -154,7 +155,7 @@ impl Batch {
                 self.positions.address,
                 self.streams.batch as i32,
                 heads,
-                direction,
+                1.,
                 0,
             )
         })
@@ -176,7 +177,7 @@ impl Batch {
             rows,
             HEAD,
         )?;
-        self.rotate(&self.keys, 1, 1.)?;
+        self.rotate(&self.keys, 1)?;
         quantize(&self.keys, rows * HEAD)?;
         check(unsafe {
             draft_history(
@@ -206,7 +207,7 @@ impl Batch {
             &mut self.second,
             rows,
         )?;
-        self.rotate(&self.second, 64, 1.)?;
+        self.rotate(&self.second, 64)?;
         check(unsafe {
             attend_shared(
                 self.second.address,
@@ -216,19 +217,27 @@ impl Batch {
                 rows as i32,
             )
         })?;
-        self.rotate(&self.first, 64, -1.)?;
-        quantize(&self.first, rows * 64 * HEAD)?;
+        check(unsafe {
+            quantize_attention_output(
+                self.first.address,
+                self.angles.address,
+                self.positions.address,
+                self.second.address,
+                rows.try_into()?,
+                64,
+            )
+        })?;
         parameters.project(
             &format!("{root}.wo_a.weight"),
-            &self.first,
-            &mut self.second,
-            rows,
-        )?;
-        quantize(&self.second, rows * 8192)?;
-        parameters.project(
-            &format!("{root}.wo_b.weight"),
             &self.second,
             &mut self.first,
+            rows,
+        )?;
+        quantize(&self.first, rows * 8192)?;
+        parameters.project(
+            &format!("{root}.wo_b.weight"),
+            &self.first,
+            &mut self.second,
             rows,
         )?;
         Ok(())
@@ -309,7 +318,7 @@ impl Batch {
                 )?;
                 let output = if index == 0 {
                     self.attention(parameters, layer)?;
-                    &self.first
+                    &self.second
                 } else {
                     self.experts(parameters, layer)?;
                     &self.experts.sum

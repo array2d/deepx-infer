@@ -98,7 +98,8 @@ pub(super) fn publish(store: &mut Store, devices: &[i32], layers: usize) -> Resu
 }
 
 use crate::rwkernel::{
-    append_attention, append_gather, append_grouped, append_quantization, append_rotation,
+    append_attention, append_attention_output, append_gather, append_grouped, append_quantization,
+    append_rotation,
 };
 
 struct Worker {
@@ -234,20 +235,14 @@ impl Worker {
                 heads,
                 grouped.into(),
             ))?;
-            check(append_rotation(
+            check(append_attention_output(
                 &mut chain,
                 first,
                 input.rotations,
                 input.records,
+                second,
                 batch,
                 heads,
-                -1.,
-            ))?;
-            check(append_quantization(
-                &mut chain,
-                first,
-                second,
-                batch * heads * HEAD as i32,
             ))?;
             self.project(&mut chain, input, 1, &self.second, &self.first)?;
             check(append_gather(

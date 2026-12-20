@@ -37,7 +37,7 @@ functions = [
     *(function(dtype) for dtype in formats for function in (decoder.residual_normalization, decoder.silu_multiply)),
     attention.gather_projection, attention.project_pair, attention.pool_projection, attention.history_cache(False),
     attention.history_cache(True), attention.score_index_history, attention.select_index_rows, attention.normalize_projection,
-    attention.rotation(512), attention.rotation(128), attention.normalize_index_keys, attention.encode_index_keys,
+    attention.rotation(512), attention.rotation(128), attention.quantize_attention_output, attention.normalize_index_keys, attention.encode_index_keys,
     attention.encode_index_queries, attention.history_attention(False), attention.history_attention(True),
     *mixing.mixing_functions, *float8.grouped_projections(), *narrow.projections(), *experts.expert_functions,
     *dspark.dspark_functions,

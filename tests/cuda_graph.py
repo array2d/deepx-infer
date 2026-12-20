@@ -37,12 +37,13 @@ def elapsed(launch):
 
 
 @contextmanager
-def paired_replay(build):
+def paired_replay(build, prepare=lambda: None):
     samples = [[], []]
     with ExitStack() as stack:
         graphs = [stack.enter_context(recorded(build, i)) for i in range(2)]
         for turn in range(8):
             for index in (turn % 2, 1 - turn % 2):
+                prepare()
                 duration = elapsed(graphs[index])
                 if turn >= 2:
                     samples[index].append(duration)
