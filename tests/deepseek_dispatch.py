@@ -10,11 +10,13 @@ from deepseek_routed import group_routes
 from kernel_library import kernel_library
 
 
-def group_records(records):
+def verify_groups(records):
     rows = records[1:records[0, 0].item() + 1]
     extra, partners = group_routes(rows[:, 0])
-    rows[:, 1] |= extra << 32
-    rows[:, 2] = (rows[:, 2] & 0xffffffff) | (partners << 32)
+    assert torch.equal(rows[:, 1] >> 32, extra)
+    assert torch.equal(rows[:, 2] >> 32, partners)
+    groups = extra.count_nonzero().item() // 2
+    return partners.count_nonzero().item() // 2 - 2 * groups, groups
 
 
 def compare_projection(libraries, weights, batch, pattern):
@@ -45,13 +47,12 @@ def compare_projection(libraries, weights, batch, pattern):
 
     def build(index, graph):
         library = libraries[index]
-        family = "grouped" if index else "routed"
         gate, up, activated, partial = (tensor[index, 1:-1] for tensor in storage)
         with recording(library, graph):
             kernel(library, "dispatch_experts", 3, 5)(routes, addresses, statistics, batch, 8, 0, 48, weights.stride(0))
-            kernel(library, f"project_{family}_gate_up", 4, 1)(records[0], inputs, gate, up, assignments)
+            kernel(library, "project_grouped_gate_up", 4, 1)(records[0], inputs, gate, up, assignments)
             kernel(library, "gate_expert", 4, 2)(gate, up, records[0], activated, assignments, 0)
-            kernel(library, f"project_{family}_down", 3, 1)(records[0], activated, partial, assignments)
+            kernel(library, "project_grouped_down", 3, 1)(records[0], activated, partial, assignments)
             kernel(library, "sum_experts", 3, 3)(partial, indices[0], result[index], assignments, batch, 0)
 
     with paired_replay(build) as (graphs, (before, after)):
@@ -64,9 +65,7 @@ def compare_projection(libraries, weights, batch, pattern):
                 replay()
                 tables.append(records[0].cpu())
             count = tables[0][0, 0].item()
-            previous, current = [(table[1:count + 1, 2] >> 32).count_nonzero().item() // 2 for table in tables]
-            groups = (tables[1][1:count + 1, 1] >> 32).count_nonzero().item() // 2
-            group_records(tables[0])
+            pairs, groups = verify_groups(tables[1])
             assert torch.equal(*(table[:count + 1] for table in tables))
             for tensor in storage:
                 assert tensor[:, 0].isnan().all() and tensor[:, count + 1:].isnan().all()
@@ -76,8 +75,8 @@ def compare_projection(libraries, weights, batch, pattern):
             assert not count or result.count_nonzero()
             inputs.neg_()
             routes[:, :, 1].neg_()
-    print(f"batch={batch} pattern={pattern} rank=0 assigned={count} pairs_before={previous} "
-          f"pairs_after={current - 2 * groups} groups_of_four={groups} "
+    print(f"batch={batch} pattern={pattern} rank=0 assigned={count} pairs={pairs} "
+          f"groups_of_four={groups} "
           f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
 
 
@@ -144,7 +143,7 @@ def compare(libraries, devices, batch, balanced):
                 routes[-1, -1, 1] = torch.nan
             expected, actual = map(evaluate, graphs)
             for table in expected[3:3 + partitions]:
-                group_records(table)
+                verify_groups(table)
             for slot, (old, new) in enumerate(zip(expected, actual, strict=True)):
                 assert torch.equal(old, new), (partitions, batch, balanced, scenario, slot)
             if scenario == "invalid":
@@ -180,7 +179,7 @@ if __name__ == "__main__":
         elements = 5120 * 2304
         weights = torch.randint(0, 256, (48, 3, elements * 17 // 32), device="cuda", dtype=torch.uint8)
         weights[:, :, elements // 2:].random_(115, 130)
-        for batch in (8, 32, 64):
+        for batch in (8, 32, 64, 1):
             for pattern in ("mixed", "clustered", "striped", "hot"):
                 compare_projection(libraries, weights, batch, pattern)
         raise SystemExit

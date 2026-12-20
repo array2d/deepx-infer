@@ -52,11 +52,10 @@ def verify(libraries, batch, count, pairs, routes=6):
     def build(index, graph):
         gate, up, activated, partial = (tensor[index, 1:-1] for tensor in storage)
         library = libraries[index]
-        family = "grouped" if index else "routed"
         with recording(library, graph):
-            kernel(library, f"project_{family}_gate_up", 4, 1)(records, vector, gate, up, assignments)
+            kernel(library, "project_grouped_gate_up", 4, 1)(records, vector, gate, up, assignments)
             kernel(library, "gate_expert", 4, 2)(gate, up, records, activated, assignments, 0)
-            kernel(library, f"project_{family}_down", 3, 1)(records, activated, partial, assignments)
+            kernel(library, "project_grouped_down", 3, 1)(records, activated, partial, assignments)
 
     def check(valid):
         for tensor in storage:
@@ -102,13 +101,12 @@ def compare_draft(libraries, weights, requests, positions, pattern):
     def build(index, graph):
         library = libraries[index]
         gate, up, activated, partial = (tensor[index, 1:-1] for tensor in storage)
-        family = "grouped" if index else "draft"
         with recording(library, graph):
             kernel(library, "dispatch_draft_groups", 9, 1)(
                 inputs, logits, bias, weights, routes[index], records[index], indices[index], routed[index], result[index], batch)
-            kernel(library, f"project_{family}_gate_up", 4, 1)(records[index], routed[index], gate, up, assignments)
+            kernel(library, "project_grouped_gate_up", 4, 1)(records[index], routed[index], gate, up, assignments)
             kernel(library, "gate_expert", 4, 2)(gate, up, records[index], activated, assignments, 0)
-            kernel(library, f"project_{family}_down", 3, 1)(records[index], activated, partial, assignments)
+            kernel(library, "project_grouped_down", 3, 1)(records[index], activated, partial, assignments)
             kernel(library, "sum_experts", 3, 3)(partial, indices[index], result[index], assignments, batch, 1)
 
     with paired_replay(build) as (graphs, (before, after)):
@@ -125,9 +123,9 @@ def compare_draft(libraries, weights, requests, positions, pattern):
             extra, partners = group_routes(routes[0, :, :, 0])
             assert torch.equal(*routes) and torch.equal(*indices) and torch.equal(*routed)
             assert (records[:, 0, 0] == assignments).all()
-            assert torch.equal(*records[:, 1:, 0])
+            assert torch.equal(*records)
             assert torch.equal(records[1, 1:, 1], (extra << 32) | (torch.arange(assignments, device="cuda") // 3))
-            assert torch.equal(records[1, 1:, 2], (records[0, 1:, 2] & 0xffffffff) | (partners << 32))
+            assert torch.equal(records[1, 1:, 2] >> 32, partners)
             for tensor in storage:
                 assert tensor[:, [0, -1]].isnan().all() and tensor[:, 1:-1].isfinite().all()
                 assert torch.equal(*tensor[:, 1:-1].view(torch.int32)), (requests, positions, pattern, turn)
