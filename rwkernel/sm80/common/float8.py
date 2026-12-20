@@ -1,5 +1,6 @@
-from rwkernel.common.float8 import projection_float8, tensor_core_projection
+from rwkernel.common import float8
+from rwkernel.common.float8 import tensor_core_projection
 
 
 def grouped_projections():
-    return [projection_float8(tile, warps=4, unroll=8) for tile in range(1, 10)]
+    return float8.grouped_projections(minimum_blocks=128)

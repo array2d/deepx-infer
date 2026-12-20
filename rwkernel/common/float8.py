@@ -13,8 +13,8 @@ def decode(encoded: language.uint8, scale: language.uint8) -> language.float32:
     return value * language.reinterpret("float32", language.max(exponent << 23, 4194304))
 
 
-def projection_float8(tile, warps=4, unroll=8):
-    stripes = 32 // warps
+def projection_float8(tile, warps=4, unroll=8, rows_per_warp=1):
+    stripes = 32 // warps // rows_per_warp
     blocks = language.dynamic("blocks")
     groups = language.dynamic("groups")
     column_blocks = language.dynamic("column_blocks")
@@ -32,24 +32,29 @@ def projection_float8(tile, warps=4, unroll=8):
             thread = language.get_thread_binding()
             lane = thread % 32
             row = stripe // stripes
-            offset = stripe % stripes * warps + thread // 32
-            total = language.alloc_local((tile,), "float32")
-            for index in language.unroll(tile):
-                total[index] = 0.0
+            offset = (stripe % stripes * warps + thread // 32) * rows_per_warp
+            total = language.alloc_local((rows_per_warp, tile), "float32")
+            decoded = language.alloc_local((rows_per_warp,), "float32")
+            language.clear(total)
             for pack in language.unroll(column_blocks // 8, annotations={"pragma_unroll_factor": unroll // 8}):
                 exponents = scales[group, row, pack]
                 for position in language.unroll(8):
                     column = pack * 8 + position
                     exponent = language.Cast("uint8", exponents >> (position * 8))
-                    decoded = decode(weight[group, row, offset, column, lane], exponent)
+                    for output in language.unroll(rows_per_warp):
+                        decoded[output] = decode(weight[group, row, offset + output, column, lane], exponent)
                     for index in language.unroll(tile):
-                        total[index] += decoded * vector[block, index, group, column, lane]
-            for index in language.unroll(tile):
-                total[index] = language.warp_reduce_sum(total[index])
-                if lane == 0:
-                    result[block, index, 0, group, row, offset] = language.Cast("float32", language.Cast("bfloat16", total[index]))
+                        value = vector[block, index, group, column, lane]
+                        for output in language.unroll(rows_per_warp):
+                            total[output, index] += decoded[output] * value
+            for output in language.unroll(rows_per_warp):
+                for index in language.unroll(tile):
+                    total[output, index] = language.warp_reduce_sum(total[output, index])
+                    if lane == 0:
+                        result[block, index, 0, group, row, offset + output] = language.Cast("float32", language.Cast("bfloat16", total[output, index]))
 
-    return quantized.with_attr("global_symbol", f"project_grouped_float8_{tile}")
+    suffix = "" if rows_per_warp == 1 else f"_rows_{rows_per_warp}"
+    return quantized.with_attr("global_symbol", f"project_grouped_float8_{tile}{suffix}")
 
 
 def tensor_core_projection(tile):
@@ -89,5 +94,75 @@ def tensor_core_projection(tile):
     return multiply.with_attr("global_symbol", f"project_float8_tensor_core_{tile}")
 
 
-def grouped_projections():
-    return [projection_float8(tile) for tile in range(1, 10)]
+def grouped_projections(minimum_blocks=64):
+    single = [projection_float8(tile) for tile in range(1, 10)]
+    paired = [projection_float8(tile, rows_per_warp=2) for tile in range(3, 10)]
+    wide = projection_float8(8, rows_per_warp=4)
+
+    def addresses(functions):
+        return ", ".join(f"reinterpret_cast<const void*>({function.attrs['global_symbol']}_kernel)"
+                         for function in functions)
+
+    return [*single, *paired, wide], """
+static int eight_row_blocks(int batch) {
+    return batch / 8 - (batch > 8 && batch % 8 == 1);
+}
+extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch, int partitions, int minimum, int narrow) {
+    if (columns % 256) return cudaErrorInvalidValue;
+    if (narrow && (minimum || (narrow != 1 && narrow != 4 && narrow != 8) || batch % narrow)) return cudaErrorInvalidValue;
+    int row_blocks = rows / groups / 32;
+    int column_blocks = columns / 32;
+    static const void* const single[] = {""" + addresses(single) + """};
+    static const void* const paired[] = {""" + addresses(paired) + """};
+    for (int start = 0; start < batch;) {
+        int remaining = batch - start;
+        int tile = remaining <= 9 ? remaining : 8;
+        unsigned shared = 0;
+        int rows_per_warp = 1;
+        int blocks;
+        const void* kernel;
+        if (narrow) {
+            tile = narrow;
+            blocks = remaining / tile;
+            kernel = tile == 1 ? reinterpret_cast<const void*>(project_narrow_1_kernel)
+                   : tile == 4 ? reinterpret_cast<const void*>(project_narrow_4_kernel)
+                               : reinterpret_cast<const void*>(project_narrow_8_kernel);
+        }
+#if RWKERNEL_BFLOAT16
+        else if (minimum && remaining >= minimum) {
+            tile = remaining >= 32 ? 32 : remaining >= 16 ? 16 : 8;
+            blocks = remaining / tile;
+            kernel = tile == 32 ? reinterpret_cast<const void*>(project_float8_tensor_core_32_kernel)
+                   : tile == 16 ? reinterpret_cast<const void*>(project_float8_tensor_core_16_kernel)
+                                : reinterpret_cast<const void*>(project_float8_tensor_core_8_kernel);
+            shared = (32 + tile) * 32 * sizeof(bfloat16_t);
+        }
+#endif
+        else {
+            blocks = tile == 8 ? eight_row_blocks(remaining) : remaining / tile;
+            constexpr int minimum_blocks = """ + str(minimum_blocks) + """;
+            int work = rows * blocks;
+            if (tile == 8 && blocks >= 2 && work >= 16 * minimum_blocks) {
+                kernel = """ + addresses([wide]) + """;
+                rows_per_warp = 4;
+            } else if (tile >= 3 && work >= 8 * minimum_blocks) {
+                kernel = paired[tile - 3];
+                rows_per_warp = 2;
+            } else {
+                kernel = single[tile - 1];
+            }
+        }
+        auto* destination = output + start * rows * partitions;
+        auto* vector = input + start * columns * groups;
+        void* arguments[] = {&destination, &scale, &vector, &weight, &blocks, &column_blocks, &groups, &partitions, &row_blocks};
+        int warps = narrow ? 1 : 4;
+        auto status = chain->append(kernel, dim3(shared ? row_blocks : rows / groups / warps / rows_per_warp, blocks, groups), shared ? 64 : warps * 32, arguments, shared);
+        if (status != cudaSuccess) return status;
+        start += blocks * tile;
+    }
+    return cudaSuccess;
+}
+extern "C" int project_grouped_float8(const unsigned char* weight, const unsigned char* scale, const float* input, float* output, int rows, int columns, int groups, int batch, int minimum) {
+    return append_grouped(&recording, weight, scale, input, output, rows, columns, groups, batch, 1, minimum, 0);
+}
+"""

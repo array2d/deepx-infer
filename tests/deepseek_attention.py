@@ -128,8 +128,8 @@ def verify_partial_stripes(append):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", type=Path)
-    baseline = parser.parse_args().baseline
+    parser.add_argument("--float32-cache-baseline", type=Path)
+    baseline = parser.parse_args().float32_cache_baseline
     torch.manual_seed(257)
     torch.backends.cuda.matmul.allow_tf32 = False
     library = ctypes.CDLL(str(kernel_library().resolve()))

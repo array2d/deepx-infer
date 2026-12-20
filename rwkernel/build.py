@@ -22,6 +22,7 @@ experts = resolve(architecture, deepseek, "deepseek_v41/experts")
 dspark = resolve(architecture, deepseek, "deepseek_v41/dspark")
 float32_projections, float32_launchers = resolve(architecture, deepseek, "deepseek_v41/float32").grouped_projections()
 float8 = resolve(architecture, deepseek, "float8")
+float8_projections, float8_launchers = float8.grouped_projections()
 narrow = resolve(architecture, deepseek, "narrow")
 quantized8_tiles = resolve(architecture, dense, "geometry").quantized8_tiles
 widths = (64, 128, 256)
@@ -39,7 +40,7 @@ functions = [
     attention.history_cache(True), attention.score_index_history, attention.select_index_rows, attention.normalize_projection,
     attention.rotation(512), attention.rotation(128), attention.quantize_attention_output, attention.distribute_queries, attention.normalize_index_keys, attention.encode_index_keys,
     attention.encode_index_queries, attention.history_attention(False), attention.history_attention(True),
-    *mixing.mixing_functions, *float8.grouped_projections(), *narrow.projections(), *experts.expert_functions,
+    *mixing.mixing_functions, *float8_projections, *narrow.projections(), *experts.expert_functions,
     *dspark.dspark_functions,
     *(quantization.quantized8_pairs(output, tile) for output in formats for tile in (1, 2, 3, 4)),
     decoder.flash_attention(),
@@ -50,7 +51,7 @@ if capability >= 80:
 sources = [sampling.sampling_headers, f"#define RWKERNEL_BFLOAT16 {int(capability >= 80)}"]
 with target:
     sources.extend(tilelang.lower(function, target=target).kernel_source for function in functions)
-sources.extend([experts.expert_launches, *float32_launchers, mixing.mixing_launches, attention.launch_attention,
+sources.extend([experts.expert_launches, float8_launchers, *float32_launchers, mixing.mixing_launches, attention.launch_attention,
                 draft.launch_draft, dspark.dspark_launches, sampling.sampling_launches])
 sources.append(projection.launchers(quantized8_tiles))
 
