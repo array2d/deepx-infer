@@ -267,9 +267,17 @@ fn synthetic_checkpoint() -> Result<()> {
             }
         }
         let routes = batch.routes.download(count * BLOCK * 6)?;
-        for route in routes.as_chunks::<6>().0 {
+        let predictions = count
+            * requests
+                .iter()
+                .map(|request| request.candidates.len())
+                .max()
+                .unwrap()
+                .min(BLOCK);
+        for (row, route) in routes.as_chunks::<6>().0.iter().enumerate() {
+            let first_expert = if row < predictions { 0 } else { 3 };
             for (index, pair) in route.as_chunks::<2>().0.iter().enumerate() {
-                assert_eq!(pair[0], index as f32);
+                assert_eq!(pair[0], (first_expert + index) as f32);
                 assert!((pair[1] - 0.5).abs() < 1e-6);
             }
         }
@@ -325,6 +333,7 @@ fn synthetic_checkpoint() -> Result<()> {
                 let start = std::time::Instant::now();
                 batch.run(&draft.parameters, &mut requests, |_, batch, predictions| {
                     assert_eq!(predictions, count * width);
+                    assert_eq!(batch.streams.batch, predictions);
                     matrix.forward(
                         &draft.parameters.plan,
                         weight.address,

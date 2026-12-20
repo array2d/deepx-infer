@@ -30,6 +30,9 @@ def fixture(source, directory):
                     file.write(bytes([127]) * (end - start))
                 if key.endswith((".main_proj.weight", ".wkv.weight")):
                     file.write(b"\x38")
+                if key == "mtp.1.ffn.gate.bias":
+                    file.seek(begin + start + 3 * 4)
+                    file.write(b"\x00\x00\x80\x3f" * 3)
                 if "markov_head." in key:
                     for token in range(8):
                         file.seek(begin + start + token * 512 + (token + int(".embed." in key)) * 2)

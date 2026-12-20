@@ -179,13 +179,13 @@ impl Batch {
         })
     }
 
-    fn rotate(&self, values: &DeviceBuffer, heads: i32) -> Result<()> {
+    fn rotate(&self, values: &DeviceBuffer, heads: i32, rows: usize) -> Result<()> {
         check(unsafe {
             rotate_heads(
                 values.address,
                 self.angles.address,
                 self.positions.address,
-                self.streams.batch as i32,
+                rows.try_into()?,
                 heads,
                 1.,
                 0,
@@ -193,23 +193,23 @@ impl Batch {
         })
     }
 
-    fn attention(&mut self, parameters: &Parameters, layer: usize) -> Result<()> {
-        let rows = self.streams.batch;
+    fn attention(&mut self, parameters: &Parameters, layer: usize, requests: usize) -> Result<()> {
+        let context_rows = requests * BLOCK;
         let root = format!("mtp.{layer}.attn");
-        quantize(&self.input, rows * WIDTH)?;
+        quantize(&self.input, context_rows * WIDTH)?;
         parameters.project(
             &format!("{root}.wkv.weight"),
             &self.input,
             &mut self.first,
-            rows,
+            context_rows,
         )?;
         normalize(
             &self.first,
             parameters.address(&format!("{root}.kv_norm.weight")),
-            rows,
+            context_rows,
             HEAD,
         )?;
-        self.rotate(&self.first, 1)?;
+        self.rotate(&self.first, 1, context_rows)?;
         check(unsafe {
             pack_draft_history(
                 self.metadata.address,
@@ -217,9 +217,10 @@ impl Batch {
                 self.first.address,
                 self.keys.address,
                 layer as i32,
-                (rows / BLOCK) as i32,
+                requests.try_into()?,
             )
         })?;
+        let rows = self.streams.batch;
         parameters.project(
             &format!("{root}.wq_a.weight"),
             &self.input,
@@ -239,7 +240,7 @@ impl Batch {
             &mut self.second,
             rows,
         )?;
-        self.rotate(&self.second, 64)?;
+        self.rotate(&self.second, 64, rows)?;
         check(unsafe {
             attend_shared(
                 self.second.address,
@@ -313,11 +314,10 @@ impl Batch {
         &mut self,
         parameters: &Parameters,
         recording: &Recording,
-        width: usize,
+        (requests, width): (usize, usize),
         head: impl FnOnce(&Recording, &mut Self, usize) -> Result<()>,
     ) -> Result<()> {
-        let rows = self.streams.batch;
-        let requests = rows / BLOCK;
+        let context_rows = requests * BLOCK;
         let predictions = width * requests;
         check(unsafe {
             begin_draft(
@@ -331,8 +331,15 @@ impl Batch {
             )
         })?;
         for layer in 0..LAYERS {
+            let root = format!("mtp.{layer}");
+            let final_layer = layer + 1 == LAYERS;
+            let rows = if final_layer {
+                predictions
+            } else {
+                context_rows
+            };
+            self.streams.batch = rows;
             for branch in ["attn", "ffn"] {
-                let root = format!("mtp.{layer}");
                 let fork = recording.last();
                 self.streams.update(
                     recording,
@@ -346,24 +353,23 @@ impl Batch {
                 normalize(
                     &self.input,
                     parameters.address(&format!("{root}.{branch}_norm.weight")),
-                    rows,
+                    if branch == "attn" { context_rows } else { rows },
                     WIDTH,
                 )?;
                 let output = if branch == "attn" {
-                    self.attention(parameters, layer)?;
+                    self.attention(parameters, layer, requests)?;
                     &self.second
                 } else {
                     self.experts(parameters, layer)?;
                     &self.experts.sum
                 };
                 recording.join(&[coefficients, recording.last()])?;
-                if layer + 1 == LAYERS && branch == "ffn" {
+                if final_layer && branch == "ffn" {
                     self.streams.draft_head_inputs(
                         output,
                         parameters.address("mtp.2.norm.weight"),
                         &mut self.first,
                         &mut self.input,
-                        predictions,
                     )?;
                 } else {
                     self.streams.expand(output, Some(&mut self.input))?;
@@ -431,8 +437,7 @@ impl Batch {
             }
         }
         if !self.graphs.contains_key(&shape) {
-            self.streams.batch = rows;
-            let graph = Graph::define(|recording| self.record(parameters, recording, width, head))?;
+            let graph = Graph::define(|recording| self.record(parameters, recording, shape, head))?;
             self.graphs.insert(shape, graph);
         }
         measure!("dspark_graph", count * width * 2 * size_of::<u32>());

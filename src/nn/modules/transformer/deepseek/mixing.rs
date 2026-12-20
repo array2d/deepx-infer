@@ -166,7 +166,6 @@ impl Streams<()> {
         gain: *const f32,
         confidence: &mut DeviceBuffer,
         vocabulary: &mut DeviceBuffer,
-        predictions: usize,
     ) -> Result<()> {
         check(unsafe {
             draft_head_inputs(
@@ -176,7 +175,7 @@ impl Streams<()> {
                 gain,
                 confidence.address,
                 vocabulary.address,
-                predictions.try_into()?,
+                self.batch.try_into()?,
             )
         })
     }
