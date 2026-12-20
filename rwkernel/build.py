@@ -19,7 +19,7 @@ attention = resolve(architecture, deepseek, "deepseek_v41/attention")
 mixing = resolve(architecture, deepseek, "deepseek_v41/mixing")
 experts = resolve(architecture, deepseek, "deepseek_v41/experts")
 dspark = resolve(architecture, deepseek, "deepseek_v41/dspark")
-vocabulary_projection = resolve(architecture, deepseek, "deepseek_v41/vocabulary").vocabulary_projection
+vocabulary = resolve(architecture, deepseek, "deepseek_v41/vocabulary")
 float8 = resolve(architecture, deepseek, "float8")
 narrow = resolve(architecture, deepseek, "narrow")
 quantized8_tiles = resolve(architecture, dense, "geometry").quantized8_tiles
@@ -29,7 +29,7 @@ functions = [
     draft.convolution, sampling.greedy_tokens, *sampling.sampling_functions, decoder.attention(128, "float32", True),
     *(projection.projection(dtype, tile) for dtype in ("float32", "uint8", "uint16") for tile in (1, 4, 8)),
     *(quantization.embedding(format) for format in ("quantized8", "float16_e8m7", "float32")),
-    *(vocabulary_projection(tile) for tile in (8, 9)),
+    *vocabulary.projections,
     *(projection.projection("uint8", tile, "float16", output) for output in formats for tile in (1, 4)),
     *(function(width, dtype) for dtype in formats for width in widths for function in (decoder.attention, decoder.prepare_heads)),
     *(function(dtype) for dtype in formats for function in (decoder.residual_normalization, decoder.silu_multiply)),
@@ -48,7 +48,7 @@ if capability >= 80:
 sources = [sampling.sampling_headers, f"#define RWKERNEL_BFLOAT16 {int(capability >= 80)}"]
 with target:
     sources.extend(tilelang.lower(function, target=target).kernel_source for function in functions)
-sources.extend([experts.expert_launches, mixing.mixing_launches, attention.launch_attention,
+sources.extend([experts.expert_launches, vocabulary.launcher, mixing.mixing_launches, attention.launch_attention,
                 draft.launch_draft, dspark.dspark_launches, sampling.sampling_launches])
 sources.append(projection.launchers(quantized8_tiles))
 
@@ -75,18 +75,6 @@ extern "C" int gather_embedding(const void* weight, const int* inputs, const uin
 }
 extern "C" int select_greedy_tokens(const float* logits, uint32_t* tokens, int scored, int vocabulary) {
     return submit(greedy_tokens_kernel, scored, 256, 8 * sizeof(uint64_t), logits, tokens, scored, vocabulary);
-}
-extern "C" int project_vocabulary(const float* weight, const float* vector, float* result, int batch) {
-    int blocks = batch > 8 ? eight_row_blocks(batch) : 0;
-    if (blocks) {
-        int status = submit(vocabulary_projection_8_kernel, dim3(32320, blocks), 128, 0, result, vector, weight, blocks);
-        if (status || blocks * 8 == batch) return status;
-        batch -= blocks * 8;
-        result += blocks * 8 * 129280;
-        vector += blocks * 8 * 5120;
-    }
-    if (batch == 9) return submit(vocabulary_projection_9_kernel, 32320, 128, 0, result, vector, weight, 1);
-    return project(weight, vector, result, 129280, 5120, batch);
 }
 """)
 

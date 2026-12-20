@@ -71,20 +71,18 @@ def compare(libraries, batch):
 
 
 def compare_vocabulary(baseline, library):
-    original = ctypes.CDLL(str(baseline.resolve())).project
-    original.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3
-    candidate = ctypes.CDLL(str(library.resolve())).project_vocabulary
-    candidate.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int]
+    functions = [ctypes.CDLL(str(path.resolve())).project_vocabulary for path in (baseline, library)]
+    for function in functions:
+        function.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int]
     rows, columns = 129280, 5120
     weight = torch.empty(rows, columns, device="cuda").normal_()
-    for batch in (1, 4, 8, 9, 10, 15, 16, 17, 24, 25, 32):
+    for batch in (*range(1, 34), 64, 65):
         vector = torch.randn(batch, columns, device="cuda")
         buffers = torch.full((2, batch + 2, rows), torch.nan, device="cuda")
         outputs = buffers[:, 1:-1]
 
         def launch(index):
-            parameters = (weight.data_ptr(), vector.data_ptr(), outputs[index].data_ptr())
-            status = original(*parameters, rows, columns, batch) if index == 0 else candidate(*parameters, batch)
+            status = functions[index](weight.data_ptr(), vector.data_ptr(), outputs[index].data_ptr(), batch)
             assert status == 0, (batch, index, status)
 
         launch(0)

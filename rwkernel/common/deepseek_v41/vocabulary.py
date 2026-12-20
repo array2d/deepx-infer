@@ -1,6 +1,8 @@
 import tilelang.language as language
 
+
 def vocabulary_projection(tile):
+    unroll = 2 if tile <= 9 else 4
     blocks = language.dynamic("blocks")
 
     @language.prim_func
@@ -16,7 +18,7 @@ def vocabulary_projection(tile):
             total = language.alloc_local((tile,), "float32")
             for index in language.unroll(tile):
                 total[index] = 0.0
-            for group in language.unroll(160, annotations={"pragma_unroll_factor": 4}):
+            for group in language.unroll(160, annotations={"pragma_unroll_factor": unroll}):
                 column = group * 32 + lane
                 value = weight[row, column]
                 for index in language.unroll(tile):
@@ -27,3 +29,22 @@ def vocabulary_projection(tile):
                     result[block, index, row] = total[index]
 
     return predict.with_attr("global_symbol", f"vocabulary_projection_{tile}")
+
+tiles = range(1, 33)
+projections = [vocabulary_projection(tile) for tile in tiles]
+kernels = ", ".join(f"reinterpret_cast<const void*>(vocabulary_projection_{tile}_kernel)" for tile in tiles)
+launcher = f"""
+extern "C" int project_vocabulary(const float* weight, const float* vector, float* result, int batch) {{
+    static const void* const kernels[] = {{{kernels}}};
+    while (batch > 0) {{
+        int tile = min(batch, {max(tiles)});
+        int blocks = batch / tile;
+        int status = submit(kernels[tile - 1], dim3(32320, blocks), 128, 0, result, vector, weight, blocks);
+        if (status) return status;
+        batch -= blocks * tile;
+        result += blocks * tile * 129280;
+        vector += blocks * tile * 5120;
+    }}
+    return cudaSuccess;
+}}
+"""
