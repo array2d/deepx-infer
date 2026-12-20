@@ -31,14 +31,6 @@ function preferences() {
     byId('close').ariaLabel = '关闭测试详情'
     byId('status').textContent = '正在读取测试数据…'
   }
-  const system = matchMedia('(prefers-color-scheme: dark)')
-  byId('theme').onclick = () => {
-    const current = root.dataset.theme || (system.matches ? 'dark' : 'light')
-    root.dataset.theme = current === 'dark' ? 'light' : 'dark'
-    localStorage.setItem('kvspace-theme', root.dataset.theme)
-  }
-  const saved = localStorage.getItem('kvspace-theme')
-  if (saved) root.dataset.theme = saved
 }
 
 const whole = new Intl.NumberFormat('en-US')

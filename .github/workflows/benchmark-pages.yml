@@ -25,10 +25,22 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v6
+      - id: kvlang
+        run: echo "revision=$(cat site/kvlang.commit)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with:
+          repository: array2d/kvlang
+          ref: ${{ steps.kvlang.outputs.revision }}
+          path: kvlang
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /LICENSE
+            /site/src/kvspace*
+            /site/public/img/kvlang-mark.svg
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-      - run: npm ci --ignore-scripts && npm test && npm run build
+      - run: npm ci --ignore-scripts && npm test && npm run build -- ../kvlang
         working-directory: site
       - uses: actions/upload-pages-artifact@v3
         with:

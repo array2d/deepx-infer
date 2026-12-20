@@ -1,4 +1,5 @@
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 
 mkdirSync('public', { recursive: true })
@@ -9,24 +10,21 @@ for (const [name, source] of Object.entries({
   'sql.js-LICENSE.txt': 'node_modules/sql.js/LICENSE',
   'inter.woff2': 'node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2',
   'inter-LICENSE.txt': 'node_modules/@fontsource-variable/inter/LICENSE',
-  'kvspace.css': 'kvspace.css',
   'benchmarks.js': 'benchmarks.js',
   'dashboard.css': 'dashboard.css'
 })) copyFileSync(source, 'public/' + name)
 
-const kvlang = '472b4064d0ae9db3f6595eb80994a0a625cb8002'
-async function source(path) {
-  const response = await fetch('https://raw.githubusercontent.com/array2d/kvlang/' + kvlang + '/' + path)
-  if (!response.ok) throw new Error(path + ' returned ' + response.status)
-  return response.text()
-}
-
-const [animation, mark, license] = await Promise.all([
-  source('site/src/kvspace-motion.js'), source('site/public/img/kvlang-mark.svg'), source('LICENSE')
-])
+const revision = readFileSync('kvlang.commit', 'utf8').trim()
+const repository = process.argv[2] ?? '../../kvlang'
+const source = path => execFileSync('git', ['-C', repository, 'show', revision + ':' + path], { encoding: 'utf8' })
+const styles = source('site/src/kvspace.css')
+const theme = source('site/src/kvspace-theme.js')
+const animation = source('site/src/kvspace-motion.js')
+const mark = source('site/public/img/kvlang-mark.svg')
+writeFileSync('public/kvspace.css', styles.replace('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2', 'inter.woff2'))
 writeFileSync('public/kvspace.svg', mark)
-writeFileSync('public/kvlang-LICENSE.txt', license)
-writeFileSync('public/kvspace-logo.js', animation + '\nanimateLogo(document.querySelector(".brand img"), ' + JSON.stringify(mark) + ')\n')
+writeFileSync('public/kvlang-LICENSE.txt', source('LICENSE'))
+writeFileSync('public/kvspace.js', theme + animation + '\ninitializeTheme("kvspace-theme")\nanimateLogo(document.querySelector(".brand img"), ' + JSON.stringify(mark) + ')\n')
 
 const asset = name => name + '?' + createHash('sha256').update(readFileSync('public/' + name)).digest('hex').slice(0, 16)
 const script = readFileSync('dashboard.js', 'utf8').replace('./benchmarks.js', './' + asset('benchmarks.js'))

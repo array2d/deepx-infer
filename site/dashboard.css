@@ -1,3 +1,8 @@
+footer, .title { display: flex; align-items: center; justify-content: space-between; }
+h3 { margin-top: 18px; }
+p { font-size: 13px; }
+select, .segment, .search { width: 100%; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+select:hover, .search:focus-within { border-color: var(--accent); }
 :is(.action, .search) svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .legend, .legend span, #detail-title { display: flex; align-items: center; }
 #summary { font-size: 13px; margin-top: 6px; color: var(--fg-dim); }
@@ -103,6 +108,7 @@ dd { font-size: 13px; color: var(--fg); white-space: pre-wrap; overflow-wrap: an
   select { font-size: 13px; }
 }
 @media (max-width: 620px) {
+  .sibling { display: none; }
   #database span { display: none; }
   .filters { grid-template-columns: minmax(165px, 1.55fr) minmax(90px, 1fr); gap: 10px; }
   .filters label:not(:nth-child(2)) { grid-column: 1 / -1; }
