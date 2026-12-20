@@ -228,7 +228,7 @@ impl Batch {
         parameters.project(
             &format!("{root}.wo_b.weight"),
             &self.second,
-            &mut self.input,
+            &mut self.first,
             rows,
         )?;
         Ok(())
@@ -309,14 +309,13 @@ impl Batch {
                 )?;
                 let output = if index == 0 {
                     self.attention(parameters, layer)?;
-                    &self.input
+                    &self.first
                 } else {
                     self.experts(parameters, layer)?;
                     &self.experts.sum
                 };
                 recording.join(&[coefficients, recording.last()])?;
-                self.streams.expand(output)?;
-                self.streams.combine(&mut self.input, false, false)?;
+                self.streams.expand(output, Some(&mut self.input))?;
             }
         }
         let predictions = width * requests;

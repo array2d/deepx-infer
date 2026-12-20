@@ -7,7 +7,9 @@ from statistics import median
 
 import numpy
 import torch
+from cuda_graph import paired_replay
 from deepseek_float8 import measure
+from deepseek_indexer import kernel
 
 
 def inverse_norm(values):
@@ -49,7 +51,7 @@ def dispatch(library, routes):
         records = torch.full((partitions, batch * 6 + 1, 3), -1, dtype=torch.int64, device="cuda")
         indices = torch.full((partitions, batch * 6), -2, dtype=torch.int32, device="cuda")
         endpoints = torch.full((partitions, batch, partitions, 2), -1, dtype=torch.int64, device="cuda")
-        addresses = torch.zeros((partitions, 45), dtype=torch.int64, device="cuda")
+        addresses = torch.zeros((partitions, 46), dtype=torch.int64, device="cuda")
         for rank in range(partitions):
             addresses[rank, 39] = (rank + 1) << 36
             addresses[rank, 40] = records[rank].data_ptr()
@@ -63,7 +65,7 @@ def dispatch(library, routes):
         enabled.scatter_(1, targets, True)
         enabled[:, 0] = True
         offset = torch.arange(batch, device="cuda")[:, None, None] * 5120 * torch.tensor([2, 4], device="cuda")
-        expected = torch.where(enabled[:, :, None], addresses[None, :, 43:] + offset, 0)
+        expected = torch.where(enabled[:, :, None], addresses[None, :, 43:45] + offset, 0)
         assert torch.equal(endpoints, expected.expand_as(endpoints))
         slots = routes.reshape(-1, 2)
         for rank in range(partitions):
@@ -184,6 +186,10 @@ def check(library, batch):
         expected = collapse(hidden, coefficients)
         launch(library.collapse_streams, [embedding, hidden, coefficients, indices, output], batch, batch, 0, 0)
         assert torch.equal(output, expected)
+        fused = torch.empty_like(output)
+        launch(library.expand_and_collapse_streams, [previous, coefficients, update, fused], batch)
+        assert torch.equal(previous.view(torch.int32), hidden.view(torch.int32))
+        assert torch.equal(fused.view(torch.int32), output.view(torch.int32))
         gain = random(5120)[0]
         expected = (expected * inverse_norm(expected) * gain).bfloat16().float()
         launch(library.normalize_projection, [output, gain], batch, 5120)
@@ -203,6 +209,43 @@ def check(library, batch):
     torch.testing.assert_close(hidden, expected, rtol=0.008, atol=1e-5)
 
 
+def compare_streams(library, batch):
+    expand = kernel(library, "expand_streams", 3, 1)
+    combine = kernel(library, "collapse_streams", 5, 4)
+    fused = kernel(library, "expand_and_collapse_streams", 4, 1)
+    hidden = torch.randn(batch, 4, 5120, device="cuda").repeat(2, 1, 1, 1)
+    coefficients = torch.rand(batch, 24, device="cuda")
+    coefficients[:, 8:] *= 0.24
+    update = torch.randn(batch, 5120, device="cuda")
+    output = torch.empty(2, batch, 5120, device="cuda")
+    indices = torch.arange(batch, device="cuda", dtype=torch.int32)
+    record = library.record_kernels
+    record.restype = None
+
+    def build(index, graph):
+        record(graph, None)
+        try:
+            for _ in range(77):
+                if index:
+                    fused(hidden[index], coefficients, update, output[index], batch)
+                else:
+                    expand(hidden[index], coefficients, update, batch)
+                    combine(update, hidden[index], coefficients, indices, output[index], batch, batch, 0, 0)
+        finally:
+            record(None, None)
+
+    with paired_replay(build) as (graphs, (before, after)):
+        original = output[0].clone()
+        assert torch.equal(*hidden.view(torch.int32)) and torch.equal(*output.view(torch.int32))
+        update.neg_()
+        for replay in graphs:
+            replay()
+        assert torch.equal(*hidden.view(torch.int32)) and torch.equal(*output.view(torch.int32))
+        assert not torch.equal(output[0], original)
+    print(json.dumps(dict(batch=batch, transitions=77, separate_ms=before, fused_ms=after,
+                          speedup=before / after)), flush=True)
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("assertions required")
@@ -215,6 +258,8 @@ if __name__ == "__main__":
         check(library, size)
         routing(library, size)
         print("mixing and routing passed", size, flush=True)
+    for size in (1, 4, 8, 16, 32, 64, 160):
+        compare_streams(library, size)
     if arguments.baseline:
         baseline = ctypes.CDLL(str(arguments.baseline.resolve()))
         for size in (1, 4, 8, 9, 16, 24, 32):

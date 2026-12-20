@@ -1,5 +1,6 @@
 use super::{
     attention::normalize_projection,
+    engram,
     experts::{LAYERS, WIDTH},
     projection::Projections,
     text::vector,
@@ -14,7 +15,8 @@ use anyhow::Result;
 pub(super) const COEFFICIENTS: usize = 24;
 
 use crate::rwkernel::{
-    collapse_streams, expand_streams, inject_engram, mix_coefficients, mixing_squared_norm,
+    collapse_streams, expand_and_collapse_streams, expand_streams, inject_engram, mix_coefficients,
+    mixing_squared_norm,
 };
 
 pub(super) struct Streams<Parameter = DeviceBuffer> {
@@ -26,6 +28,10 @@ pub(super) struct Streams<Parameter = DeviceBuffer> {
     indices: DeviceBuffer<i32>,
     pub(super) batch: usize,
     scored: usize,
+}
+
+pub(super) fn fused_input(stage: usize) -> bool {
+    stage > 0 && stage < 2 * LAYERS && (stage % 2 == 1 || !engram::LAYERS.contains(&(stage / 2)))
 }
 
 impl Streams {
@@ -99,7 +105,7 @@ impl Streams {
         })
     }
 
-    pub(super) fn collapse(
+    pub(super) fn prepare_input(
         &mut self,
         recording: &Recording,
         output: &mut DeviceBuffer,
@@ -107,7 +113,9 @@ impl Streams {
     ) -> Result<Handle> {
         let final_stage = stage == LAYERS * 2;
         let rows = if final_stage { self.scored } else { self.batch };
-        self.combine(output, stage == 0, final_stage)?;
+        if !fused_input(stage) {
+            self.combine(output, stage == 0, final_stage)?;
+        }
         let collapsed = recording.last();
         check(unsafe {
             normalize_projection(
@@ -192,15 +200,26 @@ impl<Parameter> Streams<Parameter> {
         check(unsafe { mix_coefficients(norms, self.coefficients.address, parameters, batch) })
     }
 
-    pub(super) fn expand(&mut self, output: &DeviceBuffer) -> Result<()> {
+    pub(super) fn expand(
+        &mut self,
+        update: &DeviceBuffer,
+        next: Option<&mut DeviceBuffer>,
+    ) -> Result<()> {
         measure!("mix_output");
+        let hidden = self.hidden.address;
+        let coefficients = self.coefficients.address;
+        let batch = self.batch.try_into()?;
         check(unsafe {
-            expand_streams(
-                self.hidden.address,
-                self.coefficients.address,
-                output.address,
-                self.batch.try_into()?,
-            )
+            match next {
+                Some(output) => expand_and_collapse_streams(
+                    hidden,
+                    coefficients,
+                    update.address,
+                    output.address,
+                    batch,
+                ),
+                None => expand_streams(hidden, coefficients, update.address, batch),
+            }
         })
     }
 }
@@ -217,6 +236,14 @@ mod tests {
         },
         weight::Source,
     };
+
+    #[test]
+    fn embedding_engram_and_output_require_separate_inputs() {
+        let boundaries: Vec<_> = (0..=2 * LAYERS)
+            .filter(|&stage| !fused_input(stage))
+            .collect();
+        assert_eq!(boundaries, [0, 2, 28, 80]);
+    }
 
     #[test]
     fn mapped_boundaries_preserve_batch_order_and_storage() -> Result<()> {
@@ -258,7 +285,7 @@ mod tests {
         }];
         streams.begin(&mut store, &weights, &blocks)?;
         let graph = Graph::define(|recording| {
-            let fork = streams.collapse(recording, &mut collapsed, 0)?;
+            let fork = streams.prepare_input(recording, &mut collapsed, 0)?;
             let normalized = recording.last();
             recording.resume(fork);
             check(unsafe {

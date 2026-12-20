@@ -189,6 +189,13 @@ bindings! {
         layer: i32,
         requests: i32,
     ) -> i32;
+    fn expand_and_collapse_streams(
+        hidden: *mut f32,
+        coefficients: *const f32,
+        update: *const f32,
+        output: *mut f32,
+        batch: i32,
+    ) -> i32;
     fn expand_streams(
         hidden: *mut f32,
         coefficients: *const f32,

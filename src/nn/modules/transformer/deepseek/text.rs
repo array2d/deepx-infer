@@ -203,7 +203,7 @@ impl Decoder {
                     } else {
                         &mut self.experts.input
                     };
-                    self.streams.collapse(recording, input, stage)?
+                    self.streams.prepare_input(recording, input, stage)?
                 };
                 let normalized = recording.last();
                 recording.resume(collapsed);
@@ -215,15 +215,21 @@ impl Decoder {
                 )?;
                 let coefficients = recording.last();
                 recording.resume(normalized);
-                let output = if branch == 0 {
-                    self.attention
-                        .forward(recording, work, &self.projections, layer, batch)?
+                let (update, next) = if branch == 0 {
+                    let output =
+                        self.attention
+                            .forward(recording, work, &self.projections, layer, batch)?;
+                    (output, Some(&mut self.experts.input))
                 } else {
                     measure!("experts");
-                    self.experts.append(recording, layer, batch)?
+                    let output = self.experts.append(recording, layer, batch)?;
+                    (
+                        output,
+                        super::mixing::fused_input(stage + 1).then_some(&mut work.input),
+                    )
                 };
                 recording.join(&[coefficients, recording.last()])?;
-                self.streams.expand(output)?;
+                self.streams.expand(update, next)?;
             }
         }
         if capture {
@@ -235,7 +241,7 @@ impl Decoder {
         if scored > 0 {
             measure!("head");
             self.streams
-                .collapse(recording, &mut work.input, 2 * LAYERS)?;
+                .prepare_input(recording, &mut work.input, 2 * LAYERS)?;
             if greedy && let Some(vocabulary) = &self.vocabulary {
                 return vocabulary.select(
                     recording,
