@@ -35,7 +35,7 @@ def compare(libraries, devices, lengths, grouped, workload):
 
     with paired_replay(build) as (graphs, (before, after)):
         for output in results:
-            assert torch.equal(*output), (workload, batch, grouped, output.device, "initial")
+            assert torch.isfinite(output).all() and torch.equal(*output.view(torch.int32)), (workload, batch, grouped, output.device, "initial")
         previous = [output[0].clone() for output in results]
         for device in devices:
             torch.cuda.synchronize(device)
@@ -44,7 +44,7 @@ def compare(libraries, devices, lengths, grouped, workload):
             replay()
         torch.cuda.synchronize()
         for output, prior in zip(results, previous):
-            assert torch.equal(*output) and not torch.equal(output[0], prior), (workload, batch, grouped, output.device, "replay")
+            assert torch.equal(*output.view(torch.int32)) and not torch.equal(output[0], prior), (workload, batch, grouped, output.device, "replay")
     print(f"workload={workload} devices={len(devices)} batch={batch} rows={max(lengths)} grouped={grouped} "
           f"baseline_ms={before:.5f} candidate_ms={after:.5f} speedup={before / after:.3f}", flush=True)
 

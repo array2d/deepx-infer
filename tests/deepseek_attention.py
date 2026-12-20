@@ -109,6 +109,23 @@ def quantized_compression(values):
     return ((scaled / step).round() * step * scale).bfloat16().float().reshape_as(values)
 
 
+def verify_partial_stripes(append):
+    rows = torch.zeros(2, 512, device="cuda")
+    rows[0, 0] = 2048
+    rows[1, 1] = -1e-8
+    history = torch.zeros(1, 641, dtype=torch.int64, device="cuda")
+    history[0, :3] = torch.tensor([2, rows[0].data_ptr(), rows[1].data_ptr()], device="cuda")
+    query = torch.ones(1, 8, 512, device="cuda")
+    sink = torch.zeros(8, device="cuda")
+    results = torch.full((2, *query.shape), torch.nan, device="cuda")
+    for grouped, output in enumerate(results):
+        chain = (ctypes.c_void_p * 2)()
+        assert append(chain, query.data_ptr(), history.data_ptr(), sink.data_ptr(), output.data_ptr(),
+                      1, 8, grouped) == 0
+    assert torch.isfinite(results).all() and torch.equal(*results.view(torch.int32))
+    assert (results[:, :, :, 1] == 0).all() and results[:, :, :, 1].signbit().all()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--baseline", type=Path)
@@ -120,6 +137,7 @@ def main():
     cache.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5
     append = library.append_attention
     append.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3
+    verify_partial_stripes(append)
     chain = (ctypes.c_void_p * 2)()
     attention = library.attend_shared
     attention.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int]

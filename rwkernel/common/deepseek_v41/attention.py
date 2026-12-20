@@ -420,6 +420,7 @@ def history_attention(grouped):
     warps_per_head = tile // group
     channels = 16 // warps_per_head
     stripes = 64 // tile
+    slots = language.serial if grouped else language.unroll
 
     @language.prim_func
     def attend(
@@ -459,9 +460,9 @@ def history_attention(grouped):
                             keys[stripe, index] = values[index * 32 + lane]
                     else:
                         for index in language.unroll(16):
-                            keys[stripe, index] = 0.0
+                            keys[stripe, index] = -0.0
                 language.sync_threads()
-                for target in language.serial(group):
+                for target in language.unroll(group):
                     total = language.alloc_local((stripes,), "float32")
                     for stripe in language.unroll(stripes):
                         total[stripe] = 0.0
@@ -477,8 +478,13 @@ def history_attention(grouped):
                 language.sync_threads()
                 previous = language.alloc_local((1,), "float32")
                 previous[0] = maximum[0]
-                peak = language.max(scores[owner, lane], scores[owner, lane + 32])
+                lower = scores[owner, lane]
+                upper = scores[owner, lane + 32]
+                peak = language.max(lower, upper)
                 maximum[0] = language.max(maximum[0], language.warp_reduce_max(peak))
+                probabilities = language.alloc_local((2,), "float32")
+                probabilities[0] = language.exp(lower - maximum[0])
+                probabilities[1] = language.exp(upper - maximum[0])
                 factor = language.exp(previous[0] - maximum[0])
                 denominator[0] *= factor
                 for index in language.unroll(channels):
@@ -488,9 +494,10 @@ def history_attention(grouped):
                         for index in language.unroll(16):
                             rows[warp, index * 32 + lane] = keys[stripe, index]
                         language.sync_threads()
-                        for slot in language.serial(language.min(count - stripe * tile, tile)):
+                        for slot in slots(language.min(count - stripe * tile, tile) if grouped else tile):
                             row = stripe * tile + slot
-                            probability = language.exp(scores[owner, row] - maximum[0])
+                            probability = language.call_extern("float32", "__shfl_sync", language.uint32(4294967295),
+                                                               probabilities[stripe * tile // 32], row % 32)
                             denominator[0] += probability
                             coefficient = language.Cast("float32", language.Cast("bfloat16", probability))
                             for index in language.unroll(channels):
