@@ -2,6 +2,7 @@ from kernel_library import kernel_library
 import argparse
 import ctypes
 import json
+from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
 
@@ -209,6 +210,47 @@ def check(library, batch):
     torch.testing.assert_close(hidden, expected, rtol=0.008, atol=1e-5)
 
 
+@contextmanager
+def recording(library, graph):
+    record = library.record_kernels
+    record.restype = None
+    record(graph, None)
+    try:
+        yield
+    finally:
+        record(None, None)
+
+
+def compare_coefficients(libraries, batch):
+    norms = torch.rand(80, batch, device="cuda") * 40960
+    projections = torch.randn(80, batch, 24, device="cuda")
+    parameters = torch.randn(80, 27, device="cuda")
+    norms[0].zero_()
+    projections[0].zero_()
+    projections[1].fill_(1)
+    projections[2].mul_(100)
+    outputs = projections.repeat(2, 1, 1, 1)
+
+    def build(index, graph):
+        library = libraries[index]
+        mix = kernel(library, "mix_coefficients", 3, 1)
+        with recording(library, graph):
+            for stage in range(80):
+                mix(norms[stage], outputs[index, stage], parameters[stage], batch)
+
+    with paired_replay(build) as (graphs, (before, after)):
+        assert torch.equal(*outputs.view(torch.int32))
+        for _ in range(4):
+            outputs[:] = projections
+            for replay in graphs:
+                replay()
+            assert torch.equal(*outputs.view(torch.int32))
+            assert outputs.isfinite().all()
+            projections.normal_()
+    print(json.dumps(dict(batch=batch, stages=80, serial_ms=before, parallel_ms=after,
+                          speedup=before / after)), flush=True)
+
+
 def compare_streams(library, batch):
     expand = kernel(library, "expand_streams", 3, 1)
     combine = kernel(library, "collapse_streams", 5, 4)
@@ -219,20 +261,15 @@ def compare_streams(library, batch):
     update = torch.randn(batch, 5120, device="cuda")
     output = torch.empty(2, batch, 5120, device="cuda")
     indices = torch.arange(batch, device="cuda", dtype=torch.int32)
-    record = library.record_kernels
-    record.restype = None
 
     def build(index, graph):
-        record(graph, None)
-        try:
+        with recording(library, graph):
             for _ in range(77):
                 if index:
                     fused(hidden[index], coefficients, update, output[index], batch)
                 else:
                     expand(hidden[index], coefficients, update, batch)
                     combine(update, hidden[index], coefficients, indices, output[index], batch, batch, 0, 0)
-        finally:
-            record(None, None)
 
     with paired_replay(build) as (graphs, (before, after)):
         original = output[0].clone()
@@ -264,3 +301,5 @@ if __name__ == "__main__":
         baseline = ctypes.CDLL(str(arguments.baseline.resolve()))
         for size in (1, 4, 8, 9, 16, 24, 32):
             compare_routing((baseline, library), size)
+        for size in (1, 4, 8, 16, 32, 64, 160):
+            compare_coefficients((baseline, library), size)

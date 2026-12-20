@@ -86,6 +86,17 @@ def mixing_squared_norm(
             norms[sample] = total
 
 
+@language.macro
+def matrix_entry(value: language.float32, lane: language.int32) -> language.float32:
+    return language.call_extern("float32", "__shfl_sync", language.uint32(65535), value, lane)
+
+
+@language.macro
+def matrix_sum(value: language.float32, start: language.int32, stride: language.int32) -> language.float32:
+    return (matrix_entry(value, start) + matrix_entry(value, start + stride)
+            + matrix_entry(value, start + 2 * stride) + matrix_entry(value, start + 3 * stride))
+
+
 @language.prim_func
 def mix_coefficients(
     norms: language.Tensor((batch,), "float32"),
@@ -93,37 +104,28 @@ def mix_coefficients(
     parameters: language.Tensor((27,), "float32"),
 ):
     with language.Kernel(batch, threads=32) as sample:
-        if language.get_thread_binding() == 0:
-            scale = 1.0 / language.sqrt(norms[sample] / 20480.0 + 1.0e-20)
-            matrix = language.alloc_local((4, 4), "float32")
-            for index in language.unroll(8):
-                value = product(coefficients[sample, index], scale)
-                gate = product(value, parameters[index // 4]) + parameters[index + 3]
-                coefficients[sample, index] = (1.0 / (1.0 + language.exp(-gate)) + 1.0e-6
-                                               if index < 4 else 2.0 / (1.0 + language.exp(-gate)))
-            for row in language.unroll(4):
-                for column in language.unroll(4):
-                    index = 8 + row * 4 + column
-                    value = product(coefficients[sample, index], scale)
-                    matrix[row, column] = product(value, parameters[2]) + parameters[3 + index]
-                peak = language.max(language.max(matrix[row, 0], matrix[row, 1]),
-                                    language.max(matrix[row, 2], matrix[row, 3]))
-                for column in language.unroll(4):
-                    matrix[row, column] = language.exp(matrix[row, column] - peak)
+        lane = language.get_thread_binding()
+        scale = 1.0 / language.sqrt(norms[sample] / 20480.0 + 1.0e-20)
+        if lane < 8:
+            value = product(coefficients[sample, lane], scale)
+            gate = product(value, parameters[lane // 4]) + parameters[lane + 3]
+            coefficients[sample, lane] = language.if_then_else(
+                lane < 4, 1.0 / (1.0 + language.exp(-gate)) + 1.0e-6, 2.0 / (1.0 + language.exp(-gate)))
+        if lane < 16:
+            row = lane // 4 * 4
+            column = lane % 4
+            projected = product(coefficients[sample, 8 + lane], scale)
+            entry = product(projected, parameters[2]) + parameters[11 + lane]
+            peak = language.max(language.max(matrix_entry(entry, row), matrix_entry(entry, row + 1)),
+                                language.max(matrix_entry(entry, row + 2), matrix_entry(entry, row + 3)))
+            weight = language.alloc_local((1,), "float32")
+            weight[0] = language.exp(entry - peak)
             for iteration in language.serial(20):
-                for row in language.unroll(4):
-                    denominator = matrix[row, 0] + matrix[row, 1] + matrix[row, 2] + matrix[row, 3]
-                    for column in language.unroll(4):
-                        matrix[row, column] = language.if_then_else(
-                            iteration == 0, matrix[row, column] / denominator + 1.0e-6,
-                            matrix[row, column] / (denominator + 1.0e-6))
-                for column in language.unroll(4):
-                    denominator = matrix[0, column] + matrix[1, column] + matrix[2, column] + matrix[3, column] + 1.0e-6
-                    for row in language.unroll(4):
-                        matrix[row, column] /= denominator
-            for row in language.unroll(4):
-                for column in language.unroll(4):
-                    coefficients[sample, 8 + row * 4 + column] = matrix[row, column]
+                total = matrix_sum(weight[0], row, 1)
+                weight[0] = language.if_then_else(
+                    iteration == 0, weight[0] / total + 1.0e-6, weight[0] / (total + 1.0e-6))
+                weight[0] /= matrix_sum(weight[0], column, 4) + 1.0e-6
+            coefficients[sample, 8 + lane] = weight[0]
 
 
 @language.macro
