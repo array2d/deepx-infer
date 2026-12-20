@@ -9,11 +9,12 @@ use super::{
     experts::{INTERMEDIATE, WIDTH},
     mixing::Streams,
     projection::{Projections, VOCABULARY},
+    vocabulary::{ParallelVocabulary, VocabularyOutput},
 };
 use crate::{
     nn::linear::float8::Plan,
     storage::{
-        Store,
+        DeviceMapping, Store,
         cuda_graph::{Graph, Recording},
         cuda_memory::{DeviceBuffer, check},
     },
@@ -68,6 +69,7 @@ struct Batch {
     second: DeviceBuffer,
     routes: DeviceBuffer,
     experts: ExpertWorkspace,
+    vocabulary_inputs: Vec<DeviceMapping>,
     logits: DeviceBuffer,
     tokens: DeviceBuffer<u32>,
     results: DeviceBuffer<u32>,
@@ -91,6 +93,7 @@ impl DSpark {
         store: &mut Store,
         weights: &Weights,
         projections: &Projections,
+        vocabulary: Option<&ParallelVocabulary>,
         requests: &mut [DraftRequest<'_>],
     ) -> Result<()> {
         if self
@@ -104,6 +107,7 @@ impl DSpark {
                 self.device,
                 requests.len().next_power_of_two(),
                 &noise,
+                vocabulary,
             )?);
         }
         let batch = self.batch.as_mut().unwrap();
@@ -111,15 +115,39 @@ impl DSpark {
         for (request, row) in requests.iter().zip(anchors.as_chunks_mut::<WIDTH>().0) {
             weights.embedding_into(store, "deepseek/embed/weight", request.anchor as usize, row)?;
         }
-        batch.run(&self.parameters, requests, |input, output, elements| {
-            projections.project("head", input, output, elements)?;
-            Ok(())
-        })
+        batch.run(
+            &self.parameters,
+            requests,
+            |recording, batch, predictions| match vocabulary {
+                Some(head) => head.project(
+                    recording,
+                    projections.vocabulary_weight(),
+                    &batch.input,
+                    &mut batch.logits,
+                    predictions,
+                    VocabularyOutput::Draft(&batch.vocabulary_inputs),
+                ),
+                None => {
+                    projections.project(
+                        "head",
+                        &batch.input,
+                        &mut batch.logits,
+                        predictions * WIDTH,
+                    )?;
+                    Ok(())
+                }
+            },
+        )
     }
 }
 
 impl Batch {
-    fn new(device: i32, capacity: usize, embedding: &[f32; WIDTH]) -> Result<Self> {
+    fn new(
+        device: i32,
+        capacity: usize,
+        embedding: &[f32; WIDTH],
+        vocabulary: Option<&ParallelVocabulary>,
+    ) -> Result<Self> {
         let rows = BLOCK * capacity;
         let mut positions = DeviceBuffer::new(rows * 2)?;
         let indices: Vec<_> = (0..rows as u64).flat_map(|index| [0, index]).collect();
@@ -141,6 +169,10 @@ impl Batch {
             second: DeviceBuffer::new(rows * 64 * HEAD)?,
             routes: DeviceBuffer::new(rows * 3 * 2)?,
             experts: ExpertWorkspace::new(device, rows)?,
+            vocabulary_inputs: match vocabulary {
+                Some(head) => head.draft_inputs(rows)?,
+                None => Vec::new(),
+            },
             logits: DeviceBuffer::new(rows * VOCABULARY)?,
             tokens: DeviceBuffer::new(rows + capacity)?,
             results: DeviceBuffer::mapped(rows * 2)?,
@@ -282,7 +314,7 @@ impl Batch {
         parameters: &Parameters,
         recording: &Recording,
         width: usize,
-        head: impl FnOnce(&DeviceBuffer, &mut DeviceBuffer, usize) -> Result<()>,
+        head: impl FnOnce(&Recording, &mut Self, usize) -> Result<()>,
     ) -> Result<()> {
         let rows = self.streams.batch;
         let requests = rows / BLOCK;
@@ -334,7 +366,7 @@ impl Batch {
             predictions,
             WIDTH,
         )?;
-        head(&self.input, &mut self.logits, predictions * WIDTH)?;
+        head(recording, self, predictions)?;
         self.streams.combine(&mut self.input, false, false)?;
         let embedding = parameters.address("mtp.2.markov_head.embed.weight");
         let markov = parameters.address("mtp.2.markov_head.head.weight");
@@ -371,7 +403,7 @@ impl Batch {
         &mut self,
         parameters: &Parameters,
         requests: &mut [DraftRequest<'_>],
-        head: impl FnOnce(&DeviceBuffer, &mut DeviceBuffer, usize) -> Result<()>,
+        head: impl FnOnce(&Recording, &mut Self, usize) -> Result<()>,
     ) -> Result<()> {
         let count = requests.len();
         let width = requests

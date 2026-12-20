@@ -198,7 +198,7 @@ fn synthetic_checkpoint() -> Result<()> {
         histories.push(history);
     }
     let positions = [1usize, 127, 128, 129, 134, 130, 255, 256, 257, 1048570];
-    let mut batch = Batch::new(0, 32, &[1.; WIDTH])?;
+    let mut batch = Batch::new(0, 32, &[1.; WIDTH], None)?;
     batch.streams.embedding.host_mut(32 * WIDTH)?.fill(1.);
     for (iteration, count) in [1, 4, 8, 3, 8, 32, 1].into_iter().enumerate() {
         let mut outputs = vec![(0, [0; 8], [0.; 8]); count];
@@ -218,13 +218,13 @@ fn synthetic_checkpoint() -> Result<()> {
                 }
             })
             .collect();
-        let head = |input: &DeviceBuffer, logits: &mut DeviceBuffer, elements| {
+        let head = |_: &super::Recording, batch: &mut Batch, predictions| {
             matrix.forward(
                 &draft.parameters.plan,
                 weight.address,
-                input,
-                logits,
-                elements,
+                &batch.input,
+                &mut batch.logits,
+                predictions * WIDTH,
             )?;
             Ok(())
         };
@@ -323,21 +323,17 @@ fn synthetic_checkpoint() -> Result<()> {
             let mut times = Vec::new();
             for trial in 0..6 {
                 let start = std::time::Instant::now();
-                batch.run(
-                    &draft.parameters,
-                    &mut requests,
-                    |input, logits, elements| {
-                        assert_eq!(elements, count * width * WIDTH);
-                        matrix.forward(
-                            &draft.parameters.plan,
-                            weight.address,
-                            input,
-                            logits,
-                            elements,
-                        )?;
-                        Ok(())
-                    },
-                )?;
+                batch.run(&draft.parameters, &mut requests, |_, batch, predictions| {
+                    assert_eq!(predictions, count * width);
+                    matrix.forward(
+                        &draft.parameters.plan,
+                        weight.address,
+                        &batch.input,
+                        &mut batch.logits,
+                        predictions * WIDTH,
+                    )?;
+                    Ok(())
+                })?;
                 if trial > 0 {
                     times.push(start.elapsed().as_micros());
                 }

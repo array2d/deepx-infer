@@ -1,8 +1,7 @@
 use super::{experts::WIDTH, projection::VOCABULARY};
 use crate::{
-    nn::Workspace,
     rwkernel::{
-        distribute_vocabulary_input, merge_vocabulary_candidates, project_vocabulary_shard,
+        distribute_vocabulary_input, merge_vocabulary_candidates, project_vocabulary_partition,
         select_vocabulary_candidate,
     },
     storage::{
@@ -21,6 +20,11 @@ struct Shard {
     device: i32,
     weight: DeviceMapping,
     workspace: DeviceMapping,
+}
+
+pub(super) enum VocabularyOutput<'a> {
+    Greedy(&'a mut DeviceBuffer<u32>),
+    Draft(&'a [DeviceMapping]),
 }
 
 pub(super) struct ParallelVocabulary {
@@ -73,53 +77,88 @@ impl ParallelVocabulary {
         Ok(())
     }
 
-    pub(super) fn select(
+    pub(super) fn draft_inputs(&self, rows: usize) -> Result<Vec<DeviceMapping>> {
+        let mut inputs = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            cuda_memory::select(shard.device)?;
+            inputs.push(DeviceMapping::allocate(rows * WIDTH)?);
+        }
+        cuda_memory::select(self.primary)?;
+        Ok(inputs)
+    }
+
+    pub(super) fn project(
         &self,
         recording: &Recording,
         weight: &DeviceMapping,
-        work: &mut Workspace,
-        tokens: &mut DeviceBuffer<u32>,
+        source: &DeviceBuffer,
+        output: &mut DeviceBuffer,
         scored: usize,
+        target: VocabularyOutput<'_>,
     ) -> Result<()> {
         let fork = recording.last();
         let mut completed = [std::ptr::null_mut(); PARTITIONS];
         let count = scored.try_into()?;
+        let elements = scored * WIDTH;
+        let stride = match target {
+            VocabularyOutput::Greedy(_) => ROWS,
+            VocabularyOutput::Draft(_) => VOCABULARY,
+        };
+        ensure!(
+            source.size >= elements && output.size >= scored * stride,
+            "vocabulary shape"
+        );
         for (rank, node) in completed.iter_mut().enumerate() {
             let (matrix, input, logits) = if rank == 0 {
-                (weight.address(), work.input.address, work.output.address)
+                (weight.address(), source.address, output.address)
             } else {
                 let shard = &self.shards[rank - 1];
                 cuda_memory::select(shard.device)?;
                 recording.resume(fork);
-                let input = shard.workspace.address();
-                let elements = scored * WIDTH;
+                let (input, logits) = match target {
+                    VocabularyOutput::Greedy(_) => {
+                        let input = shard.workspace.address();
+                        (input, input.wrapping_add(elements))
+                    }
+                    VocabularyOutput::Draft(inputs) => (
+                        inputs[rank - 1].address(),
+                        output.address.wrapping_add(rank * ROWS),
+                    ),
+                };
                 check(unsafe {
-                    distribute_vocabulary_input(work.input.address, input, elements.try_into()?)
+                    distribute_vocabulary_input(source.address, input, elements.try_into()?)
                 })?;
-                (shard.weight.address(), input, input.wrapping_add(elements))
+                (shard.weight.address(), input, logits)
             };
-            check(unsafe { project_vocabulary_shard(matrix, input, logits, count) })?;
             check(unsafe {
-                select_vocabulary_candidate(
-                    logits,
-                    self.candidates.address.add(rank * scored),
-                    count,
-                    ROWS as i32,
-                    (VOCABULARY - rank * ROWS) as i32,
-                )
+                project_vocabulary_partition(matrix, input, logits, count, stride as i32)
             })?;
+            if matches!(target, VocabularyOutput::Greedy(_)) {
+                check(unsafe {
+                    select_vocabulary_candidate(
+                        logits,
+                        self.candidates.address.add(rank * scored),
+                        count,
+                        ROWS as i32,
+                        (VOCABULARY - rank * ROWS) as i32,
+                    )
+                })?;
+            }
             *node = recording.last();
         }
         cuda_memory::select(self.primary)?;
         recording.join(&completed)?;
-        check(unsafe {
-            merge_vocabulary_candidates(
-                self.candidates.address,
-                tokens.address,
-                count,
-                VOCABULARY as i32,
-            )
-        })
+        if let VocabularyOutput::Greedy(tokens) = target {
+            check(unsafe {
+                merge_vocabulary_candidates(
+                    self.candidates.address,
+                    tokens.address,
+                    count,
+                    VOCABULARY as i32,
+                )
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -127,6 +166,7 @@ impl ParallelVocabulary {
 mod tests {
     use super::*;
     use crate::{
+        nn::Workspace,
         rwkernel::{project_vocabulary, select_greedy_tokens},
         storage::cuda_graph::Graph,
     };
@@ -146,6 +186,9 @@ mod tests {
         let mut parallel = ParallelVocabulary::new(devices, &weight)?;
         let mut work = Workspace::new(64 * ROWS)?;
         let full = DeviceBuffer::new(64 * VOCABULARY)?;
+        let mut draft = DeviceBuffer::new(64 * VOCABULARY)?;
+        let inputs = parallel.draft_inputs(64)?;
+        let mut proposals = DeviceBuffer::mapped(64)?;
         let mut reference = DeviceBuffer::mapped(64)?;
         let mut tokens = DeviceBuffer::mapped(64)?;
         for scored in [1, 4, 7, 8, 9, 16, 17, 24, 31, 32, 33, 48, 63, 64] {
@@ -158,7 +201,25 @@ mod tests {
                 check(unsafe {
                     select_greedy_tokens(full.address, reference.address, count, VOCABULARY as i32)
                 })?;
-                parallel.select(recording, &weight, &mut work, &mut tokens, scored)
+                parallel.project(
+                    recording,
+                    &weight,
+                    &work.input,
+                    &mut work.output,
+                    scored,
+                    VocabularyOutput::Greedy(&mut tokens),
+                )?;
+                parallel.project(
+                    recording,
+                    &weight,
+                    &work.input,
+                    &mut draft,
+                    scored,
+                    VocabularyOutput::Draft(&inputs),
+                )?;
+                check(unsafe {
+                    select_greedy_tokens(draft.address, proposals.address, count, VOCABULARY as i32)
+                })
             })?;
             for turn in 0..2 {
                 let mut input = vec![0.0; scored * WIDTH];
@@ -178,6 +239,7 @@ mod tests {
                 graph.launch()?;
                 let selected = tokens.host_mut(scored)?;
                 assert_eq!(selected, reference.host_mut(scored)?);
+                assert_eq!(selected, proposals.host_mut(scored)?);
                 for (index, &token) in selected.iter().enumerate() {
                     let expected = match (turn, index) {
                         (1, 0) => 0,

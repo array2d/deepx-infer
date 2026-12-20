@@ -5,8 +5,60 @@ from pathlib import Path
 from statistics import median
 
 import torch
+from cuda_graph import paired_replay
 from deepseek_float8 import measure
+from deepseek_indexer import kernel
+from deepseek_mixing import recording
 from kernel_library import kernel_library
+
+
+def compare_vocabulary(baseline, library, devices):
+    runtime = ctypes.CDLL("libcudart.so.12")
+    for device in range(1, devices):
+        with torch.cuda.device(device):
+            assert torch.cuda.can_device_access_peer(device, 0)
+            assert runtime.cudaDeviceEnablePeerAccess(0, 0) == 0
+    full = kernel(baseline, "project_vocabulary", 3, 1)
+    partition = kernel(library, "project_vocabulary_partition", 3, 2)
+    distribute = kernel(library, "distribute_vocabulary_input", 2, 1)
+    rows = 129280
+    columns = 5120
+    weight = torch.randn(rows, columns, device="cuda")
+    shards = [shard.to(rank % devices) for rank, shard in enumerate(weight.chunk(8))]
+    for device in range(devices):
+        torch.cuda.synchronize(device)
+    for batch in (1, 3, 5, 8, 9, 13, 14, 15, 24, 25, 32, 33, 40, 65, 96, 160):
+        vector = torch.randn(batch, columns, device="cuda")
+        inputs = [vector] + [torch.empty_like(vector, device=shard.device) for shard in shards[1:]]
+        buffers = torch.full((3, batch + 2, rows), torch.nan, device="cuda")
+        reference, draft, greedy = buffers[:, 1:-1]
+
+        def build(index, graph):
+            if index == 0:
+                with recording(baseline, graph):
+                    full(weight, vector, reference, batch)
+                return
+            for rank, (shard, local) in enumerate(zip(shards, inputs)):
+                with torch.cuda.device(shard.device), recording(library, graph):
+                    if rank:
+                        distribute(vector, local, vector.numel())
+                    partition(shard, local, draft[:, rank * len(shard):], batch, rows)
+
+        with paired_replay(build) as (graphs, (before, after)):
+            for turn in range(2):
+                vector.normal_()
+                buffers.fill_(torch.nan)
+                for replay in graphs:
+                    replay()
+                for shard, compact in zip(weight.chunk(8), greedy.view(8, batch, -1)):
+                    partition(shard, vector, compact, batch, len(shard))
+                assert buffers[:, [0, -1]].isnan().all() and buffers[:, 1:-1].isfinite().all()
+                expected = reference.view(torch.int32)
+                assert torch.equal(expected, draft.view(torch.int32)), (batch, turn, "draft")
+                compact = greedy.view(8, batch, -1).transpose(0, 1)
+                assert torch.equal(expected.view(batch, 8, -1), compact.view(torch.int32)), (batch, turn, "greedy")
+        print(json.dumps(dict(matrix="draft_vocabulary", devices=devices, rows=batch, baseline_ms=before,
+                              candidate_ms=after, speedup=before / after)), flush=True)
 
 
 def compare(baseline, library, name, rows, columns):
@@ -44,9 +96,13 @@ if __name__ == "__main__":
         raise RuntimeError("assertions required")
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
+    parser.add_argument("--vocabulary-devices", type=int, choices=(1, 8))
     arguments = parser.parse_args()
     torch.manual_seed(1320)
     baseline = ctypes.CDLL(str(arguments.baseline.resolve()))
     library = ctypes.CDLL(str(kernel_library().resolve()))
-    for shape in [("mixing", 24, 20480), ("router", 384, 5120), ("vocabulary", 129280, 5120)]:
-        compare(baseline, library, *shape)
+    if arguments.vocabulary_devices:
+        compare_vocabulary(baseline, library, arguments.vocabulary_devices)
+    else:
+        for shape in [("mixing", 24, 20480), ("router", 384, 5120), ("vocabulary", 129280, 5120)]:
+            compare(baseline, library, *shape)

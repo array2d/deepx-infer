@@ -10,7 +10,7 @@ use super::{
     experts::{Experts, LAYERS, WIDTH},
     mixing::Streams,
     projection::{Projections, SOURCES, VOCABULARY, decode},
-    vocabulary::ParallelVocabulary,
+    vocabulary::{ParallelVocabulary, VocabularyOutput},
 };
 use crate::inference::DeviceSampling;
 use crate::storage::{
@@ -243,12 +243,13 @@ impl Decoder {
             self.streams
                 .prepare_input(recording, &mut work.input, 2 * LAYERS)?;
             if greedy && let Some(vocabulary) = &self.vocabulary {
-                return vocabulary.select(
+                return vocabulary.project(
                     recording,
                     self.projections.vocabulary_weight(),
-                    work,
-                    &mut self.tokens,
+                    &work.input,
+                    &mut work.output,
                     scored,
+                    VocabularyOutput::Greedy(&mut self.tokens),
                 );
             }
             let output = &mut work.output;
@@ -299,10 +300,13 @@ impl TransformerDecoder for Decoder {
         weights: &Weights,
         requests: &mut [super::super::DraftRequest<'_>],
     ) -> Result<()> {
-        self.draft
-            .as_mut()
-            .unwrap()
-            .propose(store, weights, &self.projections, requests)
+        self.draft.as_mut().unwrap().propose(
+            store,
+            weights,
+            &self.projections,
+            self.vocabulary.as_ref(),
+            requests,
+        )
     }
 
     fn forward<'a>(

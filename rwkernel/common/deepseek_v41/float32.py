@@ -16,11 +16,12 @@ def vocabulary_input(
 
 def projection(name, rows, columns, tile, warps, unroll):
     blocks = language.dynamic("blocks")
+    stride = language.dynamic("stride") if name == "vocabulary_partition" else rows
 
     @language.prim_func
     def predict(
         vector: language.Tensor((blocks, tile, columns), "float32"),
-        result: language.Tensor((blocks, tile, rows), "float32"),
+        result: language.Tensor((blocks, tile, stride), "float32"),
         weight: language.Tensor((rows, columns), "float32"),
     ):
         with language.Kernel(rows // warps, blocks, threads=warps * 32) as (stripe, block):
@@ -54,25 +55,28 @@ extern "C" int distribute_vocabulary_input(const float* source, float* local, in
         ("mixing", 24, 20480, 1, 4, 4, 32),
         ("router", 384, 5120, 1, 8, 8, 4),
         ("vocabulary", 129280, 5120, 4, vocabulary_tile, vocabulary_limit, 4),
-        ("vocabulary_shard", 129280 // 8, 5120, 4, vocabulary_tile, vocabulary_limit, 4),
+        ("vocabulary_partition", 129280 // 8, 5120, 4, vocabulary_tile, vocabulary_limit, 4),
     ]:
+        parameter = ", int stride" if name == "vocabulary_partition" else ""
+        argument = ", stride" if parameter else ""
+        pitch = "stride" if parameter else rows
         tiles = range(1, limit + 1)
         for tile in tiles:
             factor = 2 if name.startswith("vocabulary") and tile <= short_unroll_limit else unroll
             projections.append(projection(name, rows, columns, tile, warps, factor))
         kernels = ", ".join(f"reinterpret_cast<const void*>({name}_projection_{tile}_kernel)" for tile in tiles)
         launchers.append(f"""
-extern "C" int project_{name}(const float* weight, const float* vector, float* result, int batch) {{
+extern "C" int project_{name}(const float* weight, const float* vector, float* result, int batch{parameter}) {{
     static const void* const kernels[] = {{{kernels}}};
-    while (batch > 0) {{
-        int tile = batch <= {limit} ? batch : {width};
-        int tail = batch % tile;
-        int blocks = batch / tile - (tail && tile + tail <= {limit});
-        int status = submit(kernels[tile - 1], dim3({rows // warps}, blocks), {warps * 32}, 0, result, vector, weight, blocks);
+    for (int start = 0; start < batch;) {{
+        int remaining = batch - start;
+        int tile = remaining <= {limit} ? remaining : {width};
+        int tail = remaining % tile;
+        int blocks = remaining / tile - (tail && tile + tail <= {limit});
+        int status = submit(kernels[tile - 1], dim3({rows // warps}, blocks), {warps * 32}, 0,
+                            result + start * {pitch}, vector + start * {columns}, weight, blocks{argument});
         if (status) return status;
-        batch -= blocks * tile;
-        result += blocks * tile * {rows};
-        vector += blocks * tile * {columns};
+        start += blocks * tile;
     }}
     return cudaSuccess;
 }}

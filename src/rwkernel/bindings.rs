@@ -370,11 +370,12 @@ bindings! {
         batch: i32,
     ) -> i32;
     fn distribute_vocabulary_input(source: *const f32, local: *mut f32, elements: i32) -> i32;
-    fn project_vocabulary_shard(
+    fn project_vocabulary_partition(
         weight: *const f32,
         input: *const f32,
         output: *mut f32,
         batch: i32,
+        stride: i32,
     ) -> i32;
     fn select_vocabulary_candidate(
         logits: *const f32,
