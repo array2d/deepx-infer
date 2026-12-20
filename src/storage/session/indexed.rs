@@ -10,7 +10,7 @@ use crate::{
     },
     storage::{
         DeviceMapping,
-        cuda_memory::{DeviceBuffer, download_bytes, download_layers},
+        cuda_memory::{DeviceBuffer, download_bytes, download_layers_into},
     },
 };
 use anyhow::{Result, ensure};
@@ -323,19 +323,18 @@ impl IndexedHistory {
             store.delete_tree(&format!("{root}/{branch}/"))?;
         }
         for (piece, start, count) in window(position) {
-            let data = download_layers(
+            let bytes = store.allocate_typed(
+                &format!("{root}/window/{piece}"),
+                LAYERS * count * WIDTH * size_of::<f32>(),
+                &format!("[{LAYERS}][{count}][{WIDTH}]float32"),
+            )?;
+            download_layers_into(
                 &history.pages[start / PAGE_ROWS],
                 WIDTH,
                 start % PAGE_ROWS,
-                count,
                 LAYERS,
+                bytes,
             )?;
-            let bytes = store.allocate_typed(
-                &format!("{root}/window/{piece}"),
-                data.len() * 4,
-                &format!("[{LAYERS}][{count}][{WIDTH}]float32"),
-            )?;
-            bytes.copy_from_slice(bytemuck::cast_slice(&data));
         }
         for (source, layer) in SOURCES.into_iter().enumerate() {
             let length = position / ratio(source);
@@ -349,6 +348,8 @@ impl IndexedHistory {
     }
 }
 
+#[cfg(test)]
+use crate::storage::cuda_memory::download_layers;
 #[cfg(test)]
 mod verification;
 

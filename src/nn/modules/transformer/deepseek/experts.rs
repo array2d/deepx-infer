@@ -374,8 +374,11 @@ impl Experts {
                     count.try_into()?,
                     plan.addresses.address.add(layer * COUNT * 8),
                     plan.histogram
-                        .address
-                        .add((usize::from(self.decoding) * LAYERS + layer) * COUNT),
+                        .as_ref()
+                        .filter(|_| self.decoding)
+                        .map_or(std::ptr::null_mut(), |values| {
+                            values.address.add(layer * COUNT)
+                        }),
                     plan.outputs.address,
                     shared_rows.try_into()?,
                 ),
@@ -776,13 +779,14 @@ mod tests {
                     .zip(&reference)
                     .all(|(left, right)| left.to_bits() == right.to_bits())
             );
-            let mut histogram = vec![0; COUNT];
-            experts
+            let histogram = experts
                 .balance
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .histogram
-                .download_into(LAYERS * COUNT, &mut histogram)?;
+                .as_mut()
+                .unwrap()
+                .host_mut(COUNT)?;
             assert_eq!(histogram, expected);
             peak.push(
                 *experts

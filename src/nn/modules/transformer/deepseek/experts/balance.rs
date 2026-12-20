@@ -174,7 +174,7 @@ pub(super) struct Balance {
     weights: Vec<Option<DeviceMapping>>,
     private: Option<Store>,
     pub(super) addresses: DeviceBuffer<u64>,
-    pub(super) histogram: DeviceBuffer<i32>,
+    pub(super) histogram: Option<DeviceBuffer<i32>>,
     pub(super) outputs: DeviceBuffer<u64>,
 }
 
@@ -284,7 +284,9 @@ impl Balance {
             weights,
             private,
             addresses: DeviceBuffer::new(layers * COUNT * STRIPES)?,
-            histogram: DeviceBuffer::new(2 * LAYERS * COUNT)?,
+            histogram: (interval > 0)
+                .then(|| DeviceBuffer::mapped(LAYERS * COUNT))
+                .transpose()?,
             outputs: DeviceBuffer::new(7)?,
         })
     }
@@ -372,7 +374,6 @@ impl Balance {
         }
         cuda_memory::select(workers[0].partition.device)?;
         self.addresses.upload(0, table.as_flattened())?;
-        self.histogram.upload(0, &vec![0; self.histogram.size])?;
         self.observed = 0;
         self.previous = replicas;
         self.updates += 1;
@@ -411,14 +412,19 @@ impl Balance {
         if self.observed < self.interval {
             return Ok(());
         }
-        let mut counts = vec![0i32; LAYERS * COUNT];
-        self.histogram.download_into(LAYERS * COUNT, &mut counts)?;
-        let counts = bytemuck::cast_slice::<i32, u32>(&counts);
-        record(
-            self.private.as_mut().unwrap_or(store),
-            bytemuck::cast_slice(counts),
-        )?;
-        self.install(store, workers, counts)
+        let mut histogram = self.histogram.take().unwrap();
+        let result = histogram.host_mut(LAYERS * COUNT).and_then(|counts| {
+            measure!("expert_histogram", std::mem::size_of_val(counts));
+            record(
+                self.private.as_mut().unwrap_or(store),
+                bytemuck::cast_slice(counts),
+            )?;
+            self.install(store, workers, bytemuck::cast_slice(counts))?;
+            counts.fill(0);
+            Ok(())
+        });
+        self.histogram = Some(histogram);
+        result
     }
 }
 

@@ -84,7 +84,6 @@ pub enum Logits<'a> {
         &'a mut crate::storage::cuda_memory::DeviceBuffer,
         usize,
     ),
-    Mapped(&'a mut [f32]),
     Greedy(&'a [u32]),
 }
 

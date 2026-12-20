@@ -27,8 +27,18 @@ impl RMSNorm {
         state: &mut Residual<T>,
         accumulate: bool,
         select_rows: bool,
+        capture: Option<(&mut DeviceBuffer, usize)>,
         stream: Stream,
     ) -> Result<()> {
+        let (features, slot) = match capture {
+            Some((features, slot)) => {
+                assert!(
+                    T::HALF != 0 && slot < 5 && features.size >= state.batch * self.weight.size * 5
+                );
+                (features.address, slot as i32)
+            }
+            None => (std::ptr::null_mut(), 0),
+        };
         check(unsafe {
             residual_normalization(
                 state.hidden.address,
@@ -42,6 +52,8 @@ impl RMSNorm {
                 accumulate.into(),
                 select_rows.into(),
                 T::HALF,
+                features,
+                slot,
                 stream,
             )
         })

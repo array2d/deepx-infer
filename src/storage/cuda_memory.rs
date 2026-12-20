@@ -1,8 +1,44 @@
 use anyhow::{Result, ensure};
 use std::{
+    cell::Cell,
     ffi::{CStr, c_char, c_int, c_void},
+    panic::Location,
     ptr,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Readback {
+    OutsideInference,
+    Inference,
+    RejectInference,
+    Checkpoint,
+}
+
+thread_local! {
+    static READBACK: Cell<Readback> = const { Cell::new(Readback::OutsideInference) };
+}
+
+#[must_use]
+pub(crate) struct ReadbackScope(Readback);
+
+impl Readback {
+    pub(crate) fn enter(self) -> ReadbackScope {
+        ReadbackScope(READBACK.replace(self))
+    }
+}
+
+impl Drop for ReadbackScope {
+    fn drop(&mut self) {
+        READBACK.set(self.0);
+    }
+}
+
+#[repr(i32)]
+enum Transfer {
+    HostToDevice = 1,
+    DeviceToHost = 2,
+    DeviceToDevice = 3,
+}
 
 unsafe extern "C" {
     fn cudaGetDeviceCount(count: *mut c_int) -> c_int;
@@ -19,16 +55,6 @@ unsafe extern "C" {
     fn cudaStreamSynchronize(stream: *mut c_void) -> c_int;
     fn cudaMalloc(address: *mut *mut f32, bytes: usize) -> c_int;
     fn cudaFree(address: *mut f32) -> c_int;
-    fn cudaMemcpy2DAsync(
-        destination: *mut f32,
-        pitch: usize,
-        source: *const f32,
-        source_pitch: usize,
-        width: usize,
-        height: usize,
-        direction: c_int,
-        stream: super::cuda_graph::Stream,
-    ) -> c_int;
     fn cudaMemcpy2D(
         destination: *mut f32,
         pitch: usize,
@@ -36,13 +62,13 @@ unsafe extern "C" {
         source_pitch: usize,
         width: usize,
         height: usize,
-        direction: c_int,
+        direction: Transfer,
     ) -> c_int;
     fn cudaMemcpy(
         destination: *mut c_void,
         source: *const c_void,
         bytes: usize,
-        direction: c_int,
+        direction: Transfer,
     ) -> c_int;
     fn cudaGetErrorString(status: c_int) -> *const c_char;
 }
@@ -135,7 +161,7 @@ pub(crate) fn copy_shard(
                 destination.address().cast::<u8>().add(cursor).cast(),
                 address.cast(),
                 bytes,
-                3,
+                Transfer::DeviceToDevice,
             )
         })?;
         cursor += bytes;
@@ -150,7 +176,7 @@ pub(crate) unsafe fn upload<T>(destination: *mut T, source: &[T]) -> Result<()> 
             destination.cast(),
             source.as_ptr().cast(),
             std::mem::size_of_val(source),
-            1,
+            Transfer::HostToDevice,
         )
     })
 }
@@ -182,6 +208,7 @@ impl<T> DeviceBuffer<T> {
 }
 
 impl<T: bytemuck::Pod> DeviceBuffer<T> {
+    #[track_caller]
     pub(crate) fn download(&self, length: usize) -> Result<Vec<T>> {
         ensure!(length <= self.size, "device download exceeds allocation");
         let mut values = vec![T::zeroed(); length];
@@ -189,21 +216,14 @@ impl<T: bytemuck::Pod> DeviceBuffer<T> {
         Ok(values)
     }
 
+    #[track_caller]
     pub(crate) fn download_into(&self, offset: usize, values: &mut [T]) -> Result<()> {
         ensure!(
             offset + values.len() <= self.size,
             "device download exceeds allocation"
         );
-        let bytes = std::mem::size_of_val(values);
-        measure!("download", bytes);
-        check(unsafe {
-            cudaMemcpy(
-                values.as_mut_ptr().cast(),
-                self.address.add(offset).cast(),
-                bytes,
-                2,
-            )
-        })
+        let bytes = bytemuck::cast_slice_mut(values);
+        unsafe { read_device(self.address.add(offset).cast(), bytes.len(), bytes, 1) }
     }
 
     pub(crate) fn mapped(size: usize) -> Result<Self> {
@@ -229,35 +249,6 @@ impl<T: bytemuck::Pod> DeviceBuffer<T> {
     }
 }
 
-impl DeviceBuffer {
-    pub(crate) fn capture_columns(
-        &mut self,
-        input: &Self,
-        width: usize,
-        batch: usize,
-        index: usize,
-        count: usize,
-        stream: super::cuda_graph::Stream,
-    ) -> Result<()> {
-        ensure!(
-            index < count && batch * width <= input.size && batch * width * count <= self.size,
-            "hidden state capture dimensions"
-        );
-        check(unsafe {
-            cudaMemcpy2DAsync(
-                self.address.wrapping_add(width * index),
-                width * count * 4,
-                input.address,
-                width * 4,
-                width * 4,
-                batch,
-                3,
-                stream,
-            )
-        })
-    }
-}
-
 impl<T> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
         unsafe {
@@ -273,22 +264,78 @@ impl<T> Drop for DeviceBuffer<T> {
     }
 }
 
+#[track_caller]
+unsafe fn read_device(
+    source: *const u8,
+    pitch: usize,
+    destination: &mut [u8],
+    rows: usize,
+) -> Result<()> {
+    let bytes = destination.len();
+    let width = bytes / rows;
+    let phase = READBACK.get();
+    let caller = Location::caller();
+    eprintln!("warning CUDA D2H phase={phase:?} bytes={bytes} rows={rows} caller={caller}");
+    ensure!(
+        phase != Readback::RejectInference,
+        "CUDA D2H forbidden in inference at {caller}"
+    );
+    measure!("download", bytes);
+    let target = destination.as_mut_ptr();
+    check(unsafe {
+        if pitch == width {
+            cudaMemcpy(target.cast(), source.cast(), bytes, Transfer::DeviceToHost)
+        } else {
+            cudaMemcpy2D(
+                target.cast(),
+                width,
+                source.cast(),
+                pitch,
+                width,
+                rows,
+                Transfer::DeviceToHost,
+            )
+        }
+    })
+}
+
+#[track_caller]
 pub(crate) fn download_bytes(mapping: &super::DeviceMapping, destination: &mut [u8]) -> Result<()> {
     ensure!(
         destination.len() <= mapping.bytes(),
         "mapping download range"
     );
-    measure!("download", destination.len());
-    check(unsafe {
-        cudaMemcpy(
-            destination.as_mut_ptr().cast(),
-            mapping.address().cast(),
-            destination.len(),
-            2,
-        )
-    })
+    unsafe { read_device(mapping.address().cast(), destination.len(), destination, 1) }
 }
 
+#[track_caller]
+pub(crate) fn download_layers_into(
+    page: &super::DeviceMapping,
+    stride: usize,
+    start: usize,
+    layers: usize,
+    destination: &mut [u8],
+) -> Result<()> {
+    let pitch = page.bytes() / layers;
+    let offset = start * stride * size_of::<f32>();
+    ensure!(
+        destination
+            .len()
+            .is_multiple_of(layers * stride * size_of::<f32>())
+            && offset + destination.len() / layers <= pitch,
+        "cache page range"
+    );
+    unsafe {
+        read_device(
+            page.address().cast::<u8>().add(offset),
+            pitch,
+            destination,
+            layers,
+        )
+    }
+}
+
+#[track_caller]
 pub(crate) fn download_layers(
     page: &super::DeviceMapping,
     stride: usize,
@@ -296,21 +343,37 @@ pub(crate) fn download_layers(
     count: usize,
     layers: usize,
 ) -> Result<Vec<f32>> {
-    let pitch = page.elements() / layers;
-    ensure!(start + count <= pitch / stride, "cache page range");
-    let width = count * stride;
-    let mut values = vec![0.0; layers * width];
-    measure!("download", layers * width * 4);
-    check(unsafe {
-        cudaMemcpy2D(
-            values.as_mut_ptr(),
-            width * 4,
-            page.address().wrapping_add(start * stride),
-            pitch * 4,
-            width * 4,
-            layers,
-            2,
-        )
-    })?;
+    let mut values = vec![0.; layers * count * stride];
+    download_layers_into(
+        page,
+        stride,
+        start,
+        layers,
+        bytemuck::cast_slice_mut(&mut values),
+    )?;
     Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_readback_before_copy_and_restore_outer_scope() -> Result<()> {
+        let mut source = DeviceBuffer::new(4)?;
+        source.upload(0, &[10u32, 20, 30, 40])?;
+        let page = super::super::DeviceMapping::allocate(8)?;
+        let mut destination = [0u8; 16];
+        let _step = Readback::RejectInference.enter();
+        assert!(source.download(4).is_err());
+        assert!(download_bytes(&page, &mut destination).is_err());
+        assert!(download_layers_into(&page, 1, 1, 2, &mut destination).is_err());
+        assert_eq!(destination, [0; 16]);
+        {
+            let _checkpoint = Readback::Checkpoint.enter();
+            assert_eq!(source.download(4)?, [10, 20, 30, 40]);
+        }
+        assert!(source.download(4).is_err());
+        Ok(())
+    }
 }

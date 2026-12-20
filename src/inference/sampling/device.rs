@@ -91,6 +91,7 @@ impl DeviceSampling {
                 self.storage.size,
             )
         })?;
+        measure!("logits_output", size_of::<u32>());
         let token = self.result.host_mut(1)?[0];
         ensure!((token as usize) < vocabulary, "invalid logits");
         sampler.accept(token);

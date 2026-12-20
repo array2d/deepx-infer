@@ -74,7 +74,7 @@ fn measure(
         intervals.push((now - previous).as_secs_f64());
         previous = now;
     }
-    let generation = engine.finish(prompt)?;
+    let generation = engine.finish(prompt, false)?;
     let elapsed = started.elapsed().as_secs_f64();
     if reference.is_empty() {
         reference.clone_from(&generation.tokens);

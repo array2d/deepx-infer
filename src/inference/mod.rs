@@ -6,6 +6,7 @@ mod grammar;
 mod sampling;
 pub use sampling::DeviceSampling;
 mod speculation;
+use crate::storage::cuda_memory::Readback;
 use crate::{
     catalog::Catalog,
     inference::chat::Message,
@@ -27,6 +28,7 @@ use std::time::Instant;
 use tokenizers::Tokenizer;
 
 pub struct Engine {
+    readback: Readback,
     decoder: Box<dyn TransformerDecoder>,
     plan: Plan,
     tokenizer: Tokenizer,
@@ -135,7 +137,7 @@ impl Engine {
     }
 
     fn from_decoder(
-        store: InferenceStore,
+        mut store: InferenceStore,
         weights: Weights,
         tokenizer: Tokenizer,
         decoder: Box<dyn TransformerDecoder>,
@@ -143,6 +145,11 @@ impl Engine {
         let plan = decoder.plan();
         let work = Workspace::new(plan.maximum)?;
         Ok(Self {
+            readback: if InferenceStore::reject_downloads(store.storage())? {
+                Readback::RejectInference
+            } else {
+                Readback::Inference
+            },
             decoder,
             plan,
             work,
@@ -274,6 +281,7 @@ impl Engine {
     }
 
     pub(crate) fn step(&mut self, prompts: &mut [Prompt]) -> Result<()> {
+        let _phase = self.readback.enter();
         #[cfg(feature = "inference-profile")]
         let start_time = crate::inference_profile::begin();
         #[cfg(feature = "inference-profile")]
@@ -316,7 +324,6 @@ impl Engine {
             match &logits {
                 Logits::Device(_, _, rows) => *rows == expected,
                 Logits::Owned(values) => values.len() == vocabulary * expected,
-                Logits::Mapped(values) => values.len() == vocabulary * expected,
                 Logits::Greedy(tokens) => tokens.len() == expected,
             },
             "unexpected decoder output"
@@ -345,12 +352,16 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn finish(&mut self, mut prompt: Prompt) -> Result<Generation> {
+    pub(crate) fn finish(&mut self, mut prompt: Prompt, temporary: bool) -> Result<Generation> {
         let first = prompt.first_sample.unwrap();
         let tokens = prompt.history.split_off(prompt.prompt_tokens);
         let decode_tokens_per_second =
             (tokens.len() > 1).then(|| (tokens.len() - 1) as f64 / first.elapsed().as_secs_f64());
-        let key_value_cache = prompt.session.commit(self.store.storage())?;
+        let key_value_cache = if temporary {
+            prompt.session.discard()
+        } else {
+            prompt.session.commit(self.store.storage())?
+        };
         Ok(Generation {
             tokens,
             text: prompt.text,
@@ -376,7 +387,7 @@ impl Engine {
                 emit(&prompt.text[offset..])?;
             }
         }
-        self.finish(prompt)
+        self.finish(prompt, false)
     }
 }
 

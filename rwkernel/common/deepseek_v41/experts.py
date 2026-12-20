@@ -251,6 +251,7 @@ def dispatch(balanced):
         histogram: language.Tensor((384,), "int32"),
         outputs: language.Tensor((batch, 7), "uint64"),
         shared_rows: language.int32,
+        collect: language.int32,
         layer: language.int32,
         experts: language.int32,
         stride: language.int32,
@@ -323,7 +324,8 @@ def dispatch(balanced):
                 paired = language.if_then_else(second != 0, item + 1, language.if_then_else(neighbor == 0, 0, partner))
                 if balanced:
                     if assigned:
-                        language.atomic_add(histogram[expert], 1)
+                        if collect != 0:
+                            language.atomic_add(histogram[expert], 1)
                         outputs[slot // 6, slot % 6 + 1] = addresses[rank, 45] + language.Cast("uint64", item) * 20480 + language.Cast("uint64", expert // experts)
                 else:
                     if slot < batch * 6:
@@ -415,7 +417,7 @@ extern "C" int dispatch_experts(const float* routes, const uint64_t* addresses, 
 extern "C" int dispatch_balanced(const float* routes, const uint64_t* addresses, int* statistics,
                                  int batch, int partitions, int experts, const uint64_t* placement,
                                  int* histogram, uint64_t* outputs, int shared_rows) {
-    return submit(dispatch_balanced_kernel, partitions, 32, 0, addresses, histogram, outputs, placement, routes, statistics, batch, experts, partitions, shared_rows);
+    return submit(dispatch_balanced_kernel, partitions, 32, 0, addresses, histogram, outputs, placement, routes, statistics, batch, int(histogram != nullptr), experts, partitions, shared_rows);
 }
 extern "C" int combine_balanced(const uint64_t* outputs, float* result, int batch, int partitions, int rank) {
     return submit(combine_balanced_kernel, dim3(160 / partitions, batch), 32, 0, outputs, result, batch, partitions, rank);

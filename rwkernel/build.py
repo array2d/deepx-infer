@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import sys
 import tilelang
 from rwkernel.resolve import resolve
@@ -26,8 +27,8 @@ quantized8_tiles = resolve(architecture, dense, "geometry").quantized8_tiles
 widths = (64, 128, 256)
 formats = ("float32", "float16")
 functions = [
-    draft.convolution, sampling.greedy_tokens, sampling.vocabulary_candidate, sampling.merge_vocabulary,
-    *sampling.sampling_functions, decoder.attention(128, "float32", True),
+    draft.convolution, *draft.selection, sampling.greedy_tokens, sampling.predict_tokens, sampling.vocabulary_candidate, sampling.merge_vocabulary,
+    decoder.residual_normalization("float16", True), *sampling.sampling_functions, decoder.attention(128, "float32", True),
     *(projection.projection(dtype, tile) for dtype in ("float32", "uint8", "uint16") for tile in (1, 4, 8)),
     *(quantization.embedding(format) for format in ("quantized8", "float16_e8m7", "float32")),
     *float32_projections,
@@ -59,10 +60,8 @@ extern "C" int flash_attention(const half_t* query, const uint64_t* records, hal
     return cudaGetLastError();
 }
 extern "C" int select_greedy_stream(const float* logits, uint32_t* selected, uint32_t* tokens, int scored, int vocabulary, cudaStream_t stream) {
-    greedy_tokens_kernel<<<scored, 256, 8 * sizeof(uint64_t), stream>>>(logits, selected, scored, vocabulary);
-    auto status = cudaGetLastError();
-    if (status) return status;
-    return cudaMemcpyAsync(tokens, selected, scored * sizeof(uint32_t), cudaMemcpyDefault, stream);
+    predict_tokens_kernel<<<scored, 256, 8 * sizeof(uint64_t), stream>>>(logits, selected, tokens, scored, vocabulary);
+    return cudaGetLastError();
 }
 extern "C" int gather_embedding(const void* weight, const int* inputs, const uint32_t* previous, float* output, int format, int batch, int capacity, int columns, int vocabulary, cudaStream_t stream) {
     dim3 grid((columns + 255) / 256, batch);
@@ -120,8 +119,9 @@ extern "C" int prepare_heads(void* query, const void* key, const void* value, co
     return cudaGetLastError();
 }}
 extern "C" int residual_normalization(float* hidden, const float* residual, const float* weight, const uint64_t* records,
-    void* output, int batch, int columns, float epsilon, int accumulate, int select_rows, int half_precision, cudaStream_t stream) {{
-    if (half_precision) residual_normalization_float16_kernel<<<batch, 512, 16 * sizeof(float), stream>>>(hidden, (half_t*)output, records, residual, weight, accumulate, batch, columns, epsilon, select_rows);
+    void* output, int batch, int columns, float epsilon, int accumulate, int select_rows, int half_precision, float* features, int slot, cudaStream_t stream) {{
+    if (features) capture_residual_kernel<<<batch, 512, 16 * sizeof(float), stream>>>(features, hidden, (half_t*)output, records, residual, weight, accumulate, batch, columns, epsilon, select_rows, slot);
+    else if (half_precision) residual_normalization_float16_kernel<<<batch, 512, 16 * sizeof(float), stream>>>(hidden, (half_t*)output, records, residual, weight, accumulate, batch, columns, epsilon, select_rows);
     else residual_normalization_float32_kernel<<<batch, 32, 0, stream>>>(hidden, (float*)output, records, residual, weight, accumulate, batch, columns, epsilon, select_rows);
     return cudaGetLastError();
 }}
@@ -132,4 +132,8 @@ extern "C" int silu_multiply(void* gate, const void* up, int columns, int half_p
 }}
 """)
 
-Path(destination).write_text("\n".join(sources))
+source = "\n".join(sources)
+for match in re.finditer(r"\b(?:cuda|cu)Memcpy\w*\s*\(", source):
+    line = source.count("\n", 0, match.start()) + 1
+    print(f"{destination}:{line}: warning: possible CUDA D2H outside cuda_memory via {match[0][:-1]}", file=sys.stderr)
+Path(destination).write_text(source)

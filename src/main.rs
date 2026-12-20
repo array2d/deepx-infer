@@ -54,11 +54,13 @@ fn main() -> Result<()> {
                 None
             };
             let limit = InferenceStore::page_limit(&mut store)?;
+            let reject = InferenceStore::reject_downloads(&mut store)?;
             let mut settings = if placement.is_some() && !store.contains("/model/published")? {
                 serde_json::json!({})
             } else {
                 serde_json::to_value(InferenceStore::open(store)?.load()?)?
             };
+            settings[deepx_infer::inference::configuration::REJECT_DOWNLOADS] = reject.into();
             if let Some(limit) = limit {
                 settings[PAGE_LIMIT] = serde_json::json!(limit);
             }

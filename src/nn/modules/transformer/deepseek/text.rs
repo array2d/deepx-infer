@@ -12,6 +12,7 @@ use super::{
     projection::{Projections, SOURCES, VOCABULARY, decode},
     vocabulary::ParallelVocabulary,
 };
+use crate::inference::DeviceSampling;
 use crate::storage::{
     Store,
     cuda_graph::{Graph, Recording},
@@ -79,7 +80,7 @@ pub struct Decoder {
     attention: Attention,
     memory: Engram,
     inputs: DeviceBuffer,
-    logits: DeviceBuffer,
+    sampling: Option<DeviceSampling>,
     tokens: DeviceBuffer<u32>,
     gates: Vec<DeviceBuffer>,
     streams: Streams,
@@ -150,7 +151,7 @@ impl Decoder {
             streams: Streams::load(store)?,
             memory,
             inputs: DeviceBuffer::mapped(6144 * engram::LAYERS.len())?,
-            logits: DeviceBuffer::mapped(1)?,
+            sampling: None,
             tokens: DeviceBuffer::mapped(1)?,
             gates,
             experts,
@@ -247,11 +248,7 @@ impl Decoder {
                     scored,
                 );
             }
-            let output = if greedy {
-                &mut work.output
-            } else {
-                &mut self.logits
-            };
+            let output = &mut work.output;
             self.projections
                 .project("head", &work.input, output, scored * WIDTH)?;
             if greedy {
@@ -305,13 +302,13 @@ impl TransformerDecoder for Decoder {
             .propose(store, weights, &self.projections, requests)
     }
 
-    fn forward(
-        &mut self,
+    fn forward<'a>(
+        &'a mut self,
         store: &mut Store,
         weights: &Weights,
-        work: &mut Workspace,
+        work: &'a mut Workspace,
         blocks: &mut [TokenBlock<'_>],
-    ) -> Result<Logits<'_>> {
+    ) -> Result<Logits<'a>> {
         let batch: usize = blocks.iter().map(|block| block.tokens.len()).sum();
         if batch * 6144 * engram::LAYERS.len() > self.inputs.size {
             self.graphs.clear();
@@ -319,7 +316,6 @@ impl TransformerDecoder for Decoder {
         self.experts.reserve(batch)?;
         self.attention.prepare(blocks)?;
         let scored = self.streams.begin(store, weights, blocks)?;
-        let logits = scored * VOCABULARY;
         let greedy = scored > 0 && greedy_batch(blocks);
         let extent = batch * 5 * WIDTH;
         if greedy {
@@ -332,11 +328,10 @@ impl TransformerDecoder for Decoder {
             }
             work.reserve(extent, extent.max(scored * self.primary_vocabulary_rows()))?;
         } else {
-            if logits > self.logits.size {
-                self.graphs.clear();
-                self.logits = DeviceBuffer::mapped(logits)?;
+            if scored != 0 && self.sampling.is_none() {
+                self.sampling = Some(DeviceSampling::new(VOCABULARY)?);
             }
-            work.reserve(extent, extent)?;
+            work.reserve(extent, extent.max(scored * VOCABULARY))?;
         }
         let elements = batch * 6144;
         let length = elements * engram::LAYERS.len();
@@ -393,14 +388,6 @@ impl TransformerDecoder for Decoder {
             })?;
             self.graphs.insert(key, graph);
         }
-        measure!(
-            "logits_output",
-            if greedy {
-                scored * size_of::<u32>()
-            } else {
-                logits * size_of::<f32>()
-            }
-        );
         {
             measure!("graph_execution");
             self.graphs[&key].launch()?;
@@ -410,11 +397,18 @@ impl TransformerDecoder for Decoder {
         for block in blocks {
             block.session.advance_device(block.tokens);
         }
-        if greedy {
-            Ok(Logits::Greedy(self.tokens.host_mut(scored)?))
-        } else {
-            Ok(Logits::Mapped(self.logits.host_mut(logits)?))
+        if scored == 0 {
+            return Ok(Logits::Owned(Vec::new()));
         }
+        if greedy {
+            measure!("logits_output", scored * size_of::<u32>());
+            return Ok(Logits::Greedy(self.tokens.host_mut(scored)?));
+        }
+        Ok(Logits::Device(
+            self.sampling.as_mut().unwrap(),
+            &mut work.output,
+            scored,
+        ))
     }
 }
 

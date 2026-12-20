@@ -10,7 +10,7 @@ use crate::{
     },
     storage::{DeviceMapping, session::PAGE_ROWS},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::ptr::null_mut;
 
@@ -88,7 +88,7 @@ fn record(history: &DraftHistory, position: usize) -> [u64; 3] {
     [history.pages.table(), (position % ROWS) as u64, 0]
 }
 
-use crate::rwkernel::{attend_draft, draft_convolution};
+use crate::rwkernel::{attend_draft, draft_convolution, select_draft_tokens};
 
 struct Convolution {
     kernel: DeviceBuffer,
@@ -181,9 +181,13 @@ impl Layer {
         scratch: &mut DeviceBuffer,
     ) -> Result<()> {
         let decoder = &self.decoder;
-        decoder
-            .input_normalization
-            .forward(&mut buffers.state, index != 0, false, null_mut())?;
+        decoder.input_normalization.forward(
+            &mut buffers.state,
+            index != 0,
+            false,
+            None,
+            null_mut(),
+        )?;
         self.attention.prepare(buffers, delta, scratch)?;
         decoder
             .query
@@ -202,9 +206,13 @@ impl Layer {
             .forward_device(&buffers.attended, scratch, BLOCK, null_mut())?;
         self.attention
             .apply(scratch, delta, &mut buffers.state.update, 1)?;
-        decoder
-            .feed_forward_normalization
-            .forward(&mut buffers.state, true, false, null_mut())?;
+        decoder.feed_forward_normalization.forward(
+            &mut buffers.state,
+            true,
+            false,
+            None,
+            null_mut(),
+        )?;
         self.feed_forward.prepare(buffers, delta, scratch)?;
         decoder
             .gate
@@ -235,12 +243,14 @@ pub(super) struct Draft {
     layers: Vec<Layer>,
     normalization: RMSNorm,
     selector: Linear,
-    mask: Vec<f32>,
+    mask: i32,
+    predecessor: Linear,
+    successor: Linear,
     buffers: Buffers,
     records: DeviceBuffer<u64>,
     delta: DeviceBuffer,
     scratch: DeviceBuffer,
-    logits: DeviceBuffer,
+    candidates: DeviceBuffer<u64>,
     projected: DeviceBuffer,
 }
 
@@ -279,17 +289,18 @@ impl Draft {
             layers,
             normalization: normalization("draft.norm.weight")?,
             selector: matrix(matrices, "draft.candidate_selector.hidden_projection")?,
-            mask: weights.read(
-                store,
-                "model.embed_tokens.weight",
-                parameters.mask as usize,
-                1,
-            )?,
+            mask: parameters.mask.try_into()?,
+            predecessor: matrices
+                .remove("draft.candidate_selector.predecessor_codebook")
+                .context("missing predecessor codebook")?,
+            successor: matrices
+                .remove("draft.candidate_selector.successor_codebook")
+                .context("missing successor codebook")?,
             buffers: Buffers::new(target, BLOCK)?,
             records: DeviceBuffer::new(3 * BLOCK)?,
             delta: DeviceBuffer::new(BLOCK * 1024)?,
             scratch: DeviceBuffer::new(BLOCK * HIDDEN)?,
-            logits: DeviceBuffer::new(BLOCK * VOCABULARY)?,
+            candidates: DeviceBuffer::new((BLOCK - 1) * (149 + 3 + 1) * 16)?,
             projected: DeviceBuffer::new(BLOCK * RANK)?,
         })
     }
@@ -331,7 +342,7 @@ impl Draft {
         std::mem::swap(&mut buffers.state.normalized, &mut buffers.attended);
         let result =
             self.hidden_normalization
-                .forward(&mut buffers.state, false, false, null_mut());
+                .forward(&mut buffers.state, false, false, None, null_mut());
         std::mem::swap(&mut buffers.state.normalized, &mut buffers.attended);
         result?;
         std::mem::swap(&mut buffers.rotations, &mut target.rotations);
@@ -347,29 +358,33 @@ impl Draft {
 
     pub(super) fn propose(
         &mut self,
-        store: &mut Store,
-        weights: &Weights,
+        embedding: &Linear,
         target: &Target,
         output: &Linear,
         request: &mut DraftRequest<'_>,
     ) -> Result<usize> {
         let history = request.history;
         let position = request.position;
-        let anchor = request.anchor as usize;
+        let anchor = i32::try_from(request.anchor)?;
         let proposal = &mut *request.candidates;
-        let mut embeddings = weights.read(store, "model.embed_tokens.weight", anchor, 1)?;
+        let mut inputs = [self.mask; BLOCK];
+        inputs[0] = anchor;
         let mut rotations = Vec::with_capacity(BLOCK * 128);
         let mut records = Vec::with_capacity(BLOCK * 3);
         for offset in 0..BLOCK {
-            if offset > 0 {
-                embeddings.extend_from_slice(&self.mask);
-            }
             target.rotate(position + offset, &mut rotations);
             records.extend(record(history, position + offset));
         }
         let buffers = &mut self.buffers;
         buffers.state.batch = BLOCK;
-        buffers.state.hidden.upload(0, &embeddings)?;
+        buffers.inputs.upload(0, &inputs)?;
+        embedding.gather(
+            &buffers.inputs,
+            &buffers.selected,
+            &mut buffers.state.hidden,
+            BLOCK,
+            null_mut(),
+        )?;
         buffers.state.records.upload(0, &records)?;
         buffers.rotations.upload(0, &rotations)?;
         let first = history.ready_at.max(position.saturating_sub(WINDOW));
@@ -392,7 +407,7 @@ impl Draft {
             )?;
         }
         self.normalization
-            .forward(&mut buffers.state, true, false, null_mut())?;
+            .forward(&mut buffers.state, true, false, None, null_mut())?;
         self.selector.forward_device(
             &buffers.state.normalized,
             &mut self.projected,
@@ -401,58 +416,29 @@ impl Draft {
         )?;
         output.forward_device(
             &buffers.state.normalized,
-            &mut self.logits,
+            &mut buffers.logits,
             BLOCK,
             null_mut(),
         )?;
         let limit = proposal.len().min(BLOCK - 1);
-        let logits = self.logits.download((limit + 1) * VOCABULARY)?;
-        let projected = self.projected.download((limit + 1) * RANK)?;
-        let mut previous = anchor;
-        let mut candidates: Vec<_> = (0..VOCABULARY).collect();
-        for ((scores, projection), token) in logits
-            .as_chunks::<VOCABULARY>()
-            .0
-            .iter()
-            .zip(projected.as_chunks::<RANK>().0)
-            .skip(1)
-            .zip(proposal)
-        {
-            candidates.select_nth_unstable_by(16, |&left, &right| {
-                scores[right]
-                    .total_cmp(&scores[left])
-                    .then(left.cmp(&right))
-            });
-            let mut context = weights.read(
-                store,
-                "draft.candidate_selector.predecessor_codebook",
-                previous,
-                1,
-            )?;
-            for (value, factor) in context.iter_mut().zip(projection) {
-                *value *= factor;
-            }
-            let mut best = f32::NEG_INFINITY;
-            for &candidate in &candidates[..16] {
-                let successor = weights.read(
-                    store,
-                    "draft.candidate_selector.successor_codebook",
-                    candidate,
-                    1,
-                )?;
-                let score = scores[candidate]
-                    + context
-                        .iter()
-                        .zip(successor)
-                        .map(|(left, right)| left * right)
-                        .sum::<f32>();
-                if score > best || (score == best && candidate < previous) {
-                    best = score;
-                    previous = candidate;
-                }
-            }
-            *token = previous as u32;
-        }
+        check(unsafe {
+            select_draft_tokens(
+                buffers.logits.address.add(VOCABULARY),
+                self.projected.address.add(RANK),
+                self.predecessor.float16_e8m7_address(),
+                self.successor.float16_e8m7_address(),
+                self.candidates.address,
+                buffers.tokens.address,
+                limit.try_into()?,
+                anchor,
+            )
+        })?;
+        let tokens = buffers.tokens.host_mut(limit)?;
+        ensure!(
+            tokens.iter().all(|&token| (token as usize) < VOCABULARY),
+            "invalid draft scores"
+        );
+        proposal[..limit].copy_from_slice(tokens);
         Ok(limit)
     }
 }

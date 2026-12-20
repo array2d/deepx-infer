@@ -83,6 +83,15 @@ impl Linear {
         })
     }
 
+    pub(crate) fn float16_e8m7_address(&self) -> *const std::ffi::c_void {
+        assert!(matches!(self.format, ProjectionFormat::Float16E8M7));
+        self.data
+            .address()
+            .cast::<u8>()
+            .wrapping_add(self.offset)
+            .cast()
+    }
+
     pub(crate) fn gather(
         &self,
         inputs: &DeviceBuffer<i32>,

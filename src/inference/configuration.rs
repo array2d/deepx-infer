@@ -11,6 +11,7 @@ use std::ptr::NonNull;
 
 pub(crate) const BATCH_LIMIT: usize = 32;
 pub(super) const PROPOSAL_LIMIT: usize = 8;
+pub const REJECT_DOWNLOADS: &str = "/inference/device/transfers/reject_inference_downloads";
 pub const PAGE_LIMIT: &str = "/inference/cache/maximum_device_pages";
 
 trait Parameter: Sized {
@@ -141,6 +142,9 @@ macro_rules! parameters {
             pub fn set(&mut self, path: &str, input: &str) -> Result<()> {
                 let _guard = self.store.lock("inference")?;
                 let mut next = self.snapshot()?;
+                if path == REJECT_DOWNLOADS {
+                    return input.parse::<bool>()?.publish(&mut self.store, path);
+                }
                 if path == PAGE_LIMIT {
                     if input == "auto" {
                         return self.store.invalidate(PAGE_LIMIT);
@@ -202,6 +206,13 @@ impl CacheBudget {
 }
 
 impl InferenceStore {
+    pub fn reject_downloads(store: &mut Store) -> Result<bool> {
+        let _guard = store.lock("inference")?;
+        Ok(store.contains(REJECT_DOWNLOADS)?
+            && *bytemuck::checked::try_from_bytes::<bool>(store.read(REJECT_DOWNLOADS)?)
+                .map_err(|_| anyhow::anyhow!("invalid download policy"))?)
+    }
+
     pub fn page_limit(store: &mut Store) -> Result<Option<usize>> {
         let _guard = store.lock("inference")?;
         store

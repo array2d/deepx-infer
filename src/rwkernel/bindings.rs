@@ -382,6 +382,8 @@ bindings! {
         accumulate: i32,
         select_rows: i32,
         half_precision: i32,
+        features: *mut f32,
+        slot: i32,
         stream: Stream,
     ) -> i32;
     fn resolve_projection(format: i32, rows: i32, columns: i32, length: *mut usize) -> *const Precision;
@@ -430,6 +432,16 @@ bindings! {
         bytes: usize,
     ) -> i32;
     fn sampling_storage(vocabulary: i32, bytes: *mut usize) -> i32;
+    fn select_draft_tokens(
+        logits: *const f32,
+        projected: *const f32,
+        predecessor: *const c_void,
+        successor: *const c_void,
+        candidates: *mut u64,
+        tokens: *mut u32,
+        count: i32,
+        anchor: i32,
+    ) -> i32;
     fn select_greedy_stream(
         logits: *const f32,
         selected: *mut u32,

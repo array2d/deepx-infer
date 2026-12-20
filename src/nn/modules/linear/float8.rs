@@ -53,7 +53,7 @@ fn probe(family: &'static str, device: i32) -> Result<KernelPlan> {
     let mut weight = DeviceBuffer::<u8>::new(32 * COLUMNS)?;
     let mut scale = DeviceBuffer::<u8>::new(COLUMNS / 32)?;
     let mut vector = DeviceBuffer::new(32 * COLUMNS)?;
-    let mut output = DeviceBuffer::new(1024)?;
+    let mut output = DeviceBuffer::mapped(1024)?;
     weight.upload(0, &[56; 32 * COLUMNS])?;
     scale.upload(0, &[127; COLUMNS / 32])?;
     vector.upload(
@@ -63,7 +63,7 @@ fn probe(family: &'static str, device: i32) -> Result<KernelPlan> {
             .collect::<Vec<_>>(),
     )?;
     let mut verify = |batch: i32, minimum: i32| -> Result<()> {
-        output.upload(0, &[f32::NAN; 1024])?;
+        output.host_mut(1024)?.fill(f32::NAN);
         check(unsafe {
             project_grouped_float8(
                 weight.address,
@@ -77,7 +77,7 @@ fn probe(family: &'static str, device: i32) -> Result<KernelPlan> {
                 minimum,
             )
         })?;
-        let values = output.download(batch as usize * 32)?;
+        let values = output.host_mut(batch as usize * 32)?;
         ensure!(
             values
                 .iter()

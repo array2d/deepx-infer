@@ -343,6 +343,7 @@ impl Session {
     }
 
     pub(crate) fn publish_completed(&mut self, store: &mut Store) -> Result<()> {
+        let _phase = super::cuda_memory::Readback::Checkpoint.enter();
         ensure!(self.speculative_start == usize::MAX, "unverified session");
         if let Some(indexed) = &mut self.indexed {
             self.activity.published_pages += indexed.seal(store, &self.lock, &self.tokens)?;
@@ -362,7 +363,12 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn discard(self) -> CacheActivity {
+        self.activity
+    }
+
     pub fn commit(mut self, store: &mut Store) -> Result<CacheActivity> {
+        let _phase = super::cuda_memory::Readback::Checkpoint.enter();
         self.publish_completed(store)?;
         if let Some(indexed) = &self.indexed {
             indexed.commit(store, &self.lock.cache, &self.history, self.position())?;

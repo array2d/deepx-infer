@@ -44,7 +44,33 @@ def kernels():
         scores = torch.einsum("sghd,tgd->sght", source.view(8, 8, 4, 128), keys) / 128 ** 0.5
         expected = torch.einsum("sght,tgd->sghd", scores.softmax(-1), values)
         torch.testing.assert_close(result.view_as(expected), expected, atol=0.00002, rtol=0.0001)
-    print("DFlash2 projection, convolution and sliding attention passed", flush=True)
+    select = library.select_draft_tokens
+    select.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 2
+    vocabulary = 151936
+    logits = torch.zeros(7, vocabulary, device="cuda")
+    projected = torch.randint(-2, 3, (7, 256), device="cuda").float()
+    predecessor, successor = [torch.randint(-2, 3, (vocabulary, 256), dtype=torch.int8,
+                                            device="cuda").bfloat16() for _ in range(2)]
+    keys = torch.empty(7 * 153 * 16, device="cuda", dtype=torch.int64)
+    tokens = torch.empty(7, device="cuda", dtype=torch.int32)
+    for count in (1, 3, 7):
+        logits.random_(-128, 128)
+        logits[0].fill_(1.)
+        logits[-1, -16:] = 500.
+        anchor = vocabulary - 1
+        tokens.fill_(-1)
+        assert select(logits.data_ptr(), projected.data_ptr(), predecessor.data_ptr(), successor.data_ptr(),
+                      keys.data_ptr(), tokens.data_ptr(), count, anchor) == 0
+        previous = anchor
+        selected = []
+        for row in range(count):
+            candidates = torch.argsort(logits[row], stable=True, descending=True)[:16].sort().values
+            context = predecessor[previous].float() * projected[row]
+            scores = logits[row, candidates] + (successor[candidates].float() * context).sum(1)
+            previous = candidates[scores.argmax()].item()
+            selected.append(previous)
+        assert tokens.tolist() == selected + [-1] * (7 - count)
+    print("DFlash2 projection, convolution, attention and draft selection passed", flush=True)
 
 
 def verify(store):
@@ -59,6 +85,7 @@ def verify(store):
         print(name, result["decoding"], result["decode_tokens_per_second"], flush=True)
         return result
 
+    subprocess.run([binary, "configure", store, "/inference/device/transfers/reject_inference_downloads", "true"], check=True)
     baseline = generate("baseline", 0)
     draft = generate("draft", 7)
     replay = generate("draft", 7)

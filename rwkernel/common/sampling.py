@@ -169,6 +169,20 @@ def greedy_tokens(
 
 
 @language.prim_func
+def predict_tokens(
+    logits: language.Tensor((scored, vocabulary), "float32"),
+    selected: language.Tensor((scored,), "uint32"),
+    tokens: language.Tensor((scored,), "uint32"),
+):
+    with language.Kernel(scored, threads=256) as sample:
+        key = greedy_key(logits, sample, vocabulary, vocabulary)
+        if language.get_thread_binding() == 0:
+            token = language.Cast("uint32", vocabulary) - language.Cast("uint32", key)
+            selected[sample] = token
+            tokens[sample] = token
+
+
+@language.prim_func
 def vocabulary_candidate(
     logits: language.Tensor((scored, vocabulary), "float32"),
     candidates: language.Tensor((scored,), "uint64"),

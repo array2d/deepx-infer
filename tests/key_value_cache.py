@@ -20,7 +20,9 @@ divergence = " hello" * 128 + " there world"
 
 
 def generate(session, text, cached):
-    result = json.loads(subprocess.check_output([binary, "generate", store, session, "12", text]))
+    run = subprocess.run([binary, "generate", store, session, "12", text], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    result = json.loads(run.stdout)
     activity = result["key_value_cache"]
     consumed = result["prompt_tokens"] + len(result["tokens"]) - 1
     assert result["cached"] == cached, result
@@ -33,6 +35,12 @@ def generate(session, text, cached):
         "written_rows": layers * (consumed - cached),
         "page_allocation_calls": layers * ((consumed + 127) // 128 - (cached + 127) // 128),
     }, result
+    if parameters["model_type"] == "qwen3":
+        transfers = [dict(field.split("=", 1) for field in line.split()[3:])
+                     for line in run.stderr.splitlines() if line.startswith("warning CUDA D2H ")]
+        assert all(item["phase"] == "Checkpoint" and "key_value_cache.rs:" in item["caller"]
+                   for item in transfers), transfers
+        assert sum(int(item["bytes"]) for item in transfers) == activity["written_rows"] * row_bytes, transfers
     print(session, cached, result["first_token_seconds"], activity, flush=True)
     return result
 

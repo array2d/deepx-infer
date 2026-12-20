@@ -7,7 +7,7 @@ heads = language.dynamic("heads")
 groups = language.dynamic("groups")
 
 
-def residual_normalization(dtype):
+def residual_normalization(dtype, capture=False):
     threads = 512 if dtype == "float16" else 32
 
     @language.prim_func
@@ -20,6 +20,8 @@ def residual_normalization(dtype):
         epsilon: language.float32,
         accumulate: language.int32,
         select_rows: language.int32,
+        features: language.Tensor((batch, 5, columns), "float32"),
+        slot: language.int32,
     ):
         with language.Kernel(batch, threads=threads) as sample:
             lane = language.get_thread_binding()
@@ -33,6 +35,8 @@ def residual_normalization(dtype):
                         if accumulate != 0:
                             hidden[sample, column] += residual[sample, column]
                         value = hidden[sample, column]
+                        if capture:
+                            features[sample, slot, column] = value
                         total[0] += value * value
                 total[0] = language.warp_reduce_sum(total[0])
                 if threads > 32:
@@ -47,7 +51,7 @@ def residual_normalization(dtype):
                     column = block * threads + lane
                     if column < columns:
                         output[destination, column] = hidden[sample, column] * factor * weight[column]
-    return apply.with_attr("global_symbol", f"residual_normalization_{dtype}")
+    return apply.with_attr("global_symbol", "capture_residual" if capture else f"residual_normalization_{dtype}")
 
 
 def silu_multiply(dtype):

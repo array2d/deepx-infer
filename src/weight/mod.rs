@@ -122,7 +122,7 @@ impl Weights {
         let mut bytes = 0;
         let mut layout = Vec::new();
         for (name, tensor) in &self.tensors {
-            if tensor.rows > 1 && name.ends_with(".weight") {
+            if tensor.rows > 1 && (name.ends_with(".weight") || name.ends_with("_codebook")) {
                 let format = match tensor.format {
                     Encoding::Quantized8 => ProjectionFormat::Quantized8,
                     Encoding::Float16E8M7 => ProjectionFormat::Float16E8M7,

@@ -208,14 +208,14 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
 
     fn propose(
         &mut self,
-        store: &mut Store,
-        weights: &Weights,
+        _: &mut Store,
+        _: &Weights,
         requests: &mut [DraftRequest<'_>],
     ) -> Result<()> {
         let draft = self.draft.as_mut().unwrap();
         for request in requests {
             *request.proposed =
-                draft.propose(store, weights, &self.parameters, &self.output, request)?;
+                draft.propose(&self.embedding, &self.parameters, &self.output, request)?;
         }
         Ok(())
     }
@@ -298,7 +298,7 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
                     layer.forward(buffers, parameters, &self.kernels, index, tiles, stream)?;
                 }
                 self.normalization
-                    .forward(&mut buffers.state, true, true, stream)?;
+                    .forward(&mut buffers.state, true, true, None, stream)?;
                 if scores != 0 {
                     self.output.forward_device(
                         &buffers.state.normalized,
@@ -337,6 +337,7 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
             return Ok(Logits::Owned(Vec::new()));
         }
         if greedy {
+            measure!("logits_output", scores * size_of::<u32>());
             return Ok(Logits::Greedy(buffers.tokens.host_mut(scores)?));
         }
         if self.sampling.is_none() {
@@ -468,20 +469,13 @@ impl TransformerDecoderLayer {
     ) -> Result<()> {
         let state = &mut buffers.state;
         let batch = state.batch;
+        let capture = parameters
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.layers.iter().position(|&layer| layer == index))
+            .map(|slot| (buffers.features.as_mut().unwrap(), slot));
         self.input_normalization
-            .forward(state, index != 0, false, stream)?;
-        if let Some(draft) = &parameters.draft
-            && let Some(slot) = draft.layers.iter().position(|&layer| layer == index)
-        {
-            buffers.features.as_mut().unwrap().capture_columns(
-                &state.hidden,
-                parameters.hidden_size,
-                batch,
-                slot,
-                draft.layers.len(),
-                stream,
-            )?;
-        }
+            .forward(state, index != 0, false, capture, stream)?;
         self.query
             .forward_device(&state.normalized, &mut buffers.query, batch, stream)?;
         self.key
@@ -542,7 +536,7 @@ impl TransformerDecoderLayer {
         self.output
             .forward_device(&buffers.attended, &mut state.update, batch, stream)?;
         self.feed_forward_normalization
-            .forward(state, true, false, stream)?;
+            .forward(state, true, false, None, stream)?;
         self.gate
             .forward_device(&state.normalized, &mut buffers.gate, batch, stream)?;
         self.up

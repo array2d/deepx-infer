@@ -229,7 +229,7 @@ fn mixed_requests() -> Result<()> {
             }
             if prompt.done() {
                 indices.remove(row);
-                let result = engine.finish(prompts.remove(row))?;
+                let result = engine.finish(prompts.remove(row), false)?;
                 engine.release(&sessions[index])?;
                 ensure!(
                     result.tokens == expected.tokens

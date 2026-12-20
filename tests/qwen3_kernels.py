@@ -96,7 +96,7 @@ def decode_attention():
 
 def normalization():
     normalize = library.residual_normalization
-    normalize.argtypes = [pointer] * 5 + [integer, integer, ctypes.c_float, integer, integer, integer, pointer]
+    normalize.argtypes = [pointer] * 5 + [integer, integer, ctypes.c_float, integer, integer, integer, pointer, integer, pointer]
     for columns in (128, 1024, 2560, 4096):
         hidden = torch.randn(4, columns, device="cuda")
         residual = torch.randn_like(hidden)
@@ -108,8 +108,13 @@ def normalization():
             source = (original + residual * accumulate)[[2, 1]] if select else original
             expected = source * torch.rsqrt(source.square().mean(-1, keepdim=True) + 1e-6) * weight
             assert normalize(hidden.data_ptr(), residual.data_ptr(), weight.data_ptr(), records.data_ptr(), output.data_ptr(),
-                             4, columns, 1e-6, accumulate, select, 1, None) == 0
+                             4, columns, 1e-6, accumulate, select, 1, None, 0, None) == 0
             torch.testing.assert_close(output[:len(source)].float(), expected, atol=1e-5, rtol=6e-4)
+        features = torch.zeros(4, 5, columns, device="cuda")
+        assert normalize(hidden.data_ptr(), residual.data_ptr(), weight.data_ptr(), records.data_ptr(), output.data_ptr(),
+                         4, columns, 1e-6, 1, 0, 1, features.data_ptr(), 3, None) == 0
+        torch.testing.assert_close(features[:, 3], hidden, rtol=0, atol=0)
+        assert features[:, [0, 1, 2, 4]].count_nonzero() == 0
 
 
 def greedy():

@@ -376,7 +376,7 @@ pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
                 match &result {
                     Err(error) => Reply::Error(500, error.to_string()),
                     Ok(()) if disconnected => Reply::Error(499, "stream closed".into()),
-                    Ok(()) => match engine.finish(prompt) {
+                    Ok(()) => match engine.finish(prompt, client.temporary) {
                         Ok(generation) => Reply::Finish(generation),
                         Err(error) => Reply::Error(500, error.to_string()),
                     },

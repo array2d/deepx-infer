@@ -60,7 +60,6 @@ impl Sampler {
         match output {
             Logits::Device(device, logits, _) => device.draw(self, logits, index),
             Logits::Owned(values) => self.draw(&mut values[row]),
-            Logits::Mapped(values) => self.draw(&mut values[row]),
             Logits::Greedy(tokens) => {
                 let token = tokens[index];
                 ensure!((token as usize) < vocabulary, "invalid logits");
@@ -155,13 +154,9 @@ mod tests {
         assert_eq!(sampler.draw_at(&mut tokens, 0, 4)?, 3);
         assert!(sampler.draw_at(&mut tokens, 1, 4).is_err());
         assert_eq!(sampler.draw_at(&mut tokens, 2, 4)?, 1);
-        let mut values = [0., 1., 2., 1., 1., 3., 3., 0.];
-        let mut mapped = Logits::Mapped(&mut values);
-        assert_eq!(sampler.draw_at(&mut mapped, 1, 4)?, 1);
-        assert_eq!(
-            sampler.draw_at(&mut Logits::Owned(values.to_vec()), 0, 4)?,
-            2
-        );
+        let mut rows = Logits::Owned(vec![0., 1., 2., 1., 1., 3., 3., 0.]);
+        assert_eq!(sampler.draw_at(&mut rows, 1, 4)?, 1);
+        assert_eq!(sampler.draw_at(&mut rows, 0, 4)?, 2);
         Ok(())
     }
 
@@ -188,11 +183,13 @@ mod tests {
         };
         assert!(!settings.greedy());
         let mut sampler = Sampler::new(&settings, &[0, 0], None);
-        let mut scores = [2., 1., 3., 0., 2., 1., 2., 1.];
-        let mut rows = Logits::Mapped(&mut scores);
+        let mut rows = Logits::Owned(vec![2., 1., 3., 0., 2., 1., 2., 1.]);
         assert_eq!(sampler.draw_at(&mut rows, 0, 2)?, 0);
         assert_eq!(sampler.draw_at(&mut rows, 1, 2)?, 0);
         assert_eq!(sampler.draw_at(&mut rows, 3, 2)?, 1);
+        let Logits::Owned(scores) = rows else {
+            unreachable!()
+        };
         assert_eq!(scores, [2., 1., 1.75, 0., 2., 1., 0., 1.]);
         Ok(())
     }
