@@ -140,6 +140,7 @@ impl DSpark {
 #[test]
 #[ignore = "requires the isolated DSpark fixture from tests/deepseek_dspark.py"]
 fn synthetic_checkpoint() -> Result<()> {
+    use super::super::attention::rotations;
     use super::super::projection::Matrix;
     use super::{BLOCK, Batch, DraftRequest, Graph, Plan, Store, VOCABULARY};
     use crate::storage::cuda_memory::download_bytes;
@@ -149,8 +150,8 @@ fn synthetic_checkpoint() -> Result<()> {
     let cache = &mut history.pages.pages[0];
     cache.upload_bytes(0, &vec![0; cache.bytes()])?;
     let base = cache.address() as u64;
-    let mut angles = DeviceBuffer::new(64)?;
-    angles.upload(0, &super::rotations(0, false))?;
+    let mut angles = DeviceBuffer::new((1048576 + BLOCK) * 64)?;
+    angles.upload(0, &rotations(0, false))?;
     let mut hidden = DeviceBuffer::new(4 * WIDTH)?;
     hidden.upload(0, &vec![1.; 4 * WIDTH])?;
     draft
@@ -193,7 +194,11 @@ fn synthetic_checkpoint() -> Result<()> {
         cache.upload_bytes(0, &vec![0; cache.bytes()])?;
         histories.push(history);
     }
-    let positions = [1usize, 127, 128, 129, 134, 130, 255, 256, 257, 1048570];
+    let positions = [1usize, 127, 128, 129, 134, 130, 255, 256, 257, 1048575];
+    for start in positions {
+        let values: [_; BLOCK] = std::array::from_fn(|offset| rotations(start + offset, false));
+        angles.upload(start * 64, values.as_flattened())?;
+    }
     let mut batch = Batch::new(0, 32, &[1.; WIDTH], None)?;
     batch.streams.embedding.host_mut(32 * WIDTH)?.fill(1.);
     for (iteration, count) in [1, 4, 8, 3, 8, 32, 1].into_iter().enumerate() {
@@ -229,7 +234,7 @@ fn synthetic_checkpoint() -> Result<()> {
             for trial in 0..4 {
                 let start = std::time::Instant::now();
                 for group in requests.chunks_mut(chunk) {
-                    batch.run(&draft.parameters, group, head)?;
+                    batch.run(&draft.parameters, &angles, group, head)?;
                 }
                 if trial > 0 {
                     timings.push(start.elapsed());
@@ -327,18 +332,23 @@ fn synthetic_checkpoint() -> Result<()> {
             let mut times = Vec::new();
             for trial in 0..6 {
                 let start = std::time::Instant::now();
-                batch.run(&draft.parameters, &mut requests, |_, batch, predictions| {
-                    assert_eq!(predictions, count * width);
-                    assert_eq!(batch.streams.batch, predictions);
-                    matrix.forward(
-                        &draft.parameters.plan,
-                        weight.address,
-                        &batch.input,
-                        &mut batch.logits,
-                        predictions * WIDTH,
-                    )?;
-                    Ok(())
-                })?;
+                batch.run(
+                    &draft.parameters,
+                    &angles,
+                    &mut requests,
+                    |_, batch, predictions| {
+                        assert_eq!(predictions, count * width);
+                        assert_eq!(batch.streams.batch, predictions);
+                        matrix.forward(
+                            &draft.parameters.plan,
+                            weight.address,
+                            &batch.input,
+                            &mut batch.logits,
+                            predictions * WIDTH,
+                        )?;
+                        Ok(())
+                    },
+                )?;
                 if trial > 0 {
                     times.push(start.elapsed().as_micros());
                 }

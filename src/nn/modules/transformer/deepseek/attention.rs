@@ -2,6 +2,7 @@ use super::super::{TokenBlock, Workspace};
 #[cfg(test)]
 use super::text::{normalize, round};
 use super::{
+    dspark,
     experts::{LAYERS, WIDTH},
     index, indexer,
     parallel::{Inputs, ParallelAttention},
@@ -13,6 +14,7 @@ use crate::storage::{
     cuda_memory::{DeviceBuffer, check},
 };
 use anyhow::Result;
+use std::sync::LazyLock;
 
 pub(super) const CONTEXT: usize = 512;
 pub(crate) const HEAD: usize = 512;
@@ -24,19 +26,27 @@ pub(crate) use crate::rwkernel::cache_attention_input;
 pub(super) use crate::rwkernel::{normalize_projection, rotate_heads};
 use crate::rwkernel::{pool_projection, project_pair};
 
-pub(super) fn rotations(position: usize, compressed: bool) -> [f32; 64] {
+fn frequencies(compressed: bool) -> [f32; 32] {
     let base: f32 = if compressed { 160000.0 } else { 10000.0 };
     let correction =
         |rotations: f32| 32.0 * (65536.0 / (rotations * std::f32::consts::TAU)).ln() / base.ln();
     let low = correction(32.0).floor();
     let high = correction(1.0).ceil();
-    let mut pairs = [0.; 64];
-    for index in 0..32 {
+    std::array::from_fn(|index| {
         let mut frequency = base.powf(-(index as f32) / 32.0);
         if compressed {
             let ramp = ((index as f32 - low) / (high - low)).clamp(0.0, 1.0);
             frequency = frequency / 16.0 * ramp + frequency * (1.0 - ramp);
         }
+        frequency
+    })
+}
+
+pub(super) fn rotations(position: usize, compressed: bool) -> [f32; 64] {
+    static FREQUENCIES: LazyLock<[[f32; 32]; 2]> =
+        LazyLock::new(|| [frequencies(false), frequencies(true)]);
+    let mut pairs = [0.; 64];
+    for (index, frequency) in FREQUENCIES[usize::from(compressed)].iter().enumerate() {
         let (sine, cosine) = (position as f32 * frequency).sin_cos();
         pairs[index * 2] = sine;
         pairs[index * 2 + 1] = cosine;
@@ -103,7 +113,7 @@ impl Attention {
             let path = format!("layers/{layer}/attn/compressor/norm/weight");
             compressor_gain.upload(index * HEAD, &vector(store, &path, HEAD)?)?;
         }
-        let rotations = DeviceBuffer::new(context * 128)?;
+        let rotations = DeviceBuffer::new((context + dspark::BLOCK) * 128)?;
         Ok(Self {
             context,
             extent: 0,
@@ -148,14 +158,15 @@ impl Attention {
             "attention position outside rotation table"
         );
         self.extent = end.next_power_of_two().max(CONTEXT).min(self.context);
-        while self.prepared_positions < end {
-            let stop = (self.prepared_positions + 4096).min(self.context);
+        let capacity = self.rotations.size / 128;
+        while self.prepared_positions < end + dspark::BLOCK {
+            let stop = (self.prepared_positions + 4096).min(capacity);
             for compressed in [false, true] {
                 let angles: Vec<_> = (self.prepared_positions..stop)
                     .map(|position| rotations(position, compressed))
                     .collect();
                 self.rotations.upload(
-                    (usize::from(compressed) * self.context + self.prepared_positions) * 64,
+                    (usize::from(compressed) * capacity + self.prepared_positions) * 64,
                     angles.as_flattened(),
                 )?;
             }
@@ -197,7 +208,7 @@ impl Attention {
         let rotations = self
             .rotations
             .address
-            .wrapping_add(usize::from(layer >= 2) * self.context * 64);
+            .wrapping_add(usize::from(layer >= 2) * (self.rotations.size / 2));
         let sources = SOURCES.partition_point(|&first| first <= layer);
         let source = if sources == 0 {
             0

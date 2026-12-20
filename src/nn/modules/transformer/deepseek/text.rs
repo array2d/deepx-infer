@@ -301,6 +301,7 @@ impl TransformerDecoder for Decoder {
             weights,
             &self.projections,
             self.vocabulary.as_ref(),
+            &self.attention.rotations,
             requests,
         )
     }

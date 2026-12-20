@@ -9,6 +9,7 @@ heads = language.dynamic("heads")
 width = language.dynamic("width")
 index_stripes = 512
 cache_row_bytes = 512 * 2
+rotation_rows = 1048576 + 5
 
 
 @language.macro
@@ -281,7 +282,7 @@ def rotated_lane(value, rotations, position, column, direction):
 @language.prim_func
 def quantize_attention_output(
     source: language.Tensor((batch, heads, 512), "float32"),
-    rotations: language.Tensor((1048576, 32, 2), "float32"),
+    rotations: language.Tensor((rotation_rows, 32, 2), "float32"),
     records: language.Tensor((batch, 2), "uint64"),
     result: language.Tensor((batch, heads, 512), "float32"),
 ):
@@ -514,7 +515,7 @@ def history_attention(grouped, draft=False):
     slots = language.serial if grouped else language.unroll
 
     @language.macro
-    def apply(query, history, sink, result, rotations):
+    def apply(query, history, sink, result, rotations, positions):
         with language.Kernel(query.shape[1] // group, history.shape[0], threads=tile * 32) as (shard, sample):
             length = language.Cast("int32", history[sample, 0])
             thread = language.get_thread_binding()
@@ -536,11 +537,12 @@ def history_attention(grouped, draft=False):
             if draft:
                 rotated = language.alloc_local((channels,), "float32")
                 source = language.min(sample, query.shape[0] - 1)
+                position = language.Cast("int32", positions[sample, 1])
                 for index in language.unroll(channels):
                     channel = start + index * 32 + lane
                     rotated[index] = query[source, head, channel]
                     if channel >= 448:
-                        rotated[index] = rounded(rotated_lane(rotated[index], rotations, sample, channel, 1.0))
+                        rotated[index] = rounded(rotated_lane(rotated[index], rotations, position, channel, 1.0))
             for block in language.serial(language.ceildiv(length, 64)):
                 for index in language.unroll(channels):
                     channel = start + index * 32 + lane
@@ -613,9 +615,10 @@ def history_attention(grouped, draft=False):
             history: language.Tensor((batch, 641), "uint64"),
             sink: language.Tensor((64,), "float32"),
             result: language.Tensor((batch, 64, 512), "float32"),
-            rotations: language.Tensor((batch, 32, 2), "float32"),
+            rotations: language.Tensor((rotation_rows, 32, 2), "float32"),
+            positions: language.Tensor((batch, 2), "uint64"),
         ):
-            apply(query, history, sink, result, rotations)
+            apply(query, history, sink, result, rotations, positions)
         return dspark_attention
 
     @language.prim_func
@@ -625,7 +628,7 @@ def history_attention(grouped, draft=False):
         sink: language.Tensor((heads,), "float32"),
         result: language.Tensor((batch, heads, 512), "float32"),
     ):
-        apply(query, history, sink, result, None)
+        apply(query, history, sink, result, None, None)
     return attend.with_attr("global_symbol", "shared_attention" if grouped else "direct_attention")
 
 

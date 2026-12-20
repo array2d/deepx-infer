@@ -87,22 +87,24 @@ bindings! {
         direction: f32,
     ) -> i32;
     fn attend_draft(query: *const f32, records: *const u64, output: *mut f32, layer: i32) -> i32;
-    fn attend_draft_queries(
+    fn attend_draft_positions(
         query: *const f32,
         history: *const u64,
         sink: *const f32,
         rotations: *const f32,
+        positions: *const u64,
         result: *mut f32,
         batch: i32,
         projected: i32,
     ) -> i32;
-    fn begin_draft(
+    fn prepare_draft_inputs(
         anchors: *const f32,
         noise: *const f32,
         metadata: *const u64,
         tokens: *mut u32,
         hidden: *mut f32,
         inputs: *mut f32,
+        positions: *mut u64,
         requests: i32,
     ) -> i32;
     fn cache_attention_input(
@@ -205,7 +207,7 @@ bindings! {
         result: *mut f32,
         side: i32,
     ) -> i32;
-    fn pack_draft_history(
+    fn index_draft_history(
         records: *const u64,
         history: *mut u64,
         source: *const f32,

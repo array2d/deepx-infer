@@ -4,7 +4,7 @@ pub use loader::publish;
 
 use super::super::{DraftRequest, TokenBlock, select_greedy_tokens};
 use super::{
-    attention::{HEAD, LATENT, normalize_projection, rotations},
+    attention::{HEAD, LATENT, normalize_projection},
     computation::{ExpertWorkspace, quantize_vector},
     experts::{INTERMEDIATE, WIDTH},
     mixing::Streams,
@@ -28,13 +28,13 @@ use std::collections::BTreeMap;
 const LAYERS: usize = 3;
 const RANK: usize = 256;
 const EXPERTS: usize = 128;
-const BLOCK: usize = 5;
+pub(super) const BLOCK: usize = 5;
 const WINDOW: usize = 128;
 const NOISE: u32 = 128799;
 
 use crate::rwkernel::{
-    attend_draft_queries, begin_draft, dispatch_draft, draft_prefix_confidence, markov_bias,
-    pack_draft_history, quantize_attention_output,
+    attend_draft_positions, dispatch_draft, draft_prefix_confidence, index_draft_history,
+    markov_bias, prepare_draft_inputs, quantize_attention_output,
 };
 
 fn normalize(values: &DeviceBuffer, gain: *const f32, batch: usize, width: usize) -> Result<()> {
@@ -61,7 +61,6 @@ struct Batch {
     metadata: DeviceBuffer<u64>,
     streams: Streams<()>,
     positions: DeviceBuffer<u64>,
-    angles: DeviceBuffer,
     addresses: DeviceBuffer<u64>,
     input: DeviceBuffer,
     keys: DeviceBuffer<u16>,
@@ -94,6 +93,7 @@ impl DSpark {
         weights: &Weights,
         projections: &Projections,
         vocabulary: Option<&ParallelVocabulary>,
+        rotations: &DeviceBuffer,
         requests: &mut [DraftRequest<'_>],
     ) -> Result<()> {
         if self
@@ -117,6 +117,7 @@ impl DSpark {
         }
         batch.run(
             &self.parameters,
+            rotations,
             requests,
             |recording, batch, predictions| match vocabulary {
                 Some(head) => head.project(
@@ -149,9 +150,6 @@ impl Batch {
         vocabulary: Option<&ParallelVocabulary>,
     ) -> Result<Self> {
         let rows = BLOCK * capacity;
-        let mut positions = DeviceBuffer::new(rows * 2)?;
-        let indices: Vec<_> = (0..rows as u64).flat_map(|index| [0, index]).collect();
-        positions.upload(0, &indices)?;
         let mut noise = DeviceBuffer::new(WIDTH)?;
         noise.upload(0, embedding)?;
         Ok(Self {
@@ -160,8 +158,7 @@ impl Batch {
             noise,
             metadata: DeviceBuffer::mapped(capacity * 3)?,
             streams: Streams::new(rows, (), ())?,
-            positions,
-            angles: DeviceBuffer::mapped(rows * 64)?,
+            positions: DeviceBuffer::new(rows * 2)?,
             addresses: DeviceBuffer::new(rows * 641)?,
             input: DeviceBuffer::new(rows * WIDTH)?,
             keys: DeviceBuffer::new(rows * HEAD)?,
@@ -182,6 +179,7 @@ impl Batch {
     fn attention(
         &mut self,
         parameters: &Parameters,
+        rotations: &DeviceBuffer,
         layer: usize,
         requests: usize,
         projected: usize,
@@ -201,11 +199,11 @@ impl Batch {
             HEAD,
         )?;
         check(unsafe {
-            pack_draft_history(
-                self.metadata.address,
+            index_draft_history(
+                self.positions.address,
                 self.addresses.address,
                 self.first.address,
-                self.angles.address,
+                rotations.address,
                 self.keys.address,
                 layer as i32,
                 requests.try_into()?,
@@ -234,11 +232,12 @@ impl Batch {
             queries,
         )?;
         check(unsafe {
-            attend_draft_queries(
+            attend_draft_positions(
                 self.second.address,
                 self.addresses.address,
                 parameters.address(&format!("{root}.attn_sink")),
-                self.angles.address,
+                rotations.address,
+                self.positions.address,
                 self.first.address,
                 rows.try_into()?,
                 queries.try_into()?,
@@ -247,7 +246,7 @@ impl Batch {
         check(unsafe {
             quantize_attention_output(
                 self.first.address,
-                self.angles.address,
+                rotations.address,
                 self.positions.address,
                 self.second.address,
                 rows.try_into()?,
@@ -307,6 +306,7 @@ impl Batch {
     fn record(
         &mut self,
         parameters: &Parameters,
+        rotations: &DeviceBuffer,
         recording: &Recording,
         (requests, width): (usize, usize),
         head: impl FnOnce(&Recording, &mut Self, usize) -> Result<()>,
@@ -314,13 +314,14 @@ impl Batch {
         let context_rows = requests * BLOCK;
         let predictions = width * requests;
         check(unsafe {
-            begin_draft(
+            prepare_draft_inputs(
                 self.streams.embedding.address,
                 self.noise.address,
                 self.metadata.address,
                 self.tokens.address,
                 self.streams.hidden.address,
                 self.input.address,
+                self.positions.address,
                 requests as i32,
             )
         })?;
@@ -356,7 +357,7 @@ impl Batch {
                     WIDTH,
                 )?;
                 let output = if branch == "attn" {
-                    self.attention(parameters, layer, requests, projected)?;
+                    self.attention(parameters, rotations, layer, requests, projected)?;
                     &self.second
                 } else {
                     self.experts(parameters, layer)?;
@@ -410,6 +411,7 @@ impl Batch {
     fn run(
         &mut self,
         parameters: &Parameters,
+        rotations: &DeviceBuffer,
         requests: &mut [DraftRequest<'_>],
         head: impl FnOnce(&Recording, &mut Self, usize) -> Result<()>,
     ) -> Result<()> {
@@ -424,20 +426,18 @@ impl Batch {
         let shape = (count, width);
         let rows = count * BLOCK;
         let metadata = self.metadata.host_mut(count * 3)?.as_chunks_mut::<3>().0;
-        let angles = self.angles.host_mut(rows * 64)?.as_chunks_mut::<64>().0;
         for (index, request) in requests.iter().enumerate() {
             metadata[index] = [
                 request.history.pages.pages[0].address() as u64,
                 request.position as u64,
                 request.anchor as u64,
             ];
-            for position in 0..BLOCK {
-                angles[position * count + index] = rotations(request.position + position, false);
-            }
         }
         if !self.graphs.contains_key(&shape) {
             measure!("dspark_definition");
-            let graph = Graph::define(|recording| self.record(parameters, recording, shape, head))?;
+            let graph = Graph::define(|recording| {
+                self.record(parameters, rotations, recording, shape, head)
+            })?;
             self.graphs.insert(shape, graph);
         }
         measure!("dspark_graph", count * width * 2 * size_of::<u32>());

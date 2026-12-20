@@ -42,7 +42,7 @@ def fixture(source, directory):
                     file.write(b"\x80\x3f" * 256)
 
 
-def verify_history_storage(library, pages, records):
+def verify_history_storage(library, pages, records, rotations):
     import torch
     from deepseek_attention import quantized_keys
     from deepseek_indexer import kernel, rotate
@@ -50,10 +50,6 @@ def verify_history_storage(library, pages, records):
     normalize = kernel(library, "normalize_projection", 2, 2)
     requests = len(records)
     positions = records[:, 1]
-    unique = positions.unique()
-    rotations = torch.empty(1048576, 32, 2, device="cuda")
-    angles = torch.randn(len(unique), 32, device="cuda")
-    rotations[unique] = torch.stack((angles.sin(), angles.cos()), -1)
     expected = pages.clone()
     active = torch.arange(requests, device="cuda")
     library.set_reduction_order.restype = None
@@ -77,24 +73,33 @@ def verify_history(library, requests):
     import torch
     from deepseek_attention import quantized_keys
     from deepseek_indexer import kernel, rotate
-    pack = kernel(library, "pack_draft_history", 5, 3)
-    attend = kernel(library, "attend_draft_queries", 5, 2)
+    pack = kernel(library, "index_draft_history", 5, 3)
+    attend = kernel(library, "attend_draft_positions", 6, 2)
+    output = kernel(library, "quantize_attention_output", 4, 2)
     reference = kernel(library, "attend_shared", 4, 1)
     pages = torch.randn(requests, 3, 256, 512, dtype=torch.bfloat16, device="cuda")
-    records = torch.tensor([[page.data_ptr(), (0, 1, 127, 128, 129, 255, 256, 1048575)[index % 8], 0]
+    offsets = (0, 1, 127, 128, 129, 255, 256, 1048575, 4095, 4096, 65535, 65536)
+    records = torch.tensor([[page.data_ptr(), offsets[index % len(offsets)]]
                             for index, page in enumerate(pages)], dtype=torch.int64, device="cuda")
-    verify_history_storage(library, pages, records)
+    positions = records.repeat(5, 1)
+    positions[:, 1] += torch.arange(5, device="cuda").repeat_interleave(requests)
+    unique = positions[:, 1].unique()
+    rotations = torch.empty(1048576 + 5, 32, 2, device="cuda")
+    angles = torch.randn(len(unique), 32, device="cuda")
+    rotations[unique] = torch.stack((angles.sin(), angles.cos()), -1)
+    verify_history_storage(library, pages, records, rotations)
     history = torch.zeros(5, requests, 641, dtype=torch.int64, device="cuda")
     rows = requests * 5
-    angles = torch.randn(rows, 32, device="cuda")
-    rotations = torch.stack((angles.sin(), angles.cos()), -1)
+    selected = rotations[positions[:, 1]]
+    relative = torch.zeros_like(positions)
+    relative[:, 1] = torch.arange(rows, device="cuda")
     sink = torch.linspace(-8, 8, 64, device="cuda")
     candidates = torch.empty(5, requests, 512, device="cuda", dtype=torch.bfloat16)
     for layer, projected in enumerate((requests + 1, rows, rows)):
         keys = torch.randn(projected, 512, device="cuda").bfloat16().float()
         sources = torch.arange(rows, device="cuda").clamp_max(projected - 1)
         expanded = keys[sources]
-        rotate(expanded, rotations)
+        rotate(expanded, selected)
         expected = quantized_keys(expanded).view_as(candidates)
         pack(records, history, keys, rotations, candidates, layer, requests, projected)
         assert torch.equal(candidates.float().view(torch.int32), expected.view(torch.int32))
@@ -102,16 +107,19 @@ def verify_history(library, requests):
             active = count * requests
             queries = torch.randn(min(projected, active), 64, 512, device="cuda").bfloat16().float()
             full = queries[sources[:active]]
-            rotate(full, rotations[:active, None])
+            rotate(full, selected[:active, None])
             original = torch.empty_like(full)
             result = torch.empty_like(full)
             reference(full, history, sink, original, active)
-            attend(queries, history, sink, rotations, result, active, len(queries))
+            attend(queries, history, sink, rotations, positions, result, active, len(queries))
             assert torch.equal(result.view(torch.int32), original.view(torch.int32))
+            output(original, selected, relative, full, active, 64)
+            output(result, rotations, positions, original, active, 64)
+            assert torch.equal(full.view(torch.int32), original.view(torch.int32))
     for index, position in enumerate(records[:, 1].tolist()):
         window = pages[index, 2]
-        positions = sorted(range(max(0, position - 128), position), key=lambda row: row % 128)
-        previous = [window[row % 256].data_ptr() for row in positions]
+        prior = sorted(range(max(0, position - 128), position), key=lambda row: row % 128)
+        previous = [window[row % 256].data_ptr() for row in prior]
         pointers = previous + [sample[index].data_ptr() for sample in candidates]
         assert history[:, index, :len(pointers) + 1].tolist() == [[len(pointers), *pointers]] * 5
 
@@ -223,13 +231,16 @@ def kernels(checkpoint, requests, baseline):
     rows = 5 * requests
     dispatch = kernel(library, "dispatch_draft", 9, 1)
     inputs = torch.full((rows, 5120), torch.nan, device="cuda")
-    begin = kernel(library, "begin_draft", 6, 1)
+    begin = kernel(library, "prepare_draft_inputs", 7, 1)
     anchors = torch.randn((requests, 5120), device="cuda")
     noise = torch.randn(5120, device="cuda")
     metadata = torch.randint(129280, (requests, 3), dtype=torch.int64, device="cuda")
     first = torch.empty(requests, dtype=torch.int32, device="cuda")
     hidden = torch.empty((rows, 4, 5120), device="cuda")
-    begin(anchors, noise, metadata, first, hidden, inputs, requests)
+    positions = torch.empty(5, requests, 2, dtype=torch.int64, device="cuda")
+    begin(anchors, noise, metadata, first, hidden, inputs, positions, requests)
+    assert torch.equal(positions[:, :, 0], metadata[:, 0].expand(5, -1))
+    assert torch.equal(positions[:, :, 1], metadata[:, 1] + torch.arange(5, device="cuda")[:, None])
     assert torch.equal(first, metadata[:, 2])
     assert torch.equal(inputs[:requests], anchors)
     assert torch.equal(inputs[requests], noise)
