@@ -57,7 +57,7 @@ pub struct TokenBlock<'a> {
     pub configuration: &'a crate::inference::configuration::Configuration,
     pub tokens: &'a [u32],
     pub score_from: usize,
-    pub(crate) remaining_prompt: usize,
+    pub(crate) draft_prompt_remaining: Option<usize>,
     pub(crate) draft_history: &'a mut Option<DraftHistory>,
 }
 

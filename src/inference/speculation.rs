@@ -117,7 +117,7 @@ impl Prompt {
         None
     }
 
-    fn block(&mut self, rows: usize) -> TokenBlock<'_> {
+    fn block(&mut self, rows: usize, calibrated: Option<usize>) -> TokenBlock<'_> {
         let position = self.session.position();
         let verification = &mut self.verification;
         verification.scores = verification.scores.min(rows);
@@ -132,7 +132,9 @@ impl Prompt {
             configuration: &self.configuration,
             tokens,
             score_from: tokens.len() - verification.scores,
-            remaining_prompt: self.prompt_tokens.saturating_sub(position + rows),
+            draft_prompt_remaining: (self.configuration.speculative_tokens > 0
+                && (calibrated != Some(0) || self.draft_history.is_some()))
+            .then_some(self.prompt_tokens.saturating_sub(position + rows)),
             draft_history: &mut self.draft_history,
         }
     }
@@ -216,10 +218,10 @@ pub(super) fn schedule<'a>(
     let batch = rows.iter().filter(|&&count| count != 0).count();
     let available =
         (budget - rows.iter().sum::<usize>()).min(decode_rows - decoding.count_ones() as usize);
-    let draft_limit = available.min(usize::from(draft_limits[batch - 1]));
-    let calibrated = calibration
-        .choice(prompts, budget.min(decode_rows))
-        .unwrap_or(draft_limit);
+    let calibrated = calibration.choice(prompts, budget.min(decode_rows));
+    let draft_limit = available
+        .min(usize::from(draft_limits[batch - 1]))
+        .min(calibrated.unwrap_or(PROPOSAL_LIMIT));
     let mut outputs = [(0, [1.; PROPOSAL_LIMIT]); super::configuration::BATCH_LIMIT];
     let mut requests = Vec::new();
     for ((prompt, &count), (proposed, conditional)) in
@@ -231,9 +233,7 @@ pub(super) fn schedule<'a>(
         let allowance = if prompt.session.position() + 1 == prompt.history.len() {
             let remaining = prompt.configuration.maximum_new_tokens
                 - (prompt.history.len() - prompt.prompt_tokens);
-            let limit = draft_limit
-                .min(prompt.configuration.speculative_tokens)
-                .min(calibrated);
+            let limit = draft_limit.min(prompt.configuration.speculative_tokens);
             remaining.min(1 + limit)
         } else {
             count
@@ -278,7 +278,7 @@ pub(super) fn schedule<'a>(
             .iter_mut()
             .zip(rows.iter())
             .filter(|(_, count)| **count > 0)
-            .map(|(prompt, &count)| prompt.block(count))
+            .map(|(prompt, &count)| prompt.block(count, calibrated))
             .collect(),
         selected,
     ))

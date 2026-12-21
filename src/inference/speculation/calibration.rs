@@ -120,7 +120,7 @@ impl Calibration {
                     && configuration.flash_sampling()
                     && configuration.seed == 0
                     && configuration.matching_tokens == deepseek::index::CONTEXT_TOKENS
-                    && prompt.first_sample.is_some()
+                    && prompt.first_sample.is_some() == first.first_sample.is_some()
                     && (
                         prompt.prompt_tokens,
                         configuration.maximum_new_tokens,
@@ -283,6 +283,44 @@ pub fn record_context_benchmark(store: &mut Store, directory: &Path) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated published model"]
+    fn calibrated_prefill_skips_unused_draft_history() -> Result<()> {
+        use crate::inference::{Engine, speculation::schedule};
+        use std::time::Instant;
+        let mut engine = Engine::load(Store::benchmark()?)?;
+        let mut configuration = crate::modelloader::deepseek_defaults();
+        configuration.maximum_context_tokens = engine.plan.context;
+        configuration.maximum_new_tokens = 16;
+        configuration.speculative_tokens = 5;
+        configuration.matching_tokens = deepseek::index::CONTEXT_TOKENS;
+        configuration.enumeration = true;
+        let name = format!("draft-{}", rand::random::<u64>());
+        let mut prompts =
+            [engine.prepare_tokens(&name, &[1; 100], configuration, Instant::now())?];
+        let limits = [5; 32];
+        for (budget, candidates, expected) in [(32, 0, None), (32, 5, Some(0)), (64, 0, Some(0))] {
+            let plan = Calibration(vec![[1, budget, 100, 16, 0, candidates]]);
+            let (blocks, _) = schedule(&mut prompts, &limits, &plan, |_| unreachable!())?;
+            assert_eq!(blocks[0].draft_prompt_remaining, expected);
+            assert_eq!(blocks[0].tokens.len(), 100);
+        }
+        prompts[0].draft_history = Some(crate::nn::modules::transformer::DraftHistory {
+            pages: crate::nn::modules::activation::DeviceHistory::new(
+                vec![crate::storage::DeviceMapping::allocate(128)?],
+                1,
+                4,
+            )?,
+            ready_at: 0,
+        });
+        let disabled = Calibration(vec![[1, 32, 100, 16, 0, 0]]);
+        let (blocks, _) = schedule(&mut prompts, &limits, &disabled, |_| unreachable!())?;
+        assert_eq!(blocks[0].draft_prompt_remaining, Some(0));
+        drop(blocks);
+        drop(prompts);
+        engine.release_uncommitted(&name)
+    }
 
     #[test]
     fn measured_costs_match_exact_requests_and_prefixes() -> Result<()> {

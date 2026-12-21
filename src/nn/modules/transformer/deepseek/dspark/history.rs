@@ -71,7 +71,9 @@ impl DSpark {
     pub(in super::super) const CAPTURE_START: usize = super::super::experts::LAYERS - LAYERS;
 
     pub(in super::super) fn captures(block: &TokenBlock<'_>) -> bool {
-        block.configuration.speculative_tokens > 0 && block.remaining_prompt < WINDOW
+        block
+            .draft_prompt_remaining
+            .is_some_and(|remaining| remaining < WINDOW)
     }
 
     pub(in super::super) fn capture(

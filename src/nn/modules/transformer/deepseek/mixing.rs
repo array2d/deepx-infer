@@ -292,7 +292,7 @@ mod tests {
             configuration: &configuration,
             tokens: &[1, 0, 1],
             score_from: 1,
-            remaining_prompt: 0,
+            draft_prompt_remaining: None,
             draft_history: &mut history,
         }];
         streams.begin(&mut store, &weights, &blocks)?;
