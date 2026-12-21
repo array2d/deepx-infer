@@ -18,6 +18,7 @@ export function metricsFor(run) {
   switch (run.measurement_scope) {
     case 'decode_only': return [batchDecode]
     case 'mixed_schedule': return [metrics[0], metrics[2], metrics[3]]
+    case 'calibrated_batch':
     case 'fixed_batch': return [metrics[0], batchDecode, metrics[2]]
     case 'segmented_context': return [prefill, metrics[1], metrics[2]]
     case 'coding_turn':
