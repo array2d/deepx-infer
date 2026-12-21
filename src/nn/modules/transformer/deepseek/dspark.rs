@@ -179,7 +179,6 @@ impl Batch {
 
     fn attention(
         &mut self,
-        recording: &Recording,
         parameters: &Parameters,
         rotations: &DeviceBuffer,
         layer: usize,
@@ -188,7 +187,6 @@ impl Batch {
     ) -> Result<()> {
         let root = format!("mtp.{layer}.attn");
         quantize(&self.input, projected * WIDTH)?;
-        let quantized = recording.last();
         parameters.project(
             &format!("{root}.wkv.weight"),
             &self.input,
@@ -213,8 +211,6 @@ impl Batch {
                 projected.try_into()?,
             )
         })?;
-        let history = recording.last();
-        recording.resume(quantized);
         let rows = self.streams.batch;
         let queries = projected.min(rows);
         parameters.project(
@@ -230,7 +226,6 @@ impl Batch {
             LATENT,
         )?;
         quantize(&self.second, queries * LATENT)?;
-        recording.join(&[history, recording.last()])?;
         parameters.project(
             &format!("{root}.wq_b.weight"),
             &self.second,
@@ -353,7 +348,7 @@ impl Batch {
                     WIDTH,
                 )?;
                 let output = if branch == "attn" {
-                    self.attention(recording, parameters, rotations, layer, requests, projected)?;
+                    self.attention(parameters, rotations, layer, requests, projected)?;
                     &self.second
                 } else {
                     self.experts(parameters, layer)?;

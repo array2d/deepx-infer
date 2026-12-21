@@ -265,15 +265,12 @@ impl Attention {
             }
         }
         quantize(work, elements)?;
-        let quantized = recording.last();
         projections.project(
             &format!("{root}/wkv"),
             &work.input,
             &mut self.keys,
             elements,
         )?;
-        let keys = recording.last();
-        recording.resume(quantized);
         projections.project(
             &format!("{root}/wq_a"),
             &work.input,
@@ -289,7 +286,6 @@ impl Attention {
         {
             indexer.query(&inputs, &work.output, latent)?;
         }
-        recording.join(&[keys, recording.last()])?;
         {
             measure!("cache_batch");
             check(unsafe {
