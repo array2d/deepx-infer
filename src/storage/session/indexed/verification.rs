@@ -645,3 +645,196 @@ fn latest_partial_block_is_reranked_without_future_rows() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires one or eight CUDA devices with peer access and isolated KVSpace storage"]
+fn request_capacity_boundary() -> Result<()> {
+    let count = cuda_memory::device_count()?;
+    ensure!(matches!(count, 1 | 8), "expected one or eight devices");
+    let devices: Vec<_> = (0..count as i32).collect();
+    cuda_memory::connect(&devices)?;
+    cuda_memory::select(0)?;
+    let layout = Layout::indexed_on(&devices);
+    let window = vec![0; layout.page_bytes(1)];
+    let mut tokens = [3u32; 1000];
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let mut root = Session::start(&mut store, "root", &tokens, 1016, layout, false)?;
+    root.advance_device(&tokens[..872]);
+    root.attention_table(872, &devices[1..])?;
+    fill(&mut root, 0, 872)?;
+    for page in &mut root.history.pages {
+        page.upload_bytes(0, &window)?;
+    }
+    assert_eq!(root.commit(&mut store)?.published_pages, 0);
+    for batch in [1, 32] {
+        let mut expected = None;
+        for cached in [0, 872] {
+            for capacity in [SEGMENT_ROWS - 1, SEGMENT_ROWS, SEGMENT_ROWS + 1] {
+                let mut sessions = Vec::new();
+                let mut owners = [[0; 8]; 4];
+                for slot in 0..batch {
+                    let name = format!("boundary-{slot}");
+                    if cached > 0 {
+                        fork(&mut store, "root", &name)?;
+                    }
+                    tokens[999] = slot as u32 + 4;
+                    let mut session = Session::start(
+                        &mut store,
+                        &name,
+                        &tokens,
+                        capacity,
+                        layout.for_request(slot),
+                        cached > 0,
+                    )?;
+                    assert_eq!(session.position(), cached);
+                    assert_eq!(session.activity.device_page_hits, 0);
+                    session.advance_device(&tokens[cached..]);
+                    session.attention_table(1015, &devices[1..])?;
+                    fill(&mut session, cached, 1015)?;
+                    for page in &mut session.history.pages {
+                        page.upload_bytes(0, &window)?;
+                    }
+                    let placement = session.indexed.as_ref().unwrap().devices;
+                    for (source, counts) in owners.iter_mut().enumerate() {
+                        counts[placement.owner(capacity, source, 0)] += 1;
+                    }
+                    sessions.push(session);
+                }
+                let (digest, elapsed) = measure_boundary(&sessions, &devices)?;
+                assert_eq!(*expected.get_or_insert(digest), digest);
+                println!(
+                    "capacity={capacity} devices={count} input=1000 output=16 steps=15 batch={batch} cached={cached} shared_mappings=0 sources={SOURCES:?} owners={owners:?} history_ms_per_step={elapsed:.6} matched"
+                );
+                drop(sessions);
+                for slot in 0..batch {
+                    release(&mut store, &format!("boundary-{slot}"))?;
+                }
+            }
+        }
+    }
+    release(&mut store, "root")
+}
+
+fn measure_boundary(sessions: &[Session], devices: &[i32]) -> Result<([u8; 32], f64)> {
+    let batch = sessions.len();
+    let count = batch as i32;
+    let mut records = DeviceBuffer::mapped(batch * 2)?;
+    for (pair, session) in records
+        .host_mut(batch * 2)?
+        .chunks_exact_mut(2)
+        .zip(sessions)
+    {
+        pair[0] = session.history.table();
+    }
+    let mut query = DeviceBuffer::new(batch * 32 * 128)?;
+    let heads: [_; 32] = std::array::from_fn(|head| expand(features(21, head)));
+    query.upload(0, &heads.as_flattened().repeat(batch))?;
+    let mut weights = DeviceBuffer::new(batch * 32)?;
+    weights.upload(0, &vec![1.; batch * 32])?;
+    let scores = DeviceBuffer::new(batch * SCORE_ROWS)?;
+    let candidates = DeviceBuffer::new(batch * 2048)?;
+    let selected = DeviceBuffer::new(batch * SELECTED_ROWS)?;
+    let mut keys = DeviceBuffer::new(batch * WIDTH)?;
+    keys.upload(0, &vec![1.; batch * WIDTH])?;
+    let mut rotations = DeviceBuffer::new(1016 * 64)?;
+    rotations.upload(0, &[0., 1.].repeat(1016 * 32))?;
+    let history = DeviceBuffer::new(batch * (1 + PAGE_ROWS + SELECTED_ROWS))?;
+    let elements = batch * 8 * WIDTH;
+    let mut workers: Vec<(DeviceBuffer, DeviceBuffer)> = Vec::new();
+    for &device in devices {
+        workers.push(cuda_memory::on_device(device, || {
+            let mut zero = DeviceBuffer::new(elements)?;
+            zero.upload(0, &vec![0.; elements])?;
+            Ok((zero, DeviceBuffer::new(elements * SOURCES.len())?))
+        })?);
+    }
+    let graph = Graph::define(|recording| {
+        for (source, layer) in SOURCES.into_iter().enumerate() {
+            if source == 3 {
+                IndexSearch {
+                    records: records.address,
+                    queries: &query,
+                    weights: &weights,
+                    scores: &scores,
+                    candidates: &candidates,
+                    selected: &selected,
+                    batch: count,
+                    ratio: 1,
+                    source: source as i32,
+                    extent: 1024,
+                }
+                .select(recording, devices, true)?;
+            }
+            check(unsafe {
+                cache_attention_input(
+                    records.address,
+                    keys.address,
+                    keys.address,
+                    rotations.address,
+                    keys.address,
+                    history.address,
+                    selected.address,
+                    count,
+                    layer as i32,
+                    ratio(source) as i32,
+                    (LAYERS + source) as i32,
+                    0,
+                )
+            })?;
+            let mut dependencies = Vec::new();
+            for (&device, (zero, output)) in devices.iter().zip(&workers) {
+                let mut chain = KernelChain {
+                    graph: recording.graph,
+                    previous: recording.last(),
+                };
+                cuda_memory::on_device(device, || {
+                    check(unsafe {
+                        append_projected_attention(
+                            &mut chain,
+                            zero.address,
+                            history.address,
+                            zero.address,
+                            rotations.address,
+                            records.address,
+                            output.address.add(source * elements),
+                            count,
+                            8,
+                            count,
+                            (batch >= 4).into(),
+                        )
+                    })
+                })?;
+                dependencies.push(chain.previous);
+            }
+            recording.join(&dependencies)?;
+        }
+        Ok(())
+    })?;
+    let mut digest = Sha256::new();
+    let mut elapsed = 0.;
+    for position in 1000..1015 {
+        for pair in records.host_mut(batch * 2)?.chunks_exact_mut(2) {
+            pair[1] = position;
+        }
+        {
+            let _scope = cuda_memory::Readback::RejectInference.enter();
+            graph.launch()?;
+            cuda_memory::synchronize()?;
+            let started = std::time::Instant::now();
+            graph.launch()?;
+            cuda_memory::synchronize()?;
+            elapsed += started.elapsed().as_secs_f64();
+        }
+        digest.update(bytemuck::cast_slice(&selected.download(selected.size)?));
+        for (&device, (_, output)) in devices.iter().zip(&workers) {
+            cuda_memory::on_device(device, || {
+                let values = output.download(output.size)?;
+                assert!(values.iter().all(|value| value.is_finite()));
+                digest.update(bytemuck::cast_slice(&values));
+                Ok(())
+            })?;
+        }
+    }
+    Ok((digest.finalize().into(), elapsed * 1000. / 15.))
+}

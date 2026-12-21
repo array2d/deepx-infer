@@ -190,12 +190,20 @@ pub(super) fn schedule<'a>(
     draft_limits: &[u8; super::configuration::BATCH_LIMIT],
     calibration: &calibration::Calibration,
     propose: impl FnOnce(&mut [DraftRequest<'_>]) -> Result<()>,
-) -> Result<Vec<TokenBlock<'a>>> {
+) -> Result<(Vec<TokenBlock<'a>>, u32)> {
     let batch = prompts.len();
     let mut limits = [0; super::configuration::BATCH_LIMIT];
     let rows = &mut limits[..batch];
     let mut budget = usize::MAX;
-    for (prompt, limit) in prompts.iter().zip(rows.iter_mut()) {
+    let mut prefill_rows = usize::MAX;
+    let mut decode_rows = usize::MAX;
+    let mut decoding = 0u32;
+    let mut arrivals = [prompts[0].started; super::configuration::BATCH_LIMIT];
+    for (index, (prompt, limit)) in prompts.iter().zip(rows.iter_mut()).enumerate() {
+        arrivals[index] = prompt.started;
+        decoding |= u32::from(prompt.first_sample.is_some()) << index;
+        prefill_rows = prefill_rows.min(prompt.configuration.prefill_rows);
+        decode_rows = decode_rows.min(prompt.configuration.decode_rows);
         *limit = prefill_demand(
             prompt.session.position(),
             &prompt.history,
@@ -204,25 +212,28 @@ pub(super) fn schedule<'a>(
         );
         budget = budget.min(prompt.configuration.maximum_batch_tokens);
     }
-    super::distribute(rows, budget);
-    let available = budget - rows.iter().sum::<usize>();
+    super::distribute(rows, &arrivals, decoding, budget, prefill_rows);
+    let batch = rows.iter().filter(|&&count| count != 0).count();
+    let available =
+        (budget - rows.iter().sum::<usize>()).min(decode_rows - decoding.count_ones() as usize);
     let draft_limit = available.min(usize::from(draft_limits[batch - 1]));
-    let calibrated = calibration.active()
-        && prompts
-            .iter()
-            .all(|prompt| prompt.first_sample.is_some() && prompt.configuration.greedy());
+    let calibrated = calibration
+        .choice(prompts, budget.min(decode_rows))
+        .unwrap_or(draft_limit);
     let mut outputs = [(0, [1.; PROPOSAL_LIMIT]); super::configuration::BATCH_LIMIT];
     let mut requests = Vec::new();
     for ((prompt, &count), (proposed, conditional)) in
         prompts.iter_mut().zip(rows.iter()).zip(&mut outputs)
     {
+        if count == 0 {
+            continue;
+        }
         let allowance = if prompt.session.position() + 1 == prompt.history.len() {
             let remaining = prompt.configuration.maximum_new_tokens
                 - (prompt.history.len() - prompt.prompt_tokens);
-            let mut limit = draft_limit.min(prompt.configuration.speculative_tokens);
-            if calibrated {
-                limit = calibration.limit(batch, budget, prompt.session.position(), limit);
-            }
+            let limit = draft_limit
+                .min(prompt.configuration.speculative_tokens)
+                .min(calibrated);
             remaining.min(1 + limit)
         } else {
             count
@@ -251,17 +262,26 @@ pub(super) fn schedule<'a>(
             );
         }
     }
+    let mut selected = 0u32;
     let mut candidates = Budget::default();
     for (index, (prompt, (count, conditional))) in prompts.iter_mut().zip(&outputs).enumerate() {
+        if rows[index] == 0 {
+            continue;
+        }
+        selected |= 1 << index;
         prompt.verification.scores += *count;
         candidates.offer(index, &conditional[..*count])?;
     }
     candidates.assign(rows, available);
-    Ok(prompts
-        .iter_mut()
-        .zip(rows.iter())
-        .map(|(prompt, &count)| prompt.block(count))
-        .collect())
+    Ok((
+        prompts
+            .iter_mut()
+            .zip(rows.iter())
+            .filter(|(_, count)| **count > 0)
+            .map(|(prompt, &count)| prompt.block(count))
+            .collect(),
+        selected,
+    ))
 }
 
 #[derive(Default, Serialize)]
@@ -467,7 +487,7 @@ mod tests {
         assert_eq!(prefill_demand(0, history, &prior, &configuration), 4);
         assert_eq!(prefill_demand(4, history, &[], &configuration), 2);
         let mut requests = [prefill_demand(4, history, &prior, &configuration), 8];
-        super::super::distribute(&mut requests, 6);
+        super::super::distribute(&mut requests, &[std::time::Instant::now(); 2], 0, 6, 6);
         assert_eq!(requests, [1, 5]);
     }
 

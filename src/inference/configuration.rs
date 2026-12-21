@@ -127,15 +127,17 @@ impl Parameter for String {
 }
 
 macro_rules! parameters {
-    ($($field:ident: $kind:ty = $default:expr => $path:literal),+ $(,)?) => {
+    (overrides { $($option:ident: $scalar:ty = $initial:expr => $key:literal),+ $(,)? }
+     $($field:ident: $kind:ty = $default:expr => $path:literal),+ $(,)?) => {
         #[derive(Clone, Serialize)]
         pub struct Configuration {
+            $(#[serde(rename = $key)] pub $option: $scalar,)+
             $(#[serde(rename = $path)] pub $field: $kind,)+
         }
 
         impl Default for Configuration {
             fn default() -> Self {
-                Self { $($field: $default,)+ }
+                Self { $($option: $initial,)+ $($field: $default,)+ }
             }
         }
 
@@ -151,12 +153,14 @@ macro_rules! parameters {
             }
 
             fn write(&self, store: &mut Store) -> Result<()> {
+                $(self.$option.publish(store, $key)?;)+
                 $(self.$field.publish(store,$path)?;)+
                 Ok(())
             }
         }
 
         pub struct InferenceStore {
+            $($option: Option<<$scalar as Parameter>::Binding>,)+
             $( $field: <$kind as Parameter>::Binding, )+
             limits: Option<TokenLimits>,
             store: Store,
@@ -165,7 +169,11 @@ macro_rules! parameters {
         impl InferenceStore {
             pub fn open(mut store: Store) -> Result<Self> {
                 let _guard = store.lock("inference")?;
-                Ok(Self { $($field: <$kind>::bind(&mut store, $path)?,)+ limits: TokenLimits::load(&mut store)?, store })
+                Ok(Self {
+                    $($option: store.contains($key)?.then(|| <$scalar>::bind(&mut store, $key)).transpose()?,)+
+                    $($field: <$kind>::bind(&mut store, $path)?,)+
+                    limits: TokenLimits::load(&mut store)?, store
+                })
             }
 
             pub(super) fn storage(&mut self) -> &mut Store {
@@ -173,7 +181,10 @@ macro_rules! parameters {
             }
 
             fn snapshot(&mut self) -> Result<Configuration> {
-                Ok(Configuration { $($field: <$kind>::read(&mut self.store, &self.$field)?,)+ })
+                Ok(Configuration {
+                    $($option: self.$option.as_ref().map(|binding| <$scalar>::read(&mut self.store, binding)).transpose()?.unwrap_or($initial),)+
+                    $($field: <$kind>::read(&mut self.store, &self.$field)?,)+
+                })
             }
 
             pub fn load(&mut self) -> Result<Configuration> {
@@ -207,6 +218,18 @@ macro_rules! parameters {
                     super::grammar::validate(input)?;
                 }
                 match path {
+                    $($key => {
+                        next.$option = input.parse::<$scalar>()?;
+                        self.validate_limits(&next)?;
+                        match self.$option.as_mut() {
+                            Some(binding) => next.$option.update(&mut self.store, binding),
+                            None => {
+                                next.$option.publish(&mut self.store, $key)?;
+                                self.$option = Some(<$scalar>::bind(&mut self.store, $key)?);
+                                Ok(())
+                            }
+                        }
+                    },)+
                     $($path => {
                         next.$field = input.parse::<$kind>()?;
                         self.validate_limits(&next)?;
@@ -408,6 +431,11 @@ impl InferenceStore {
 }
 
 parameters! {
+    overrides {
+        prefill_rows: usize = 32 => "/inference/batch/prefill_rows",
+        decode_rows: usize = usize::MAX => "/inference/batch/decode_rows",
+        enumeration: bool = false => "/inference/decoding/use_enumeration_plan",
+    }
     maximum_requests: usize = 4 => "/inference/batch/maximum_requests",
     maximum_batch_tokens: usize = 32 => "/inference/batch/maximum_tokens",
     prefill_chunk: usize = 8 => "/inference/batch/prefill_tokens",
@@ -484,6 +512,8 @@ impl Configuration {
         ensure!(
             (1..=BATCH_LIMIT).contains(&self.maximum_requests)
                 && self.maximum_batch_tokens >= self.maximum_requests
+                && self.prefill_rows > 0
+                && self.decode_rows >= self.maximum_requests
                 && (1..=32).contains(&self.prefill_chunk)
                 && self.speculative_tokens <= PROPOSAL_LIMIT
                 && self.matching_tokens > 0,
@@ -791,6 +821,16 @@ mod tests {
         let mut writer = InferenceStore::open(writer)?;
         let mut reader = InferenceStore::open(Store::open(directory.path())?)?;
         let bound = reader.repetition_penalty;
+        assert!(writer.set("/inference/batch/prefill_rows", "0").is_err());
+        writer.set("/inference/batch/prefill_rows", "12")?;
+        assert!(writer.set("/inference/batch/decode_rows", "3").is_err());
+        writer.set("/inference/batch/decode_rows", "16")?;
+        writer.set("/inference/decoding/use_enumeration_plan", "true")?;
+        let plan = reader.load()?;
+        assert_eq!(
+            (plan.prefill_rows, plan.decode_rows, plan.enumeration),
+            (12, 16, true)
+        );
         let first = reader.load()?;
         let budget = "/inference/batch/maximum_tokens";
         assert!(writer.set(budget, "3").is_err());

@@ -59,6 +59,78 @@ fn inputs(
         .collect()
 }
 
+fn scheduled(
+    engine: &mut Engine,
+    mut prompts: Vec<Prompt>,
+    trial: usize,
+    cached: usize,
+) -> Result<tests::MeasuredBatch> {
+    let batch = prompts.len();
+    let length = prompts[0].prompt_tokens;
+    let rows = prompts[0].configuration.prefill_rows;
+    let chunk = prompts[0].configuration.prefill_chunk;
+    ensure!(
+        prompts.iter().all(|p| p.cached == cached),
+        "unexpected prefix"
+    );
+    let mut active = batch;
+    let mut order: Vec<_> = (0..batch).collect();
+    let mut completion = vec![0.; batch];
+    let mut first = vec![0.; batch];
+    let mut tokens = vec![Vec::new(); batch];
+    let mut positions = vec![cached; batch];
+    let mut timeline = Vec::new();
+    let start = Instant::now();
+    while active > 0 {
+        engine.step(&mut prompts[..active])?;
+        let elapsed = start.elapsed().as_secs_f64();
+        let mut prefill = 0;
+        let mut decoding = 0;
+        for index in (0..active).rev() {
+            let request = order[index];
+            let prompt = &mut prompts[index];
+            let previous = positions[request];
+            let end = prompt.session.position();
+            positions[request] = end;
+            if previous < length {
+                prefill += end - previous;
+            } else {
+                ensure!(end == previous + 1, "decode skipped");
+                decoding += 1;
+            }
+            if prompt.done() {
+                ensure!(
+                    !prompt.stopped && end + 1 == prompt.history.len(),
+                    "incomplete generation"
+                );
+                first[request] = (prompt.first_sample.unwrap() - start).as_secs_f64();
+                completion[request] = elapsed;
+                tokens[request] = prompt.history.split_off(length);
+                active -= 1;
+                prompts.swap(index, active);
+                order.swap(index, active);
+            }
+        }
+        ensure!(
+            prefill <= rows && prefill + decoding > 0,
+            "invalid scheduling step"
+        );
+        timeline.push([prefill, decoding]);
+    }
+    let seconds = completion.iter().copied().fold(0., f64::max);
+    let report = serde_json::json!({
+        "prompt_tokens":length, "batch":batch, "trial":trial, "cached":cached,
+        "prefill_chunk":chunk, "prefill_rows":rows, "timeline":timeline,
+        "first_seconds":first, "completion_seconds":completion,
+        "tokens_per_second":tokens.iter().map(Vec::len).sum::<usize>() as f64 / seconds
+    });
+    Ok(tests::MeasuredBatch {
+        tokens,
+        stopped: vec![false; batch],
+        report,
+    })
+}
+
 fn stage(
     engine: &mut Engine,
     root: &str,
@@ -75,6 +147,7 @@ fn stage(
     configuration.maximum_new_tokens = output;
     configuration.maximum_batch_tokens = 32;
     configuration.prefill_chunk = 32;
+    configuration.prefill_rows = 32;
     configuration.speculative_tokens = 0;
     configuration.reuse_prompt = false;
     let shared = prefix == "shared";
@@ -133,13 +206,35 @@ fn stage(
         );
         configuration.reuse_prompt = true;
     }
+    let scheduling = std::env::var_os("DEEPX_INFER_BENCHMARK_SCHEDULE").is_some();
+    let calibrated = std::env::var_os("DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION").is_some();
     for &batch in batches {
         configuration.maximum_requests = batch;
-        configuration.prefill_chunk = 32 / batch;
         let budget = (2 * batch).max(32);
         let names: Vec<_> = (0..batch).map(|index| format!("{root}-{index}")).collect();
         let mut reference = None;
-        for &width in widths {
+        let mut plans: Vec<_> = widths
+            .iter()
+            .map(|&width| ("batch", width, 32, 32 / batch))
+            .collect();
+        if calibrated {
+            plans.push(("calibrated", *widths.last().unwrap(), 32, 32 / batch));
+        }
+        if scheduling && batch == 32 {
+            for (rows, chunk) in [(32, 1), (32, 4), (32, 8), (64, 2), (128, 4), (256, 8)] {
+                plans.push(("schedule", 0, rows, chunk));
+            }
+        }
+        for (mode, width, rows, chunk) in plans {
+            configuration.enumeration = mode == "calibrated";
+            configuration.maximum_batch_tokens = if mode == "schedule" {
+                rows.max(budget)
+            } else {
+                rows
+            };
+            configuration.decode_rows = budget;
+            configuration.prefill_rows = rows;
+            configuration.prefill_chunk = chunk;
             configuration.speculative_tokens = width;
             for trial in 0..4 {
                 let result = (|| {
@@ -155,6 +250,9 @@ fn stage(
                             Instant::now(),
                             slot,
                         )?);
+                    }
+                    if mode == "schedule" {
+                        return scheduled(engine, prompts, trial, cached);
                     }
                     tests::measure_batch(
                         engine, prompts, trial, budget, "context", "greedy", cached,
@@ -193,7 +291,7 @@ fn stage(
                 report["request_capacity"] = capacity.into();
                 report["context_capacity"] = engine.plan.context.into();
                 report["prefix"] = prefix.into();
-                println!("batch-throughput {report}");
+                println!("{mode}-throughput {report}");
                 if !complete {
                     return Ok(());
                 }
@@ -240,10 +338,14 @@ fn decode() -> Result<()> {
         .storage()
         .private_plan()?
         .context("isolated benchmark plan")?;
-    println!(
-        "\ncontext-profile {}",
-        profile(&mut private, &engine.configuration()?.model_name)?
-    );
+    let profile = profile(&mut private, &engine.configuration()?.model_name)?;
+    println!("\ncontext-profile {profile}");
+    if let Some(path) = std::env::var_os("DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION") {
+        engine.calibration = speculation::calibration::Calibration::enumeration(
+            std::path::Path::new(&path),
+            &profile,
+        )?;
+    }
     let root = format!("context-{:016x}", rand::random::<u64>());
     let result = stage(
         &mut engine,
@@ -256,6 +358,24 @@ fn decode() -> Result<()> {
     );
     engine.release(&root)?;
     result
+}
+
+#[test]
+#[ignore = "requires an isolated model store"]
+fn scheduled_generation() -> Result<()> {
+    ensure!(
+        std::env::var_os("DEEPX_INFER_BENCHMARK_SCHEDULE").is_some(),
+        "missing scheduling benchmark"
+    );
+    let mut engine = Engine::load(Store::benchmark()?)?;
+    engine.readback = Readback::RejectInference;
+    for length in [100, 1000] {
+        let root = format!("schedule-{:016x}", rand::random::<u64>());
+        let result = stage(&mut engine, &root, length, &[32], &[0], 16, "shared");
+        engine.release(&root)?;
+        result?;
+    }
+    Ok(())
 }
 
 #[test]

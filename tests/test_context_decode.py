@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from context_decode import benchmark, lengths, measurements, output_limit, run
+from context_decode import benchmark, lengths, measurements, output_limit, run, scheduling_results
 
 
 class ContextDecode(TestCase):
@@ -58,7 +58,8 @@ class ContextDecode(TestCase):
 
     def test_short_run_ignores_stale_long_output_environment(self):
         environment = dict(DEEPX_INFER_BENCHMARK_STORE="model", DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS="393216",
-                           DEEPX_INFER_BENCHMARK_PREFIX="independent", DEEPX_INFER_PROJECTION_STORE="")
+                           DEEPX_INFER_BENCHMARK_PREFIX="independent", DEEPX_INFER_PROJECTION_STORE="",
+                           DEEPX_INFER_BENCHMARK_SCHEDULE="1", DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION="stale")
         with TemporaryDirectory() as directory, patch.dict(os.environ, environment), redirect_stdout(StringIO()), \
                 patch("context_decode.subprocess.run") as command, \
                 patch("context_decode.measurements", return_value={(1, 0): 100}):
@@ -68,6 +69,26 @@ class ContextDecode(TestCase):
         for stage in stages:
             self.assertEqual(stage["DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS"], "16")
             self.assertEqual(stage["DEEPX_INFER_BENCHMARK_PREFIX"], "shared")
+            self.assertNotIn("DEEPX_INFER_BENCHMARK_SCHEDULE", stage)
+            self.assertNotIn("DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION", stage)
+
+    def test_selected_candidates_require_measured_speedup_and_same_output(self):
+        rows = self.trials(16, "shared")
+        evidence = dict(stages=[])
+        self.measure(rows, evidence)
+        stage, = evidence["stages"]
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            log = Path(directory) / "stage.log"
+            log.write_text("".join("calibrated-throughput " + json.dumps(r) + "\n" for r in rows[:4]))
+            scheduling_results(log, stage, False, evidence)
+            stage["measurements"][1]["decode_seconds"] = [1, 1, 1]
+            with self.assertRaises(AssertionError):
+                scheduling_results(log, stage, False, evidence)
+            log.write_text("".join("calibrated-throughput " + json.dumps(r) + "\n" for r in rows[4:]))
+            scheduling_results(log, stage, False, evidence)
+            stage["measurements"][0]["output_sha256"] = ["f" * 64]
+            with self.assertRaises(AssertionError):
+                scheduling_results(log, stage, False, evidence)
 
     def trials(self, output=393_216, prefix="independent"):
         rows = []

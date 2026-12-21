@@ -1,4 +1,5 @@
 use crate::{
+    inference::Prompt,
     nn::{linear::float8, modules::transformer::deepseek},
     storage::Store,
 };
@@ -6,7 +7,8 @@ use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-const ROOT: &str = "/execution/benchmarks/decoding/draft_limit_by_context_batch_budget/";
+const ROOT: &str = "/execution/benchmarks/decoding/enumeration/";
+const MINIMUM_SPEEDUP: f64 = 1.05;
 const LENGTHS: [usize; 5] = [100, 1_000, 10_000, 100_000, 1_000_000];
 
 pub(crate) fn window(length: usize, output: usize) -> Result<usize> {
@@ -50,11 +52,17 @@ pub(crate) fn profile(store: &mut Store, model_name: &str) -> Result<String> {
 }
 
 #[derive(Default)]
-pub(crate) struct Calibration(Vec<[u32; 4]>);
+pub(crate) struct Calibration(Vec<[u32; 6]>);
 
 impl Calibration {
-    pub(super) fn active(&self) -> bool {
-        !self.0.is_empty()
+    #[cfg(test)]
+    pub(crate) fn enumeration(path: &Path, profile: &str) -> Result<Self> {
+        let evidence = Evidence::read(path)?;
+        ensure!(
+            evidence.profile == profile,
+            "context calibration plan mismatch"
+        );
+        evidence.select()
     }
 
     pub(crate) fn load(store: &mut Store) -> Result<Self> {
@@ -72,36 +80,59 @@ impl Calibration {
         if !source.contains(&key)? {
             return Ok(Self::default());
         }
-        let (records, tail) = source.array::<u32>(&key)?.as_chunks::<4>();
+        let (records, tail) = source.array::<u32>(&key)?.as_chunks::<6>();
         ensure!(tail.is_empty(), "invalid draft limit table");
         let records = records.to_vec();
         ensure!(
-            source.langtype(&key)? == format!("[{},4]uint32", records.len()),
+            source.langtype(&key)? == format!("[{},6]uint32", records.len()),
             "invalid draft limit shape"
         );
         Ok(Self(records))
     }
 
-    pub(super) fn limit(
+    pub(crate) fn measured_limit(
         &self,
         batch: usize,
         budget: usize,
-        position: usize,
-        limit: usize,
-    ) -> usize {
-        let tier = LENGTHS.into_iter().rfind(|&length| length <= position);
-        self.0
-            .iter()
-            .find(|&&[length, requests, tokens, _]| {
-                tier == Some(length as usize)
-                    && batch == requests as usize
-                    && budget == tokens as usize
+        length: usize,
+        output: usize,
+        cached: usize,
+    ) -> Option<usize> {
+        self.0.iter().find_map(|row| {
+            let [requests, tokens, input, limit, prefix, candidates] =
+                row.map(|value| value as usize);
+            ([requests, tokens, input, limit, prefix] == [batch, budget, length, output, cached])
+                .then_some(candidates)
+        })
+    }
+
+    pub(crate) fn choice(&self, prompts: &[Prompt], budget: usize) -> Option<usize> {
+        let first = prompts.first()?;
+        let length = first.prompt_tokens;
+        let output = first.configuration.maximum_new_tokens;
+        let cached = first.cached;
+        if self.0.is_empty()
+            || !prompts.iter().all(|prompt| {
+                let configuration = &prompt.configuration;
+                configuration.enumeration
+                    && configuration.greedy()
+                    && configuration.matching_tokens == deepseek::index::CONTEXT_TOKENS
+                    && prompt.first_sample.is_some()
+                    && (
+                        prompt.prompt_tokens,
+                        configuration.maximum_new_tokens,
+                        prompt.cached,
+                    ) == (length, output, cached)
             })
-            .map_or(limit, |row| limit.min(row[3] as usize))
+        {
+            return None;
+        }
+        self.measured_limit(prompts.len(), budget, length, output, cached)
     }
 }
 
 #[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 struct Evidence {
     profile: String,
@@ -113,6 +144,7 @@ struct Evidence {
 }
 
 #[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 struct Stage {
     prompt_tokens: usize,
@@ -120,6 +152,7 @@ struct Stage {
 }
 
 #[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 struct Measurement {
     batch: usize,
@@ -135,6 +168,10 @@ fn valid_digest(value: &str) -> bool {
 }
 
 impl Evidence {
+    fn read(path: &Path) -> Result<Self> {
+        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    }
+
     fn select(&self) -> Result<Calibration> {
         ensure!(
             valid_digest(&self.profile)
@@ -171,6 +208,7 @@ impl Evidence {
                     "invalid output digest"
                 );
                 let mut best = (0.0, 0);
+                let start = current.len();
                 for (&width, run) in self.widths.iter().zip(runs) {
                     let mut seconds = run.decode_seconds;
                     ensure!(
@@ -190,7 +228,20 @@ impl Evidence {
                         best = (speed, width);
                     }
                 }
-                selected.push([length as u32, batch as u32, budget as u32, best.1 as u32]);
+                let candidates = if best.0 >= MINIMUM_SPEEDUP * current[start] {
+                    best.1
+                } else {
+                    0
+                };
+                let cached = if self.prefix == "shared" {
+                    length.saturating_sub(128)
+                } else {
+                    0
+                };
+                selected.push(
+                    [batch, budget, length, self.output_limit, cached, candidates]
+                        .map(|value| value as u32),
+                );
             }
             let stop = previous
                 .iter()
@@ -207,15 +258,14 @@ impl Evidence {
 }
 
 pub fn record_context_benchmark(store: &mut Store, directory: &Path) -> Result<()> {
-    let evidence: Evidence =
-        serde_json::from_slice(&std::fs::read(directory.join("context-calibration.json"))?)?;
+    let evidence = Evidence::read(&directory.join("context-calibration.json"))?;
     let Calibration(records) = evidence.select()?;
     let key = format!("{ROOT}{}", evidence.profile);
     let _guard = store.lock("inference")?;
     store.write_typed(
         &key,
         bytemuck::cast_slice(&records),
-        &format!("[{},4]uint32", records.len()),
+        &format!("[{},6]uint32", records.len()),
     )?;
     println!("{key} {records:?}");
     Ok(())
@@ -226,7 +276,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn measured_tiers_use_the_median_and_never_raise_a_limit() -> Result<()> {
+    fn measured_costs_match_exact_requests_and_prefixes() -> Result<()> {
         let stage = |prompt_tokens, draft_seconds| Stage {
             prompt_tokens,
             measurements: [(0, 2.0), (5, draft_seconds)]
@@ -248,22 +298,44 @@ mod tests {
             widths: vec![0, 5],
             stages: vec![stage(100, 1.0), stage(1_000, 2.0)],
         };
-        let plan = evidence.select()?;
-        assert_eq!(plan.limit(1, 32, 100, 8), 5);
-        assert_eq!(plan.limit(1, 32, 999, 2), 2);
-        assert_eq!(plan.limit(1, 32, 1_000, 5), 0);
-        for (batch, budget, position) in [
-            (1, 32, 99),
-            (1, 32, 10_000),
-            (1, 32, 1_000_000),
-            (1, 64, 1_000),
-            (8, 32, 1_000),
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("context-calibration.json");
+        std::fs::write(&path, serde_json::to_vec(&evidence)?)?;
+        assert!(Calibration::enumeration(&path, &"f".repeat(64)).is_err());
+        let plan = Calibration::enumeration(&path, &evidence.profile)?;
+        let mut store = Store::open(&directory.path().join("store"))?;
+        record_context_benchmark(&mut store, directory.path())?;
+        let key = format!("{ROOT}{}", evidence.profile);
+        assert_eq!(store.langtype(&key)?, "[2,6]uint32");
+        assert_eq!(store.array::<u32>(&key)?, plan.0.as_flattened());
+        assert_eq!(plan.measured_limit(1, 32, 100, 16, 0), Some(5));
+        assert_eq!(plan.measured_limit(1, 32, 1_000, 16, 872), Some(0));
+        for (batch, budget, length, output, cached) in [
+            (1, 32, 999, 16, 0),
+            (1, 32, 1_000, 16, 0),
+            (1, 32, 1_000, 64, 872),
+            (1, 64, 1_000, 16, 872),
+            (8, 32, 1_000, 16, 872),
         ] {
-            assert_eq!(plan.limit(batch, budget, position, 4), 4);
+            assert_eq!(
+                plan.measured_limit(batch, budget, length, output, cached),
+                None
+            );
         }
+        evidence.prefix = "independent".into();
+        let independent = evidence.select()?;
+        assert_eq!(independent.measured_limit(1, 32, 100, 16, 0), Some(5));
+        assert_eq!(independent.measured_limit(1, 32, 1_000, 16, 0), Some(0));
+        assert_eq!(independent.measured_limit(1, 32, 1_000, 16, 872), None);
         evidence.stages.push(stage(10_000, 1.0));
         assert!(evidence.select().is_err());
         evidence.stages.pop();
+        evidence.stages[1] = stage(1_000, 3.0);
+        for (seconds, expected) in [(1.92, 0), (1.90, 5)] {
+            evidence.stages[0] = stage(100, seconds);
+            let choice = evidence.select()?.measured_limit(1, 32, 100, 16, 0);
+            assert_eq!(choice, Some(expected));
+        }
         evidence.stages[0].measurements[1].output_sha256[0] = "e".repeat(64);
         assert!(evidence.select().is_err());
         Ok(())

@@ -127,18 +127,26 @@ impl Prompt {
     }
 }
 
-fn distribute(allowances: &mut [usize], mut budget: usize) {
-    assert!(budget >= allowances.len());
-    if allowances.iter().sum::<usize>() <= budget {
+fn distribute(
+    rows: &mut [usize],
+    arrivals: &[Instant],
+    decoding: u32,
+    budget: usize,
+    prefill_rows: usize,
+) {
+    assert!(budget >= rows.len());
+    let mut available = prefill_rows.min(budget - decoding.count_ones() as usize);
+    if rows.iter().sum::<usize>() <= available + decoding.count_ones() as usize {
         return;
     }
     let mut indices: [usize; configuration::BATCH_LIMIT] = std::array::from_fn(|index| index);
-    let order = &mut indices[..allowances.len()];
-    order.sort_unstable_by_key(|&index| (allowances[index], index));
-    for (rank, &index) in order.iter().enumerate() {
-        let share = budget / (allowances.len() - rank);
-        allowances[index] = allowances[index].min(share);
-        budget -= allowances[index];
+    let order = &mut indices[..rows.len()];
+    order.sort_unstable_by_key(|&index| (arrivals[index], index));
+    for &index in order.iter() {
+        if decoding & (1 << index) == 0 {
+            rows[index] = rows[index].min(available);
+            available -= rows[index];
+        }
     }
 }
 
@@ -337,20 +345,21 @@ impl Engine {
         let _phase = self.readback.enter();
         #[cfg(feature = "inference-profile")]
         let start_time = crate::inference_profile::begin();
-        #[cfg(feature = "inference-profile")]
-        let batch = prompts.len();
+
         #[cfg(feature = "inference-profile")]
         let decoding = prompts
             .iter()
             .filter(|p| p.history.len() > p.prompt_tokens)
             .count();
-        let mut blocks = {
+        let (mut blocks, selected) = {
             measure!("schedule");
             speculation::schedule(prompts, &self.draft_limits, &self.calibration, |requests| {
                 self.decoder
                     .propose(self.store.storage(), &self.weights, requests)
             })?
         };
+        #[cfg(feature = "inference-profile")]
+        let batch = blocks.len();
         let mut logits = {
             measure!("forward");
             self.decoder.forward(
@@ -383,10 +392,14 @@ impl Engine {
             },
             "unexpected decoder output"
         );
+        let mut outputs = offsets.into_iter();
         for (index, prompt) in prompts.iter_mut().enumerate() {
+            if selected & (1 << index) == 0 {
+                continue;
+            }
             if !prompt.verify(
                 &mut logits,
-                offsets[index],
+                outputs.next().unwrap(),
                 &self.plan,
                 &self.tokenizer,
                 &self.vocabulary,
@@ -621,6 +634,15 @@ mod tests {
             prompt.configuration.maximum_batch_tokens = budget;
             natural_stop |= prompt.stopped;
         }
+        let width = if prompts[0].configuration.enumeration {
+            engine
+                .calibration
+                .choice(&prompts, budget)
+                .context("no matching enumeration measurement")?
+                .min(width)
+        } else {
+            width
+        };
         while active > 0 && !natural_stop {
             request_steps += active;
             let step = Instant::now();
@@ -702,30 +724,38 @@ mod tests {
 
     #[test]
     fn mixed_batches_reserve_decode_and_share_prefill_capacity() {
-        for (mut requests, budget, expected) in [
-            ([32, 1, 32, 1], 8, [3, 1, 3, 1]),
-            ([1, 1, 32, 5], 12, [1, 1, 5, 5]),
-            ([9, 8, 1, 1], 4, [1, 1, 1, 1]),
-            ([4, 1, 3, 2], 32, [4, 1, 3, 2]),
-        ] {
-            distribute(&mut requests, budget);
-            assert_eq!(requests, expected);
+        let start = Instant::now();
+        let arrivals = [start; 32];
+        for chunk in [1, 4, 8, 16, 32] {
+            let mut rows = [chunk; 32];
+            distribute(&mut rows, &arrivals, 0, 64, 32);
+            assert_eq!(&rows[..32 / chunk], vec![chunk; 32 / chunk]);
+            assert!(rows[32 / chunk..].iter().all(|&count| count == 0));
         }
+        let mut rows = [8, 1, 8, 1];
+        let mut order = arrivals;
+        order[0] += std::time::Duration::from_secs(1);
+        distribute(&mut rows, &order, 0b1010, 8, 32);
+        assert_eq!(rows, [0, 1, 6, 1]);
         for count in 1..=configuration::BATCH_LIMIT {
-            let demand: Vec<_> = (0..count).map(|index| 1 + (index * 7) % 32).collect();
             for budget in count..=count * 32 {
-                let mut actual = demand.clone();
-                distribute(&mut actual, budget);
+                let mut requests = [1; 32];
+                let rows = &mut requests[..count];
+                let mut decoding = 0u32;
+                for (i, row) in rows.iter_mut().enumerate() {
+                    if i % 3 == 0 {
+                        decoding |= 1 << i;
+                    } else {
+                        *row = 1 + i * 7 % 32;
+                    }
+                }
+                let demand = rows.iter().sum::<usize>();
+                distribute(rows, &arrivals, decoding, budget, 32);
                 assert_eq!(
-                    actual.iter().sum::<usize>(),
-                    budget.min(demand.iter().sum())
+                    rows.iter().sum::<usize>(),
+                    demand.min(budget).min(32 + decoding.count_ones() as usize)
                 );
-                assert!(
-                    actual
-                        .iter()
-                        .zip(&demand)
-                        .all(|(&n, &limit)| (1..=limit).contains(&n))
-                );
+                assert!(rows.iter().step_by(3).all(|&row| row == 1));
             }
         }
     }

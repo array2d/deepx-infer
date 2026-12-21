@@ -131,9 +131,73 @@ def benchmark(measure, output_tokens=16, prefix="shared"):
     return True
 
 
-def run(directory, calibration, batches, widths, output_tokens=16, prefix="shared"):
+def scheduling_results(log, stage, scheduling, calibration):
+    length = stage["prompt_tokens"]
+    fixed = {(row["batch"], row["width"]): row for row in stage["measurements"]}
+    schedules = []
+    calibrated = []
+    with log.open() as stream:
+        for line in stream:
+            if line.startswith("schedule-throughput "):
+                schedules.append(json.loads(line.removeprefix("schedule-throughput ")))
+            if line.startswith("calibrated-throughput "):
+                calibrated.append(json.loads(line.removeprefix("calibrated-throughput ")))
+    plans = [(32, 1), (32, 4), (32, 8), (64, 2), (128, 4), (256, 8)] if scheduling else []
+    assert [(r["prefill_rows"], r["prefill_chunk"], r["trial"]) for r in schedules] == [
+        (rows, chunk, trial) for rows, chunk in plans for trial in range(4)]
+    for row in schedules + calibrated:
+        assert row["prompt_tokens"] == length and row["complete"]
+        assert row["output_sha256"] == fixed[row["batch"], 0]["output_sha256"]
+        assert row["output_tokens"] == [row["output_limit"]] * row["batch"]
+        assert row["request_capacity"] == length + row["output_limit"]
+        assert row["cached"] == (max(0, length - 128) if row["prefix"] == "shared" else 0)
+    for index, (rows, chunk) in enumerate(plans):
+        trials = schedules[index * 4:index * 4 + 4]
+        for row in trials:
+            assert row["batch"] == 32
+            timeline = row["timeline"]
+            assert all(0 <= p <= rows and 0 <= d <= 32 and 0 < p + d <= max(rows, 64) for p, d in timeline)
+            assert sum(p for p, d in timeline) == 32 * (length - row["cached"])
+            assert sum(d for p, d in timeline) == fixed[32, 0]["decode_tokens"]
+            first, end = row["first_seconds"], row["completion_seconds"]
+            assert len(first) == len(end) == 32 and all(0 < a <= b for a, b in zip(first, end))
+            assert math.isclose(row["tokens_per_second"] * max(end), 32 * row["output_limit"])
+        measured = trials[1:]
+        print("schedule-summary", json.dumps(dict(prompt_tokens=length, prefill_rows=rows, prefill_chunk=chunk,
+              tokens_per_second=median(r["tokens_per_second"] for r in measured),
+              first_seconds=median(median(r["first_seconds"]) for r in measured),
+              last_first_seconds=median(max(r["first_seconds"]) for r in measured))), flush=True)
+    if calibration is None:
+        assert not calibrated
+        return
+    historical, = [s for s in calibration["stages"] if s["prompt_tokens"] == length]
+    batches = sorted({batch for batch, width in fixed})
+    assert [(r["batch"], r["trial"]) for r in calibrated] == [(b, i) for b in batches for i in range(4)]
+    for index, batch in enumerate(batches):
+        rates = {r["width"]: r["decode_tokens"] / median(r["decode_seconds"])
+                 for r in historical["measurements"] if r["batch"] == batch}
+        best = max(rates, key=rates.get)
+        selected = best if rates[best] >= 1.05 * rates[0] else 0
+        trials = calibrated[index * 4:index * 4 + 4]
+        for row in trials:
+            assert row["width"] == selected and row["decode_budget"] == fixed[batch, selected]["decode_budget"]
+            assert row["decode_tokens"] == fixed[batch, selected]["decode_tokens"]
+            assert bool(row["proposed"]) == bool(selected) and row["decode_seconds"] > 0
+            assert math.isclose(row["decode_tokens_per_second"] * row["decode_seconds"], row["decode_tokens"])
+        print("calibrated-summary", json.dumps(dict(prompt_tokens=length, batch=batch, speculative_tokens=selected,
+              decode_tokens_per_second=median(r["decode_tokens_per_second"] for r in trials[1:]))), flush=True)
+
+
+def run(directory, calibration, batches, widths, output_tokens=16, prefix="shared",
+        scheduling=False, draft_calibration=None):
     output_limit(output_tokens)
     assert prefix in ("shared", "independent")
+    assert not scheduling or 32 in batches
+    previous = json.loads(draft_calibration.read_text()) if draft_calibration else None
+    if previous is not None:
+        assert previous["batches"] == batches and previous["widths"] == widths
+        assert previous["output_limit"] == output_tokens and previous["prefix"] == prefix
+        assert [stage["prompt_tokens"] for stage in previous["stages"]] == list(lengths)
     directory.mkdir(parents=True, exist_ok=False)
     store = os.environ["DEEPX_INFER_BENCHMARK_STORE"]
     assert store and not os.environ.get("DEEPX_INFER_PROJECTION_STORE")
@@ -147,13 +211,22 @@ def run(directory, calibration, batches, widths, output_tokens=16, prefix="share
                                DEEPX_INFER_BENCHMARK_PREFIX=prefix,
                                DEEPX_INFER_BENCHMARK_BATCHES=",".join(map(str, batches)),
                                DEEPX_INFER_BENCHMARK_DRAFT_WIDTHS=",".join(map(str, widths)))
+            environment.pop("DEEPX_INFER_BENCHMARK_SCHEDULE", None)
+            environment.pop("DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION", None)
+            if scheduling:
+                environment["DEEPX_INFER_BENCHMARK_SCHEDULE"] = "1"
+            if draft_calibration:
+                environment["DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION"] = str(draft_calibration)
             if private:
                 environment["DEEPX_INFER_PROJECTION_STORE"] = private
             with log.open("x") as output:
                 subprocess.run(["cargo", "test", "--release", "--locked", "--lib", "inference::context::decode",
                                 "--", "--ignored", "--exact", "--nocapture"],
                                env=environment, stdout=output, stderr=subprocess.STDOUT, check=True)
-        return measurements(log, length, batches, widths, output_tokens, prefix, evidence)
+        rates = measurements(log, length, batches, widths, output_tokens, prefix, evidence)
+        if scheduling or previous is not None:
+            scheduling_results(log, evidence["stages"][-1], scheduling, previous)
+        return rates
 
     valid = benchmark(measure, output_tokens, prefix)
     if valid and any(widths) and output_tokens > 2 and lengths[-1] + output_tokens <= layout.context_tokens:
@@ -171,7 +244,10 @@ if __name__ == "__main__":
     parser.add_argument("--draft-widths", type=int, choices=range(6), nargs="+", default=[0, 5])
     parser.add_argument("--output-tokens", type=output_limit, default=16)
     parser.add_argument("--prefix", choices=("shared", "independent"), default="shared")
+    parser.add_argument("--scheduling", action="store_true")
+    parser.add_argument("--draft-calibration", type=Path)
     arguments = parser.parse_args()
     if not run(arguments.directory, histogram(arguments.calibration) if arguments.calibration else None,
-               arguments.batches, arguments.draft_widths, arguments.output_tokens, arguments.prefix):
+               arguments.batches, arguments.draft_widths, arguments.output_tokens, arguments.prefix,
+               arguments.scheduling, arguments.draft_calibration):
         raise SystemExit(1)
