@@ -1,3 +1,5 @@
+mod pipeline;
+
 use super::*;
 use crate::inference::{
     Configuration, Generation,
@@ -114,20 +116,25 @@ fn trial(
     agree(&mut link.control, b"validated")
 }
 
-#[test]
-#[ignore = "requires two isolated DeepSeek stores and GPU Direct RDMA between hosts"]
-fn paired_generation() -> Result<()> {
+fn setup() -> Result<(Connection, Engine, Configuration, usize)> {
     let length = env::var("DEEPX_INFER_BENCHMARK_LENGTH")?.parse::<usize>()?;
     ensure!(
         [100, 1000, 10000].contains(&length),
         "invalid handoff benchmark length"
     );
-    let mut link = open()?;
+    let link = open()?;
     let mut engine = benchmark_engine(window(length, 16)?)?;
     let mut configuration = engine.benchmark_configuration()?;
     configuration.maximum_new_tokens = 16;
     configuration.speculative_tokens = 0;
     configuration.reuse_prompt = false;
+    Ok((link, engine, configuration, length))
+}
+
+#[test]
+#[ignore = "requires two isolated DeepSeek stores and GPU Direct RDMA between hosts"]
+fn paired_generation() -> Result<()> {
+    let (mut link, mut engine, configuration, length) = setup()?;
     let input = inputs(&engine, &configuration, length, 1, false)?.remove(0);
     ensure!(input.len() == length, "input length mismatch");
     println!(
