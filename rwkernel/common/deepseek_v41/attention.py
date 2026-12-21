@@ -210,14 +210,19 @@ def normalize_row(values, row, gain, output, sample, channels, ordered):
         output[sample, column] = rounded(values[row, column] * factor * gain[column])
 
 
-@language.prim_func
-def normalize_projection(
-    values: language.Tensor((batch, width), "float32"),
-    gain: language.Tensor((width,), "float32"),
-    ordered: language.int32,
-):
-    with language.Kernel(batch, threads=128) as sample:
-        normalize_row(values, sample, gain, values, sample, width, ordered)
+projection_widths = (512, 1280, 5120)
+
+
+def normalize_projection(channels):
+    @language.prim_func
+    def normalize(
+        values: language.Tensor((batch, channels), "float32"),
+        gain: language.Tensor((channels,), "float32"),
+        ordered: language.int32,
+    ):
+        with language.Kernel(batch, threads=128) as sample:
+            normalize_row(values, sample, gain, values, sample, channels, ordered)
+    return normalize.with_attr("global_symbol", f"normalize_projection_{channels}")
 
 
 partitions = language.dynamic("partitions")
@@ -655,7 +660,11 @@ extern "C" int share_device_mapping(const void* address, size_t bytes, const int
     return cuMemSetAccess(reinterpret_cast<CUdeviceptr>(address), capacity, access, count);
 }
 extern "C" int normalize_projection(float* values, const float* gain, int batch, int width) {
-    return submit(normalize_projection_kernel, batch, 128, reduction_storage(), gain, values, batch, ordered_reduction, width);
+    switch (width) {
+""" + "".join(f"        case {channels}: return submit(normalize_projection_{channels}_kernel, batch, 128, reduction_storage(width), gain, values, batch, ordered_reduction);\n"
+              for channels in projection_widths) + """
+        default: return cudaErrorInvalidValue;
+    }
 }
 extern "C" int store_index_keys(const float* keys, const float* gain, const float* rotations, const uint64_t* records, int batch, int source) {
     return submit(store_index_keys_kernel, batch, 128, reduction_storage(128), gain, keys, records, rotations, batch, ordered_reduction, source);

@@ -105,6 +105,81 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
           f"speedup={baseline / candidate:.4f}", flush=True)
 
 
+def compare_projections(libraries, batch):
+    pointer = ctypes.c_void_p
+    join = ctypes.CDLL("libcudart.so.12").cudaGraphAddEmptyNode
+    join.argtypes = [pointer, pointer, pointer, ctypes.c_size_t]
+    layers = 40
+    rows = (512, 1280)
+    inputs = torch.randn(layers, batch, 5120, device="cuda").bfloat16().float()
+    weights = [torch.randint(0, 255, (layers, size, 5120), device="cuda", dtype=torch.uint8) for size in rows]
+    for weight in weights:
+        weight[weight == 127] = 126
+    scales = [torch.randint(114, 122, (layers, size // 32, 160), device="cuda", dtype=torch.uint8) for size in rows]
+    outputs = [torch.empty(2, layers, batch, size, device="cuda") for size in rows]
+
+    def build(index, graph):
+        project = libraries[index].append_grouped
+        project.argtypes = [pointer] * 5 + [ctypes.c_int] * 7
+        chain = (pointer * 2)(graph, None)
+        for layer in range(layers):
+            start = chain[1]
+            for matrix, size in enumerate(rows):
+                if matrix and index:
+                    key = chain[1]
+                    chain[1] = start
+                assert project(chain, weights[matrix][layer].data_ptr(), scales[matrix][layer].data_ptr(),
+                               inputs[layer].data_ptr(), outputs[matrix][index, layer].data_ptr(),
+                               size, 5120, 1, batch, 1, 0, 0) == 0
+            if index:
+                dependencies = (pointer * 2)(key, chain[1])
+                done = pointer()
+                assert join(ctypes.byref(done), graph, dependencies, 2) == 0
+                chain[1] = done.value
+
+    with paired_replay(build) as (graphs, (before, after)):
+        for _ in range(2):
+            inputs.neg_()
+            for output in outputs:
+                output.fill_(torch.nan)
+            for replay in graphs:
+                replay()
+            assert all(output.isfinite().all() and torch.equal(*output.view(torch.int32)) for output in outputs)
+    print(f"workload=projection batch={batch} layers={layers} baseline_ms={before:.6f} "
+          f"candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
+
+
+def compare_normalization(libraries, batch, channels, ordered):
+    from deepseek_indexer import kernel
+    from deepseek_mixing import recording
+
+    values = torch.empty(2, 32, batch, channels, device="cuda")
+    original = torch.randn_like(values[0]).bfloat16().float()
+    original[0, 0].zero_()
+    gain = torch.randn(channels, device="cuda")
+
+    def prepare():
+        values.copy_(original)
+
+    def build(index, graph):
+        library = libraries[index]
+        normalize = kernel(library, "normalize_projection", 2, 2)
+        with recording(library, graph):
+            library.set_reduction_order(ordered)
+            for row in values[index]:
+                normalize(row, gain, batch, channels)
+
+    with paired_replay(build, prepare) as (graphs, (before, after)):
+        for _ in range(2):
+            original.neg_()
+            prepare()
+            for replay in graphs:
+                replay()
+            assert values.isfinite().all() and torch.equal(*values.view(torch.int32))
+    print(f"workload=normalization batch={batch} channels={channels} ordered={ordered} "
+          f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
+
+
 def compare_inputs(libraries, batch, indexed, ordered):
     from deepseek_indexer import kernel, rotate
     from deepseek_mixing import recording
@@ -205,6 +280,7 @@ if __name__ == "__main__":
     parser.add_argument("--devices", type=int, choices=(1, 8), required=True)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--inputs", action="store_true")
+    modes.add_argument("--projections", action="store_true")
     modes.add_argument("--draft", action="store_true")
     arguments = parser.parse_args()
     torch.manual_seed(9261)
@@ -217,6 +293,14 @@ if __name__ == "__main__":
             assert torch.cuda.can_device_access_peer(device, 0)
             assert runtime.cudaDeviceEnablePeerAccess(0, 0) == 0
     libraries = [ctypes.CDLL(str(path.resolve())) for path in (arguments.baseline, kernel_library())]
+    if arguments.projections:
+        assert arguments.devices == 1
+        for count in (1, 2, 8, 16, 32, 64, 160):
+            compare_projections(libraries, count)
+            for channels in (512, 1280, 5120):
+                for ordered in (0, 1):
+                    compare_normalization(libraries, count, channels, ordered)
+        raise SystemExit
     if arguments.inputs:
         assert arguments.devices == 1
         for ordered in (0, 1):
