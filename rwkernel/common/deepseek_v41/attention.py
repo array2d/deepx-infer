@@ -347,23 +347,33 @@ def store_index_keys(
                 packed[row % 32768, 64 + thread // 32] = language.Cast("uint8", exponent[0])
 
 
-@language.prim_func
-def encode_index_queries(
-    queries: language.Tensor((batch, 32, 128), "float32"),
-    weights: language.Tensor((batch, 32), "float32"),
-    rotations: language.Tensor((rotation_rows, 32, 2), "float32"),
-    records: language.Tensor((batch, 2), "uint64"),
-):
-    with language.Kernel(32, batch, threads=128) as (head, sample):
-        thread = language.get_thread_binding()
-        code = language.alloc_local((1,), "int32")
-        exponent = language.alloc_local((1,), "int32")
-        position = language.Cast("int32", records[sample, 1])
-        encode_index_lane(queries[sample, head, thread], rotations, position, thread, code, exponent)
-        queries[sample, head, thread] = decode_float4_e2m1(
-            language.Cast("uint8", code[0]), 0, language.Cast("uint8", exponent[0]))
-        if thread == 0:
-            weights[sample, head] = rounded(weights[sample, head]) / 64.0
+def encode_index_queries(heads_per_block):
+    lanes = 512 // heads_per_block
+
+    @language.prim_func
+    def encode(
+        queries: language.Tensor((batch, 32, 128), "float32"),
+        weights: language.Tensor((batch, 32), "float32"),
+        rotations: language.Tensor((rotation_rows, 32, 2), "float32"),
+        records: language.Tensor((batch, 2), "uint64"),
+    ):
+        with language.Kernel(32 // heads_per_block, batch, threads=512) as (group, sample):
+            thread = language.get_thread_binding()
+            first = group * heads_per_block
+            head = first + thread // lanes
+            lane = thread % lanes
+            position = language.if_then_else(lanes < 128 or lane >= 64, language.Cast("int32", records[sample, 1]), 0)
+            for offset in language.unroll(128 // lanes):
+                column = lane + offset * lanes
+                code = language.alloc_local((1,), "int32")
+                exponent = language.alloc_local((1,), "int32")
+                encode_index_lane(queries[sample, head, column], rotations, position, column, code, exponent)
+                queries[sample, head, column] = decode_float4_e2m1(
+                    language.Cast("uint8", code[0]), 0, language.Cast("uint8", exponent[0]))
+            if thread < heads_per_block:
+                weights[sample, first + thread] = rounded(weights[sample, first + thread]) / 64.0
+
+    return encode.with_attr("global_symbol", f"encode_index_queries_{heads_per_block}")
 
 
 @language.prim_func
@@ -688,7 +698,8 @@ extern "C" int store_index_keys(const float* keys, const float* gain, const floa
     return submit(store_index_keys_kernel, batch, 128, reduction_storage(128), gain, keys, records, rotations, batch, ordered_reduction, source);
 }
 extern "C" int prepare_index_queries(float* queries, float* weights, const float* rotations, const uint64_t* records, int batch) {
-    return submit(encode_index_queries_kernel, dim3(32, batch), 128, 0, queries, records, rotations, weights, batch);
+    if (batch < 16) return submit(encode_index_queries_4_kernel, dim3(8, batch), 512, 0, queries, records, rotations, weights, batch);
+    return submit(encode_index_queries_16_kernel, dim3(2, batch), 512, 0, queries, records, rotations, weights, batch);
 }
 extern "C" int select_index_history(const uint64_t* records, const float* queries, const float* weights, float* scores, int* candidates, int* selected, int batch, int ratio, int source, int write_candidates, int extent) {
     int blocks = (extent / ratio + 7) / 8;
