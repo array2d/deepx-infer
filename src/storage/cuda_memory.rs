@@ -159,6 +159,21 @@ pub(crate) fn synchronize() -> Result<()> {
     check(unsafe { cudaStreamSynchronize(ptr::null_mut()) })
 }
 
+pub(super) unsafe fn copy_device(
+    destination: *mut u8,
+    source: *const u8,
+    bytes: usize,
+) -> Result<()> {
+    check(unsafe {
+        cudaMemcpy(
+            destination.cast(),
+            source.cast(),
+            bytes,
+            Transfer::DeviceToDevice,
+        )
+    })
+}
+
 pub(crate) fn copy_shard(
     destination: &super::DeviceMapping,
     offset: usize,
@@ -167,14 +182,13 @@ pub(crate) fn copy_shard(
     let mut cursor = offset;
     for &(address, bytes) in source {
         assert!(cursor + bytes <= destination.bytes());
-        check(unsafe {
-            cudaMemcpy(
-                destination.address().cast::<u8>().add(cursor).cast(),
-                address.cast(),
+        unsafe {
+            copy_device(
+                destination.address().cast::<u8>().add(cursor),
+                address,
                 bytes,
-                Transfer::DeviceToDevice,
-            )
-        })?;
+            )?
+        };
         cursor += bytes;
     }
     synchronize()
@@ -308,7 +322,7 @@ impl<T> Drop for DeviceBuffer<T> {
 }
 
 #[track_caller]
-unsafe fn read_device(
+pub(super) unsafe fn read_device(
     source: *const u8,
     pitch: usize,
     destination: &mut [u8],

@@ -162,7 +162,6 @@ impl DeviceMapping {
         self.bytes() / 4
     }
 
-    #[cfg(test)]
     pub(super) fn device(&self) -> i32 {
         self.0.device
     }

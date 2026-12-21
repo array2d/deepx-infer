@@ -1,3 +1,5 @@
+mod transfer;
+
 use super::{
     CacheActivity, CacheDevices, CacheReservation, DeviceHistory, HistoryTable, Layout, PAGE_ROWS,
     Restoration, SessionLock, Store,
