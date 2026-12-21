@@ -24,6 +24,7 @@ struct Shard {
 
 pub(super) enum VocabularyOutput<'a> {
     Greedy(&'a mut DeviceBuffer<u32>),
+    Sampling,
     Draft(&'a [DeviceMapping]),
 }
 
@@ -102,7 +103,7 @@ impl ParallelVocabulary {
         let elements = scored * WIDTH;
         let stride = match target {
             VocabularyOutput::Greedy(_) => ROWS,
-            VocabularyOutput::Draft(_) => VOCABULARY,
+            VocabularyOutput::Sampling | VocabularyOutput::Draft(_) => VOCABULARY,
         };
         ensure!(
             source.size >= elements && output.size >= scored * stride,
@@ -115,15 +116,13 @@ impl ParallelVocabulary {
                 let shard = &self.shards[rank - 1];
                 cuda_memory::select(shard.device)?;
                 recording.resume(fork);
-                let (input, logits) = match target {
-                    VocabularyOutput::Greedy(_) => {
-                        let input = shard.workspace.address();
-                        (input, input.wrapping_add(elements))
-                    }
-                    VocabularyOutput::Draft(inputs) => (
-                        inputs[rank - 1].address(),
-                        output.address.wrapping_add(rank * ROWS),
-                    ),
+                let input = match target {
+                    VocabularyOutput::Draft(inputs) => inputs[rank - 1].address(),
+                    _ => shard.workspace.address(),
+                };
+                let logits = match target {
+                    VocabularyOutput::Greedy(_) => input.wrapping_add(elements),
+                    _ => output.address.wrapping_add(rank * ROWS),
                 };
                 check(unsafe {
                     distribute_vocabulary_input(source.address, input, elements.try_into()?)
@@ -186,6 +185,7 @@ mod tests {
         let mut parallel = ParallelVocabulary::new(devices, &weight)?;
         let mut work = Workspace::new(64 * ROWS)?;
         let full = DeviceBuffer::new(64 * VOCABULARY)?;
+        let mut sampled = DeviceBuffer::new(64 * VOCABULARY)?;
         let mut draft = DeviceBuffer::new(64 * VOCABULARY)?;
         let inputs = parallel.draft_inputs(64)?;
         let mut proposals = DeviceBuffer::mapped(64)?;
@@ -208,6 +208,14 @@ mod tests {
                     &mut work.output,
                     scored,
                     VocabularyOutput::Greedy(&mut tokens),
+                )?;
+                parallel.project(
+                    recording,
+                    &weight,
+                    &work.input,
+                    &mut sampled,
+                    scored,
+                    VocabularyOutput::Sampling,
                 )?;
                 parallel.project(
                     recording,
@@ -237,6 +245,19 @@ mod tests {
                 }
                 work.input.upload(0, &input)?;
                 graph.launch()?;
+                let bits = |buffer: &DeviceBuffer| -> Result<Vec<f32>> {
+                    buffer.download(scored * VOCABULARY)
+                };
+                let reference_scores = bits(&full)?;
+                for output in [&sampled, &draft] {
+                    let values = bits(output)?;
+                    assert!(
+                        values
+                            .iter()
+                            .zip(&reference_scores)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                    );
+                }
                 let selected = tokens.host_mut(scored)?;
                 assert_eq!(selected, reference.host_mut(scored)?);
                 assert_eq!(selected, proposals.host_mut(scored)?);

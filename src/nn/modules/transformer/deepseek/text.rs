@@ -239,14 +239,18 @@ impl Decoder {
             measure!("head");
             self.streams
                 .prepare_input(recording, &mut work.input, 2 * LAYERS)?;
-            if greedy && let Some(vocabulary) = &self.vocabulary {
+            if let Some(vocabulary) = &self.vocabulary {
                 return vocabulary.project(
                     recording,
                     self.projections.vocabulary_weight(),
                     &work.input,
                     &mut work.output,
                     scored,
-                    VocabularyOutput::Greedy(&mut self.tokens),
+                    if greedy {
+                        VocabularyOutput::Greedy(&mut self.tokens)
+                    } else {
+                        VocabularyOutput::Sampling
+                    },
                 );
             }
             let output = &mut work.output;
@@ -323,21 +327,22 @@ impl TransformerDecoder for Decoder {
         let scored = self.streams.begin(store, weights, blocks)?;
         let greedy = scored > 0 && greedy_batch(blocks);
         let extent = batch * 5 * WIDTH;
-        if greedy {
-            if scored > self.tokens.size {
-                self.graphs.clear();
-                self.tokens = DeviceBuffer::mapped(scored)?;
-                if let Some(vocabulary) = &mut self.vocabulary {
-                    vocabulary.reserve(scored)?;
-                }
+        if scored > self.tokens.size {
+            self.graphs.clear();
+            self.tokens = DeviceBuffer::mapped(scored)?;
+            if let Some(vocabulary) = &mut self.vocabulary {
+                vocabulary.reserve(scored)?;
             }
-            work.reserve(extent, extent.max(scored * self.primary_vocabulary_rows()))?;
+        }
+        let rows = if greedy {
+            self.primary_vocabulary_rows()
         } else {
             if scored != 0 && self.sampling.is_none() {
                 self.sampling = Some(DeviceSampling::new(VOCABULARY)?);
             }
-            work.reserve(extent, extent.max(scored * VOCABULARY))?;
-        }
+            VOCABULARY
+        };
+        work.reserve(extent, extent.max(scored * rows))?;
         let elements = batch * 6144;
         let length = elements * engram::LAYERS.len();
         if self.inputs.size < length {

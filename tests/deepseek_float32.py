@@ -18,48 +18,46 @@ def compare_vocabulary(baseline, library, devices):
         with torch.cuda.device(device):
             assert torch.cuda.can_device_access_peer(device, 0)
             assert runtime.cudaDeviceEnablePeerAccess(0, 0) == 0
-    libraries = baseline, library
-    full = [kernel(source, "project_vocabulary", 3, 1) for source in libraries]
-    partition = [kernel(source, "project_vocabulary_partition", 3, 2) for source in libraries]
-    distribute = [kernel(source, "distribute_vocabulary_input", 2, 1) for source in libraries]
+    full = kernel(baseline, "project_vocabulary", 3, 1)
+    partition = kernel(library, "project_vocabulary_partition", 3, 2)
+    distribute = kernel(library, "distribute_vocabulary_input", 2, 1)
     rows = 129280
     columns = 5120
     weight = torch.randn(rows, columns, device="cuda")
     shards = [shard.to(rank % devices) for rank, shard in enumerate(weight.chunk(8))]
     for device in range(devices):
         torch.cuda.synchronize(device)
-    for batch in (*range(1, 34), 40, 65, 96, 160):
+    for batch in (*range(1, 34), 40, 48, 63, 64, 65, 96, 160):
         vector = torch.randn(batch, columns, device="cuda")
-        inputs = [[vector] + [torch.empty_like(vector, device=shard.device) for shard in shards[1:]]
-                  for _ in libraries]
-        buffers = torch.full((5, batch + 2, rows), torch.nan, device="cuda")
-        reference, current, previous, draft, greedy = buffers[:, 1:-1]
+        inputs = [vector] + [torch.empty_like(vector, device=shard.device) for shard in shards[1:]]
+        buffers = torch.full((3, batch + 2, rows), torch.nan, device="cuda")
+        reference, sampled, greedy = buffers[:, 1:-1]
 
         def build(index, graph):
-            output = (previous, draft)[index]
-            for rank, (shard, local) in enumerate(zip(shards, inputs[index])):
-                with torch.cuda.device(shard.device), recording(libraries[index], graph):
+            if index == 0:
+                with recording(baseline, graph):
+                    full(weight, vector, reference, batch)
+                return
+            for rank, (shard, local) in enumerate(zip(shards, inputs)):
+                with torch.cuda.device(shard.device), recording(library, graph):
                     if rank:
-                        distribute[index](vector, local, vector.numel())
-                    partition[index](shard, local, output[:, rank * len(shard):], batch, rows)
+                        distribute(vector, local, vector.numel())
+                    partition(shard, local, sampled[:, rank * len(shard):], batch, rows)
 
         with paired_replay(build) as (graphs, (before, after)):
             for turn in range(2):
                 vector.normal_()
                 buffers.fill_(torch.nan)
-                full[0](weight, vector, reference, batch)
-                full[1](weight, vector, current, batch)
                 for replay in graphs:
                     replay()
                 for shard, compact in zip(weight.chunk(8), greedy.view(8, batch, -1)):
-                    partition[1](shard, vector, compact, batch, len(shard))
+                    partition(shard, vector, compact, batch, len(shard))
                 assert buffers[:, [0, -1]].isnan().all() and buffers[:, 1:-1].isfinite().all()
                 expected = reference.view(torch.int32)
-                for result, name in ((current, "full"), (previous, "baseline"), (draft, "draft")):
-                    assert torch.equal(expected, result.view(torch.int32)), (batch, turn, name)
+                assert torch.equal(expected, sampled.view(torch.int32)), (batch, turn, "sampling")
                 compact = greedy.view(8, batch, -1).transpose(0, 1)
                 assert torch.equal(expected.view(batch, 8, -1), compact.view(torch.int32)), (batch, turn, "greedy")
-        print(json.dumps(dict(matrix="partitioned_vocabulary", devices=devices, rows=batch, baseline_ms=before,
+        print(json.dumps(dict(matrix="sampling_vocabulary", devices=devices, rows=batch, baseline_ms=before,
                               candidate_ms=after, speedup=before / after)), flush=True)
 
 
