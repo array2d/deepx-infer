@@ -145,6 +145,12 @@ mod tests {
                         reference.draw(&mut scores)?
                     );
                 }
+                scores.fill(0.);
+                logits.upload(0, &scores)?;
+                assert_eq!(
+                    device.draw(&mut sampler, &mut logits, 0)?,
+                    reference.draw(&mut scores)?
+                );
             }
             scores[3] = f32::NAN;
             logits.upload(0, &scores)?;

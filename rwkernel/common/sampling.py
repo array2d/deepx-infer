@@ -99,14 +99,17 @@ sampling_headers = """
 
 sampling_launches = """
 extern "C" int sampling_storage(int vocabulary, size_t* bytes) {
-    size_t sorting = 0, scan = 0;
     uint64_t* keys = nullptr;
     double* weights = nullptr;
-    auto status = cub::DeviceRadixSort::SortKeysDescending(nullptr, sorting, keys, keys, vocabulary);
+    auto status = cub::DeviceScan::InclusiveSum(nullptr, *bytes, weights, weights, vocabulary);
     if (status) return status;
-    status = cub::DeviceScan::InclusiveSum(nullptr, scan, weights, weights, vocabulary);
-    *bytes = std::max(sorting, scan);
-    return status;
+    for (int first_bit : {0, 32}) {
+        size_t sorting = 0;
+        status = cub::DeviceRadixSort::SortKeysDescending(nullptr, sorting, keys, keys, vocabulary, first_bit, 64);
+        if (status) return status;
+        *bytes = std::max(sorting, *bytes);
+    }
+    return cudaSuccess;
 }
 
 extern "C" int sample_token(float* logits, int vocabulary, const uint32_t* occurrences, int distinct,
@@ -118,7 +121,7 @@ extern "C" int sample_token(float* logits, int vocabulary, const uint32_t* occur
     }
     order_tokens_kernel<<<(count + 255) / 256, 256>>>(allowed, keys, logits, constrained, count, vocabulary);
     size_t sorting = bytes;
-    auto status = cub::DeviceRadixSort::SortKeysDescending(storage, sorting, keys, sorted, count);
+    auto status = cub::DeviceRadixSort::SortKeysDescending(storage, sorting, keys, sorted, count, constrained ? 0 : 32, 64);
     if (status) return status;
     token_weights_kernel<<<(limit + 255) / 256, 256>>>(sorted, logits, cumulative, limit, cutoff, temperature, vocabulary);
     status = cub::DeviceScan::InclusiveSum(storage, bytes, cumulative, cumulative, limit);
