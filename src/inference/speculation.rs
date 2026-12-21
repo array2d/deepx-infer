@@ -17,6 +17,7 @@ enum Source {
 
 #[derive(Default)]
 pub(super) struct Verification {
+    indexes: [SuffixIndex; 2],
     input: [u32; PROPOSAL_LIMIT + 1],
     source: Source,
     scores: usize,
@@ -83,6 +84,7 @@ impl Prompt {
         if allowance > known.len() {
             let limit = allowance - 1;
             let (draft, from_session) = propose(
+                &mut verification.indexes,
                 &self.history,
                 self.session.prior_tokens(),
                 self.configuration.matching_tokens,
@@ -288,7 +290,52 @@ fn prefill_demand(
     (pending - usize::from(reserve_anchor)).min(configuration.prefill_chunk)
 }
 
+#[derive(Default)]
+struct SuffixIndex {
+    latest: Vec<u32>,
+    previous: Vec<u32>,
+}
+
+impl SuffixIndex {
+    fn find(&mut self, tokens: &[u32], suffix: &[u32]) -> Option<usize> {
+        let length = suffix.len();
+        const RECENT: usize = 128;
+        let windows = tokens.len().saturating_sub(length + RECENT);
+        if let Some(start) = tokens[windows..]
+            .windows(length + 1)
+            .rposition(|row| row.starts_with(suffix))
+        {
+            return Some(windows + start + length);
+        }
+        if windows == 0 {
+            return None;
+        }
+        let bucket = |row: &[u32]| {
+            let key = row[0] ^ row[length / 2].rotate_left(11) ^ row[length - 1].rotate_left(22);
+            (key.wrapping_mul(0x9e37_79b9) >> 16) as usize
+        };
+        self.latest.resize(1 << 16, 0);
+        self.previous
+            .reserve_exact(windows.next_power_of_two() - self.previous.len());
+        for start in self.previous.len()..windows {
+            let head = &mut self.latest[bucket(&tokens[start..])];
+            self.previous
+                .push(std::mem::replace(head, u32::try_from(start + 1).unwrap()));
+        }
+        let mut cursor = self.latest[bucket(suffix)];
+        while cursor != 0 {
+            let start = cursor as usize - 1;
+            if tokens[start..].starts_with(suffix) {
+                return Some(start + length);
+            }
+            cursor = self.previous[start];
+        }
+        None
+    }
+}
+
 fn propose<'a>(
+    indexes: &mut [SuffixIndex; 2],
     history: &'a [u32],
     prior: &'a [u32],
     matching: usize,
@@ -307,12 +354,9 @@ fn propose<'a>(
         return (&[], false);
     };
     let suffix = &history[start..];
-    for (tokens, from_session) in [(history, false), (prior, true)] {
-        if let Some(index) = tokens
-            .windows(matching + 1)
-            .rposition(|window| window.starts_with(suffix))
-        {
-            let next = index + matching;
+    for (index, (tokens, from_session)) in indexes.iter_mut().zip([(history, false), (prior, true)])
+    {
+        if let Some(next) = index.find(tokens, suffix) {
             return (&tokens[next..tokens.len().min(next + limit)], from_session);
         }
     }
@@ -428,25 +472,50 @@ mod tests {
     }
 
     #[test]
-    fn suffix_can_reuse_a_divergent_session() {
-        assert_eq!(
-            propose(&[1, 2, 3], &[7, 2, 3, 4, 5, 2, 3], 2, 2),
-            (&[4, 5][..], true)
-        );
-        assert_eq!(propose(&[2, 3], &[7, 2, 3], 2, 2), (&[][..], false));
+    fn indexed_suffix_matches_the_latest_verified_occurrence() {
+        let tokens: Vec<_> = (0..2048u32).map(|i| i * i % 431).collect();
+        for length in [1, 2, 3, 5, 128] {
+            let mut index = SuffixIndex::default();
+            for end in (length..=tokens.len()).step_by(3) {
+                let history = &tokens[..end];
+                let suffix = &history[end - length..];
+                let expected = history
+                    .windows(length + 1)
+                    .rposition(|window| window.starts_with(suffix))
+                    .map(|start| start + length);
+                assert_eq!(index.find(history, suffix), expected);
+            }
+        }
+        let tokens: Vec<_> = [91, 92, 93, 94, 95, 91, 96, 93, 97, 95]
+            .into_iter()
+            .chain([0; 129])
+            .collect();
+        let mut index = SuffixIndex::default();
+        assert_eq!(index.find(&tokens, &tokens[..5]), Some(5));
+        assert_eq!(index.find(&tokens, &tokens[5..10]), Some(10));
     }
 
     #[test]
-    fn candidates_are_bounded_by_verified_history() {
-        assert_eq!(
-            propose(&[1, 2, 3], &[1, 2, 3, 4, 5, 6], 2, 2),
-            (&[4, 5][..], true)
-        );
-        assert_eq!(
-            propose(&[1, 2, 3, 4, 1, 2], &[], 2, 3),
-            (&[3, 4, 1][..], false)
-        );
-        assert_eq!(propose(&[1, 2], &[1, 3], 2, 5), (&[][..], false));
-        assert!(propose(&[1, 1, 1], &[], 1, 0).0.is_empty());
+    fn proposals_prefer_verified_history_and_stop_at_its_end() {
+        for (history, prior, matching, limit, expected, session) in [
+            (
+                &[1, 2, 3][..],
+                &[7, 2, 3, 4, 5, 2, 3][..],
+                2,
+                2,
+                &[4, 5][..],
+                true,
+            ),
+            (&[2, 3], &[7, 2, 3], 2, 2, &[], false),
+            (&[1, 2, 3], &[1, 2, 3, 4, 5, 6], 2, 2, &[4, 5], true),
+            (&[1, 2, 3, 4, 1, 2], &[1, 2, 5], 2, 3, &[3, 4, 1], false),
+            (&[1, 2], &[1, 3], 2, 5, &[], false),
+            (&[1, 1, 1], &[], 1, 0, &[], false),
+        ] {
+            assert_eq!(
+                propose(&mut Default::default(), history, prior, matching, limit),
+                (expected, session)
+            );
+        }
     }
 }
