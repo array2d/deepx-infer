@@ -306,6 +306,92 @@ fn verify(sessions: &mut [Session], peers: &[i32]) -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires a CUDA device"]
+fn prefill_pair_projection_matches_across_page_boundaries() -> Result<()> {
+    use crate::nn::modules::transformer::deepseek::experts::WIDTH as CHANNELS;
+    use crate::rwkernel::{KernelPlan, normalize_compressed_projection, project_pair};
+    KernelPlan::bind("deepseek_v41", 0)?;
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    const LENGTH: usize = 3 * PAGE_ROWS + 18;
+    let upload = |values: Vec<f32>| -> Result<DeviceBuffer> {
+        let mut buffer = DeviceBuffer::new(values.len())?;
+        buffer.upload(0, &values)?;
+        Ok(buffer)
+    };
+    let inputs = upload((0..LENGTH * CHANNELS).map(|i| signal(1, i) / 64.).collect())?;
+    let weights = upload((0..WIDTH * CHANNELS).map(|i| signal(2, i) / 64.).collect())?;
+    let gates = upload(
+        (0..WIDTH * CHANNELS)
+            .map(|i| signal(3, i) / 4096.)
+            .collect(),
+    )?;
+    let gain = upload(vec![1.; WIDTH])?;
+    let output = DeviceBuffer::<f32>::new(LENGTH * WIDTH)?;
+    let mut pairs = DeviceBuffer::new(LENGTH)?;
+    let mut records = DeviceBuffer::new(2 * LENGTH)?;
+    let mut reference = None;
+    for chunk in [1, 32, 64, PAGE_ROWS] {
+        let mut session = Session::start(
+            &mut store,
+            "projection",
+            &[3],
+            LENGTH,
+            Layout::DEEPSEEK_INDEXED,
+            false,
+        )?;
+        while session.position() < LENGTH {
+            let start = session.position();
+            let count = (LENGTH - start).min(if start == 0 { 1 } else { chunk });
+            let end = start + count;
+            let table = session.attention_table(end, &[])?;
+            pairs.upload(
+                0,
+                &(start..end)
+                    .map(|i| session.pair_address(i))
+                    .collect::<Vec<_>>(),
+            )?;
+            records.upload(
+                0,
+                &(start..end)
+                    .flat_map(|i| [table, i as u64])
+                    .collect::<Vec<_>>(),
+            )?;
+            unsafe {
+                check(project_pair(
+                    inputs.address.add(start * CHANNELS),
+                    weights.address,
+                    gates.address,
+                    pairs.address,
+                    records.address,
+                    count as i32,
+                    2,
+                ))?;
+                check(normalize_compressed_projection(
+                    pairs.address,
+                    records.address,
+                    gain.address,
+                    output.address.add(start * WIDTH),
+                    count as i32,
+                    2,
+                ))?;
+            }
+            session.advance_device(&[3; PAGE_ROWS][..count]);
+        }
+        let values = output.download(output.size)?;
+        assert!(values.iter().all(|v| v.is_finite()));
+        assert_ne!(values[WIDTH..2 * WIDTH], values[3 * WIDTH..4 * WIDTH]);
+        let bits = bytemuck::cast_slice::<_, u32>(&values);
+        assert!(
+            bits == reference.get_or_insert_with(|| bits.to_vec()),
+            "chunk {chunk}"
+        );
+        println!("prefill paired projections matched rows={LENGTH} chunk={chunk}");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires nine GiB each of free device memory and KVSpace storage"]
 fn million_token_page_addresses_across_processes() -> Result<()> {
     verify_processes(&[0])
@@ -492,12 +578,10 @@ fn verify_processes(devices: &[i32]) -> Result<()> {
         );
         let reader = &readers[0];
         let mut paired = [0.; PAIRED_WIDTH];
-        reader
-            .paired
-            .as_ref()
-            .unwrap()
-            .0
-            .download_into(62 * PAIRED_WIDTH, &mut paired)?;
+        let pairs = reader.paired.as_ref().unwrap();
+        pairs
+            .rows
+            .download_into(pairs.offset(CONTEXT - 2), &mut paired)?;
         assert_eq!(paired, [1.; PAIRED_WIDTH]);
         for (_, start, count) in window(reader.position()) {
             let restored = download_layers(
@@ -558,12 +642,10 @@ fn verify_processes(devices: &[i32]) -> Result<()> {
             ]),
         )?;
     }
-    writer
-        .paired
-        .as_mut()
-        .unwrap()
-        .0
-        .upload(62 * PAIRED_WIDTH, &[1.; PAIRED_WIDTH])?;
+    let pairs = writer.paired.as_mut().unwrap();
+    pairs
+        .rows
+        .upload(pairs.offset(CONTEXT - 2), &[1.; PAIRED_WIDTH])?;
     {
         let _scope = cuda_memory::Readback::RejectInference.enter();
         writer.publish_completed(&mut store)?;

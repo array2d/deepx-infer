@@ -145,9 +145,15 @@ fn stage(
     configuration.maximum_context_tokens = engine.plan.context;
     configuration.matching_tokens = engine.plan.context;
     configuration.maximum_new_tokens = output;
-    configuration.maximum_batch_tokens = 32;
-    configuration.prefill_chunk = 32;
-    configuration.prefill_rows = 32;
+    let prefill_rows = std::env::var("DEEPX_INFER_BENCHMARK_PREFILL_ROWS")
+        .map_or(Ok(32), |value| value.parse::<usize>())?;
+    ensure!(
+        matches!(prefill_rows, 32 | 64 | 128),
+        "invalid prefill rows"
+    );
+    configuration.maximum_batch_tokens = prefill_rows;
+    configuration.prefill_chunk = prefill_rows;
+    configuration.prefill_rows = prefill_rows;
     configuration.speculative_tokens = 0;
     configuration.reuse_prompt = false;
     let shared = prefix == "shared";
@@ -192,7 +198,7 @@ fn stage(
         let started = Instant::now();
         let mut seed = engine.prepare_tokens(root, &inputs[0], configuration.clone(), started)?;
         while seed.session.position() < cached {
-            seed.configuration.prefill_chunk = (cached - seed.session.position()).min(32);
+            seed.configuration.prefill_chunk = (cached - seed.session.position()).min(prefill_rows);
             engine.step(std::slice::from_mut(&mut seed))?;
         }
         ensure!(
@@ -201,8 +207,9 @@ fn stage(
         );
         seed.session.commit(engine.store.storage())?;
         println!(
-            "context-prefix tokens={cached} seconds={:.6}",
-            started.elapsed().as_secs_f64()
+            "context-prefix tokens={cached} seconds={:.6} rows={prefill_rows} steps={}",
+            started.elapsed().as_secs_f64(),
+            cached.div_ceil(prefill_rows)
         );
         configuration.reuse_prompt = true;
     }
@@ -215,10 +222,15 @@ fn stage(
         let mut reference = None;
         let mut plans: Vec<_> = widths
             .iter()
-            .map(|&width| ("batch", width, 32, 32 / batch))
+            .map(|&width| ("batch", width, prefill_rows, prefill_rows / batch))
             .collect();
         if calibrated {
-            plans.push(("calibrated", *widths.last().unwrap(), 32, 32 / batch));
+            plans.push((
+                "calibrated",
+                *widths.last().unwrap(),
+                prefill_rows,
+                prefill_rows / batch,
+            ));
         }
         if scheduling && batch == 32 {
             for (rows, chunk) in [(32, 1), (32, 4), (32, 8), (64, 2), (128, 4), (256, 8)] {

@@ -28,7 +28,7 @@ def output_limit(value):
     return output
 
 
-def measurements(log, length, batches, widths, output_tokens=16, prefix="shared", evidence=None):
+def measurements(log, length, batches, widths, output_tokens=16, prefix="shared", evidence=None, prefill_rows=32):
     rows = []
     profiles = []
     passed = 0
@@ -49,7 +49,7 @@ def measurements(log, length, batches, widths, output_tokens=16, prefix="shared"
         assert row["prompt_tokens"] == length and row["prefix"] == prefix
         assert row["cached"] == (max(0, length - 128) if prefix == "shared" else 0)
         assert row["readback"] == "RejectInference" and row["decoding"] == "greedy" and row["workload"] == "context"
-        assert row["decode_budget"] == max(32, batch * 2) and row["prefill_chunk"] == 32 // batch
+        assert row["decode_budget"] == max(32, batch * 2) and row["prefill_chunk"] == prefill_rows // batch
         assert row["output_limit"] == output_tokens and row["request_capacity"] == length + output_tokens
         assert row["request_capacity"] <= row["context_capacity"] == layout.context_tokens
         counts, stopped, digests = row["output_tokens"], row["stopped"], row["output_sha256"]
@@ -190,7 +190,7 @@ def scheduling_results(log, stage, scheduling, calibration):
 
 
 def run(directory, calibration, batches, widths, output_tokens=16, prefix="shared",
-        scheduling=False, draft_calibration=None, head_plan=None):
+        scheduling=False, draft_calibration=None, head_plan=None, prefill_rows=32):
     output_limit(output_tokens)
     assert prefix in ("shared", "independent")
     assert not scheduling or 32 in batches
@@ -213,6 +213,7 @@ def run(directory, calibration, batches, widths, output_tokens=16, prefix="share
             environment = dict(os.environ, DEEPX_INFER_BENCHMARK_PROMPT_TOKENS=str(length),
                                DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS=str(output_tokens),
                                DEEPX_INFER_BENCHMARK_PREFIX=prefix,
+                               DEEPX_INFER_BENCHMARK_PREFILL_ROWS=str(prefill_rows),
                                DEEPX_INFER_BENCHMARK_BATCHES=",".join(map(str, batches)),
                                DEEPX_INFER_BENCHMARK_DRAFT_WIDTHS=",".join(map(str, widths)))
             environment.pop("DEEPX_INFER_BENCHMARK_SCHEDULE", None)
@@ -235,7 +236,7 @@ def run(directory, calibration, batches, widths, output_tokens=16, prefix="share
         if head_plan:
             plan = json.loads(log.with_suffix(".json").read_text())
             assert plan["/execution/graphs/attention/history/heads_per_block_by_batch"] == list(map(int, groups.split(",")))
-        rates = measurements(log, length, batches, widths, output_tokens, prefix, evidence)
+        rates = measurements(log, length, batches, widths, output_tokens, prefix, evidence, prefill_rows)
         if scheduling or previous is not None:
             scheduling_results(log, evidence["stages"][-1], scheduling, previous)
         return rates
@@ -259,8 +260,9 @@ if __name__ == "__main__":
     parser.add_argument("--scheduling", action="store_true")
     parser.add_argument("--draft-calibration", type=Path)
     parser.add_argument("--head-plan", type=Path)
+    parser.add_argument("--prefill-rows", choices=(32, 64, 128), default=32, type=int)
     arguments = parser.parse_args()
     if not run(arguments.directory, histogram(arguments.calibration) if arguments.calibration else None,
                arguments.batches, arguments.draft_widths, arguments.output_tokens, arguments.prefix,
-               arguments.scheduling, arguments.draft_calibration, arguments.head_plan):
+               arguments.scheduling, arguments.draft_calibration, arguments.head_plan, arguments.prefill_rows):
         raise SystemExit(1)

@@ -59,7 +59,8 @@ class ContextDecode(TestCase):
     def test_short_run_ignores_stale_long_output_environment(self):
         environment = dict(DEEPX_INFER_BENCHMARK_STORE="model", DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS="393216",
                            DEEPX_INFER_BENCHMARK_PREFIX="independent", DEEPX_INFER_PROJECTION_STORE="",
-                           DEEPX_INFER_BENCHMARK_SCHEDULE="1", DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION="stale")
+                           DEEPX_INFER_BENCHMARK_SCHEDULE="1", DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION="stale",
+                           DEEPX_INFER_BENCHMARK_PREFILL_ROWS="128")
         with TemporaryDirectory() as directory, patch.dict(os.environ, environment), redirect_stdout(StringIO()) as events, \
                 patch("context_decode.subprocess.run") as command, \
                 patch("context_decode.measurements", return_value={(1, 0): 100}):
@@ -73,6 +74,7 @@ class ContextDecode(TestCase):
         for stage in stages:
             self.assertEqual(stage["DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS"], "16")
             self.assertEqual(stage["DEEPX_INFER_BENCHMARK_PREFIX"], "shared")
+            self.assertEqual(stage["DEEPX_INFER_BENCHMARK_PREFILL_ROWS"], "32")
             self.assertNotIn("DEEPX_INFER_BENCHMARK_SCHEDULE", stage)
             self.assertNotIn("DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION", stage)
 
@@ -93,12 +95,13 @@ class ContextDecode(TestCase):
             plan = Path(directory) / "heads.txt"
             plan.write_text(",".join(map(str, groups)))
             logs = Path(directory) / "logs"
-            self.assertTrue(run(logs, b"calibration", [1], [0], head_plan=plan))
+            self.assertTrue(run(logs, b"calibration", [1], [0], head_plan=plan, prefill_rows=128))
             for length, configure, measure in zip(lengths, command.call_args_list[::2], command.call_args_list[1::2], strict=True):
                 private = str(logs / f"{length}.log")
                 self.assertEqual(configure.args[0][1:], ["configure", private,
                                  "/inference/device/attention/history/heads_per_block_by_batch", plan.read_text()])
                 self.assertEqual(measure.kwargs["env"]["DEEPX_INFER_PROJECTION_STORE"], private)
+                self.assertEqual(measure.kwargs["env"]["DEEPX_INFER_BENCHMARK_PREFILL_ROWS"], "128")
             groups[0] = 8
             with self.assertRaises(AssertionError):
                 run(Path(directory) / "drift", b"calibration", [1], [0], head_plan=plan)
@@ -142,13 +145,25 @@ class ContextDecode(TestCase):
                 rows.append(row)
         return rows
 
-    def measure(self, rows, evidence=None):
+    def measure(self, rows, evidence=None, prefill_rows=32):
         with TemporaryDirectory() as directory:
             log = Path(directory) / "stage.log"
             lines = ["context-profile " + "c" * 64]
             lines.extend("batch-throughput " + json.dumps(row) for row in rows)
             log.write_text("\n".join(lines + ["test result: ok. 1 passed; 0 failed;"]))
-            return measurements(log, rows[0]["prompt_tokens"], [1], [0, 5], rows[0]["output_limit"], rows[0]["prefix"], evidence)
+            return measurements(log, rows[0]["prompt_tokens"], [1], [0, 5], rows[0]["output_limit"], rows[0]["prefix"], evidence, prefill_rows)
+
+    def test_larger_prefill_preserves_the_decode_budget(self):
+        rows = self.trials()
+        for size in (64, 128):
+            for row in rows:
+                row["prefill_chunk"] = size
+            self.measure(rows, prefill_rows=size)
+            with self.assertRaises(AssertionError):
+                self.measure(rows)
+        rows[0]["decode_budget"] = 128
+        with self.assertRaises(AssertionError):
+            self.measure(rows, prefill_rows=128)
 
     def test_calibration_uses_only_three_checked_trials_on_one_profile(self):
         evidence = dict(stages=[])

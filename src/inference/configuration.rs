@@ -3,7 +3,7 @@ use crate::{
     nn::modules::transformer::Architecture,
     storage::{
         Store, cuda_memory,
-        session::{Layout, Restoration, Session},
+        session::{Layout, PAGE_ROWS, Restoration, Session},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -514,7 +514,7 @@ impl Configuration {
                 && self.maximum_batch_tokens >= self.maximum_requests
                 && self.prefill_rows > 0
                 && self.decode_rows >= self.maximum_requests
-                && (1..=32).contains(&self.prefill_chunk)
+                && (1..=PAGE_ROWS).contains(&self.prefill_chunk)
                 && self.speculative_tokens <= PROPOSAL_LIMIT
                 && self.matching_tokens > 0,
             "invalid batch or speculation limits"
@@ -666,12 +666,12 @@ mod tests {
         let budget = CacheBudget {
             layout,
             granularity,
-            bytes: [4 * page + 64 * paired; 8],
+            bytes: [4 * page + 130 * paired; 8],
         };
         let small = budget.reservation(3, [])?.1;
         let large = budget.reservation(512, [])?.1;
         assert_eq!(small[0], page + 4 * paired);
-        assert_eq!(budget.reservation(129, [])?.1[0], 2 * page + 64 * paired);
+        assert_eq!(budget.reservation(129, [])?.1[0], 2 * page + 130 * paired);
         assert_eq!(large[0], budget.bytes[0]);
         assert_eq!(budget.reservation(1024, [])?.1, large);
         assert!(!budget.can_admit([small].into_iter(), large));
@@ -683,7 +683,7 @@ mod tests {
     fn indexed_reservation_rounds_each_mapping_separately() -> Result<()> {
         use crate::nn::modules::transformer::deepseek::index::{CONTEXT_TOKENS, TABLE_SIZE};
         let granularity = 2 * 1024 * 1024;
-        let metadata = 64 * 3072 * size_of::<f32>() + TABLE_SIZE * size_of::<u64>();
+        let metadata = 130 * 3072 * size_of::<f32>() + TABLE_SIZE * size_of::<u64>();
         let window = 2 * 3 * granularity;
         let limit = 80 * 18 * granularity + window + metadata;
         let budget = CacheBudget {
@@ -821,6 +821,13 @@ mod tests {
         let mut writer = InferenceStore::open(writer)?;
         let mut reader = InferenceStore::open(Store::open(directory.path())?)?;
         let bound = reader.repetition_penalty;
+        assert!(
+            writer
+                .set("/inference/batch/prefill_tokens", "129")
+                .is_err()
+        );
+        writer.set("/inference/batch/prefill_tokens", "128")?;
+        assert_eq!(writer.load()?.prefill_chunk, 128);
         assert!(writer.set("/inference/batch/prefill_rows", "0").is_err());
         writer.set("/inference/batch/prefill_rows", "12")?;
         assert!(writer.set("/inference/batch/decode_rows", "3").is_err());

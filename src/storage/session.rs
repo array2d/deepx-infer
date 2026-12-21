@@ -137,7 +137,18 @@ impl Layout {
 }
 
 fn paired_slots(rows: usize) -> usize {
-    rows.next_multiple_of(2).min(64)
+    rows.next_multiple_of(2).min(PAGE_ROWS + 2)
+}
+
+struct PairedRows {
+    rows: DeviceBuffer,
+    width: usize,
+}
+
+impl PairedRows {
+    fn offset(&self, position: usize) -> usize {
+        (position & !1) * self.width % self.rows.size
+    }
 }
 
 struct SessionLock {
@@ -210,7 +221,7 @@ pub struct Session {
     prior_tokens: Vec<u32>,
     speculative_start: usize,
     device_start: Option<usize>,
-    paired: Option<(DeviceBuffer, usize)>,
+    paired: Option<PairedRows>,
     indexed: Option<indexed::IndexedHistory>,
     lock: SessionLock,
     activity: CacheActivity,
@@ -317,14 +328,16 @@ impl Session {
                 paired_width: width,
                 ..
             } if width > 0 => {
-                let slots = paired_slots(resident);
-                let mut rows = DeviceBuffer::new(slots * width)?;
+                let mut pairs = PairedRows {
+                    rows: DeviceBuffer::new(paired_slots(resident) * width)?,
+                    width,
+                };
                 if position % 2 == 1 {
                     let values = store.array::<f32>(&format!("{}/state/unpaired", lock.cache))?;
                     ensure!(values.len() == width, "unpaired row width");
-                    rows.upload((position - 1) % slots * width, values)?;
+                    pairs.rows.upload(pairs.offset(position - 1), values)?;
                 }
-                Some((rows, width))
+                Some(pairs)
             }
             _ => None,
         };
@@ -368,8 +381,8 @@ impl Session {
 
     pub(crate) fn attention_table(&mut self, end: usize, peers: &[i32]) -> Result<u64> {
         ensure!(
-            end - self.position() <= 32,
-            "attention block exceeds 32 tokens"
+            end - self.position() <= PAGE_ROWS,
+            "attention block exceeds {PAGE_ROWS} tokens"
         );
         match &mut self.indexed {
             Some(indexed) => indexed.prepare(&mut self.history, end, peers)?,
@@ -379,9 +392,8 @@ impl Session {
     }
 
     pub(crate) fn pair_address(&self, position: usize) -> u64 {
-        let (rows, width) = self.paired.as_ref().unwrap();
-        rows.address
-            .wrapping_add((position & !1) * width % rows.size) as u64
+        let pairs = self.paired.as_ref().unwrap();
+        pairs.rows.address.wrapping_add(pairs.offset(position)) as u64
     }
 
     pub(crate) fn prior_tokens(&self) -> &[u32] {
@@ -474,16 +486,17 @@ impl Session {
         } else {
             self.flush_device_rows(store, self.position())?;
         }
-        if let Some((rows, width)) = &self.paired
+        if let Some(pairs) = &self.paired
             && self.position() % 2 == 1
         {
+            let width = pairs.width;
             let bytes = store.allocate_typed(
                 &format!("{}/state/unpaired", self.lock.cache),
                 width * size_of::<f32>(),
                 &format!("[{width}]float32"),
             )?;
-            rows.download_into(
-                (self.position() - 1) * width % rows.size,
+            pairs.rows.download_into(
+                pairs.offset(self.position() - 1),
                 bytemuck::cast_slice_mut(bytes),
             )?;
         }
@@ -715,7 +728,7 @@ mod tests {
             .paired
             .as_mut()
             .unwrap()
-            .0
+            .rows
             .upload(0, &[3., 4., 5., 6., 7.])?;
         for (position, &value) in draft.iter().enumerate() {
             request.history.upload(0, position, &[value as f32; 128])?;
@@ -725,7 +738,11 @@ mod tests {
         assert_eq!(request.commit(&mut store)?.written_rows, 3);
         let next = Session::start(&mut store, "draft", &[3, 4, 5, 9], 5, layout, true)?;
         let mut row = [0.; 1];
-        next.paired.as_ref().unwrap().0.download_into(2, &mut row)?;
+        next.paired
+            .as_ref()
+            .unwrap()
+            .rows
+            .download_into(2, &mut row)?;
         assert_eq!(row, [5.]);
         assert_eq!(next.prior_tokens(), [3, 4, 5]);
         Ok(())

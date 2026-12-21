@@ -5,7 +5,8 @@ mod batch;
 fn prepare(engine: &mut Engine, name: &str, length: usize, chunk: usize) -> Result<Prompt> {
     let mut configuration = engine.configuration()?;
     configuration.maximum_requests = 2;
-    configuration.maximum_batch_tokens = 32;
+    configuration.maximum_batch_tokens = chunk.max(32);
+    configuration.prefill_rows = configuration.maximum_batch_tokens;
     configuration.prefill_chunk = chunk;
     configuration.maximum_new_tokens = 16;
     configuration.maximum_context_tokens = engine.plan.context;
@@ -127,7 +128,7 @@ fn throughput() -> Result<()> {
     let mut references = [Vec::new(), Vec::new()];
     let mut mismatches = 0;
     for (length, reference) in [129usize, 496].into_iter().zip(&mut references) {
-        for chunk in [1, 4, 8, 16, 32] {
+        for chunk in [1, 4, 8, 16, 32, 64, 128] {
             for trial in 0..4 {
                 let result = measure(&mut engine, &names[0], length, chunk, trial, reference);
                 engine.release(&names[0])?;
@@ -220,7 +221,16 @@ fn indexed_context() -> Result<()> {
         "checkpoint differs from continuous execution"
     );
     let full = generate(4080, 32, false)?;
-    ensure!(generate(4080, 16, false)? == full, "4K chunk mismatch");
+    for chunk in [16, 64, 128] {
+        ensure!(
+            generate(4080, chunk, false)? == full,
+            "4K chunk {chunk} mismatch"
+        );
+    }
+    ensure!(
+        generate(4080, 128, true)? == full,
+        "4K odd checkpoint mismatch"
+    );
     Ok(())
 }
 

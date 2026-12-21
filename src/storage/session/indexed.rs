@@ -565,8 +565,8 @@ mod tests {
         }
         assert_eq!(bytes, limit * 5 / 2 * (COMPRESSED_ROW_BYTES + KEY_BYTES));
         let window: usize = request.history.pages.iter().map(DeviceMapping::bytes).sum();
-        let pairs = request.paired.as_ref().unwrap().0.size * 4;
-        assert_eq!((window, pairs), (10 * 1024 * 1024, 64 * 3072 * 4));
+        let pairs = request.paired.as_ref().unwrap().rows.size * 4;
+        assert_eq!((window, pairs), (10 * 1024 * 1024, 130 * 3072 * 4));
         let tables = request.history.addresses.size * size_of::<u64>();
         assert_eq!(
             LAYOUT.cache_bytes(limit, 1)[0],
@@ -576,6 +576,26 @@ mod tests {
             "full indexed history rows={limit} segment_bytes={bytes} window_bytes={window} pair_bytes={pairs}"
         );
         assert!(request.attention_table(limit + 1, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_preserves_the_pair_before_an_odd_start() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let mut request = Session::start(&mut store, "prefill", &[3], 4096, LAYOUT, false)?;
+        for start in 0..2 * (PAGE_ROWS + 2) {
+            let end = start + PAGE_ROWS;
+            request.attention_table(end, &[])?;
+            assert!(request.attention_table(end + 1, &[]).is_err());
+            let mut addresses = std::collections::BTreeSet::new();
+            for even in (start & !1..end).step_by(2) {
+                let pair = request.pair_address(even);
+                assert_eq!(pair, request.pair_address(even + 1));
+                assert!(addresses.insert(pair));
+            }
+            request.advance_device(&[3]);
+        }
         Ok(())
     }
 
@@ -610,7 +630,8 @@ mod tests {
                 .collect();
             page.upload_bytes(0, bytemuck::cast_slice(&rows))?;
         }
-        session.paired.as_mut().unwrap().0.upload(0, &[8.; 3072])?;
+        let pairs = session.paired.as_mut().unwrap();
+        pairs.rows.upload(pairs.offset(1024), &[8.; PAIRED_WIDTH])?;
         session.advance_device(&[7; 9]);
         session.accept(1025);
         session.commit(&mut store)?;
@@ -640,7 +661,12 @@ mod tests {
         release(&mut store, "original")?;
         let mut copy = Session::start(&mut store, "copy", &[7; 1026], 2050, LAYOUT, true)?;
         assert_eq!(copy.position(), 1025);
-        assert_eq!(copy.paired.as_ref().unwrap().0.download(3072)?, [8.; 3072]);
+        let pairs = copy.paired.as_ref().unwrap();
+        let mut restored = [0.; PAIRED_WIDTH];
+        pairs
+            .rows
+            .download_into(pairs.offset(1024), &mut restored)?;
+        assert_eq!(restored, [8.; PAIRED_WIDTH]);
         let table = copy.attention_table(1026, &[])?;
         assert_ne!(table, 0);
         for (piece, start, count) in window(1025) {
