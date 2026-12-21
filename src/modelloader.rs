@@ -1,5 +1,6 @@
 use crate::{
     catalog::{Catalog, map},
+    inference::configuration::Configuration,
     nn::modules::transformer::{Architecture, deepseek, dense_qwen, qwen4},
     storage::Store,
     weight::{Source, gguf, safe_tensors},
@@ -12,6 +13,33 @@ use std::{
     ffi::{CStr, CString, c_char},
     path::PathBuf,
 };
+
+pub(crate) const HIGH_EFFORT: u8 = 75;
+
+pub(crate) fn deepseek_defaults() -> Configuration {
+    Configuration {
+        temperature: 1.0,
+        top_p: 1.0,
+        reasoning_effort: HIGH_EFFORT,
+        maximum_new_tokens: 65_536,
+        prefill_chunk: 1,
+        model_name: "DeepSeek-V4.1-Flash".into(),
+        system_prompt: String::new(),
+        ..Configuration::default()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn benchmark_defaults(context: usize) -> Result<Configuration> {
+    use crate::inference::configuration::{Deployment, InferenceStore};
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    Deployment::default()
+        .limits(context as u64)?
+        .publish(&mut store)?;
+    Configuration::publish(&mut store, &Architecture::DeepSeekV41)?;
+    InferenceStore::open(store)?.load()
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "format", rename_all = "snake_case", deny_unknown_fields)]

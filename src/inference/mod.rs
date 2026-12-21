@@ -525,15 +525,28 @@ mod tests {
         let batch = names.len();
         let workload =
             std::env::var("DEEPX_INFER_BENCHMARK_WORKLOAD").unwrap_or_else(|_| "numbers".into());
-        let decoding =
-            std::env::var("DEEPX_INFER_BENCHMARK_DECODING").unwrap_or_else(|_| "greedy".into());
+        let mut configuration = engine.benchmark_configuration()?;
+        let decoding = std::env::var("DEEPX_INFER_BENCHMARK_DECODING")
+            .unwrap_or_else(|_| configuration.decoding_name().into());
+        match decoding.as_str() {
+            "sampling" => ensure!(!configuration.greedy(), "expected sampling"),
+            "greedy" => {
+                configuration.reasoning_effort = 0;
+                configuration.temperature = 0.0;
+            }
+            "top_one" => {
+                configuration.reasoning_effort = 0;
+                configuration.temperature = 1.0;
+                configuration.top_k = 1;
+            }
+            _ => anyhow::bail!("unknown benchmark decoding"),
+        }
         let numbers = match workload.as_str() {
             "numbers" => batch,
             "articles" => 0,
             "mixed" => batch / 2,
             _ => anyhow::bail!("unknown benchmark workload"),
         };
-        let configuration = engine.configuration()?;
         let mut messages = (0..batch)
             .map(|index| {
                 Message::user(format!(
@@ -564,7 +577,6 @@ mod tests {
             budget >= batch && (width == 0 || budget > batch),
             "no verification rows"
         );
-        let mut configuration = configuration;
         configuration.maximum_requests = batch;
         configuration.maximum_batch_tokens = batch;
         configuration.prefill_chunk = 1;
@@ -572,21 +584,13 @@ mod tests {
         configuration.speculative_tokens = width;
         configuration.matching_tokens = engine.plan.context;
         configuration.reuse_prompt = false;
-        ensure!(configuration.greedy(), "greedy benchmark required");
-        match decoding.as_str() {
-            "greedy" => (),
-            "top_one" => {
-                configuration.temperature = 1.0;
-                configuration.top_k = 1;
-            }
-            _ => anyhow::bail!("unknown benchmark decoding"),
-        }
         let prompts = messages
             .into_iter()
             .zip(names)
             .map(|(message, name)| engine.chat(name, &[message], configuration.clone()))
             .collect::<Result<Vec<_>>>()?;
-        let measured = measure_batch(engine, prompts, trial, budget, &workload, &decoding, 0)?;
+        let mut measured = measure_batch(engine, prompts, trial, budget, &workload, &decoding, 0)?;
+        measured.report["sampling"] = configuration.sampling_report();
         ensure!(!measured.stopped.contains(&true), "incomplete batch");
         println!("batch-throughput {}", measured.report);
         Ok(())

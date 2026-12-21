@@ -18,6 +18,42 @@ pub(super) fn benchmark_engine(context: usize) -> Result<Engine> {
     Ok(engine)
 }
 
+impl Engine {
+    pub(super) fn benchmark_configuration(&mut self) -> Result<Configuration> {
+        match self.plan.template {
+            chat::Template::DeepSeekV41 => {
+                let configuration = self.store.flash_benchmark(self.plan.context)?;
+                ensure!(
+                    configuration.flash_sampling() && configuration.seed == 0,
+                    "expected Flash benchmark defaults"
+                );
+                Ok(configuration)
+            }
+            _ => self.configuration(),
+        }
+    }
+}
+
+impl Configuration {
+    pub(super) fn decoding_name(&self) -> &'static str {
+        if self.greedy() { "greedy" } else { "sampling" }
+    }
+
+    pub(super) fn sampling_report(&self) -> serde_json::Value {
+        serde_json::json!({
+            "reasoning_effort": self.reasoning_effort,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "min_p": self.min_p,
+            "presence_penalty": self.presence_penalty,
+            "frequency_penalty": self.frequency_penalty,
+            "repetition_penalty": self.repetition_penalty,
+            "seed": self.seed
+        })
+    }
+}
+
 fn inputs(
     engine: &Engine,
     configuration: &Configuration,
@@ -140,8 +176,8 @@ fn stage(
     output: usize,
     prefix: &str,
 ) -> Result<()> {
-    let mut configuration = engine.configuration()?;
-    ensure!(configuration.greedy(), "greedy benchmark required");
+    let mut configuration = engine.benchmark_configuration()?;
+    let decoding = configuration.decoding_name();
     configuration.maximum_context_tokens = engine.plan.context;
     configuration.matching_tokens = engine.plan.context;
     configuration.maximum_new_tokens = output;
@@ -267,7 +303,7 @@ fn stage(
                         return scheduled(engine, prompts, trial, cached);
                     }
                     tests::measure_batch(
-                        engine, prompts, trial, budget, "context", "greedy", cached,
+                        engine, prompts, trial, budget, "context", decoding, cached,
                     )
                 })();
                 for name in &names {
@@ -289,6 +325,7 @@ fn stage(
                     .iter()
                     .map(|row| hexadecimal(Sha256::new().chain_update(bytemuck::cast_slice(row))))
                     .collect();
+                report["sampling"] = configuration.sampling_report();
                 report["output_sha256"] = digests.into();
                 report["output_tokens"] = tokens.iter().map(Vec::len).collect::<Vec<_>>().into();
                 report["effective_output_tokens"] = tokens

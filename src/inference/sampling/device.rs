@@ -106,27 +106,31 @@ mod tests {
 
     #[test]
     fn device_matches_seeded_sampling_and_penalties() -> Result<()> {
-        for vocabulary in [17, 152064] {
+        for vocabulary in [17, 129_280, 152_064] {
             let mut device = DeviceSampling::new(vocabulary)?;
             let mut logits = DeviceBuffer::new(2 * vocabulary)?;
             let mut scores = vec![0.; vocabulary];
-            for (temperature, top_k, top_p, min_p) in [
+            let sampling = [
                 (0., 1, 1., 0.),
                 (0.6, 11, 0.78, 0.1),
                 (1.3, usize::MAX, 1., 0.),
                 (1., 512, 0.9, 1.),
-            ] {
-                let configuration = Configuration {
-                    temperature,
-                    top_k,
-                    top_p,
-                    min_p,
-                    seed: 73,
-                    repetition_penalty: 1.2,
-                    presence_penalty: 0.35,
-                    frequency_penalty: 0.15,
-                    ..Configuration::default()
-                };
+            ]
+            .into_iter()
+            .map(|(temperature, top_k, top_p, min_p)| Configuration {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                seed: 73,
+                repetition_penalty: 1.2,
+                presence_penalty: 0.35,
+                frequency_penalty: 0.15,
+                ..Configuration::default()
+            });
+            for configuration in
+                sampling.chain([crate::modelloader::benchmark_defaults(1_048_576)?])
+            {
                 let input = [1, 2, 2, 7];
                 let mut reference = Sampler::new(&configuration, &input, None);
                 let mut sampler = Sampler::new(&configuration, &input, None);

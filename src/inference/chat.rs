@@ -46,22 +46,26 @@ impl Template {
                 dialogue.len() % 2 == 1 && !system.contains("<｜"),
                 "expected a text conversation ending with a user"
             );
-            if !system.is_empty() {
-                prompt.push_str(&format!("<｜System｜>{system}"));
+            let effort = configuration.reasoning_effort;
+            if effort > 0 || !system.is_empty() {
+                prompt.push_str("<｜System｜>");
+                if effort > 0 {
+                    prompt.push_str(&format!("Reasoning Effort: {effort} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"));
+                }
+                prompt.push_str(system);
             }
             for (index, message) in dialogue.iter().enumerate() {
                 ensure!(!message.content.contains("<｜"), "reserved chat delimiter");
                 match (index % 2, message.role.as_str()) {
-                    (0, "user") => prompt.push_str(&format!(
-                        "<｜User｜>{}<｜Assistant｜>{}",
-                        message.content, configuration.assistant_prefix
-                    )),
-                    (1, "assistant") => {
-                        prompt.push_str(&format!("{}<｜end▁of▁sentence｜>", message.content))
+                    (0, "user") => {
+                        prompt.push_str(&format!("<｜User｜>{}<｜Assistant｜>", message.content))
                     }
+                    (1, "assistant") => prompt
+                        .push_str(&format!("</think>{}<｜end▁of▁sentence｜>", message.content)),
                     _ => anyhow::bail!("expected alternating user and assistant"),
                 }
             }
+            prompt.push_str(if effort > 0 { "<think>" } else { "</think>" });
             return Ok(prompt);
         }
         if matches!(self, Self::DeepSeekReasoning) {
@@ -150,12 +154,17 @@ mod tests {
         )?;
         let configuration = Configuration {
             system_prompt: String::new(),
-            assistant_prefix: "</think>".into(),
+
             ..Configuration::default()
         };
         assert_eq!(
             Template::DeepSeekV41.render(&messages, &configuration)?,
             "<｜begin▁of▁sentence｜><｜User｜>one<｜Assistant｜></think>two<｜end▁of▁sentence｜><｜User｜>three<｜Assistant｜></think>"
+        );
+        let defaults = crate::modelloader::benchmark_defaults(1_048_576)?;
+        assert_eq!(
+            Template::DeepSeekV41.render(&messages, &defaults)?,
+            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>one<｜Assistant｜></think>two<｜end▁of▁sentence｜><｜User｜>three<｜Assistant｜><think>"
         );
         Ok(())
     }

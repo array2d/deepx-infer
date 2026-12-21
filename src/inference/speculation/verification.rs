@@ -118,7 +118,7 @@ fn sampling() -> Result<()> {
     let mut engine = engine()?;
     let mut configuration = engine.configuration()?;
     configuration.maximum_new_tokens = 16;
-    ensure!(configuration.greedy(), "greedy baseline required");
+    configuration.temperature = 0.0;
     compare(&mut engine, configuration.clone(), 1, &[0, 1, 3, 5], 1)?;
     configuration.temperature = 0.7;
     configuration.seed = 3701;
@@ -136,9 +136,9 @@ fn sampling() -> Result<()> {
 #[ignore = "requires an isolated published target and draft model"]
 fn throughput() -> Result<()> {
     let mut engine = engine()?;
-    let mut configuration = engine.configuration()?;
+    let mut configuration = engine.benchmark_configuration()?;
     configuration.maximum_new_tokens = 32;
-    ensure!(configuration.greedy(), "greedy baseline required");
+
     for batch in [1, 4, 8] {
         compare(&mut engine, configuration.clone(), batch, &[0, 1, 3, 5], 4)?;
     }

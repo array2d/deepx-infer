@@ -40,6 +40,33 @@ struct Completion {
     speculative_tokens: Option<usize>,
 }
 
+impl Completion {
+    fn apply_sampling(&self, settings: &mut Configuration) {
+        settings.top_p = self.top_p.unwrap_or(settings.top_p);
+        if settings.reasoning_effort == 0 {
+            settings.temperature = self.temperature.unwrap_or(settings.temperature);
+            settings.top_k = self.top_k.unwrap_or(settings.top_k);
+            settings.min_p = self.min_p.unwrap_or(settings.min_p);
+            settings.repetition_penalty = self
+                .repetition_penalty
+                .unwrap_or(settings.repetition_penalty);
+            settings.presence_penalty = self.presence_penalty.unwrap_or(settings.presence_penalty);
+            settings.frequency_penalty =
+                self.frequency_penalty.unwrap_or(settings.frequency_penalty);
+        } else if settings.top_p > 0.0 {
+            settings.top_p = settings.top_p.max(0.95);
+        }
+    }
+}
+
+fn assistant_message(text: &str, thinking: bool) -> Value {
+    if thinking {
+        let (reasoning, answer) = text.split_once("</think>").unwrap_or((text, ""));
+        return json!({"role":"assistant","reasoning_content":reasoning,"content":answer});
+    }
+    json!({"role":"assistant","content":text})
+}
+
 fn respond(request: Request, status: u16, value: Value) -> Result<()> {
     request.respond(
         Response::from_string(value.to_string())
@@ -123,16 +150,9 @@ fn serve_request(
         Ok(body) => body,
         Err(error) => return respond(request, 400, json!({"error":{"message":error.to_string()}})),
     };
-    settings.temperature = body.temperature.unwrap_or(settings.temperature);
-    settings.top_k = body.top_k.unwrap_or(settings.top_k);
-    settings.top_p = body.top_p.unwrap_or(settings.top_p);
-    settings.min_p = body.min_p.unwrap_or(settings.min_p);
-    settings.presence_penalty = body.presence_penalty.unwrap_or(settings.presence_penalty);
-    settings.frequency_penalty = body.frequency_penalty.unwrap_or(settings.frequency_penalty);
+    let thinking = settings.reasoning_effort > 0;
+    body.apply_sampling(&mut settings);
     settings.grammar = body.grammar.unwrap_or(settings.grammar);
-    settings.repetition_penalty = body
-        .repetition_penalty
-        .unwrap_or(settings.repetition_penalty);
     settings.seed = body.seed.unwrap_or(settings.seed);
     settings.maximum_new_tokens = body.max_tokens.unwrap_or(settings.maximum_new_tokens);
     settings.speculative_tokens = body
@@ -147,6 +167,11 @@ fn serve_request(
         Ok(input) => input,
         Err(error) => return respond(request, 400, json!({"error":{"message":error.to_string()}})),
     };
+    if thinking && body.max_tokens.is_none() {
+        settings.maximum_new_tokens = settings
+            .maximum_new_tokens
+            .min(settings.maximum_context_tokens.saturating_sub(input.len()));
+    }
     drop(body.messages);
     let (reply, events) = mpsc::channel();
     commands.send(Command::Generate(Box::new(Submission {
@@ -168,11 +193,12 @@ fn serve_request(
         }
         Reply::Finish(generation) => {
             let generated = generation.tokens.len();
+            let message = assistant_message(&generation.text, thinking);
             respond(
                 request,
                 200,
                 json!({"id":identifier,"object":"chat.completion","created":now.as_secs(),"model":model,
-                "choices":[{"index":0,"message":{"role":"assistant","content":generation.text},"finish_reason":generation.finish_reason()}],
+                "choices":[{"index":0,"message":message,"finish_reason":generation.finish_reason()}],
                 "usage":{"prompt_tokens":generation.prompt_tokens,"completion_tokens":generated,"total_tokens":generation.prompt_tokens+generated,
                 "decoding":generation.decoding,"prompt_tokens_details":{"cached_tokens":generation.cached,"key_value_cache":generation.key_value_cache}}}),
             )
@@ -183,7 +209,7 @@ fn serve_request(
                 output,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n"
             )?;
-            stream_reply(&mut output, events, ready, chunk)
+            stream_reply(&mut output, events, ready, thinking, chunk)
         }
         Reply::Text(_) => unreachable!(),
     }
@@ -193,15 +219,46 @@ fn stream_reply(
     output: &mut dyn Write,
     events: Receiver<Reply>,
     ready: Sender<()>,
+    mut thinking: bool,
     chunk: impl Fn(Value, Option<&str>) -> String,
 ) -> Result<()> {
     event(output, &chunk(json!({"role":"assistant"}), None))?;
+    let mut pending = String::new();
+    let mut send = |output: &mut dyn Write, piece: &str| -> Result<()> {
+        if !thinking {
+            return event(output, &chunk(json!({"content":piece}), None));
+        }
+        pending.push_str(piece);
+        if let Some((reasoning, answer)) = pending.split_once("</think>") {
+            if !reasoning.is_empty() {
+                event(output, &chunk(json!({"reasoning_content":reasoning}), None))?;
+            }
+            if !answer.is_empty() {
+                event(output, &chunk(json!({"content":answer}), None))?;
+            }
+            thinking = false;
+            pending.clear();
+        } else {
+            let end = match pending.rfind('<') {
+                Some(start) if "</think>".starts_with(&pending[start..]) => start,
+                _ => pending.len(),
+            };
+            if end > 0 {
+                event(
+                    output,
+                    &chunk(json!({"reasoning_content":&pending[..end]}), None),
+                )?;
+                pending.drain(..end);
+            }
+        }
+        Ok(())
+    };
     let mut delivered = 0;
     let _ = ready.send(());
     loop {
         match events.recv_timeout(Duration::from_secs(5)) {
             Ok(Reply::Text(text)) => {
-                event(output, &chunk(json!({"content":text}), None))?;
+                send(output, &text)?;
                 delivered += text.len();
                 let _ = ready.send(());
             }
@@ -209,8 +266,11 @@ fn stream_reply(
                 let mut tail = &generation.text[delivered..];
                 while !tail.is_empty() {
                     let (piece, rest) = tail.split_at(tail.floor_char_boundary(STREAM_CHUNK_BYTES));
-                    event(output, &chunk(json!({"content":piece}), None))?;
+                    send(output, piece)?;
                     tail = rest;
+                }
+                if !pending.is_empty() {
+                    event(output, &chunk(json!({"reasoning_content":pending}), None))?;
                 }
                 event(output, &chunk(json!({}), Some(generation.finish_reason())))?;
                 break;
@@ -585,6 +645,55 @@ mod tests {
     }
 
     #[test]
+    fn flash_thinking_keeps_its_sampling_and_separates_streamed_answers() -> Result<()> {
+        let body: Completion = serde_json::from_str(
+            r#"{"messages":[],"model":"deepseek-flash","temperature":0,"top_k":1,"top_p":0.5,"frequency_penalty":1,"presence_penalty":1}"#,
+        )?;
+        let mut settings = crate::modelloader::benchmark_defaults(1_048_576)?;
+        body.apply_sampling(&mut settings);
+        assert_eq!(settings.top_p, 0.95);
+        assert_eq!(settings.top_k, usize::MAX);
+        assert_eq!(
+            (
+                settings.temperature,
+                settings.presence_penalty,
+                settings.frequency_penalty
+            ),
+            (1., 0., 0.)
+        );
+        assert_eq!(
+            assistant_message("a</think>bc", true),
+            json!({"role":"assistant","reasoning_content":"a","content":"bc"})
+        );
+        assert_eq!(assistant_message("a", true)["content"], "");
+        assert_eq!(assistant_message("a", false)["content"], "a");
+        let (sender, events) = mpsc::channel();
+        let (ready, _receiver) = mpsc::channel();
+        sender.send(Reply::Text("a</th".into()))?;
+        sender.send(Reply::Text("ink>b".into()))?;
+        sender.send(Reply::Finish(Generation {
+            tokens: Vec::new(),
+            text: "a</think>bc".into(),
+            prompt_tokens: 1,
+            cached: 0,
+            stopped: true,
+            decoding: Default::default(),
+            key_value_cache: Default::default(),
+            first_token_seconds: 0.,
+            decode_tokens_per_second: None,
+        }))?;
+        let mut output = Vec::new();
+        stream_reply(&mut output, events, ready, true, |delta, _| {
+            delta.to_string()
+        })?;
+        let output = String::from_utf8(output)?;
+        assert!(output.contains(r#"{"reasoning_content":"a"}"#));
+        assert!(output.contains(r#"{"content":"b"}"#));
+        assert!(output.contains(r#"{"content":"c"}"#));
+        Ok(())
+    }
+
+    #[test]
     fn stalled_stream_keeps_one_chunk_and_delivers_the_complete_tail() -> Result<()> {
         let (reply, events) = mpsc::channel();
         let mut progress = Progress::open(&reply);
@@ -610,7 +719,7 @@ mod tests {
             decode_tokens_per_second: None,
         }))?;
         let mut output = Vec::new();
-        stream_reply(&mut output, events, ready, |delta, finish| {
+        stream_reply(&mut output, events, ready, false, |delta, finish| {
             json!({"delta":delta,"finish":finish}).to_string()
         })?;
         let response = String::from_utf8(output)?;
@@ -646,7 +755,7 @@ mod tests {
         let (ready, _) = mpsc::channel();
         reply.send(Reply::Error(500, "device failed".into()))?;
         let mut output = Vec::new();
-        stream_reply(&mut output, events, ready, |_, _| String::new())?;
+        stream_reply(&mut output, events, ready, false, |_, _| String::new())?;
         let response = String::from_utf8(output)?;
         assert!(response.contains(r#"data: {"error":{"code":500,"message":"device failed"}}"#));
         assert!(response.contains("data: [DONE]"));

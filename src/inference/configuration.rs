@@ -19,7 +19,7 @@ pub const PAGE_LIMIT: &str = "/inference/cache/maximum_device_pages";
 const MAXIMUM_CONTEXT_TOKENS: &str = "/model/limits/maximum_context_tokens";
 const MAXIMUM_OUTPUT_TOKENS: &str = "/model/limits/maximum_output_tokens";
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Deployment {
     maximum_context_tokens: Option<usize>,
@@ -322,6 +322,14 @@ impl CacheBudget {
 }
 
 impl InferenceStore {
+    #[cfg(test)]
+    pub(super) fn flash_benchmark(&mut self, context: usize) -> Result<Configuration> {
+        match self.reasoning_effort {
+            Some(_) => self.load(),
+            None => crate::modelloader::benchmark_defaults(context),
+        }
+    }
+
     pub fn settings(&mut self) -> Result<serde_json::Value> {
         let mut settings = serde_json::to_value(self.load()?)?;
         if let Some(limits) = self.limits {
@@ -434,6 +442,7 @@ parameters! {
     overrides {
         prefill_rows: usize = 32 => "/inference/batch/prefill_rows",
         decode_rows: usize = usize::MAX => "/inference/batch/decode_rows",
+        reasoning_effort: u8 = 0 => "/inference/chat/reasoning_effort",
         enumeration: bool = false => "/inference/decoding/use_enumeration_plan",
     }
     maximum_requests: usize = 4 => "/inference/batch/maximum_requests",
@@ -472,14 +481,11 @@ impl Configuration {
             Architecture::DeepSeekV41 => {
                 let limits = TokenLimits::load(store)?
                     .ok_or_else(|| anyhow::anyhow!("missing DeepSeek limits"))?;
+                configuration = crate::modelloader::deepseek_defaults();
                 configuration.maximum_context_tokens = limits.maximum_context_tokens;
                 configuration.maximum_new_tokens = configuration
                     .maximum_new_tokens
                     .min(limits.maximum_output_tokens);
-                configuration.prefill_chunk = 1;
-                configuration.model_name = "DeepSeek-V4.1-Flash".into();
-                configuration.system_prompt.clear();
-                configuration.assistant_prefix = "</think>".into();
             }
             Architecture::DenseQwen(parameters) => {
                 configuration.maximum_context_tokens = parameters.maximum_positions;
@@ -500,9 +506,21 @@ impl Configuration {
         configuration.write(store)
     }
 
+    pub(crate) fn flash_sampling(&self) -> bool {
+        self.reasoning_effort == crate::modelloader::HIGH_EFFORT
+            && self.temperature == 1.0
+            && self.top_p == 1.0
+            && self.top_k == usize::MAX
+            && self.min_p == 0.0
+            && self.unconstrained()
+    }
+
     pub(crate) fn greedy(&self) -> bool {
-        self.temperature == 0.0
-            && self.repetition_penalty == 1.0
+        self.temperature == 0.0 && self.unconstrained()
+    }
+
+    fn unconstrained(&self) -> bool {
+        self.repetition_penalty == 1.0
             && self.presence_penalty == 0.0
             && self.frequency_penalty == 0.0
             && self.grammar.is_empty()
@@ -520,7 +538,8 @@ impl Configuration {
             "invalid batch or speculation limits"
         );
         ensure!(
-            self.temperature.is_finite()
+            self.reasoning_effort <= 100
+                && self.temperature.is_finite()
                 && self.temperature >= 0.0
                 && self.top_k > 0
                 && self.top_p > 0.0
@@ -575,12 +594,9 @@ mod tests {
             }
             .limits(1_048_576)
         };
-        Deployment {
-            maximum_context_tokens: None,
-            maximum_output_tokens: None,
-        }
-        .limits(1_048_576)?
-        .publish(&mut store)?;
+        Deployment::default()
+            .limits(1_048_576)?
+            .publish(&mut store)?;
         Configuration::publish(&mut store, &Architecture::DeepSeekV41)?;
         drop(store);
         let mut reader = InferenceStore::open(Store::open(directory.path())?)?;
@@ -590,7 +606,21 @@ mod tests {
         let configuration = reader.load()?;
         let context = configuration.maximum_context_tokens;
         assert_eq!(context, 1_048_576);
-        assert_eq!(configuration.maximum_new_tokens, 128);
+        assert_eq!(configuration.maximum_new_tokens, 65_536);
+        assert_eq!(reader.flash_benchmark(context)?.maximum_new_tokens, 65_536);
+        reader.set("/inference/chat/reasoning_effort", "50")?;
+        assert_eq!(reader.flash_benchmark(context)?.reasoning_effort, 50);
+        reader.set("/inference/chat/reasoning_effort", "75")?;
+        assert!(configuration.flash_sampling());
+        assert!(!configuration.greedy());
+        assert_eq!(settings["/inference/chat/reasoning_effort"], 75);
+        assert_eq!(settings["/inference/decoding/top_p"], 1.0);
+        assert_eq!(settings["/inference/decoding/temperature"], 1.0);
+        assert!(
+            reader
+                .set("/inference/chat/reasoning_effort", "101")
+                .is_err()
+        );
         for (input, output) in [(655_360, 393_216), (1_000_000, 48_576), (1_048_575, 1)] {
             assert_eq!(reader.request_capacity(input, output, context)?, context);
             assert!(reader.request_capacity(input + 1, output, context).is_err());
@@ -626,6 +656,24 @@ mod tests {
         ] {
             assert!(limits(context, Some(output)).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resident_benchmark_publishes_defaults_only_in_isolated_storage() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        Configuration::default().write(&mut store)?;
+        store.invalidate("/inference/chat/reasoning_effort")?;
+        let mut reader = InferenceStore::open(store)?;
+        assert!(reader.flash_benchmark(512)?.flash_sampling());
+        assert_eq!(reader.flash_benchmark(512)?.maximum_new_tokens, 511);
+        assert!(reader.load()?.greedy());
+        assert!(
+            !reader
+                .storage()
+                .contains("/inference/chat/reasoning_effort")?
+        );
         Ok(())
     }
 

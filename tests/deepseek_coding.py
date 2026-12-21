@@ -7,6 +7,7 @@ from pathlib import Path
 from statistics import median
 
 from deepseek_expert_balance import combined_plan, histogram
+from context_decode import flash_sampling
 
 
 def run(directory, calibration, width):
@@ -27,6 +28,7 @@ def read_turns(directory, width):
     assert [(row["width"], row["trial"], row["turn"]) for row in rows] == [
         (width, trial, turn) for trial in range(4) for turn in range(1, 5)]
     for row in rows:
+        assert row["sampling"] == flash_sampling
         result = row["generation"]
         assert len(bytes.fromhex(row["input_sha256"])) == 32
         assert 0 < len(result["tokens"]) <= row["limit"]
@@ -88,16 +90,16 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("calibration", type=Path)
     parser.add_argument("--draft-widths", nargs="+", type=int, choices=[0, 3, 5], default=[0, 3, 5])
-    parser.add_argument("--reference-directory", type=Path, help="Verified greedy coding logs for token comparison only")
+    parser.add_argument("--reference-directory", type=Path, help="Verified non-speculative coding logs for token comparison only")
     arguments = parser.parse_args()
     if len(set(arguments.draft_widths)) != len(arguments.draft_widths):
         parser.error("duplicate draft widths")
     reference = None
     if arguments.reference_directory:
         reference = read_turns(arguments.reference_directory, 0)
-        assert not differences(reference, reference), "inconsistent greedy reference"
+        assert not differences(reference, reference), "inconsistent sampling reference"
     elif arguments.draft_widths[0] != 0:
-        parser.error("start with greedy decoding or supply --reference-directory")
+        parser.error("start with zero draft candidates or supply --reference-directory")
     assert os.environ["DEEPX_INFER_BENCHMARK_STORE"]
     arguments.directory.mkdir(parents=True, exist_ok=True)
     calibration = histogram(arguments.calibration)

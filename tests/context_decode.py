@@ -17,6 +17,10 @@ from kernel_library import layout
 lengths = (100, 1_000, 10_000, 100_000, 1_000_000)
 
 
+flash_sampling = dict(reasoning_effort=75, temperature=1, top_p=1, top_k=2**64 - 1, min_p=0,
+                      presence_penalty=0, frequency_penalty=0, repetition_penalty=1, seed=0)
+
+
 class NaturalStop(Exception):
     pass
 
@@ -48,7 +52,8 @@ def measurements(log, length, batches, widths, output_tokens=16, prefix="shared"
         batch, width = row["batch"], row["width"]
         assert row["prompt_tokens"] == length and row["prefix"] == prefix
         assert row["cached"] == (max(0, length - 128) if prefix == "shared" else 0)
-        assert row["readback"] == "RejectInference" and row["decoding"] == "greedy" and row["workload"] == "context"
+        assert row["readback"] == "RejectInference" and row["decoding"] == "sampling" and row["workload"] == "context"
+        assert row["sampling"] == flash_sampling
         assert row["decode_budget"] == max(32, batch * 2) and row["prefill_chunk"] == prefill_rows // batch
         assert row["output_limit"] == output_tokens and row["request_capacity"] == length + output_tokens
         assert row["request_capacity"] <= row["context_capacity"] == layout.context_tokens
@@ -117,7 +122,7 @@ def benchmark(measure, output_tokens=16, prefix="shared"):
         stop = []
         for (batch, width), speed in current.items():
             prior = previous.get((batch, width))
-            row = dict(prompt_tokens=length, batch=batch, speculative_tokens=width, prefix=prefix,
+            row = dict(prompt_tokens=length, sampling=flash_sampling, batch=batch, speculative_tokens=width, prefix=prefix,
                        output_tokens=output_tokens, request_capacity=length + output_tokens,
                        decode_tokens=batch * (output_tokens - 1), decode_seconds=batch * (output_tokens - 1) / speed,
                        decode_tokens_per_second=speed, previous_decode_tokens_per_second=prior)
@@ -148,6 +153,7 @@ def scheduling_results(log, stage, scheduling, calibration):
         (rows, chunk, trial) for rows, chunk in plans for trial in range(4)]
     for row in schedules + calibrated:
         assert row["prompt_tokens"] == length and row["complete"]
+        assert row["sampling"] == flash_sampling
         assert row["output_sha256"] == fixed[row["batch"], 0]["output_sha256"]
         assert row["output_tokens"] == [row["output_limit"]] * row["batch"]
         assert row["request_capacity"] == length + row["output_limit"]

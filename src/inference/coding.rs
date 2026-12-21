@@ -16,8 +16,8 @@ fn tasks() -> [(String, usize); 4] {
 }
 
 fn conversation(engine: &mut Engine, session: &str, width: usize, trial: usize) -> Result<()> {
-    let mut configuration = engine.configuration()?;
-    ensure!(configuration.greedy(), "coding requires greedy decoding");
+    let mut configuration = engine.benchmark_configuration()?;
+    ensure!(configuration.flash_sampling(), "expected Flash sampling");
     configuration.maximum_context_tokens = CONTEXT;
     configuration.maximum_requests = 1;
     configuration.maximum_batch_tokens = 32;
@@ -51,6 +51,7 @@ fn conversation(engine: &mut Engine, session: &str, width: usize, trial: usize) 
         let finished = Instant::now();
         steps.sort_unstable_by(f64::total_cmp);
         let report = serde_json::json!({
+            "sampling":configuration.sampling_report(),
             "trial": trial, "turn": turn + 1, "width": width, "limit": limit,
             "input_sha256": input.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
             "wall_seconds": (finished - started).as_secs_f64(),
@@ -60,7 +61,11 @@ fn conversation(engine: &mut Engine, session: &str, width: usize, trial: usize) 
             "generation": result,
         });
         println!("coding-turn {report}");
-        messages.push(Message::assistant(result.text));
+        let answer = result
+            .text
+            .split_once("</think>")
+            .map_or("", |(_, answer)| answer);
+        messages.push(Message::assistant(answer.to_owned()));
     }
     Ok(())
 }

@@ -39,6 +39,7 @@ pub(crate) fn profile(store: &mut Store, model_name: &str) -> Result<String> {
     let mut digest = Sha256::new()
         .chain_update(env!("CARGO_PKG_VERSION"))
         .chain_update(model_name)
+        .chain_update(b"deepseek-flash/high/full-sampling")
         .chain_update(serde_json::to_vec(&plan)?);
     for key in [
         deepseek::SHARED_HISTORY_PLAN,
@@ -116,7 +117,8 @@ impl Calibration {
             || !prompts.iter().all(|prompt| {
                 let configuration = &prompt.configuration;
                 configuration.enumeration
-                    && configuration.greedy()
+                    && configuration.flash_sampling()
+                    && configuration.seed == 0
                     && configuration.matching_tokens == deepseek::index::CONTEXT_TOKENS
                     && prompt.first_sample.is_some()
                     && (

@@ -132,7 +132,8 @@ class ContextDecode(TestCase):
                 accepted = int(bool(width))
                 row = dict(batch=1, width=width, trial=trial, prompt_tokens=length,
                            prefix=prefix, cached=length - 128 if prefix == "shared" else 0, readback="RejectInference",
-                           decoding="greedy", workload="context", decode_budget=32, prefill_chunk=32,
+                           decoding="sampling", sampling=dict(reasoning_effort=75, temperature=1, top_p=1, top_k=2**64 - 1, min_p=0,
+                           presence_penalty=0, frequency_penalty=0, repetition_penalty=1, seed=0), workload="context", decode_budget=32, prefill_chunk=32,
                            output_limit=output, request_capacity=length + output,
                            context_capacity=1_048_576,
                            output_tokens=[output], effective_output_tokens=[output], output_sha256=["a" * 64],
@@ -187,7 +188,7 @@ class ContextDecode(TestCase):
             self.assertEqual(self.measure(rows), {(1, 0): 9, (1, 5): 9})
 
     def test_reject_changed_tokens_invalid_capacity_or_accounting(self):
-        for field, value in (("output_sha256", ["b" * 64]), ("decode_seconds", 1),
+        for field, value in (("decoding", "greedy"), ("sampling", {"top_p": 0.95}), ("output_sha256", ["b" * 64]), ("decode_seconds", 1),
                              ("context_capacity", 1_048_577), ("request_steps", 1),
                              ("tokens", [[1]]), ("cached", 999_872)):
             rows = self.trials()
