@@ -148,12 +148,13 @@ def segments(library):
                16385, 16393, 32767, 32768,
                32769, 65537, 131072, 131073, 262145, 524305, 1048561, 1048575, 1048576]
     total = lengths[-1]
-    packed = torch.zeros(total, 68, device="cuda", dtype=torch.uint8)
-    packed[:, 64:] = 127
-    channels = torch.arange(8, device="cuda") * 17
-    codes = torch.randint(0, 8, (total, 8), device="cuda", dtype=torch.uint8)
-    packed[:, channels // 2] = codes << ((channels % 2) * 4).byte()
-    features = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.], device="cuda")[codes.long()]
+    packed = torch.randint(256, (total, 68), device="cuda", dtype=torch.uint8)
+    packed[:, 64:].random_(124, 131)
+    channels = torch.tensor([0, 9, 50, 59, 68, 77, 118, 127], device="cuda")
+    codes = packed[:, channels // 2] >> ((channels % 2) * 4).byte()
+    levels = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.], device="cuda")
+    scales = torch.exp2(packed[:, 64 + channels // 32].float() - 127)
+    features = levels[(codes & 7).long()] * scales * torch.where(codes & 8 != 0, -1., 1.)
     addresses = torch.tensor([part.data_ptr() for part in packed.split(32768)], device="cuda", dtype=torch.int64)
     table = torch.zeros(258, device="cuda", dtype=torch.int64)
     table[130:] = addresses.repeat(4)
@@ -161,6 +162,7 @@ def segments(library):
     records = torch.tensor([[table.data_ptr(), length - 1] for length in lengths], device="cuda", dtype=torch.int64)
     query = torch.zeros(batch, 32, 128, device="cuda")
     query[:, :8, channels] = torch.eye(8, device="cuda")
+    query[:, 8:16, channels] = -torch.eye(8, device="cuda")
     weights = torch.zeros(batch, 32, device="cuda")
     scores = torch.empty(batch, 131072, device="cuda")
     candidates = torch.empty(batch, 2048, device="cuda", dtype=torch.int32)
@@ -183,6 +185,7 @@ def segments(library):
         source = min(3, (layer - 2) // 6)
         ratio = 2 if layer < 20 else 1
         weights[:, :8] = torch.tensor([layer - 22, 8, -32, 10, -2, 11, 17, -7], device="cuda")
+        weights[:, 8:16] = -weights[:, :8]
         expected = rounded(features @ weights[0, :8])
         select(records, query, weights, scores, candidates, selected, batch, ratio, source, int(layer <= 20), total)
         for sample, length in enumerate(lengths):

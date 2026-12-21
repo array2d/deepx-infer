@@ -54,14 +54,14 @@ def score_index_history(
                     item = language.min(block * 2 + offset, count - 1)
                     groups_by_slot[offset] = language.if_then_else(peaks == 0 and restricted, candidates[sample, item], item)
                     address = segment_address(records, sample, 130, source, groups_by_slot[offset] * 8)
-                    table = language.make_tensor_from_addr(address, (32768, 68), "uint8")
+                    words = language.make_tensor_from_addr(address, (32768, 17), "uint32")
                     for row in language.unroll(2):
                         index = language.min(groups_by_slot[offset] * 8 + row * 4 + thread % 32 // 8, visible - 1) % 32768
                         for part in language.unroll(4):
                             for piece in language.unroll(4):
-                                channel = piece * 8 + lane
+                                code = language.Cast("uint8", words[index, part * 4 + piece] >> (lane * 4))
                                 keys[offset * 2 + row, part, piece] = decode_float4_e2m1(
-                                    table[index, part * 16 + channel // 2], channel, table[index, 64 + part])
+                                    code, 0, words[index, 16], part)
                 for head in language.unroll(32, annotations={"pragma_unroll_factor": 4}):
                     products = language.alloc_local((4, 4), "float32")
                     for row in language.unroll(4):
