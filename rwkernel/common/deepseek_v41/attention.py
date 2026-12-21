@@ -22,6 +22,15 @@ def segment_address(records, sample, base, source, row):
     return table[base + source * segments + row // segment_rows]
 
 
+@language.macro
+def fold_score_pairs(totals, lane, offset, distance):
+    first = (lane & distance) == 0
+    for index in language.unroll(offset):
+        kept = language.Select(first, totals[index], totals[index + offset])
+        sent = language.Select(first, totals[index + offset], totals[index])
+        totals[index] = kept + language.shfl_xor(sent, distance, 32)
+
+
 @language.prim_func
 def score_index_history(
     records: language.Tensor((batch, 2), "uint64"),
@@ -84,12 +93,7 @@ def score_index_history(
                         totals[row] = ((products[row, 0] + products[row, 2])
                                        + (products[row, 1] + products[row, 3]))
                     for stage in language.unroll(2):
-                        offset = 2 >> stage
-                        first = (lane & (offset * 2)) == 0
-                        for index in language.unroll(offset):
-                            kept = language.Select(first, totals[index], totals[index + offset])
-                            sent = language.Select(first, totals[index + offset], totals[index])
-                            totals[index] = kept + language.shfl_xor(sent, offset * 2, 32)
+                        fold_score_pairs(totals, lane, 2 >> stage, 4 >> stage)
                     total = totals[0] + language.shfl_xor(totals[0], 1, 32)
                     score[0] += factors[head] * language.max(0.0, total)
                 score[0] = rounded(score[0])
@@ -504,6 +508,7 @@ def history_attention(grouped, projected=True):
     warps_per_head = tile // group
     channels = 16 // warps_per_head
     stripes = 64 // tile
+    heads_per_section = 8 // stripes
     slots = language.serial if grouped else language.unroll
 
     @language.macro
@@ -561,19 +566,24 @@ def history_attention(grouped, projected=True):
                 if block * 64 + 64 < length:
                     for section in language.unroll(2):
                         pointers[section] = history[sample, language.min(block * 64 + 65 + section * 32 + lane, length)]
-                for target in language.unroll(group):
-                    total = language.alloc_local((stripes,), "float32")
-                    for stripe in language.unroll(stripes):
-                        total[stripe] = 0.0
+                for section in language.unroll(group // heads_per_section):
+                    totals = language.alloc_local((8,), "float32")
+                    for index in language.unroll(8):
+                        totals[index] = 0.0
                     for index in language.unroll(16):
-                        value = rows[target, index // 2, lane, index % 2]
-                        for stripe in language.unroll(stripes):
-                            total[stripe] += value * keys[stripe, index]
-                    for stripe in language.unroll(stripes):
-                        score = language.warp_reduce_sum(total[stripe]) * (512 ** -0.5)
-                        if lane == 0:
-                            row = stripe * tile + warp
-                            scores[target, row] = language.Select(row < count, score, -language.infinity("float32"))
+                        for target in language.unroll(heads_per_section):
+                            value = rows[section * heads_per_section + target, index // 2, lane, index % 2]
+                            for stripe in language.unroll(stripes):
+                                totals[target * stripes + stripe] += value * keys[stripe, index]
+                    for stage in language.unroll(3):
+                        fold_score_pairs(totals, lane, 4 >> stage, 16 >> stage)
+                    for stage in language.unroll(2):
+                        totals[0] += language.shfl_xor(totals[0], 2 >> stage, 32)
+                    if lane % 4 == 0:
+                        target = section * heads_per_section + lane // 4 // stripes
+                        row = lane // 4 % stripes * tile + warp
+                        score = totals[0] * (512 ** -0.5)
+                        scores[target, row] = language.Select(row < count, score, -language.infinity("float32"))
                 language.sync_threads()
                 previous = language.alloc_local((1,), "float32")
                 previous[0] = maximum[0]
@@ -584,6 +594,10 @@ def history_attention(grouped, projected=True):
                 probabilities = language.alloc_local((2,), "float32")
                 probabilities[0] = language.exp(lower - maximum[0])
                 probabilities[1] = language.exp(upper - maximum[0])
+                if not grouped:
+                    coefficients = language.alloc_local((2,), "float32")
+                    for section in language.unroll(2):
+                        coefficients[section] = language.Cast("float32", language.Cast("bfloat16", probabilities[section]))
                 factor = language.exp(previous[0] - maximum[0])
                 denominator[0] *= factor
                 for index in language.unroll(channels):
@@ -598,7 +612,11 @@ def history_attention(grouped, projected=True):
                             probability = language.call_extern("float32", "__shfl_sync", language.uint32(4294967295),
                                                                probabilities[stripe * tile // 32], row % 32)
                             denominator[0] += probability
-                            coefficient = language.Cast("float32", language.Cast("bfloat16", probability))
+                            if grouped:
+                                coefficient = language.Cast("float32", language.Cast("bfloat16", probability))
+                            else:
+                                coefficient = language.call_extern("float32", "__shfl_sync", language.uint32(4294967295),
+                                                                   coefficients[stripe * tile // 32], row % 32)
                             for index in language.unroll(channels):
                                 output[index] += coefficient * rows[slot, start // 64 + index // 2, lane, index % 2]
                         language.sync_threads()
