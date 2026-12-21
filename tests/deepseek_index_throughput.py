@@ -1,5 +1,6 @@
 from kernel_library import indexed_library, kernel_library, layout
 import argparse
+import ctypes
 from functools import partial
 from pathlib import Path
 
@@ -109,15 +110,74 @@ def compare(libraries, table, lengths):
           f"speedup={before / after:.3f} selected_rows={selected[0].numel()}", flush=True)
 
 
+def compare_segments(libraries, devices):
+    runtime = ctypes.CDLL("libcudart.so.12")
+    for device in range(1, devices):
+        for reader, owner in ((device, 0), (0, device)):
+            with torch.cuda.device(reader):
+                assert torch.cuda.can_device_access_peer(reader, owner)
+                assert runtime.cudaDeviceEnablePeerAccess(owner, 0) == 0
+    owners = [(number // 2 * 5 + 3 + number % 2) % devices for number in range(layout.segments)]
+    history = []
+    for owner in owners:
+        keys = torch.randint(0, 256, (layout.segment_rows, 68), device=owner, dtype=torch.uint8)
+        keys[:, 64:].random_(110, 136)
+        history.append(keys)
+    table = torch.zeros(layout.table_size, device="cuda", dtype=torch.int64)
+    table[-layout.segments:] = torch.tensor([keys.data_ptr() for keys in history])
+    for device in range(devices):
+        torch.cuda.synchronize(device)
+
+    def measure(length, batch):
+        records = torch.tensor([[table.data_ptr(), length - 1 - row] for row in range(batch)],
+                               pin_memory=True, dtype=torch.int64)
+        queries = quantize(torch.randn(batch, 32, 128, device="cuda"))[0]
+        weights = torch.randn(batch, 32, device="cuda").bfloat16().float() / 64
+        scores = torch.zeros(2, batch, layout.score_rows, device="cuda")
+        candidates = torch.full((batch, 2048), -1, device="cuda", dtype=torch.int32)
+
+        def build(index, graph):
+            append = libraries[index].append_index_segment
+            append.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 4
+            for number, owner in enumerate(owners[:(length + layout.segment_rows - 1) // layout.segment_rows]):
+                with torch.cuda.device(owner if number else 0):
+                    chain = (ctypes.c_void_p * 2)(graph, None)
+                    assert append(chain, records.data_ptr(), queries.data_ptr(), weights.data_ptr(),
+                                  scores[index].data_ptr(), candidates.data_ptr(), batch, 1, 3, number) == 0
+
+        with paired_replay(build) as (graphs, (before, after)):
+            for change in (False, True):
+                if change:
+                    records[:, 1] -= 17
+                    queries.neg_()
+                scores.fill_(torch.nan)
+                for replay in graphs:
+                    replay()
+                assert torch.equal(*scores.view(torch.int32)), (length, batch, change)
+                written = torch.arange(layout.score_rows, device="cuda") * 8 <= records[:, 1:].cuda()
+                assert torch.equal(~scores[0].isnan(), written), (length, batch, change)
+        print(f"segments devices={devices} context={length} batch={batch} baseline_ms={before:.6f} "
+              f"candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
+
+    for count in (1, 3, 8, 32, 64):
+        for length in (32769, 100_000, 1_000_000):
+            measure(length, count)
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("assertions required")
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
-    parser.add_argument("--inputs", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--inputs", action="store_true")
+    modes.add_argument("--segments", type=int, choices=(1, 8))
     arguments = parser.parse_args()
     torch.manual_seed(33451)
     libraries = [indexed_library(path) for path in (arguments.baseline, kernel_library())]
+    if arguments.segments:
+        compare_segments(libraries, arguments.segments)
+        raise SystemExit
     if arguments.inputs:
         rotations = torch.randn(layout.context_tokens, 32, 2, device="cuda")
         for ordered in (0, 1):

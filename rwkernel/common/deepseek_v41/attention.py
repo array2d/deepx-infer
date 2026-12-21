@@ -43,8 +43,9 @@ def score_index_history(
     peaks: language.int32,
     groups: language.int32,
     first_group: language.int32,
+    stripes: language.int32,
 ):
-    with language.Kernel(language.min(language.ceildiv(groups, 8), index_stripes), batch, threads=128) as (stripe, sample):
+    with language.Kernel(stripes, batch, threads=128) as (stripe, sample):
         thread = language.get_thread_binding()
         lane = thread % 8
         visible = language.truncdiv(language.Cast("int32", records[sample, 1]) + 1, ratio)
@@ -59,7 +60,9 @@ def score_index_history(
             for head in language.unroll(32):
                 query_tile[head, thread // 32, lane, thread % 32 // 8] = queries[sample, head, thread]
             language.sync_threads()
-            for block in language.serial(first_group // 2 + stripe * 4 + thread // 32, language.ceildiv(count, 2), index_stripes * 4):
+            first_block = first_group // 2 + stripe * 4 + thread // 32
+            for iteration in language.serial(language.ceildiv(language.ceildiv(count, 2) - first_block, stripes * 4)):
+                block = first_block + iteration * stripes * 4
                 keys = language.alloc_local((4, 4, 4), "float32")
                 score = language.alloc_local((1,), "float32")
                 score[0] = 0.0
@@ -717,8 +720,9 @@ extern "C" int append_index_segment(KernelChain* chain, const uint64_t* records,
     int first = number * %d;
     int groups = first + %d;
     int peaks = 1;
-    void* arguments[] = {&candidates, &queries, &records, &scores, &weights, &batch, &first, &groups, &peaks, &ratio, &source};
-    return chain->append(reinterpret_cast<const void*>(score_index_history_kernel), dim3(%d, batch), 128, arguments, 32 * (128 + 1) * sizeof(float));
+    int stripes = (%d + batch - 1) / batch;
+    void* arguments[] = {&candidates, &queries, &records, &scores, &weights, &batch, &first, &groups, &peaks, &ratio, &source, &stripes};
+    return chain->append(reinterpret_cast<const void*>(score_index_history_kernel), dim3(stripes, batch), 128, arguments, 32 * (128 + 1) * sizeof(float));
 }
 extern "C" int select_index_groups(const uint64_t* records, float* scores, int* candidates, int* selected, int batch, int ratio, int source, int peaks) {
     return submit(select_index_rows_kernel, batch, %d, %d * sizeof(int), candidates, records, scores, selected, batch, peaks, ratio, source);
@@ -728,7 +732,8 @@ extern "C" int select_index_history(const uint64_t* records, const float* querie
     int limit = source == 3 ? 2048 : 512;
     for (int peaks = write_candidates && blocks > limit; peaks >= 0; --peaks) {
         int groups = peaks ? blocks : std::min(blocks, limit);
-        int status = submit(score_index_history_kernel, dim3(std::min((groups + 7) / 8, %d), batch), 128, 32 * (128 + 1) * sizeof(float), candidates, queries, records, scores, weights, batch, 0, groups, peaks, ratio, source);
+        int stripes = std::min((groups + 7) / 8, %d);
+        int status = submit(score_index_history_kernel, dim3(stripes, batch), 128, 32 * (128 + 1) * sizeof(float), candidates, queries, records, scores, weights, batch, 0, groups, peaks, ratio, source, stripes);
         if (status) return status;
         status = select_index_groups(records, scores, candidates, selected, batch, ratio, source, peaks);
         if (status) return status;
