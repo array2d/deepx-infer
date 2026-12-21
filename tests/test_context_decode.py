@@ -9,11 +9,11 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from context_decode import benchmark, lengths, measurements, output_limit, run, scheduling_results
+from context_decode import benchmark, lengths, long_lengths, measurements, output_limit, run, scheduling_results
 
 
 class ContextDecode(TestCase):
-    def run_stages(self, speeds):
+    def run_stages(self, speeds, input_lengths=lengths):
         calls = []
         stream = StringIO()
 
@@ -22,23 +22,26 @@ class ContextDecode(TestCase):
             return {(1, 0): 100, (32, 5): speeds[len(calls) - 1]}
 
         with redirect_stdout(stream):
-            benchmark(measure)
-        self.assertEqual(calls, list(lengths[:len(speeds)]))
+            benchmark(measure, input_lengths=input_lengths)
+        self.assertEqual(calls, list(input_lengths[:len(speeds)]))
         return json.loads(stream.getvalue().splitlines()[-1])
 
     def test_one_configuration_stops_all_longer_inputs_at_twenty_percent(self):
         result = self.run_stages([500, 400])
-        self.assertEqual(result["untested"], [10_000, 100_000, 1_000_000])
+        self.assertEqual(result["untested"], [10_000])
         trigger, = result["triggers"]
         self.assertEqual((trigger["batch"], trigger["speculative_tokens"]), (32, 5))
 
     def test_compare_only_adjacent_lengths(self):
-        self.assertEqual(lengths, (100, 1_000, 10_000, 100_000, 1_000_000))
-        result = self.run_stages([500, 401, 322, 258, 207])
+        self.assertEqual(lengths, (100, 1_000, 10_000))
+        result = self.run_stages([500, 401, 322])
+        self.assertEqual(result["prompt_tokens"], 10_000)
         self.assertNotIn("stop", result)
+        result = self.run_stages([500, 401, 322, 258, 207], long_lengths)
+        self.assertEqual(result["prompt_tokens"], 1_000_000)
 
     def test_decline_after_recovery(self):
-        result = self.run_stages([500, 450, 550, 430])
+        result = self.run_stages([500, 450, 550, 430], long_lengths)
         self.assertEqual(result["untested"], [1_000_000])
 
     def test_full_output_skips_impossible_stage_and_labels_window_boundary(self):
@@ -48,7 +51,7 @@ class ContextDecode(TestCase):
             return {(1, 0): 90}
         stream = StringIO()
         with redirect_stdout(stream):
-            self.assertTrue(benchmark(measure, 393_216))
+            self.assertTrue(benchmark(measure, 393_216, input_lengths=long_lengths))
         self.assertEqual(measured, [100, 1000, 10_000, 100_000, 655_360])
         records = [json.loads(line) for line in stream.getvalue().splitlines()]
         self.assertEqual(records[-2]["untested"], [1_000_000])

@@ -138,6 +138,7 @@ impl Calibration {
 #[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 struct Evidence {
+    maximum_input_tokens: usize,
     profile: String,
     prefix: String,
     output_limit: usize,
@@ -176,6 +177,11 @@ impl Evidence {
     }
 
     fn select(&self) -> Result<Calibration> {
+        let lengths = match self.maximum_input_tokens {
+            10_000 => &LENGTHS[..3],
+            1_000_000 => &LENGTHS[..],
+            _ => anyhow::bail!("invalid context benchmark limit"),
+        };
         ensure!(
             valid_digest(&self.profile)
                 && matches!(self.prefix.as_str(), "shared" | "independent")
@@ -188,13 +194,13 @@ impl Evidence {
                 && [&self.batches, &self.widths]
                     .iter()
                     .all(|values| values.windows(2).all(|pair| pair[0] < pair[1]))
-                && (1..=LENGTHS.len()).contains(&self.stages.len()),
+                && (1..=lengths.len()).contains(&self.stages.len()),
             "invalid context benchmark plan"
         );
         let mut selected = Vec::new();
         let mut previous = Vec::new();
         for (index, stage) in self.stages.iter().enumerate() {
-            let length = LENGTHS[index];
+            let length = lengths[index];
             window(length, self.output_limit)?;
             let count = self.widths.len();
             ensure!(
@@ -251,7 +257,7 @@ impl Evidence {
                 .zip(&current)
                 .any(|(prior, speed)| 5.0 * speed <= 4.0 * prior);
             ensure!(
-                (stop || index + 1 == LENGTHS.len()) == (index + 1 == self.stages.len()),
+                (stop || index + 1 == lengths.len()) == (index + 1 == self.stages.len()),
                 "invalid stop boundary at {length}"
             );
             previous = current;
@@ -294,6 +300,7 @@ mod tests {
                 .into(),
         };
         let mut evidence = Evidence {
+            maximum_input_tokens: 10_000,
             profile: "b".repeat(64),
             prefix: "shared".into(),
             output_limit: 16,
@@ -332,7 +339,18 @@ mod tests {
         assert_eq!(independent.measured_limit(1, 32, 1_000, 16, 872), None);
         evidence.stages.push(stage(10_000, 1.0));
         assert!(evidence.select().is_err());
-        evidence.stages.pop();
+        evidence.stages[1] = stage(1_000, 1.0);
+        assert_eq!(evidence.select()?.0.len(), 3);
+        evidence.maximum_input_tokens = 1_000_000;
+        assert!(evidence.select().is_err());
+        evidence
+            .stages
+            .extend([stage(100_000, 1.0), stage(1_000_000, 1.0)]);
+        assert_eq!(evidence.select()?.0.len(), 5);
+        evidence.maximum_input_tokens = 10_000;
+        assert!(evidence.select().is_err());
+        evidence.stages.truncate(2);
+        assert!(evidence.select().is_err());
         evidence.stages[1] = stage(1_000, 3.0);
         for (seconds, expected) in [(1.92, 0), (1.90, 5)] {
             evidence.stages[0] = stage(100, seconds);
