@@ -60,10 +60,14 @@ class ContextDecode(TestCase):
         environment = dict(DEEPX_INFER_BENCHMARK_STORE="model", DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS="393216",
                            DEEPX_INFER_BENCHMARK_PREFIX="independent", DEEPX_INFER_PROJECTION_STORE="",
                            DEEPX_INFER_BENCHMARK_SCHEDULE="1", DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION="stale")
-        with TemporaryDirectory() as directory, patch.dict(os.environ, environment), redirect_stdout(StringIO()), \
+        with TemporaryDirectory() as directory, patch.dict(os.environ, environment), redirect_stdout(StringIO()) as events, \
                 patch("context_decode.subprocess.run") as command, \
                 patch("context_decode.measurements", return_value={(1, 0): 100}):
             self.assertTrue(run(Path(directory) / "logs", None, [1], [0]))
+        records = [json.loads(line) for line in events.getvalue().splitlines()]
+        self.assertEqual(records[::3], [{"stage_start": length} for length in lengths])
+        self.assertEqual(records[1::3], [{"stage_end": length} for length in lengths])
+        self.assertEqual([row["prompt_tokens"] for row in records[2::3]], list(lengths))
         stages = [call.kwargs["env"] for call in command.call_args_list]
         self.assertEqual([int(stage["DEEPX_INFER_BENCHMARK_PROMPT_TOKENS"]) for stage in stages], list(lengths))
         for stage in stages:

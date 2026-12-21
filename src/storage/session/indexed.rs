@@ -66,7 +66,7 @@ fn ratio(source: usize) -> usize {
 
 impl CacheDevices {
     pub(crate) fn owner(self, capacity: usize, source: usize, number: usize) -> usize {
-        if capacity < SEGMENT_ROWS {
+        if capacity / ratio(source) < SEGMENT_ROWS {
             return self.private_rank;
         }
         let group = number * ratio(source);
@@ -462,6 +462,50 @@ mod tests {
     use super::*;
     use crate::storage::session::{Session, fork, release};
     const LAYOUT: Layout = Layout::DEEPSEEK_INDEXED;
+
+    #[test]
+    fn only_sources_that_can_seal_a_segment_use_the_shared_placement() {
+        let layout = Layout::indexed_on(&[0, 1, 2, 3, 4, 5, 6, 7]);
+        let granularity = 2 * 1024 * 1024;
+        for capacity in [
+            SEGMENT_ROWS - 1,
+            SEGMENT_ROWS,
+            SEGMENT_ROWS + 1,
+            SEGMENT_ROWS * 2 - 1,
+            SEGMENT_ROWS * 2,
+        ] {
+            let mut owners = [[0; 8]; 4];
+            for slot in 0..32 {
+                let Restoration::Indexed { devices, .. } = layout.for_request(slot).restoration
+                else {
+                    unreachable!()
+                };
+                let mut expected = [0; 8];
+                for (source, counts) in owners.iter_mut().enumerate() {
+                    let rows = if source == 3 { capacity } else { capacity / 2 };
+                    let rank = if rows < SEGMENT_ROWS {
+                        slot % 8
+                    } else {
+                        source
+                    };
+                    assert_eq!(devices.owner(capacity, source, 0), rank);
+                    counts[rank] += 1;
+                    let length = rows.min(SEGMENT_ROWS);
+                    expected[rank] += (length * COMPRESSED_ROW_BYTES).next_multiple_of(granularity)
+                        + (length * KEY_BYTES).next_multiple_of(granularity);
+                }
+                let total = devices.unallocated(capacity, granularity, [0; 4]);
+                let remaining = devices.unallocated(capacity, granularity, [1; 4]);
+                assert_eq!(
+                    std::array::from_fn::<_, 8, _>(|rank| total[rank] - remaining[rank]),
+                    expected
+                );
+            }
+            if capacity < 2 * SEGMENT_ROWS {
+                assert_eq!(owners[..3], [[4; 8]; 3]);
+            }
+        }
+    }
 
     #[test]
     fn indexed_growth_charges_only_unallocated_segments() {

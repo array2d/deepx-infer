@@ -56,6 +56,8 @@ impl Drop for Library {
 }
 
 struct DeviceKernels {
+    #[cfg(feature = "inference-profile")]
+    direct_attention_alignment: usize,
     _library: Library,
     bindings: Bindings,
     target: i32,
@@ -105,6 +107,12 @@ impl DeviceKernels {
             let library = Library::open(path)?;
             Ok(Self {
                 bindings: Bindings::load(&library)?,
+                #[cfg(feature = "inference-profile")]
+                direct_attention_alignment: unsafe {
+                    *library
+                        .symbol("direct_attention_alignment\0")?
+                        .cast::<i32>() as usize
+                },
                 _library: library,
                 target,
             })
@@ -148,6 +156,11 @@ fn device_kernels() -> Result<&'static DeviceKernels> {
 
 fn active() -> &'static DeviceKernels {
     device_kernels().expect("kernel bindings")
+}
+
+#[cfg(feature = "inference-profile")]
+pub(crate) fn direct_attention_alignment() -> usize {
+    active().direct_attention_alignment
 }
 
 pub(crate) struct KernelPlan {

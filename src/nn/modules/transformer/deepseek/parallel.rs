@@ -332,7 +332,7 @@ impl ParallelAttention {
         let (groups, alignment) = if self.grouped(batch) {
             (remote_heads / 8, 1)
         } else {
-            (remote_heads, super::index::ATTENTION_BLOCK_ROWS)
+            (remote_heads, crate::rwkernel::direct_attention_alignment())
         };
         let rows = blocks
             .iter()

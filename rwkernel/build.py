@@ -3,7 +3,7 @@ import re
 import sys
 import tilelang
 from rwkernel.resolve import resolve
-from rwkernel.common.layout import context_tokens, page_rows
+from rwkernel.common.layout import attention_block_rows, context_tokens, page_rows
 
 
 architecture, destination = sys.argv[1:]
@@ -25,6 +25,7 @@ float8 = resolve(architecture, deepseek, "float8")
 float8_projections, float8_launchers = float8.grouped_projections()
 narrow = resolve(architecture, deepseek, "narrow")
 quantized8_tiles = resolve(architecture, dense, "geometry").quantized8_tiles
+padded_load = capability != 80
 widths = (64, 128, 256)
 formats = ("float32", "float16")
 functions = [
@@ -41,7 +42,7 @@ functions = [
     *(attention.normalize_projection(channels) for channels in attention.projection_widths),
     attention.distribute_queries, attention.store_index_keys,
     attention.encode_index_queries(4), attention.encode_index_queries(16),
-    attention.history_attention(False), attention.history_attention(True), attention.history_attention(True, projected=False),
+    attention.history_attention(False, padded_load=padded_load), attention.history_attention(True), attention.history_attention(True, projected=False),
     *mixing.mixing_functions, *float8_projections, *narrow.projections(), *experts.expert_functions,
     *dspark.dspark_functions,
     *(quantization.quantized8_pairs(output, tile) for output in formats for tile in (1, 2, 3, 4)),
@@ -52,6 +53,7 @@ if capability >= 80:
     functions.extend(float8.tensor_core_projection(tile) for tile in (8, 16, 32))
 sources = [sampling.sampling_headers, f"#define RWKERNEL_BFLOAT16 {int(capability >= 80)}"]
 sources.append(f'extern "C" const int indexed_context_tokens = {context_tokens};')
+sources.append(f'extern "C" const int direct_attention_alignment = {attention_block_rows if padded_load else 1};')
 with target:
     sources.extend(tilelang.lower(function, target=target).kernel_source for function in functions)
 sources.extend([experts.expert_launches, float8_launchers, *float32_launchers, mixing.mixing_launches, attention.launch_attention,

@@ -220,9 +220,11 @@ def run(directory, calibration, batches, widths, output_tokens=16, prefix="share
             if private:
                 environment["DEEPX_INFER_PROJECTION_STORE"] = private
             with log.open("x") as output:
+                print(json.dumps(dict(stage_start=length)), flush=True)
                 subprocess.run(["cargo", "test", "--release", "--locked", "--lib", "inference::context::decode",
                                 "--", "--ignored", "--exact", "--nocapture"],
                                env=environment, stdout=output, stderr=subprocess.STDOUT, check=True)
+                print(json.dumps(dict(stage_end=length)), flush=True)
         rates = measurements(log, length, batches, widths, output_tokens, prefix, evidence)
         if scheduling or previous is not None:
             scheduling_results(log, evidence["stages"][-1], scheduling, previous)

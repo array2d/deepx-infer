@@ -505,7 +505,7 @@ def history_cache(indexed):
     return cache_shared.with_attr("global_symbol", "cache_indexed" if indexed else "cache_shared")
 
 
-def history_attention(grouped, projected=True):
+def history_attention(grouped, projected=True, padded_load=False):
     group = 8 if grouped else 1
     tile = 16 if grouped else 8
     warps_per_head = tile // group
@@ -558,7 +558,7 @@ def history_attention(grouped, projected=True):
                     row = stripe * tile + warp
                     pointer = language.call_extern("uint64", "__shfl_sync", language.uint32(4294967295),
                                                    pointers[stripe * tile // 32], row % 32)
-                    if not grouped or row < count:
+                    if padded_load or row < count:
                         values = language.make_tensor_from_addr(pointer, (512,), "bfloat16")
                         for index in language.unroll(16):
                             keys[stripe, index] = language.Cast("float32", values[index * 32 + lane])
@@ -611,7 +611,7 @@ def history_attention(grouped, projected=True):
                         for index in language.unroll(16):
                             key = keys[stripe, index]
                             rows[warp, index // 2, lane, index % 2] = (
-                                key if grouped else language.Select(stripe * tile + warp < count, key, -0.0)
+                                key if not padded_load else language.Select(stripe * tile + warp < count, key, -0.0)
                             )
                         language.sync_threads()
                         for slot in slots(language.min(count - stripe * tile, tile) if grouped else tile):

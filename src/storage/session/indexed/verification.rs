@@ -701,6 +701,18 @@ fn request_capacity_boundary() -> Result<()> {
                     }
                     sessions.push(session);
                 }
+                for (source, counts) in owners.iter().enumerate() {
+                    let mut expected = [0; 8];
+                    for slot in 0..batch {
+                        let owner = if source == 3 && capacity >= SEGMENT_ROWS {
+                            3
+                        } else {
+                            slot
+                        };
+                        expected[owner % count] += 1;
+                    }
+                    assert_eq!(*counts, expected);
+                }
                 let (digest, elapsed) = measure_boundary(&sessions, &devices)?;
                 assert_eq!(*expected.get_or_insert(digest), digest);
                 println!(
