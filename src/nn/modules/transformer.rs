@@ -84,7 +84,7 @@ pub enum Logits<'a> {
         &'a mut crate::storage::cuda_memory::DeviceBuffer,
         usize,
     ),
-    Greedy(&'a [u32]),
+    Selected(&'a [u32]),
 }
 
 pub trait TransformerDecoder {

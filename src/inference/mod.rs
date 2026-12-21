@@ -397,10 +397,26 @@ impl Engine {
             match &logits {
                 Logits::Device(_, _, rows) => *rows == expected,
                 Logits::Owned(values) => values.len() == vocabulary * expected,
-                Logits::Greedy(tokens) => tokens.len() == expected,
+                Logits::Selected(tokens) => tokens.len() == expected,
             },
             "unexpected decoder output"
         );
+        if expected > 1
+            && prompts.iter().enumerate().all(|(index, prompt)| {
+                selected & (1 << index) == 0 || prompt.verification.scores <= 1
+            })
+            && let Logits::Device(device, scores, _) = logits
+        {
+            measure!("sample");
+            let samplers = prompts
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(index, prompt)| {
+                    (selected & (1 << index) != 0 && prompt.verification.scores == 1)
+                        .then_some(&mut prompt.sampler)
+                });
+            logits = Logits::Selected(device.draw_batch(scores, samplers)?);
+        }
         let mut outputs = offsets.into_iter();
         for (index, prompt) in prompts.iter_mut().enumerate() {
             if selected & (1 << index) == 0 {

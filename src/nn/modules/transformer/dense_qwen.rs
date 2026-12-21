@@ -343,7 +343,7 @@ impl<T: Activation> TransformerDecoder for DenseQwen<T> {
         }
         if greedy {
             measure!("logits_output", scores * size_of::<u32>());
-            return Ok(Logits::Greedy(buffers.tokens.host_mut(scores)?));
+            return Ok(Logits::Selected(buffers.tokens.host_mut(scores)?));
         }
         if self.sampling.is_none() {
             self.sampling = Some(DeviceSampling::new(parameters.vocabulary_size)?);

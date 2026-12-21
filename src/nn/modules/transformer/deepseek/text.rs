@@ -409,7 +409,7 @@ impl TransformerDecoder for Decoder {
         }
         if greedy {
             measure!("logits_output", scored * size_of::<u32>());
-            return Ok(Logits::Greedy(self.tokens.host_mut(scored)?));
+            return Ok(Logits::Selected(self.tokens.host_mut(scored)?));
         }
         Ok(Logits::Device(
             self.sampling.as_mut().unwrap(),

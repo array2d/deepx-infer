@@ -60,9 +60,10 @@ impl Sampler {
         match output {
             Logits::Device(device, logits, _) => device.draw(self, logits, index),
             Logits::Owned(values) => self.draw(&mut values[row]),
-            Logits::Greedy(tokens) => {
+            Logits::Selected(tokens) => {
                 let token = tokens[index];
                 ensure!((token as usize) < vocabulary, "invalid logits");
+                self.accept(token);
                 Ok(token)
             }
         }
@@ -150,7 +151,7 @@ mod tests {
     #[test]
     fn selected_tokens_are_checked_only_when_consumed() -> Result<()> {
         let mut sampler = Sampler::new(&Configuration::default(), &[], None);
-        let mut tokens = Logits::Greedy(&[3, 4, 1]);
+        let mut tokens = Logits::Selected(&[3, 4, 1]);
         assert_eq!(sampler.draw_at(&mut tokens, 0, 4)?, 3);
         assert!(sampler.draw_at(&mut tokens, 1, 4).is_err());
         assert_eq!(sampler.draw_at(&mut tokens, 2, 4)?, 1);

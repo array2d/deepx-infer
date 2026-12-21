@@ -20,7 +20,7 @@ pub(super) struct Verification {
     indexes: [SuffixIndex; 2],
     input: [u32; PROPOSAL_LIMIT + 1],
     source: Source,
-    scores: usize,
+    pub(super) scores: usize,
 }
 
 impl Verification {
