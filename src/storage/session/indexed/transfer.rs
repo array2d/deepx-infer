@@ -55,7 +55,7 @@ impl Session {
         })
     }
 
-    pub fn receive_indexed(
+    pub(crate) fn receive_indexed(
         mut self,
         tokens: &[u32],
         receive: impl FnMut(i32, *mut u8, usize) -> Result<()>,

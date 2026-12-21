@@ -159,7 +159,7 @@ pub(crate) fn synchronize() -> Result<()> {
     check(unsafe { cudaStreamSynchronize(ptr::null_mut()) })
 }
 
-pub(super) unsafe fn copy_device(
+pub(crate) unsafe fn copy_device(
     destination: *mut u8,
     source: *const u8,
     bytes: usize,

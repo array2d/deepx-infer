@@ -443,3 +443,69 @@ fn context_benchmark_window() -> Result<()> {
     assert!(window(1_000_000, 1).is_err());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a resident DeepSeek model and isolated sessions"]
+fn indexed_prefill_matches_continuous_generation() -> Result<()> {
+    use crate::storage::cuda_memory;
+
+    let mut engine = benchmark_engine(1024)?;
+    let mut configuration = engine.benchmark_configuration()?;
+    configuration.speculative_tokens = 0;
+    configuration.maximum_new_tokens = 16;
+    configuration.reuse_prompt = false;
+    let run = rand::random::<u64>();
+    for length in [100, 257, 1000] {
+        let input = inputs(&engine, &configuration, length, 1, false)?.remove(0);
+        let names = ["continuous", "prefill", "decode"]
+            .map(|role| format!("handoff-{run}-{length}-{role}"));
+        let prepare = |engine: &mut Engine, name: &str| {
+            engine.prepare_tokens(name, &input, configuration.clone(), Instant::now())
+        };
+        let generate = |engine: &mut Engine, mut prompt: Prompt| -> Result<Vec<u32>> {
+            while !prompt.done() {
+                engine.step(std::slice::from_mut(&mut prompt))?;
+            }
+            Ok(engine.finish(prompt, true)?.tokens)
+        };
+        let result = (|| -> Result<()> {
+            let reference = prepare(&mut engine, &names[0])?;
+            let tokens = generate(&mut engine, reference)?;
+            let prefill = prepare(&mut engine, &names[1])?;
+            let source = engine.prefill_for_decode(prefill)?;
+            let mut regions = Vec::new();
+            source.send_indexed(|device, address, bytes| {
+                regions.push((device, address, bytes));
+                Ok(())
+            })?;
+            let mut regions = regions.into_iter();
+            let prompt =
+                prepare(&mut engine, &names[2])?.receive_prefill(|device, address, bytes| {
+                    let (owner, original, count) =
+                        regions.next().context("unexpected cache region")?;
+                    ensure!((owner, count) == (device, bytes), "cache placement differs");
+                    cuda_memory::on_device(device, || {
+                        unsafe { cuda_memory::copy_device(address, original, bytes)? };
+                        cuda_memory::synchronize()
+                    })
+                })?;
+            ensure!(regions.next().is_none(), "missing cache region");
+            drop(source);
+            let decoded = generate(&mut engine, prompt)?;
+            ensure!(
+                tokens == decoded && tokens.len() == configuration.maximum_new_tokens,
+                "handoff changed output at {length}"
+            );
+            println!(
+                "handoff input={length} output={} identical=true",
+                tokens.len()
+            );
+            Ok(())
+        })();
+        for name in &names {
+            engine.release_uncommitted(name)?;
+        }
+        result?;
+    }
+    Ok(())
+}

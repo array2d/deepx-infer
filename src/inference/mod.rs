@@ -67,6 +67,29 @@ pub struct Prompt {
 }
 
 impl Prompt {
+    fn transfer_position(&self) -> Result<usize> {
+        ensure!(
+            self.prompt_tokens > 1
+                && self.session.position() == 0
+                && !self.configuration.reuse_prompt
+                && self.configuration.speculative_tokens == 0,
+            "handoff requires a fresh prompt of at least two tokens without speculation"
+        );
+        Ok(self.prompt_tokens - 1)
+    }
+
+    pub fn receive_prefill(
+        mut self,
+        receive: impl FnMut(i32, *mut u8, usize) -> Result<()>,
+    ) -> Result<Self> {
+        let end = self.transfer_position()?;
+        let _scope = Readback::RejectInference.enter();
+        self.session = self
+            .session
+            .receive_indexed(&self.history[..end], receive)?;
+        Ok(self)
+    }
+
     pub(crate) fn done(&self) -> bool {
         self.stopped
             || self.history.len() - self.prompt_tokens == self.configuration.maximum_new_tokens
@@ -340,6 +363,31 @@ impl Engine {
             draft_history: None,
             verification: speculation::Verification::default(),
         })
+    }
+
+    pub fn prefill_for_decode(&mut self, mut prompt: Prompt) -> Result<Session> {
+        ensure!(
+            matches!(
+                self.plan.layout.restoration,
+                crate::storage::session::Restoration::Indexed { .. }
+            ),
+            "handoff requires indexed history"
+        );
+        let end = prompt.transfer_position()?;
+        while prompt.session.position() < end {
+            let remaining = end - prompt.session.position();
+            prompt.configuration.prefill_chunk = prompt.configuration.prefill_chunk.min(remaining);
+            self.step(std::slice::from_mut(&mut prompt))?;
+        }
+        ensure!(
+            prompt.session.position() == end && prompt.first_sample.is_none(),
+            "prefill crossed the sampling boundary"
+        );
+        for &device in self.plan.layout.cache_devices()?.ranks() {
+            use crate::storage::cuda_memory;
+            cuda_memory::on_device(device, cuda_memory::synchronize)?;
+        }
+        Ok(prompt.session)
     }
 
     pub(crate) fn step(&mut self, prompts: &mut [Prompt]) -> Result<()> {
