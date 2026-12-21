@@ -34,6 +34,8 @@ use std::path::Path;
 
 pub const READY: &str = "/model/deepseek/ready";
 pub const PLACEMENT: &str = "/inference/device/expert_placement";
+pub const HISTORY_HEADS: &str = "/inference/device/attention/history/heads_per_block_by_batch";
+pub const HISTORY_HEADS_PLAN: &str = "/execution/graphs/attention/history/heads_per_block_by_batch";
 pub const SHARED_HISTORY_PLAN: &str = "/execution/graphs/attention/history/shared/minimum_batch";
 pub const SHARED_HISTORY_MINIMUM: &str = "/inference/device/attention/history/shared/minimum_batch";
 pub const REDUCTION_ORDER: &str = "/inference/device/reductions/float32/e8m23/order";
@@ -78,14 +80,11 @@ pub fn reduction_order(store: &mut Store) -> Result<ReductionOrder> {
 
 pub const PARALLEL_VOCABULARY: &str = "/inference/device/projections/vocabulary/parallel";
 
-fn graph_setting<T>(
+fn graph_setting<Setting, Plan>(
     store: &mut Store,
-    read: fn(&mut Store) -> Result<T>,
-    publish: impl FnOnce(&mut Store, T) -> Result<()>,
-) -> Result<T>
-where
-    T: Copy,
-{
+    read: fn(&mut Store) -> Result<Setting>,
+    publish: impl FnOnce(&mut Store, Setting) -> Result<Plan>,
+) -> Result<Plan> {
     let mut private = store.private_plan()?;
     let value = {
         let _guard = store.lock("inference")?;
@@ -93,13 +92,50 @@ where
     };
     let plan = private.as_mut().unwrap_or(store);
     let _guard = plan.lock("inference")?;
-    publish(plan, value)?;
-    Ok(value)
+    publish(plan, value)
 }
 
-fn history_plan(store: &mut Store) -> Result<std::num::NonZeroU32> {
+struct HistoryPlan {
+    heads: [u8; 8],
+    minimum: usize,
+}
+
+impl HistoryPlan {
+    fn group(&self, batch: usize) -> usize {
+        match self.heads.get(batch - 1) {
+            Some(&heads) => heads as usize,
+            None if batch >= self.minimum => 8,
+            None => 1,
+        }
+    }
+}
+
+fn history_heads(values: &[u8]) -> Result<[u8; 8]> {
+    anyhow::ensure!(
+        values.iter().all(|n| matches!(n, 1 | 2 | 4 | 8)),
+        "invalid history head group"
+    );
+    Ok(values.try_into()?)
+}
+
+fn history_plan(store: &mut Store) -> Result<HistoryPlan> {
     graph_setting(store, shared_history_minimum, |plan, minimum| {
-        plan.put(SHARED_HISTORY_PLAN, minimum.get())
+        let minimum = minimum.get();
+        let heads = if plan.contains(HISTORY_HEADS)? {
+            anyhow::ensure!(
+                plan.langtype(HISTORY_HEADS)? == "[8]uint8",
+                "invalid history plan shape"
+            );
+            history_heads(plan.read(HISTORY_HEADS)?)?
+        } else {
+            std::array::from_fn(|i| if i + 1 >= minimum as usize { 8 } else { 1 })
+        };
+        plan.put(SHARED_HISTORY_PLAN, minimum)?;
+        plan.put_slice(HISTORY_HEADS_PLAN, &heads)?;
+        Ok(HistoryPlan {
+            heads,
+            minimum: minimum as usize,
+        })
     })
 }
 
@@ -116,6 +152,13 @@ pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
         PARALLEL_VOCABULARY | experts::RELOCATE => store.put(path, value.parse::<bool>()?),
         experts::REPLICAS | experts::INTERVAL | experts::SHARED_MINIMUM => {
             experts::configure(store, path, value)
+        }
+        HISTORY_HEADS => {
+            let groups = value
+                .split(',')
+                .map(str::parse)
+                .collect::<Result<Vec<u8>, _>>()?;
+            store.put_slice(path, &history_heads(&groups)?)
         }
         SHARED_HISTORY_MINIMUM => store.put(path, value.parse::<std::num::NonZeroU32>()?.get()),
         REDUCTION_ORDER => store.put_text(path, ReductionOrder::parse(value)?.name()),
@@ -238,8 +281,21 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     model.put(SHARED_HISTORY_PLAN, 4u32)?;
     model.put_text("/execution/devices", "resident")?;
     float8::bind(&mut model, &[0])?;
-    history_plan(&mut model)?;
+    let default = history_plan(&mut model)?;
+    assert_eq!(default.group(8), 1);
+    assert_eq!(default.group(9), 8);
     let mut plan = model.private_plan()?.unwrap();
+    assert!(configure(&mut plan, HISTORY_HEADS, "2,4").is_err());
+    assert!(configure(&mut plan, HISTORY_HEADS, "1,2,3,4,4,8,8,8").is_err());
+    configure(&mut plan, HISTORY_HEADS, "2,4,4,4,8,8,8,8")?;
+    let selected = history_plan(&mut model)?;
+    assert_eq!(selected.group(1), 2);
+    assert_eq!(selected.group(2), 4);
+    assert_eq!(selected.group(16), 8);
+    assert_eq!(plan.langtype(HISTORY_HEADS_PLAN)?, "[8]uint8");
+    assert_eq!(plan.read(HISTORY_HEADS_PLAN)?, selected.heads);
+    assert!(!model.contains(HISTORY_HEADS_PLAN)?);
+    assert!(!model.contains(HISTORY_HEADS)?);
     assert_eq!(plan.scalar::<u32>(SHARED_HISTORY_PLAN)?, 9);
     assert_ne!(plan.read("/execution/devices")?, b"resident");
     assert_eq!(model.scalar::<u32>(SHARED_HISTORY_PLAN)?, 4);

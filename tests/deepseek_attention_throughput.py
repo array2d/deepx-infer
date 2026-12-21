@@ -2,16 +2,22 @@ from kernel_library import indexed_library, kernel_library, layout
 import argparse
 import ctypes
 from pathlib import Path
+from statistics import median
 
 import torch
 
 from cuda_graph import paired_replay
 
 
-def compare(libraries, devices, rotations, lengths, grouped, workload, sources=None, window=None):
+history_lengths = ((100, 100), (100, 150), (100, 200), (128, 128), (128, 628), (128, 640))
+
+
+def compare(libraries, devices, rotations, lengths, grouped, workload, sources=None, window=None, candidate_heads=None):
     from deepseek_indexer import kernel
     from deepseek_mixing import recording
 
+    control = 8 if grouped else 1
+    groups = (control, candidate_heads or control)
     draft = workload == "draft"
     batch = len(lengths)
     heads = 64 if draft else 8
@@ -29,6 +35,8 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
     if window is not None:
         placements = [cache_rows(device) for device in devices]
         histories[1] = torch.empty_like(history)
+        if workload == "sharing":
+            histories[0] = histories[1]
         shifts = torch.tensor([cache.data_ptr() - rows.data_ptr() for cache in placements], device="cuda")
         shifts = shifts[torch.arange(batch, device="cuda") % len(devices)]
         offsets = torch.rand(batch, 640, device="cuda").argsort(dim=1)
@@ -74,7 +82,7 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
             with recording(library, graph):
                 attend(queries[0], history, sinks, rotations, positions, results[0][index], batch, projected)
             return
-        append = library.append_projected_attention
+        append = library.append_history_attention
         append.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4
         for device in devices:
             with torch.cuda.device(device):
@@ -85,7 +93,7 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
                     addresses = histories[index][layer].data_ptr()
                     result = results[device][index, layer].data_ptr()
                     assert append(chain, query, addresses, sink, rotations.data_ptr(), positions.data_ptr(),
-                                  result, batch, heads, batch, grouped) == 0
+                                  result, batch, heads, batch, groups[index]) == 0
 
     with paired_replay(build, prepare) as (graphs, (baseline, candidate)):
         for changed in (False, True):
@@ -112,8 +120,37 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
                 if changed:
                     assert not torch.equal(output[0], previous[device])
     print(f"workload={workload} devices={len(devices)} batch={batch} rows={max(lengths)} grouped={grouped} "
-          f"sources={projected} heads={heads} layers={layers} baseline_ms={baseline:.6f} candidate_ms={candidate:.6f} "
+          f"sources={projected} heads={heads} layers={layers} heads_per_block={groups[1]} baseline_ms={baseline:.6f} candidate_ms={candidate:.6f} "
           f"speedup={baseline / candidate:.4f}", flush=True)
+    return baseline, candidate
+
+
+def select_groups(libraries, devices, rotations, output):
+    plan = []
+    for batch in range(1, 9):
+        control = 1 if batch < 4 else 8
+        choices = {control: 1.0}
+        for group in (1, 2, 4, 8):
+            if group == control:
+                continue
+            rates = []
+            for _ in range(3):
+                timings = [compare(libraries, devices, rotations, [length] * batch, int(control == 8),
+                                   "sharing", window=window, candidate_heads=group)
+                           for window, length in history_lengths]
+                costs = []
+                for bucket in (timings[:3], timings[3:]):
+                    before, after = [2 * window + 18 * half + 20 * full for window, half, full in zip(*bucket)]
+                    costs.append(before / after)
+                rates.append(costs)
+            short, long = map(median, zip(*rates))
+            print(f"sharing batch={batch} group={group} short_speedup={short:.6f} long_speedup={long:.6f}", flush=True)
+            if short >= 0.98 and long >= 1.05:
+                choices[group] = long
+        plan.append(max(choices, key=choices.get))
+    with output.open("x") as stream:
+        print(*plan, sep=",", file=stream)
+    print("heads_per_block_by_batch", plan, flush=True)
 
 
 def compare_activation(libraries, batch, channels):
@@ -261,6 +298,7 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--devices", type=int, choices=(1, 8), required=True)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--head-plan", type=Path)
     modes.add_argument("--inputs", action="store_true")
     modes.add_argument("--projections", action="store_true")
     modes.add_argument("--placement", action="store_true")
@@ -272,7 +310,7 @@ if __name__ == "__main__":
     for device in devices:
         with torch.cuda.device(device):
             for peer in devices:
-                if peer != device and (arguments.placement or not device or not peer):
+                if peer != device and (arguments.placement or arguments.head_plan or not device or not peer):
                     assert torch.cuda.can_device_access_peer(device, peer)
                     assert runtime.cudaDeviceEnablePeerAccess(peer, 0) == 0
     baseline = indexed_library(arguments.baseline) if arguments.inputs else ctypes.CDLL(str(arguments.baseline.resolve()))
@@ -295,10 +333,14 @@ if __name__ == "__main__":
         raise SystemExit
     angles = torch.randn(layout.rotation_rows, 32, device="cuda")
     rotations = torch.stack((angles.sin(), angles.cos()), -1)
+    if arguments.head_plan:
+        assert arguments.baseline.samefile(kernel_library())
+        select_groups(libraries, devices, rotations, arguments.head_plan)
+        raise SystemExit
     if arguments.placement:
         assert arguments.baseline.samefile(kernel_library())
         for count in (1, 8, 32):
-            for window, length in ((100, 100), (100, 150), (100, 200), (128, 128), (128, 628), (128, 640)):
+            for window, length in history_lengths:
                 compare(libraries, devices, rotations, [length] * count, int(count >= 4), "placement", window=window)
         raise SystemExit
     if arguments.draft:

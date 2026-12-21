@@ -239,7 +239,7 @@ extern "C" int index_draft_history(const uint64_t* records, uint64_t* history, c
 }
 extern "C" int project_draft_attention(const float* query, const uint64_t* history, const float* sink, const float* rotations,
                                        const uint64_t* positions, float* result, int batch, int projected) {
-    return append_projected_attention(&recording, query, history, sink, rotations, positions, result, batch, 64, projected, 1);
+    return append_history_attention(&recording, query, history, sink, rotations, positions, result, batch, 64, projected, 8);
 }
 extern "C" int dispatch_draft_groups(const float* inputs, const float* logits, const float* bias, const void* experts,
                               float* routes, uint64_t* records, int* indices, void* routed, float* shared, int batch) {

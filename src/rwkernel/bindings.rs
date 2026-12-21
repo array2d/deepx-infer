@@ -43,7 +43,7 @@ bindings! {
         result: *mut f32,
         batch: i32,
     ) -> i32;
-    fn append_projected_attention(
+    fn append_history_attention(
         chain: &mut KernelChain,
         query: *const f32,
         history: *const u64,
@@ -54,7 +54,7 @@ bindings! {
         batch: i32,
         heads: i32,
         sources: i32,
-        grouped: i32,
+        heads_per_block: i32,
     ) -> i32;
     fn append_gather(
         chain: &mut KernelChain,

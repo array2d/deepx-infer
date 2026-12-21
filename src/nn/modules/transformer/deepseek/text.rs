@@ -135,7 +135,8 @@ impl Decoder {
             plan.put_text(
                 "/execution/graphs/reductions/float32/e8m23/order",
                 order.name(),
-            )
+            )?;
+            Ok(order)
         })?;
         Ok(Self {
             reduction,

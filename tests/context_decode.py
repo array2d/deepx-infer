@@ -10,6 +10,7 @@ import struct
 import subprocess
 
 from deepseek_expert_balance import combined_plan, histogram
+from deepseek_batch_throughput import binary
 from kernel_library import layout
 
 
@@ -189,10 +190,13 @@ def scheduling_results(log, stage, scheduling, calibration):
 
 
 def run(directory, calibration, batches, widths, output_tokens=16, prefix="shared",
-        scheduling=False, draft_calibration=None):
+        scheduling=False, draft_calibration=None, head_plan=None):
     output_limit(output_tokens)
     assert prefix in ("shared", "independent")
     assert not scheduling or 32 in batches
+    if head_plan:
+        assert calibration
+        groups = head_plan.read_text().strip()
     previous = json.loads(draft_calibration.read_text()) if draft_calibration else None
     if previous is not None:
         assert previous["batches"] == batches and previous["widths"] == widths
@@ -219,12 +223,18 @@ def run(directory, calibration, batches, widths, output_tokens=16, prefix="share
                 environment["DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION"] = str(draft_calibration)
             if private:
                 environment["DEEPX_INFER_PROJECTION_STORE"] = private
+                if head_plan:
+                    subprocess.run([binary, "configure", private,
+                                    "/inference/device/attention/history/heads_per_block_by_batch", groups], check=True)
             with log.open("x") as output:
                 print(json.dumps(dict(stage_start=length)), flush=True)
                 subprocess.run(["cargo", "test", "--release", "--locked", "--lib", "inference::context::decode",
                                 "--", "--ignored", "--exact", "--nocapture"],
                                env=environment, stdout=output, stderr=subprocess.STDOUT, check=True)
                 print(json.dumps(dict(stage_end=length)), flush=True)
+        if head_plan:
+            plan = json.loads(log.with_suffix(".json").read_text())
+            assert plan["/execution/graphs/attention/history/heads_per_block_by_batch"] == list(map(int, groups.split(",")))
         rates = measurements(log, length, batches, widths, output_tokens, prefix, evidence)
         if scheduling or previous is not None:
             scheduling_results(log, evidence["stages"][-1], scheduling, previous)
@@ -248,8 +258,9 @@ if __name__ == "__main__":
     parser.add_argument("--prefix", choices=("shared", "independent"), default="shared")
     parser.add_argument("--scheduling", action="store_true")
     parser.add_argument("--draft-calibration", type=Path)
+    parser.add_argument("--head-plan", type=Path)
     arguments = parser.parse_args()
     if not run(arguments.directory, histogram(arguments.calibration) if arguments.calibration else None,
                arguments.batches, arguments.draft_widths, arguments.output_tokens, arguments.prefix,
-               arguments.scheduling, arguments.draft_calibration):
+               arguments.scheduling, arguments.draft_calibration, arguments.head_plan):
         raise SystemExit(1)

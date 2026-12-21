@@ -35,6 +35,10 @@ fn main() -> Result<()> {
             let mut store = Store::open(Path::new(path))?;
             let mut plan = float8::snapshot(&mut store)?;
             deepseek::experts::snapshot(&mut store, &mut plan)?;
+            if store.contains(deepseek::HISTORY_HEADS_PLAN)? {
+                plan[deepseek::HISTORY_HEADS_PLAN] =
+                    serde_json::json!(store.read(deepseek::HISTORY_HEADS_PLAN)?);
+            }
             if store.contains(deepseek::SHARED_HISTORY_PLAN)? {
                 plan[deepseek::SHARED_HISTORY_PLAN] =
                     store.scalar::<u32>(deepseek::SHARED_HISTORY_PLAN)?.into();
@@ -54,6 +58,10 @@ fn main() -> Result<()> {
                     float8::policy(&mut store)?,
                     deepseek::reduction_order(&mut store)?,
                     deepseek::shared_history_minimum(&mut store)?,
+                    store
+                        .contains(deepseek::HISTORY_HEADS)?
+                        .then(|| store.read(deepseek::HISTORY_HEADS).map(<[u8]>::to_vec))
+                        .transpose()?,
                     deepseek::experts::settings(&mut store)?,
                 ))
             } else {
@@ -73,11 +81,14 @@ fn main() -> Result<()> {
             if let Some(limit) = limit {
                 settings[PAGE_LIMIT] = serde_json::json!(limit);
             }
-            if let Some((devices, minimum, reduction, history, experts)) = placement {
+            if let Some((devices, minimum, reduction, history, heads, experts)) = placement {
                 settings.as_object_mut().unwrap().extend(experts);
                 settings[float8::MINIMUM] = minimum;
                 settings[deepseek::SHARED_HISTORY_MINIMUM] = serde_json::json!(history);
                 settings[deepseek::REDUCTION_ORDER] = serde_json::json!(reduction);
+                if let Some(heads) = heads {
+                    settings[deepseek::HISTORY_HEADS] = serde_json::json!(heads);
+                }
                 settings[deepseek::PLACEMENT] = serde_json::json!(devices);
             }
             println!("{}", serde_json::to_string_pretty(&settings)?);
@@ -88,6 +99,7 @@ fn main() -> Result<()> {
             if matches!(
                 key.as_str(),
                 float8::MINIMUM
+                    | deepseek::HISTORY_HEADS
                     | deepseek::PARALLEL_VOCABULARY
                     | deepseek::experts::RELOCATE
                     | deepseek::experts::REPLICAS

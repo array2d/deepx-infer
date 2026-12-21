@@ -5,7 +5,7 @@ use crate::{
         index::{CONTEXT_TOKENS as CONTEXT, SCORE_ROWS, SELECTED_ROWS, reference::encode_key},
         select_index_history,
     },
-    rwkernel::{append_projected_attention, attend_shared},
+    rwkernel::{append_history_attention, attend_shared},
     storage::{
         cuda_graph::{Graph, KernelChain},
         cuda_memory::check,
@@ -212,7 +212,7 @@ fn verify(sessions: &mut [Session], peers: &[i32]) -> Result<()> {
                         result.address,
                         batch as i32,
                     ))?;
-                    check(append_projected_attention(
+                    check(append_history_attention(
                         &mut chain,
                         zero.address,
                         history.address,
@@ -223,7 +223,7 @@ fn verify(sessions: &mut [Session], peers: &[i32]) -> Result<()> {
                         batch as i32,
                         HEADS as i32,
                         batch as i32,
-                        1,
+                        8,
                     ))?;
                 }
                 let reference: Vec<_> = eligible
@@ -802,7 +802,7 @@ fn measure_boundary(sessions: &[Session], devices: &[i32]) -> Result<([u8; 32], 
                 };
                 cuda_memory::on_device(device, || {
                     check(unsafe {
-                        append_projected_attention(
+                        append_history_attention(
                             &mut chain,
                             zero.address,
                             history.address,
@@ -813,7 +813,7 @@ fn measure_boundary(sessions: &[Session], devices: &[i32]) -> Result<([u8; 32], 
                             count,
                             8,
                             count,
-                            (batch >= 4).into(),
+                            if batch >= 4 { 8 } else { 1 },
                         )
                     })
                 })?;

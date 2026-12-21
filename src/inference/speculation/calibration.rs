@@ -42,6 +42,7 @@ pub(crate) fn profile(store: &mut Store, model_name: &str) -> Result<String> {
         .chain_update(serde_json::to_vec(&plan)?);
     for key in [
         deepseek::SHARED_HISTORY_PLAN,
+        deepseek::HISTORY_HEADS_PLAN,
         "/execution/graphs/reductions/float32/e8m23/order",
     ] {
         if store.contains(key)? {

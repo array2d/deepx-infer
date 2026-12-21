@@ -98,7 +98,7 @@ pub(super) fn publish(store: &mut Store, devices: &[i32], layers: usize) -> Resu
 }
 
 use crate::rwkernel::{
-    append_gather, append_grouped, append_projected_attention, distribute_queries,
+    append_gather, append_grouped, append_history_attention, distribute_queries,
 };
 
 struct Worker {
@@ -195,7 +195,7 @@ impl Worker {
         recording: &Recording,
         input: &Inputs<'_>,
         destinations: &DeviceBuffer<u64>,
-        grouped: bool,
+        heads_per_block: usize,
     ) -> Result<Handle> {
         cuda_memory::select(self.device)?;
         let mut chain = KernelChain {
@@ -208,7 +208,7 @@ impl Worker {
         let second = self.second.address;
         unsafe {
             self.project(&mut chain, input, 0, &self.first, &self.second)?;
-            check(append_projected_attention(
+            check(append_history_attention(
                 &mut chain,
                 second,
                 input.history,
@@ -219,7 +219,7 @@ impl Worker {
                 batch,
                 heads,
                 batch,
-                grouped.into(),
+                heads_per_block as i32,
             ))?;
             self.project(&mut chain, input, 1, &self.first, &self.second)?;
             check(append_gather(
@@ -247,7 +247,7 @@ pub(super) struct Inputs<'a> {
 }
 
 pub(super) struct ParallelAttention {
-    shared_history_minimum: std::num::NonZeroU32,
+    history: super::HistoryPlan,
     workers: Vec<Worker>,
     destinations: DeviceBuffer<u64>,
     pub output: DeviceBuffer,
@@ -257,7 +257,7 @@ pub(super) struct ParallelAttention {
 impl ParallelAttention {
     pub fn load(store: &mut Store, devices: Vec<i32>, layers: usize) -> Result<Self> {
         let count = devices.len();
-        let shared_history_minimum = super::history_plan(store)?;
+        let history = super::history_plan(store)?;
         let _guard = store.lock("device-weights")?;
         let mut workers = Vec::new();
         for (rank, &device) in devices.iter().enumerate() {
@@ -278,7 +278,7 @@ impl ParallelAttention {
         }
         cuda_memory::select(devices[0])?;
         let mut parallel = Self {
-            shared_history_minimum,
+            history,
             workers,
             devices,
             destinations: DeviceBuffer::mapped(2 * count)?,
@@ -317,10 +317,6 @@ impl ParallelAttention {
         Ok(values)
     }
 
-    fn grouped(&self, batch: usize) -> bool {
-        batch >= self.shared_history_minimum.get() as usize
-    }
-
     #[cfg(feature = "inference-profile")]
     pub(super) fn remote_history_bytes(
         &self,
@@ -329,10 +325,12 @@ impl ParallelAttention {
     ) -> usize {
         let partitions = self.devices.len();
         let remote_heads = HEADS / partitions * (partitions - 1);
-        let (groups, alignment) = if self.grouped(batch) {
-            (remote_heads / 8, 1)
+        let heads_per_block = self.history.group(batch);
+        let groups = remote_heads / heads_per_block;
+        let alignment = if heads_per_block == 8 {
+            1
         } else {
-            (remote_heads, crate::rwkernel::direct_attention_alignment())
+            crate::rwkernel::direct_attention_alignment()
         };
         let rows = blocks
             .iter()
@@ -366,11 +364,11 @@ impl ParallelAttention {
     }
 
     pub fn forward(&mut self, recording: &Recording, input: Inputs<'_>) -> Result<()> {
-        let grouped = self.grouped(input.batch as usize);
+        let heads_per_block = self.history.group(input.batch as usize);
         let nodes = self
             .workers
             .iter()
-            .map(|worker| worker.heads(recording, &input, &self.destinations, grouped))
+            .map(|worker| worker.heads(recording, &input, &self.destinations, heads_per_block))
             .collect::<Result<Vec<_>>>()?;
         recording.join(&nodes)?;
         let mut outputs = Vec::with_capacity(self.workers.len());

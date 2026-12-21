@@ -505,8 +505,11 @@ def history_cache(indexed):
     return cache_shared.with_attr("global_symbol", "cache_indexed" if indexed else "cache_shared")
 
 
-def history_attention(grouped, projected=True, padded_load=False):
-    group = 8 if grouped else 1
+history_groups = (1, 2, 4, 8)
+
+
+def history_attention(group, projected=True, padded_load=False):
+    grouped = group == 8
     tile = 16 if grouped else 8
     warps_per_head = tile // group
     channels = 16 // warps_per_head
@@ -650,7 +653,7 @@ def history_attention(grouped, projected=True, padded_load=False):
             positions: language.Tensor((batch, 2), "uint64"),
         ):
             apply(query, history, sink, result, rotations, positions)
-        return project_attention.with_attr("global_symbol", "project_shared_attention" if grouped else "project_direct_attention")
+        return project_attention.with_attr("global_symbol", f"project_history_{group}")
 
     @language.prim_func
     def attend(
@@ -675,6 +678,13 @@ def gather_projection(
         for target in language.serial(partitions):
             destination = language.make_tensor_from_addr(destinations[target], (batch, partitions, width), "float32")
             destination[sample, rank, column] = value
+
+
+history_launches = "\n".join(
+    f"        case {group}: return chain->append(reinterpret_cast<const void*>(project_history_{group}_kernel), "
+    f"dim3(heads / {group}, batch), {threads}, arguments, ({threads // 32} * 512 + {group} * {attention_block_rows}) * sizeof(float));"
+    for group in history_groups for threads in [512 if group == 8 else 256]
+)
 
 
 launch_attention = """
@@ -761,16 +771,18 @@ static constexpr unsigned shared_attention_bytes = (16 * 512 + 8 * 64) * sizeof(
 extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int batch) {
     return submit(shared_attention_kernel, dim3(8, batch), 512, shared_attention_bytes, history, query, result, sink, batch, 64);
 }
-extern "C" int append_projected_attention(KernelChain* chain, const float* query, const uint64_t* history,
+extern "C" int append_history_attention(KernelChain* chain, const float* query, const uint64_t* history,
                                            const float* sink, const float* rotations, const uint64_t* positions,
-                                           float* result, int batch, int heads, int sources, int grouped) {
+                                           float* result, int batch, int heads, int sources, int heads_per_block) {
     void* arguments[] = {&history, &positions, &query, &result, &rotations, &sink, &batch, &heads, &sources};
-    if (!grouped) return chain->append(reinterpret_cast<const void*>(project_direct_attention_kernel), dim3(heads, batch), 256, arguments, (8 * 512 + 64) * sizeof(float));
-    return chain->append(reinterpret_cast<const void*>(project_shared_attention_kernel), dim3(heads / 8, batch), 512, arguments, shared_attention_bytes);
+    switch (heads_per_block) {
+%s
+        default: return cudaErrorInvalidValue;
+    }
 }
 extern "C" int append_gather(KernelChain* chain, const float* source, const uint64_t* destinations,
                              int batch, int partitions, int rank, int width) {
     void* arguments[] = {&destinations, &source, &batch, &partitions, &rank, &width};
     return chain->append(reinterpret_cast<const void*>(gather_projection_kernel), dim3(width / 32, batch), 32, arguments);
 }
-""" % (segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2, index_stripes)
+""" % (segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2, index_stripes, history_launches)

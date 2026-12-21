@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from hashlib import sha256
 from io import StringIO
 import json
@@ -75,6 +75,33 @@ class ContextDecode(TestCase):
             self.assertEqual(stage["DEEPX_INFER_BENCHMARK_PREFIX"], "shared")
             self.assertNotIn("DEEPX_INFER_BENCHMARK_SCHEDULE", stage)
             self.assertNotIn("DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION", stage)
+
+    def test_every_stage_uses_the_same_private_history_plan(self):
+        groups = [1, 2, 2, 2, 4, 4, 8, 8]
+
+        @contextmanager
+        def private_plan(log, calibration):
+            yield str(log)
+            log.with_suffix(".json").write_text(json.dumps({
+                "/execution/graphs/attention/history/heads_per_block_by_batch": groups
+            }))
+
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()), \
+                patch.dict(os.environ, DEEPX_INFER_BENCHMARK_STORE="resident", DEEPX_INFER_PROJECTION_STORE=""), \
+                patch("context_decode.combined_plan", private_plan), patch("context_decode.subprocess.run") as command, \
+                patch("context_decode.measurements", return_value={(1, 0): 100}):
+            plan = Path(directory) / "heads.txt"
+            plan.write_text(",".join(map(str, groups)))
+            logs = Path(directory) / "logs"
+            self.assertTrue(run(logs, b"calibration", [1], [0], head_plan=plan))
+            for length, configure, measure in zip(lengths, command.call_args_list[::2], command.call_args_list[1::2], strict=True):
+                private = str(logs / f"{length}.log")
+                self.assertEqual(configure.args[0][1:], ["configure", private,
+                                 "/inference/device/attention/history/heads_per_block_by_batch", plan.read_text()])
+                self.assertEqual(measure.kwargs["env"]["DEEPX_INFER_PROJECTION_STORE"], private)
+            groups[0] = 8
+            with self.assertRaises(AssertionError):
+                run(Path(directory) / "drift", b"calibration", [1], [0], head_plan=plan)
 
     def test_selected_candidates_require_measured_speedup_and_same_output(self):
         rows = self.trials(16, "shared")

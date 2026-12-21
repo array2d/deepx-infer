@@ -136,12 +136,12 @@ def verify_partial_stripes(append):
     positions = torch.zeros(1, 2, device="cuda", dtype=torch.int64)
     rotations = torch.zeros(1, 32, 2, device="cuda")
     rotations[:, :, 1] = 1
-    results = torch.full((2, *query.shape), torch.nan, device="cuda")
-    for grouped, output in enumerate(results):
+    results = torch.full((4, *query.shape), torch.nan, device="cuda")
+    for group, output in zip((1, 2, 4, 8), results):
         chain = (ctypes.c_void_p * 2)()
         assert append(chain, query.data_ptr(), history.data_ptr(), sink.data_ptr(), rotations.data_ptr(),
-                      positions.data_ptr(), output.data_ptr(), 1, 8, 1, grouped) == 0
-    assert torch.isfinite(results).all() and torch.equal(*results.view(torch.int32))
+                      positions.data_ptr(), output.data_ptr(), 1, 8, 1, group) == 0
+    assert torch.isfinite(results).all() and all(torch.equal(v.view(torch.int32), results[0].view(torch.int32)) for v in results[1:])
     assert (results[:, :, :, 1] == 0).all() and results[:, :, :, 1].signbit().all()
 
 
@@ -154,7 +154,7 @@ def main():
     library = indexed_library(kernel_library())
     cache = library.cache_attention_input
     cache.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 5
-    append = library.append_projected_attention
+    append = library.append_history_attention
     append.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4
     verify_partial_stripes(append)
     chain = (ctypes.c_void_p * 2)()
@@ -201,10 +201,10 @@ def main():
         projected = torch.empty_like(heads)
         assert attention(heads.data_ptr(), history.data_ptr(), sink.data_ptr(), projected.data_ptr(), batch) == 0
         projected = projection_input(projected, selected_angles)
-        for grouped in (0, 1):
+        for group in (1, 2, 4, 8):
             candidate = torch.full_like(result, torch.nan)
             assert append(chain, query.data_ptr(), history.data_ptr(), sink.data_ptr(), rotations.data_ptr(),
-                          records.data_ptr(), candidate.data_ptr(), batch, 64, batch, grouped) == 0
+                          records.data_ptr(), candidate.data_ptr(), batch, 64, batch, group) == 0
             assert torch.equal(candidate.view(torch.int32), projected.view(torch.int32))
         if baseline:
             before = torch.empty_like(query)
