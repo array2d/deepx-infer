@@ -47,7 +47,8 @@ const color = run => colors.get(seriesName(run))
 const format = value => Number.isFinite(value) ? number.format(value) : '—'
 const hardware = run => run.graphics_processor_count + ' × ' + run.graphics_processor.replace(/^NVIDIA (GeForce )?/, '') +
   (run.device_memory_mebibytes ? ' · ' + Math.round(run.device_memory_mebibytes / 1024) + ' GiB' : '')
-const workload = run => [run.measurement_scope === 'streaming_end_to_end' ? run.benchmark_tool.split('/').at(-1) : run.measurement_scope.replaceAll('_', ' '),
+const workload = run => [run.measurement_scope === 'mixed_schedule' ? run.workload :
+  run.measurement_scope === 'streaming_end_to_end' ? run.benchmark_tool.split('/').at(-1) : run.measurement_scope.replaceAll('_', ' '),
   run.input_tokens_per_request + language(' in / ', ' 输入 / ') + run.output_tokens_per_request + language(' out', ' 输出'),
   run.prefix_reuse_enabled ? language('prefix reuse', '前缀复用') : '', run.speculative_tokens ? language('draft ', '草稿 ') + run.speculative_tokens : '',
   run.temperature ? 'T ' + run.temperature : '', run.weight_format.split(',')[0]].filter(Boolean).join(' · ')

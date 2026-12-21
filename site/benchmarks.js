@@ -17,8 +17,10 @@ const prefill = { name: 'Prefill', short: 'Prefill', key: 'prefill_tokens_per_se
 export function metricsFor(run) {
   switch (run.measurement_scope) {
     case 'decode_only': return [batchDecode]
+    case 'mixed_schedule': return [metrics[0], metrics[2], metrics[3]]
     case 'fixed_batch': return [metrics[0], batchDecode, metrics[2]]
     case 'segmented_context': return [prefill, metrics[1], metrics[2]]
+    case 'coding_turn':
     case 'streaming_end_to_end': return metrics
     default: throw new Error('Unknown measurement scope')
   }
