@@ -15,6 +15,7 @@ pub(crate) type CacheReservation = [usize; 8];
 pub struct CacheDevices {
     devices: [i32; 8],
     count: usize,
+    private_rank: usize,
 }
 
 impl CacheDevices {
@@ -23,6 +24,7 @@ impl CacheDevices {
         let mut placement = Self {
             devices: [0; 8],
             count: devices.len(),
+            private_rank: 0,
         };
         placement.devices[..devices.len()].copy_from_slice(devices);
         placement

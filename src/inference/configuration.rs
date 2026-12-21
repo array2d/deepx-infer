@@ -6,7 +6,7 @@ use crate::{
         session::{Layout, Restoration, Session},
     },
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::ptr::NonNull;
 
@@ -238,13 +238,28 @@ fn combined(
 }
 
 impl CacheBudget {
-    pub(crate) fn reservation(&self, capacity: usize) -> Result<CacheReservation> {
-        let bytes = self.layout.cache_bytes(capacity, self.granularity);
-        ensure!(
-            self.can_admit(std::iter::empty(), bytes),
-            "request exceeds device page budget"
-        );
-        Ok(bytes)
+    pub(crate) fn reservation(
+        &self,
+        capacity: usize,
+        occupied: impl IntoIterator<Item = usize>,
+    ) -> Result<(usize, CacheReservation)> {
+        let mut counts = [0; 8];
+        for rank in occupied {
+            counts[rank] += 1;
+        }
+        (0..self.bytes.len())
+            .filter(|&rank| self.bytes[rank] > 0)
+            .map(|rank| {
+                (
+                    rank,
+                    self.layout
+                        .for_request(rank)
+                        .cache_bytes(capacity, self.granularity),
+                )
+            })
+            .filter(|(_, bytes)| self.can_admit(std::iter::empty(), *bytes))
+            .min_by_key(|&(rank, _)| counts[rank])
+            .context("request exceeds device page budget")
     }
 
     pub(crate) fn can_admit(
@@ -598,9 +613,9 @@ mod tests {
             granularity: 1,
             bytes: [2 * page; 8],
         };
-        assert_eq!(budget.reservation(129)?[0], page);
-        assert_eq!(budget.reservation(130)?[0], 2 * page);
-        assert!(budget.reservation(258).is_err());
+        assert_eq!(budget.reservation(129, [])?.1[0], page);
+        assert_eq!(budget.reservation(130, [])?.1[0], 2 * page);
+        assert!(budget.reservation(258, []).is_err());
         Ok(())
     }
 
@@ -623,12 +638,12 @@ mod tests {
             granularity,
             bytes: [4 * page + 64 * paired; 8],
         };
-        let small = budget.reservation(3)?;
-        let large = budget.reservation(512)?;
+        let small = budget.reservation(3, [])?.1;
+        let large = budget.reservation(512, [])?.1;
         assert_eq!(small[0], page + 4 * paired);
-        assert_eq!(budget.reservation(129)?[0], 2 * page + 64 * paired);
+        assert_eq!(budget.reservation(129, [])?.1[0], 2 * page + 64 * paired);
         assert_eq!(large[0], budget.bytes[0]);
-        assert_eq!(budget.reservation(1024)?, large);
+        assert_eq!(budget.reservation(1024, [])?.1, large);
         assert!(!budget.can_admit([small].into_iter(), large));
         assert!(budget.can_admit(std::iter::empty(), large));
         Ok(())
@@ -647,23 +662,23 @@ mod tests {
             bytes: [limit; 8],
         };
         assert_eq!(
-            budget.reservation(129)?[0],
+            budget.reservation(129, [])?.1[0],
             8 * granularity + window + metadata
         );
         assert_eq!(
-            budget.reservation(32769)?[0] - budget.reservation(32768)?[0],
+            budget.reservation(32769, [])?.1[0] - budget.reservation(32768, [])?.1[0],
             2 * granularity
         );
         assert_eq!(
-            budget.reservation(655_360)?[0],
+            budget.reservation(655_360, [])?.1[0],
             50 * 18 * granularity + window + metadata
         );
-        assert_eq!(budget.reservation(CONTEXT_TOKENS)?[0], limit);
+        assert_eq!(budget.reservation(CONTEXT_TOKENS, [])?.1[0], limit);
         let tighter = CacheBudget {
             bytes: [limit - 1; 8],
             ..budget
         };
-        assert!(tighter.reservation(CONTEXT_TOKENS).is_err());
+        assert!(tighter.reservation(CONTEXT_TOKENS, []).is_err());
         Ok(())
     }
 
@@ -688,7 +703,30 @@ mod tests {
         assert!(budget.can_admit([request].into_iter(), request));
         budget.bytes[6] -= 1;
         assert!(!budget.can_admit([request].into_iter(), request));
-        assert_eq!(layout.cache_bytes(1016, granularity)[1..], [0; 7]);
+        let mut occupied = Vec::new();
+        for slot in 0..32 {
+            let (rank, bytes) = budget.reservation(1016, occupied.iter().copied())?;
+            assert_eq!(rank, slot % 8);
+            occupied.push(rank);
+            let mut expected = layout.cache_bytes(1016, granularity);
+            let segments = 8 * granularity;
+            expected[0] -= segments;
+            expected[slot % 8] += segments;
+            assert_eq!(bytes, expected);
+            assert_eq!(
+                layout
+                    .for_request(slot)
+                    .cache_bytes(CONTEXT_TOKENS, granularity),
+                request
+            );
+        }
+        occupied.swap_remove(5);
+        assert_eq!(budget.reservation(1016, occupied)?.0, 5);
+        let mut limited = budget;
+        limited.bytes[3] = 8 * granularity - 1;
+        assert_eq!(limited.reservation(1016, 0..3)?.0, 4);
+        limited.bytes[0] = 1;
+        assert!(limited.reservation(1016, []).is_err());
         Ok(())
     }
 

@@ -270,6 +270,17 @@ impl Engine {
         configuration: Configuration,
         started: Instant,
     ) -> Result<Prompt> {
+        self.prepare_batch_tokens(name, input, configuration, started, 0)
+    }
+
+    pub(crate) fn prepare_batch_tokens(
+        &mut self,
+        name: &str,
+        input: &[u32],
+        configuration: Configuration,
+        started: Instant,
+        slot: usize,
+    ) -> Result<Prompt> {
         configuration.validate()?;
         ensure!(
             configuration.speculative_tokens == 0 || self.plan.reversible_cache,
@@ -291,7 +302,7 @@ impl Engine {
             name,
             input,
             capacity,
-            self.plan.layout,
+            self.plan.layout.for_request(slot),
             configuration.reuse_prompt,
         )?;
         Ok(Prompt {

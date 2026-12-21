@@ -320,7 +320,7 @@ fn distributed_history_across_processes() -> Result<()> {
     verify_processes(&devices)
 }
 
-fn verify_segment_writes(session: &Session, table: u64) -> Result<()> {
+fn verify_segment_writes(session: &Session, table: u64, tested: &mut [bool]) -> Result<()> {
     let mut records = DeviceBuffer::new(2)?;
     let mut values = DeviceBuffer::new(WIDTH)?;
     values.upload(0, &[6.; WIDTH])?;
@@ -328,14 +328,14 @@ fn verify_segment_writes(session: &Session, table: u64) -> Result<()> {
     gain.upload(0, &[1.; WIDTH])?;
     let indexed = session.indexed.as_ref().unwrap();
     let devices = indexed.devices.ranks();
-    let mut rotations = DeviceBuffer::new((devices.len() * 2 * SEGMENT_ROWS + 2) * 64)?;
+    let mut rotations =
+        DeviceBuffer::new(indexed.capacity.min(devices.len() * 2 * SEGMENT_ROWS + 2) * 64)?;
     let mut selected = DeviceBuffer::new(SELECTED_ROWS)?;
     selected.upload(0, &[0; SELECTED_ROWS])?;
     let history = DeviceBuffer::new(1 + PAGE_ROWS + SELECTED_ROWS)?;
-    let mut tested = [false; 8];
     for (source, layer) in SOURCES.into_iter().enumerate() {
-        for number in 0..devices.len() * 2 {
-            let rank = indexed.devices.owner(CONTEXT, source, number);
+        for number in 0..indexed.sources[source].len().min(devices.len() * 2) {
+            let rank = indexed.devices.owner(indexed.capacity, source, number);
             if number != 0 && (source != 3 || tested[rank]) {
                 continue;
             }
@@ -405,9 +405,58 @@ fn verify_segment_writes(session: &Session, table: u64) -> Result<()> {
             }
         }
     }
-    assert!(tested[..devices.len()].iter().all(|&seen| seen));
+    Ok(())
+}
+
+fn verify_private_history(store: &mut Store, devices: &[i32]) -> Result<()> {
+    let capacity = 1016;
+    let layout = Layout::indexed_on(devices);
+    let tokens = vec![3; capacity];
+    let mut tested = vec![false; devices.len()];
+    for slot in 0..devices.len() {
+        let name = format!("private-{slot}");
+        let mut session = Session::start(
+            store,
+            &name,
+            &tokens,
+            capacity,
+            layout.for_request(slot),
+            false,
+        )?;
+        let table = session.attention_table(2, &devices[1..])?;
+        session.history.pages[0].upload_bytes(0, &vec![0; layout.page_bytes(1)])?;
+        fill(&mut session, 0, 2)?;
+        verify_segment_writes(&session, table, &mut tested)?;
+        assert!(tested[slot]);
+        session.advance_device(&tokens[..2]);
+        session.commit(store)?;
+        let mut reader = Session::start(
+            store,
+            &name,
+            &tokens,
+            capacity,
+            layout.for_request(slot + 1),
+            true,
+        )?;
+        assert_eq!(reader.position(), 2);
+        reader.attention_table(3, &devices[1..])?;
+        let indexed = reader.indexed.as_ref().unwrap();
+        let rank = (slot + 1) % devices.len();
+        assert_eq!(indexed.devices.owner(capacity, 0, 0), rank);
+        cuda_memory::on_device(devices[rank], || {
+            let mut row = [0u16; WIDTH];
+            download_bytes(
+                &indexed.sources[0][0].compressed,
+                bytemuck::cast_slice_mut(&mut row),
+            )?;
+            assert_eq!(row, [Float16E8M7::from_f32(6.).to_bits(); WIDTH]);
+            Ok(())
+        })?;
+        drop(reader);
+        release(store, &name)?;
+    }
     println!(
-        "cross-device segment writers and readers matched devices={}",
+        "private history writers, readers and restored placements matched devices={}",
         devices.len()
     );
     Ok(())
@@ -487,10 +536,17 @@ fn verify_processes(devices: &[i32]) -> Result<()> {
     }
     let directory = tempfile::tempdir()?;
     let mut store = Store::open(directory.path())?;
+    verify_private_history(&mut store, devices)?;
     let mut writer = Session::start(&mut store, "million", &tokens, CONTEXT, layout, false)?;
     writer.advance_device(&tokens[..CONTEXT - 2]);
     let table = writer.attention_table(CONTEXT - 1, &devices[1..])?;
-    verify_segment_writes(&writer, table)?;
+    let mut tested = vec![false; devices.len()];
+    verify_segment_writes(&writer, table, &mut tested)?;
+    assert!(tested.iter().all(|&seen| seen));
+    println!(
+        "cross-device segment writers and readers matched devices={}",
+        devices.len()
+    );
     fill(&mut writer, 0, CONTEXT - 1)?;
     writer.advance_device(&[3]);
     for mapping in &mut writer.history.pages {

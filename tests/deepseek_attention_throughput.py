@@ -8,7 +8,7 @@ import torch
 from cuda_graph import paired_replay
 
 
-def compare(libraries, devices, rotations, lengths, grouped, workload, sources=None):
+def compare(libraries, devices, rotations, lengths, grouped, workload, sources=None, window=None):
     from deepseek_indexer import kernel
     from deepseek_mixing import recording
 
@@ -17,10 +17,24 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
     heads = 64 if draft else 8
     layers = 1 if draft else 8
     projected = sources if draft else batch
-    rows = torch.randn(layers, batch, 640, 512, device="cuda").bfloat16()
+
+    def cache_rows(device):
+        generator = torch.Generator(device=device).manual_seed(9261) if window is not None else None
+        return torch.randn(layers, batch, 640, 512, device=device, generator=generator).bfloat16()
+
+    rows = cache_rows(0)
     history = torch.zeros(layers, batch, 641, device="cuda", dtype=torch.int64)
     history[:, :, 0] = torch.tensor(lengths, device="cuda")
-    offsets = torch.randperm(batch * 640, device="cuda").view(batch, 640)
+    histories = [history, history]
+    if window is not None:
+        placements = [cache_rows(device) for device in devices]
+        histories[1] = torch.empty_like(history)
+        shifts = torch.tensor([cache.data_ptr() - rows.data_ptr() for cache in placements], device="cuda")
+        shifts = shifts[torch.arange(batch, device="cuda") % len(devices)]
+        offsets = torch.rand(batch, 640, device="cuda").argsort(dim=1)
+        offsets += torch.arange(batch, device="cuda")[:, None] * 640
+    else:
+        offsets = torch.randperm(batch * 640, device="cuda").view(batch, 640)
     if workload == "prefill":
         offsets[:, :128] = torch.arange(batch, device="cuda")[:, None] + torch.arange(128, device="cuda")
 
@@ -28,6 +42,11 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
         for pointers, cache in zip(history, rows):
             pointers[:, 1:] = cache.data_ptr() + indices * 512 * cache.element_size()
             pointers[:, 1:].masked_fill_(torch.arange(640, device="cuda") >= pointers[:, :1], 0)
+
+        if window is not None:
+            columns = torch.arange(641, device="cuda")
+            compressed = (columns > window) & (columns <= history[:, :, :1])
+            torch.add(history, compressed * shifts[:, None], out=histories[1])
 
     set_history(offsets)
     positions = torch.zeros(batch, 2, dtype=torch.int64, pin_memory=True)
@@ -63,7 +82,7 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
                 sink = sinks[device].data_ptr()
                 for layer in range(layers):
                     query = queries[device][layer].data_ptr()
-                    addresses = history[layer].data_ptr()
+                    addresses = histories[index][layer].data_ptr()
                     result = results[device][index, layer].data_ptr()
                     assert append(chain, query, addresses, sink, rotations.data_ptr(), positions.data_ptr(),
                                   result, batch, heads, batch, grouped) == 0
@@ -73,6 +92,9 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
             if changed:
                 previous = [output[0].clone() for output in results]
                 rows.neg_()
+                if window is not None:
+                    for cache in placements:
+                        cache.neg_()
                 history[:, :, 0] = (history[:, :, 0] + 1) // 2
                 set_history(offsets.flip(1))
                 positions[:, 1] = torch.arange(batch)
@@ -241,17 +263,18 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--inputs", action="store_true")
     modes.add_argument("--projections", action="store_true")
+    modes.add_argument("--placement", action="store_true")
     modes.add_argument("--draft", action="store_true")
     arguments = parser.parse_args()
     torch.manual_seed(9261)
     devices = range(arguments.devices)
     runtime = ctypes.CDLL("libcudart.so.12")
-    for device in devices[1:]:
-        assert torch.cuda.can_device_access_peer(0, device)
-        assert runtime.cudaDeviceEnablePeerAccess(device, 0) == 0
+    for device in devices:
         with torch.cuda.device(device):
-            assert torch.cuda.can_device_access_peer(device, 0)
-            assert runtime.cudaDeviceEnablePeerAccess(0, 0) == 0
+            for peer in devices:
+                if peer != device and (arguments.placement or not device or not peer):
+                    assert torch.cuda.can_device_access_peer(device, peer)
+                    assert runtime.cudaDeviceEnablePeerAccess(peer, 0) == 0
     baseline = indexed_library(arguments.baseline) if arguments.inputs else ctypes.CDLL(str(arguments.baseline.resolve()))
     libraries = [baseline, indexed_library(kernel_library())]
     if arguments.projections:
@@ -272,6 +295,12 @@ if __name__ == "__main__":
         raise SystemExit
     angles = torch.randn(layout.rotation_rows, 32, device="cuda")
     rotations = torch.stack((angles.sin(), angles.cos()), -1)
+    if arguments.placement:
+        assert arguments.baseline.samefile(kernel_library())
+        for count in (1, 8, 32):
+            for window, length in ((100, 100), (100, 150), (100, 200), (128, 128), (128, 628), (128, 640)):
+                compare(libraries, devices, rotations, [length] * count, int(count >= 4), "placement", window=window)
+        raise SystemExit
     if arguments.draft:
         assert arguments.devices == 1
         for requests in (1, 8, 32):

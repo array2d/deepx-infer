@@ -37,9 +37,17 @@ impl Layout {
             devices: CacheDevices {
                 devices: [0; 8],
                 count: 1,
+                private_rank: 0,
             },
         },
     };
+
+    pub(crate) fn for_request(mut self, slot: usize) -> Self {
+        if let Restoration::Indexed { devices, .. } = &mut self.restoration {
+            devices.private_rank = slot % devices.count;
+        }
+        self
+    }
 
     pub(crate) fn indexed_on(devices: &[i32]) -> Self {
         Self {
@@ -59,7 +67,7 @@ fn ratio(source: usize) -> usize {
 impl CacheDevices {
     pub(crate) fn owner(self, capacity: usize, source: usize, number: usize) -> usize {
         if capacity < SEGMENT_ROWS {
-            return 0;
+            return self.private_rank;
         }
         let group = number * ratio(source);
         (group / 2 * 5 + source + group % 2) % self.count

@@ -237,6 +237,7 @@ fn stream_reply(
 }
 
 struct Pending {
+    slot: usize,
     submission: Submission,
     reservation: CacheReservation,
     bypasses: usize,
@@ -307,6 +308,7 @@ impl Progress {
 }
 
 struct Client {
+    slot: usize,
     reservation: CacheReservation,
     name: String,
     temporary: bool,
@@ -344,11 +346,12 @@ fn admit(
         return;
     }
     let streaming = configuration.stream;
-    match engine.prepare_tokens(&name, &input, configuration, started) {
+    match engine.prepare_batch_tokens(&name, &input, configuration, started, pending.slot) {
         Ok(prompt) => {
             let progress = streaming.then(|| Progress::open(&reply));
             prompts.push(prompt);
             clients.push(Client {
+                slot: pending.slot,
                 reservation: pending.reservation,
                 name,
                 temporary,
@@ -389,11 +392,16 @@ fn enqueue(
             .send(Reply::Error(409, "session already active".into()));
         return;
     }
+    let occupied = clients
+        .iter()
+        .map(|client| client.slot)
+        .chain(waiting.iter().map(|request| request.slot));
     match engine
         .request_capacity(&submission.input, &submission.configuration)
-        .and_then(|capacity| budget.reservation(capacity))
+        .and_then(|capacity| budget.reservation(capacity, occupied))
     {
-        Ok(reservation) => waiting.push_back(Pending {
+        Ok((slot, reservation)) => waiting.push_back(Pending {
+            slot,
             submission,
             reservation,
             bypasses: 0,
@@ -526,6 +534,7 @@ mod tests {
         reservation[0] = bytes;
         (
             Pending {
+                slot: 0,
                 submission: Submission {
                     session: None,
                     input: vec![1],

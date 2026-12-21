@@ -144,15 +144,16 @@ fn stage(
             for trial in 0..4 {
                 let result = (|| {
                     let mut prompts = Vec::with_capacity(batch);
-                    for (name, input) in names.iter().zip(&inputs) {
+                    for (slot, (name, input)) in names.iter().zip(&inputs).enumerate() {
                         if cached > 0 {
                             crate::storage::session::fork(engine.store.storage(), root, name)?;
                         }
-                        prompts.push(engine.prepare_tokens(
+                        prompts.push(engine.prepare_batch_tokens(
                             name,
                             input,
                             configuration.clone(),
                             Instant::now(),
+                            slot,
                         )?);
                     }
                     tests::measure_batch(
