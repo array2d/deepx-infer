@@ -65,12 +65,23 @@ fn ratio(source: usize) -> usize {
 }
 
 impl CacheDevices {
-    pub(crate) fn owner(self, capacity: usize, source: usize, number: usize) -> usize {
-        if capacity / ratio(source) < SEGMENT_ROWS {
-            return self.private_rank;
-        }
+    fn shared_rank(self, source: usize, number: usize) -> usize {
         let group = number * ratio(source);
         (group / 2 * 5 + source + group % 2) % self.count
+    }
+
+    pub(crate) fn index_reader(self, source: usize, number: usize) -> usize {
+        match number {
+            0 => 0,
+            _ => self.shared_rank(source, number),
+        }
+    }
+
+    fn owner(self, capacity: usize, source: usize, number: usize) -> usize {
+        if (number + 1) * SEGMENT_ROWS <= capacity / ratio(source) {
+            return self.shared_rank(source, number);
+        }
+        (self.index_reader(source, number) + self.private_rank) % self.count
     }
 
     pub(super) fn unallocated(
@@ -348,9 +359,11 @@ impl IndexedHistory {
                     } else {
                         primary
                     };
-                    if rank != 0 {
-                        segment.index.grant_access(&[primary], writer)?;
-                    }
+                    let scorer = self.devices.index_reader(source, number);
+                    let peers = [primary, self.devices.devices[scorer]];
+                    let start = usize::from(rank == 0);
+                    let end = 1 + usize::from(scorer != 0 && scorer != rank);
+                    segment.index.grant_access(&peers[start..end], writer)?;
                     segment
                         .compressed
                         .grant_access(&readers.ranks()[1..], writer)
@@ -464,7 +477,7 @@ mod tests {
     const LAYOUT: Layout = Layout::DEEPSEEK_INDEXED;
 
     #[test]
-    fn only_sources_that_can_seal_a_segment_use_the_shared_placement() {
+    fn only_segments_that_can_seal_use_the_shared_placement() {
         let layout = Layout::indexed_on(&[0, 1, 2, 3, 4, 5, 6, 7]);
         let granularity = 2 * 1024 * 1024;
         for capacity in [
@@ -473,37 +486,46 @@ mod tests {
             SEGMENT_ROWS + 1,
             SEGMENT_ROWS * 2 - 1,
             SEGMENT_ROWS * 2,
+            SEGMENT_ROWS * 2 + 2,
+            100_016,
+            1_000_016,
         ] {
-            let mut owners = [[0; 8]; 4];
+            let complete = std::array::from_fn(|source| capacity / ratio(source) / SEGMENT_ROWS);
+            let mut tails = [0; 8];
             for slot in 0..32 {
                 let Restoration::Indexed { devices, .. } = layout.for_request(slot).restoration
                 else {
                     unreachable!()
                 };
-                let mut expected = [0; 8];
-                for (source, counts) in owners.iter_mut().enumerate() {
-                    let rows = if source == 3 { capacity } else { capacity / 2 };
-                    let rank = if rows < SEGMENT_ROWS {
-                        slot % 8
-                    } else {
-                        source
-                    };
-                    assert_eq!(devices.owner(capacity, source, 0), rank);
-                    counts[rank] += 1;
-                    let length = rows.min(SEGMENT_ROWS);
-                    expected[rank] += (length * COMPRESSED_ROW_BYTES).next_multiple_of(granularity)
-                        + (length * KEY_BYTES).next_multiple_of(granularity);
+                let mut shared = [0; 8];
+                let mut private = [0; 8];
+                for (source, segments) in complete.into_iter().enumerate() {
+                    for number in 0..segments {
+                        let rank = devices.shared_rank(source, number);
+                        assert_eq!(devices.owner(capacity, source, number), rank);
+                        shared[rank] += 18 * granularity;
+                    }
+                    let rows = capacity / ratio(source) % SEGMENT_ROWS;
+                    if rows > 0 {
+                        let reader = devices.index_reader(source, segments);
+                        let rank = (reader + slot) % 8;
+                        assert_eq!(devices.owner(capacity, source, segments), rank);
+                        private[rank] += (rows * COMPRESSED_ROW_BYTES)
+                            .next_multiple_of(granularity)
+                            + (rows * KEY_BYTES).next_multiple_of(granularity);
+                    }
                 }
                 let total = devices.unallocated(capacity, granularity, [0; 4]);
-                let remaining = devices.unallocated(capacity, granularity, [1; 4]);
                 assert_eq!(
-                    std::array::from_fn::<_, 8, _>(|rank| total[rank] - remaining[rank]),
-                    expected
+                    devices.unallocated(capacity, granularity, complete),
+                    private
                 );
+                for rank in 0..8 {
+                    assert_eq!(total[rank], shared[rank] + private[rank]);
+                    tails[rank] += private[rank];
+                }
             }
-            if capacity < 2 * SEGMENT_ROWS {
-                assert_eq!(owners[..3], [[4; 8]; 3]);
-            }
+            assert_eq!(tails, [tails[0]; 8]);
         }
     }
 

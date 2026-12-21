@@ -810,7 +810,70 @@ fn request_capacity_boundary() -> Result<()> {
     release(&mut store, "root")
 }
 
+#[test]
+#[ignore = "requires one or eight CUDA devices with peer access and isolated KVSpace storage"]
+fn private_tails_after_shared_segments() -> Result<()> {
+    let count = cuda_memory::device_count()?;
+    ensure!(matches!(count, 1 | 8), "expected one or eight devices");
+    let devices: Vec<_> = (0..count as i32).collect();
+    cuda_memory::connect(&devices)?;
+    cuda_memory::select(0)?;
+    let layout = Layout::indexed_on(&devices);
+    let tokens = vec![3u32; 100_000];
+    let capacity = tokens.len() + 16;
+    let cached = tokens.len() - PAGE_ROWS;
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let mut root = Session::start(&mut store, "root", &tokens, capacity, layout, false)?;
+    root.advance_device(&tokens[..cached]);
+    root.attention_table(cached, &devices[1..])?;
+    fill(&mut root, 0, cached)?;
+    let window = vec![0; layout.page_bytes(1)];
+    for page in &mut root.history.pages {
+        page.upload_bytes(0, &window)?;
+    }
+    assert_eq!(
+        root.commit(&mut store)?.published_pages,
+        cached / SEGMENT_ROWS
+    );
+    let mut expected = None;
+    for spread in [false, true] {
+        let mut sessions = Vec::new();
+        for slot in 0..REQUESTS {
+            let name = format!("tail-{slot}");
+            fork(&mut store, "root", &name)?;
+            let placement = if spread {
+                layout.for_request(slot)
+            } else {
+                layout
+            };
+            let mut session =
+                Session::start(&mut store, &name, &tokens, capacity, placement, true)?;
+            assert_eq!(session.position(), cached);
+            session.advance_device(&tokens[cached..]);
+            session.attention_table(capacity - 1, &devices[1..])?;
+            fill(&mut session, cached, capacity - 1)?;
+            for page in &mut session.history.pages {
+                page.upload_bytes(0, &window)?;
+            }
+            sessions.push(session);
+        }
+        let (digest, elapsed) = measure_boundary(&sessions, &devices)?;
+        assert_eq!(*expected.get_or_insert(digest), digest);
+        println!(
+            "private tails devices={count} spread={spread} cached={cached} batch={REQUESTS} history_ms_per_step={elapsed:.6} matched"
+        );
+        drop(sessions);
+        for slot in 0..REQUESTS {
+            release(&mut store, &format!("tail-{slot}"))?;
+        }
+    }
+    release(&mut store, "root")
+}
+
 fn measure_boundary(sessions: &[Session], devices: &[i32]) -> Result<([u8; 32], f64)> {
+    let input = sessions[0].position();
+    let extent = (input + 16).next_power_of_two();
     let batch = sessions.len();
     let count = batch as i32;
     let mut records = DeviceBuffer::mapped(batch * 2)?;
@@ -831,8 +894,8 @@ fn measure_boundary(sessions: &[Session], devices: &[i32]) -> Result<([u8; 32], 
     let selected = DeviceBuffer::new(batch * SELECTED_ROWS)?;
     let mut keys = DeviceBuffer::new(batch * WIDTH)?;
     keys.upload(0, &vec![1.; batch * WIDTH])?;
-    let mut rotations = DeviceBuffer::new(1016 * 64)?;
-    rotations.upload(0, &[0., 1.].repeat(1016 * 32))?;
+    let mut rotations = DeviceBuffer::new((input + 16) * 64)?;
+    rotations.upload(0, &[0., 1.].repeat((input + 16) * 32))?;
     let history = DeviceBuffer::new(batch * (1 + PAGE_ROWS + SELECTED_ROWS))?;
     let elements = batch * 8 * WIDTH;
     let mut workers: Vec<(DeviceBuffer, DeviceBuffer)> = Vec::new();
@@ -845,7 +908,7 @@ fn measure_boundary(sessions: &[Session], devices: &[i32]) -> Result<([u8; 32], 
     }
     let graph = Graph::define(|recording| {
         for (source, layer) in SOURCES.into_iter().enumerate() {
-            if source == 3 {
+            if input / ratio(source) > SELECTED_ROWS {
                 IndexSearch {
                     records: records.address,
                     queries: &query,
@@ -854,9 +917,9 @@ fn measure_boundary(sessions: &[Session], devices: &[i32]) -> Result<([u8; 32], 
                     candidates: &candidates,
                     selected: &selected,
                     batch: count,
-                    ratio: 1,
+                    ratio: ratio(source) as i32,
                     source: source as i32,
-                    extent: 1024,
+                    extent,
                 }
                 .select(recording, devices, true)?;
             }
@@ -907,9 +970,9 @@ fn measure_boundary(sessions: &[Session], devices: &[i32]) -> Result<([u8; 32], 
     })?;
     let mut digest = Sha256::new();
     let mut elapsed = 0.;
-    for position in 1000..1015 {
+    for position in input..input + 15 {
         for pair in records.host_mut(batch * 2)?.chunks_exact_mut(2) {
-            pair[1] = position;
+            pair[1] = position as u64;
         }
         {
             let _scope = cuda_memory::Readback::RejectInference.enter();

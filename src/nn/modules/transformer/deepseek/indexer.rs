@@ -43,11 +43,7 @@ impl IndexSearch<'_> {
             let previous = recording.last();
             let mut dependencies = Vec::with_capacity(rows.div_ceil(SEGMENT_ROWS));
             for number in 0..rows.div_ceil(SEGMENT_ROWS) {
-                let rank = if number == 0 {
-                    0
-                } else {
-                    placement.owner(self.extent, self.source as usize, number)
-                };
+                let rank = placement.index_reader(self.source as usize, number);
                 let mut chain = KernelChain {
                     graph: recording.graph,
                     previous,
