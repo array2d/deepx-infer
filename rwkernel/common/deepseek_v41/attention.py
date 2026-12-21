@@ -11,6 +11,8 @@ batch = language.dynamic("batch")
 heads = language.dynamic("heads")
 width = language.dynamic("width")
 index_stripes = 512
+selection_threads = 512
+selection_buckets = 256 + selection_threads // 32
 cache_row_bytes = 512 * 2
 
 
@@ -122,7 +124,7 @@ def preceding_count(value, thread, buckets):
     if thread % 32 == 31:
         buckets[256 + thread // 32] = total[0]
     language.sync_threads()
-    for warp in language.unroll(7):
+    for warp in language.unroll(selection_threads // 32 - 1):
         if thread // 32 > warp:
             total[0] += buckets[256 + warp]
     return total[0] - value
@@ -138,7 +140,7 @@ def select_index_rows(
     source: language.int32,
     peaks: language.int32,
 ):
-    with language.Kernel(batch, threads=256) as sample:
+    with language.Kernel(batch, threads=selection_threads) as sample:
         thread = language.get_thread_binding()
         visible = language.truncdiv(language.Cast("int32", records[sample, 1]) + 1, ratio)
         limit = language.if_then_else(source == 3, 2048, 512)
@@ -147,17 +149,21 @@ def select_index_rows(
             available = language.ceildiv(visible, 8)
             last = language.if_then_else(peaks == 0 and restricted, candidates[sample, limit - 1], available - 1)
             missing = language.if_then_else(last == available - 1, available * 8 - visible, 0)
-            count = language.if_then_else(peaks != 0, available, language.min(available, limit) * 8 - missing)
-            buckets = language.alloc_shared((264,), "int32")
+            bound = language.alloc_local((1,), "int32")
+            bound[0] = language.if_then_else(peaks != 0, available, language.min(available, limit) * 8 - missing)
+            count = bound[0]
+            buckets = language.alloc_shared((selection_buckets,), "int32")
             state = language.alloc_shared((2,), "int32")
             if thread == 0:
                 state[0] = 0
                 state[1] = language.if_then_else(peaks != 0, limit, 512)
             for pass_number in language.unroll(2):
-                buckets[thread] = 0
+                if thread < 256:
+                    buckets[thread] = 0
                 language.sync_threads()
-                for part in language.serial(language.ceildiv(count, 256)):
-                    slot = part * 256 + thread
+                for part in language.unroll(language.ceildiv(count, selection_threads),
+                                            annotations={"pragma_unroll_factor": 4}):
+                    slot = part * selection_threads + thread
                     if slot < count:
                         order = score_order(scores[sample, slot])
                         if pass_number == 0 or order >> 8 == state[0] >> 8:
@@ -165,17 +171,17 @@ def select_index_rows(
                 language.sync_threads()
                 required = language.alloc_local((1,), "int32")
                 required[0] = state[1]
-                size = buckets[255 - thread]
+                size = language.if_then_else(thread < 256, buckets[255 - thread], 0)
                 skipped = preceding_count(size, thread, buckets)
                 if skipped < required[0] and required[0] <= skipped + size:
                     state[0] += (255 - thread) << ((1 - pass_number) * 8)
                     state[1] = required[0] - skipped
                 language.sync_threads()
-            start = language.truncdiv(count * thread, 256)
-            end = language.truncdiv(count * (thread + 1), 256)
+            start = language.truncdiv(count * thread, selection_threads)
+            end = language.truncdiv(count * (thread + 1), selection_threads)
             totals = language.alloc_local((1,), "int32")
             totals[0] = 0
-            for slot in language.serial(start, end):
+            for slot in language.unroll(start, end, annotations={"pragma_unroll_factor": 4}):
                 order = score_order(scores[sample, slot])
                 totals[0] += language.Select(order > state[0], 1 << 18, language.Cast("int32", order == state[0]))
             prefix = preceding_count(totals[0], thread, buckets)
@@ -184,7 +190,7 @@ def select_index_rows(
             allowance = language.alloc_local((1,), "int32")
             rank[0] = (prefix >> 18) + language.min(ties, state[1])
             allowance[0] = state[1] - ties
-            for slot in language.serial(start, end):
+            for slot in language.unroll(start, end, annotations={"pragma_unroll_factor": 4}):
                 order = score_order(scores[sample, slot])
                 if order > state[0] or (order == state[0] and allowance[0] > 0):
                     if peaks != 0:
@@ -693,7 +699,7 @@ extern "C" int append_index_segment(KernelChain* chain, const uint64_t* records,
     return chain->append(reinterpret_cast<const void*>(score_index_history_kernel), dim3(%d, batch), 128, arguments, 32 * (128 + 1) * sizeof(float));
 }
 extern "C" int select_index_groups(const uint64_t* records, float* scores, int* candidates, int* selected, int batch, int ratio, int source, int peaks) {
-    return submit(select_index_rows_kernel, batch, 256, 266 * sizeof(int), candidates, records, scores, selected, batch, peaks, ratio, source);
+    return submit(select_index_rows_kernel, batch, %d, %d * sizeof(int), candidates, records, scores, selected, batch, peaks, ratio, source);
 }
 extern "C" int select_index_history(const uint64_t* records, const float* queries, const float* weights, float* scores, int* candidates, int* selected, int batch, int ratio, int source, int write_candidates, int extent) {
     int blocks = (extent / ratio + 7) / 8;
@@ -740,4 +746,4 @@ extern "C" int append_gather(KernelChain* chain, const float* source, const uint
     void* arguments[] = {&destinations, &source, &batch, &partitions, &rank, &width};
     return chain->append(reinterpret_cast<const void*>(gather_projection_kernel), dim3(width / 32, batch), 32, arguments);
 }
-""" % (segment_rows // 8, segment_rows // 8, index_stripes, index_stripes)
+""" % (segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2, index_stripes)

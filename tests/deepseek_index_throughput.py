@@ -128,7 +128,7 @@ if __name__ == "__main__":
     packed[:, :, 64:].random_(110, 136)
     addresses = [segment.data_ptr() for segment in packed.flatten(0, 1).split(layout.segment_rows)]
     table = torch.tensor([0] * layout.index_offset + addresses, device="cuda", dtype=torch.int64)
-    for count in (1, 32):
-        for context in (4096, 65536, 131072, 262144, 524288, 655360, 1_000_000, layout.context_tokens):
+    for count in (1, 8, 32):
+        for context in (1_000, 4096, 10_000, 65536, 100_000, 131072, 262144, 524288, 655360, 1_000_000, layout.context_tokens):
             compare(libraries, table, range(context - count + 1, context + 1))
     compare(libraries, table, [layout.context_tokens, *range(8192, 8223)])
