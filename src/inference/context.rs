@@ -54,7 +54,7 @@ impl Configuration {
     }
 }
 
-fn inputs(
+pub(super) fn inputs(
     engine: &Engine,
     configuration: &Configuration,
     length: usize,

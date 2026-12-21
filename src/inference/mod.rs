@@ -7,6 +7,8 @@ pub mod configuration;
 #[cfg(test)]
 mod context;
 mod grammar;
+#[cfg(feature = "nccl")]
+pub mod handoff;
 mod sampling;
 pub use sampling::DeviceSampling;
 mod speculation;

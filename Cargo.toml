@@ -12,6 +12,7 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 inference-profile = []
+nccl = []
 
 [dependencies]
 anyhow = "1"
