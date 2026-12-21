@@ -83,7 +83,7 @@ impl Session {
                 pages,
                 layout.layers,
                 layout.row_bytes(),
-                capacity,
+                layout.address_table(capacity),
                 pool,
                 shared.len(),
             )?,

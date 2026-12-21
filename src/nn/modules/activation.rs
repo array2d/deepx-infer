@@ -39,12 +39,26 @@ pub(crate) fn attention_kernel<T: Activation>(width: usize) -> Result<Attention>
         .with_context(|| format!("unsupported attention width {width}"))
 }
 
+pub(crate) enum HistoryTable {
+    Pages(usize),
+    Indexed(usize),
+}
+
+impl HistoryTable {
+    pub(crate) fn slots(&self) -> usize {
+        match *self {
+            Self::Pages(count) | Self::Indexed(count) => count,
+        }
+    }
+}
+
 pub struct DeviceHistory {
     pool: Option<PagePool>,
     sealed: usize,
     pub pages: Vec<DeviceMapping>,
     readers: std::cell::OnceCell<Vec<i32>>,
-    addresses: DeviceBuffer<u64>,
+    pub(crate) addresses: DeviceBuffer<u64>,
+    page_capacity: usize,
     pub(crate) layers: usize,
     row_bytes: usize,
 }
@@ -52,35 +66,49 @@ pub struct DeviceHistory {
 impl DeviceHistory {
     pub fn new(pages: Vec<DeviceMapping>, layers: usize, row_bytes: usize) -> Result<Self> {
         let capacity = pages.len();
-        Self::with_capacity(pages, layers, row_bytes, capacity, None, 0)
+        Self::with_capacity(
+            pages,
+            layers,
+            row_bytes,
+            HistoryTable::Pages(capacity),
+            None,
+            0,
+        )
     }
 
     pub(crate) fn with_capacity(
         pages: Vec<DeviceMapping>,
         layers: usize,
         row_bytes: usize,
-        capacity: usize,
+        table: HistoryTable,
         pool: Option<PagePool>,
         sealed: usize,
     ) -> Result<Self> {
-        let mut addresses = DeviceBuffer::new(capacity)?;
-        if !pages.is_empty() {
-            let pointers: Vec<_> = pages.iter().map(|page| page.address() as u64).collect();
-            addresses.upload(0, &pointers)?;
-        }
+        let mut addresses = DeviceBuffer::new(table.slots())?;
+        let page_capacity = match table {
+            HistoryTable::Pages(count) => {
+                if !pages.is_empty() {
+                    let pointers: Vec<_> = pages.iter().map(|page| page.address() as u64).collect();
+                    addresses.upload(0, &pointers)?;
+                }
+                count
+            }
+            HistoryTable::Indexed(_) => pages.len(),
+        };
         Ok(Self {
             pool,
             sealed,
             pages,
             readers: std::cell::OnceCell::new(),
             addresses,
+            page_capacity,
             layers,
             row_bytes,
         })
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.addresses.size
+        self.page_capacity
     }
 
     pub(crate) fn seal(&mut self, pages: usize) {

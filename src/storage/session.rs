@@ -1,5 +1,5 @@
 use super::{Store, cuda_memory::DeviceBuffer};
-use crate::nn::modules::activation::DeviceHistory;
+use crate::nn::modules::activation::{DeviceHistory, HistoryTable};
 use anyhow::{Result, ensure};
 use std::fs::File;
 
@@ -121,12 +121,14 @@ impl Layout {
                 paired_width,
                 devices,
             } => {
-                bytes = indexed::history_bytes(capacity, granularity, devices);
+                bytes = devices.unallocated(capacity, granularity, [0; 4]);
                 paired_width
             }
         };
         let rows = self.resident_rows(capacity);
-        bytes[0] += rows.div_ceil(PAGE_ROWS) * (page + size_of::<u64>())
+        let pages = rows.div_ceil(PAGE_ROWS);
+        bytes[0] += pages * page
+            + self.address_table(pages).slots() * size_of::<u64>()
             + paired_slots(rows) * paired_width * size_of::<f32>();
         bytes
     }
@@ -367,11 +369,11 @@ impl Session {
             end - self.position() <= 32,
             "attention block exceeds 32 tokens"
         );
-        self.history.share(peers)?;
         match &mut self.indexed {
-            Some(indexed) => indexed.table(end, peers),
-            None => Ok(self.history.table()),
+            Some(indexed) => indexed.prepare(&mut self.history, end, peers)?,
+            None => self.history.share(peers)?,
         }
+        Ok(self.history.table())
     }
 
     pub(crate) fn pair_address(&self, position: usize) -> u64 {

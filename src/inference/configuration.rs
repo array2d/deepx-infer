@@ -636,12 +636,9 @@ mod tests {
 
     #[test]
     fn indexed_reservation_rounds_each_mapping_separately() -> Result<()> {
-        use crate::nn::modules::transformer::deepseek::index::{
-            CONTEXT_TOKENS, TABLE_SIZE, WINDOW_PAGES,
-        };
+        use crate::nn::modules::transformer::deepseek::index::{CONTEXT_TOKENS, TABLE_SIZE};
         let granularity = 2 * 1024 * 1024;
-        let metadata =
-            64 * 3072 * size_of::<f32>() + (TABLE_SIZE + WINDOW_PAGES) * size_of::<u64>();
+        let metadata = 64 * 3072 * size_of::<f32>() + TABLE_SIZE * size_of::<u64>();
         let window = 2 * 3 * granularity;
         let limit = 80 * 18 * granularity + window + metadata;
         let budget = CacheBudget {

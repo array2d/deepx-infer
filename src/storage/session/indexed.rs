@@ -1,6 +1,6 @@
 use super::{
-    CacheActivity, CacheDevices, CacheReservation, DeviceHistory, Layout, PAGE_ROWS, Restoration,
-    SessionLock, Store,
+    CacheActivity, CacheDevices, CacheReservation, DeviceHistory, HistoryTable, Layout, PAGE_ROWS,
+    Restoration, SessionLock, Store,
     shared_prefix::{PageHash, directory, published},
 };
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
     },
     storage::{
         DeviceMapping,
-        cuda_memory::{self, DeviceBuffer, download_bytes, download_layers_into},
+        cuda_memory::{self, download_bytes, download_layers_into},
     },
 };
 use anyhow::{Result, ensure};
@@ -21,6 +21,13 @@ pub(super) const WINDOW: usize = PAGE_ROWS * WINDOW_PAGES;
 const COMPRESSED_ROW_BYTES: usize = Layout::DEEPSEEK_INDEXED.row_bytes();
 
 impl Layout {
+    pub(super) fn address_table(self, pages: usize) -> HistoryTable {
+        match self.restoration {
+            Restoration::Indexed { .. } => HistoryTable::Indexed(TABLE_SIZE),
+            _ => HistoryTable::Pages(pages),
+        }
+    }
+
     pub(crate) const DEEPSEEK_INDEXED: Self = Self {
         layers: LAYERS,
         stride: WIDTH,
@@ -58,7 +65,7 @@ impl CacheDevices {
         (group / 2 * 5 + source + group % 2) % self.count
     }
 
-    fn unallocated(
+    pub(super) fn unallocated(
         self,
         capacity: usize,
         granularity: usize,
@@ -86,16 +93,6 @@ impl CacheDevices {
     ) -> Result<T> {
         cuda_memory::on_device(self.devices[self.owner(capacity, source, number)], run)
     }
-}
-
-pub(super) fn history_bytes(
-    capacity: usize,
-    granularity: usize,
-    devices: CacheDevices,
-) -> CacheReservation {
-    let mut bytes = devices.unallocated(capacity, granularity, [0; 4]);
-    bytes[0] += TABLE_SIZE * size_of::<u64>();
-    bytes
 }
 
 fn device_key(key: &str) -> Result<String> {
@@ -205,8 +202,7 @@ pub(super) struct IndexedHistory {
     devices: CacheDevices,
     capacity: usize,
     sources: [Vec<Segment>; 4],
-    addresses: DeviceBuffer<u64>,
-    mapped: [usize; 4],
+    mapped_end: usize,
     pub(super) shared: Vec<PageHash>,
 }
 
@@ -259,8 +255,7 @@ impl IndexedHistory {
             devices,
             capacity,
             sources: Default::default(),
-            addresses: DeviceBuffer::new(TABLE_SIZE)?,
-            mapped: [0; 4],
+            mapped_end: 0,
             shared,
         };
         for (piece, start, count) in window(position) {
@@ -300,11 +295,6 @@ impl IndexedHistory {
                 indexed.sources[source].push(segment);
             }
         }
-        let mut slots = [0; TABLE_SIZE];
-        for (slot, page) in slots.iter_mut().zip(&history.pages) {
-            *slot = page.address() as u64;
-        }
-        indexed.addresses.upload(0, &slots)?;
         Ok(indexed)
     }
 
@@ -312,45 +302,61 @@ impl IndexedHistory {
         (self.capacity / ratio(source) - number * SEGMENT_ROWS).min(SEGMENT_ROWS)
     }
 
-    pub(super) fn table(&mut self, end: usize, peers: &[i32]) -> Result<u64> {
+    pub(super) fn prepare(
+        &mut self,
+        history: &mut DeviceHistory,
+        end: usize,
+        peers: &[i32],
+    ) -> Result<()> {
         ensure!(end <= self.capacity, "indexed history capacity");
         ensure!(peers == &self.devices.ranks()[1..], "cache peers changed");
-        for source in 0..4 {
-            let count = (end / ratio(source)).div_ceil(SEGMENT_ROWS);
-            for number in self.mapped[source]..count {
+        if end <= self.mapped_end {
+            return Ok(());
+        }
+        history.share(peers)?;
+        let mut slots = [0; TABLE_SIZE];
+        for (slot, page) in slots.iter_mut().zip(&history.pages) {
+            *slot = page.address() as u64;
+        }
+        let mut covered = self.capacity;
+        for source in 0..SOURCES.len() {
+            let ratio = ratio(source);
+            let previous = (self.mapped_end / ratio).div_ceil(SEGMENT_ROWS);
+            let count = (end / ratio).div_ceil(SEGMENT_ROWS);
+            covered = covered.min((count * SEGMENT_ROWS + 1) * ratio - 1);
+            for number in previous..count {
                 self.devices.segment(self.capacity, source, number, || {
-                    let owner = cuda_memory::current_device()?;
-                    let writer = self.devices.devices[0];
                     if number == self.sources[source].len() {
                         let segment = Segment::allocate(self.segment_rows(source, number))?;
                         self.sources[source].push(segment);
                     }
                     let segment = &self.sources[source][number];
-                    let mut readers = peers.to_vec();
-                    let writable = if number < self.shared.len() / ratio(source) {
+                    let rank = self.devices.owner(self.capacity, source, number);
+                    let mut readers = self.devices;
+                    readers.devices.swap(0, rank);
+                    let primary = self.devices.devices[0];
+                    let writer = if number < self.shared.len() / ratio {
                         -1
                     } else {
-                        writer
+                        primary
                     };
-                    if owner != writer {
-                        let rank = self.devices.owner(self.capacity, source, number);
-                        readers[rank - 1] = writer;
-                        segment.index.grant_access(&[writer], writable)?;
+                    if rank != 0 {
+                        segment.index.grant_access(&[primary], writer)?;
                     }
-                    segment.compressed.grant_access(&readers, writable)
+                    segment
+                        .compressed
+                        .grant_access(&readers.ranks()[1..], writer)
                 })?;
-                let segment = &self.sources[source][number];
-                let slot = WINDOW_PAGES + source * SEGMENTS + number;
-                self.addresses
-                    .upload(slot, &[segment.compressed.address() as u64])?;
-                self.addresses.upload(
-                    INDEX_OFFSET + source * SEGMENTS + number,
-                    &[segment.index.address() as u64],
-                )?;
-                self.mapped[source] += 1;
+            }
+            for (number, segment) in self.sources[source].iter().take(count).enumerate() {
+                let slot = source * SEGMENTS + number;
+                slots[WINDOW_PAGES + slot] = segment.compressed.address() as u64;
+                slots[INDEX_OFFSET + slot] = segment.index.address() as u64;
             }
         }
-        Ok(self.addresses.address as u64)
+        history.addresses.upload(0, &slots)?;
+        self.mapped_end = covered;
+        Ok(())
     }
 
     pub(super) fn seal(
@@ -439,7 +445,7 @@ impl IndexedHistory {
 }
 
 #[cfg(test)]
-use crate::storage::cuda_memory::download_layers;
+use crate::storage::cuda_memory::{DeviceBuffer, download_layers};
 #[cfg(test)]
 mod verification;
 
@@ -472,11 +478,16 @@ mod tests {
         let limit = SEGMENT_ROWS * SEGMENTS;
         let mut request = Session::start(&mut store, "capacity", &[3], limit, LAYOUT, false)?;
         let table = request.attention_table(1, &[])?;
-        let history = request.indexed.as_ref().unwrap();
-        assert_eq!(history.sources.each_ref().map(Vec::len), [0, 0, 0, 1]);
-        for end in (32..=limit).step_by(32) {
+        assert_eq!(request.history.capacity(), WINDOW_PAGES);
+        for end in 1..=limit {
             assert_eq!(request.attention_table(end, &[])?, table);
-            request.advance_device(&[3; 32]);
+            let history = request.indexed.as_ref().unwrap();
+            let half = (end / 2).div_ceil(SEGMENT_ROWS);
+            assert_eq!(
+                history.sources.each_ref().map(Vec::len),
+                [half, half, half, end.div_ceil(SEGMENT_ROWS)]
+            );
+            request.advance_device(&[3]);
         }
         let history = request.indexed.as_ref().unwrap();
         assert_eq!(
@@ -484,7 +495,10 @@ mod tests {
             [SEGMENTS / 2, SEGMENTS / 2, SEGMENTS / 2, SEGMENTS]
         );
         assert_eq!(history.remaining_bytes(1), [0; 8]);
-        let slots = history.addresses.download(TABLE_SIZE)?;
+        let slots = request.history.addresses.download(TABLE_SIZE)?;
+        for (slot, page) in slots.iter().zip(&request.history.pages) {
+            assert_eq!(*slot, page.address() as u64);
+        }
         let mut bytes = 0;
         for (source, segments) in history.sources.iter().enumerate() {
             for (number, segment) in segments.iter().enumerate() {
@@ -501,7 +515,7 @@ mod tests {
         let window: usize = request.history.pages.iter().map(DeviceMapping::bytes).sum();
         let pairs = request.paired.as_ref().unwrap().0.size * 4;
         assert_eq!((window, pairs), (10 * 1024 * 1024, 64 * 3072 * 4));
-        let tables = (history.addresses.size + request.history.capacity()) * size_of::<u64>();
+        let tables = request.history.addresses.size * size_of::<u64>();
         assert_eq!(
             LAYOUT.cache_bytes(limit, 1)[0],
             bytes + window + pairs + tables
