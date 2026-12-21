@@ -529,6 +529,9 @@ def history_attention(grouped, projected=True):
                     rotated[index] = query[source, head, channel]
                     if channel >= 448:
                         rotated[index] = rounded(rotated_lane(rotated[index], rotations, position, channel, 1.0))
+            pointers = language.alloc_local((2,), "uint64")
+            for section in language.unroll(2):
+                pointers[section] = history[sample, language.min(section * 32 + lane + 1, length)]
             for block in language.serial(language.ceildiv(length, 64)):
                 for index in language.unroll(channels):
                     channel = start + index * 32 + lane
@@ -539,14 +542,19 @@ def history_attention(grouped, projected=True):
                 count = language.min(length - block * 64, 64)
                 for stripe in language.unroll(stripes):
                     row = stripe * tile + warp
+                    pointer = language.call_extern("uint64", "__shfl_sync", language.uint32(4294967295),
+                                                   pointers[stripe * tile // 32], row % 32)
                     if row < count:
-                        values = language.make_tensor_from_addr(history[sample, block * 64 + row + 1], (512,), "bfloat16")
+                        values = language.make_tensor_from_addr(pointer, (512,), "bfloat16")
                         for index in language.unroll(16):
                             keys[stripe, index] = language.Cast("float32", values[index * 32 + lane])
                     else:
                         for index in language.unroll(16):
                             keys[stripe, index] = -0.0
                 language.sync_threads()
+                if block * 64 + 64 < length:
+                    for section in language.unroll(2):
+                        pointers[section] = history[sample, language.min(block * 64 + 65 + section * 32 + lane, length)]
                 for target in language.unroll(group):
                     total = language.alloc_local((stripes,), "float32")
                     for stripe in language.unroll(stripes):

@@ -23,9 +23,13 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
     offsets = torch.randperm(batch * 640, device="cuda").view(batch, 640)
     if workload == "prefill":
         offsets[:, :128] = torch.arange(batch, device="cuda")[:, None] + torch.arange(128, device="cuda")
-    for pointers, cache in zip(history, rows):
-        pointers[:, 1:] = cache.data_ptr() + offsets * 512 * cache.element_size()
-        pointers[:, 1:].masked_fill_(torch.arange(640, device="cuda") >= pointers[:, :1], 0)
+
+    def set_history(indices):
+        for pointers, cache in zip(history, rows):
+            pointers[:, 1:] = cache.data_ptr() + indices * 512 * cache.element_size()
+            pointers[:, 1:].masked_fill_(torch.arange(640, device="cuda") >= pointers[:, :1], 0)
+
+    set_history(offsets)
     positions = torch.zeros(batch, 2, dtype=torch.int64, pin_memory=True)
     positions[:, 1] = torch.arange(batch) + max(lengths)
     if draft:
@@ -69,6 +73,8 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
             if changed:
                 previous = [output[0].clone() for output in results]
                 rows.neg_()
+                history[:, :, 0] = (history[:, :, 0] + 1) // 2
+                set_history(offsets.flip(1))
                 positions[:, 1] = torch.arange(batch)
                 for query in original:
                     query.neg_()
