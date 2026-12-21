@@ -5,6 +5,7 @@ const _: () = {
     assert!(CONTEXT_TOKENS == SEGMENTS * SEGMENT_ROWS);
     assert!(INDEX_OFFSET == WINDOW_PAGES + super::SOURCES.len() * SEGMENTS);
     assert!(TABLE_SIZE == INDEX_OFFSET + super::SOURCES.len() * SEGMENTS);
+    assert!(SELECTED_ROWS.is_multiple_of(ATTENTION_BLOCK_ROWS));
     assert!(SCORE_ROWS < 1 << 18);
     assert!(ROTATION_ROWS * 64 <= i32::MAX as usize);
 };

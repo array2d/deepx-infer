@@ -1,6 +1,6 @@
 import tilelang.language as language
 from rwkernel.common.layout import (
-    context_tokens, index_offset, page_rows, rotation_rows, score_rows,
+    attention_block_rows, context_tokens, index_offset, page_rows, rotation_rows, score_rows,
     segment_rows, segments, table_size, window_pages,
 )
 from .mixing import product, rounded, squared_norm
@@ -507,7 +507,7 @@ def history_attention(grouped, projected=True):
     tile = 16 if grouped else 8
     warps_per_head = tile // group
     channels = 16 // warps_per_head
-    stripes = 64 // tile
+    stripes = attention_block_rows // tile
     heads_per_section = 8 // stripes
     slots = language.serial if grouped else language.unroll
 
@@ -522,7 +522,7 @@ def history_attention(grouped, projected=True):
             start = warp % warps_per_head * channels * 32
             lane = thread % 32
             rows = language.alloc_shared((tile, 8, 32, 2), "float32")
-            scores = language.alloc_shared((group, 64), "float32")
+            scores = language.alloc_shared((group, attention_block_rows), "float32")
             keys = language.alloc_local((stripes, 16), "float32")
             maximum = language.alloc_local((1,), "float32")
             denominator = language.alloc_local((1,), "float32")
@@ -543,19 +543,19 @@ def history_attention(grouped, projected=True):
             pointers = language.alloc_local((2,), "uint64")
             for section in language.unroll(2):
                 pointers[section] = history[sample, language.min(section * 32 + lane + 1, length)]
-            for block in language.serial(language.ceildiv(length, 64)):
+            for block in language.serial(language.ceildiv(length, attention_block_rows)):
                 for index in language.unroll(channels):
                     channel = start + index * 32 + lane
                     if projected:
                         rows[owner, start // 64 + index // 2, lane, index % 2] = rotated[index]
                     else:
                         rows[owner, start // 64 + index // 2, lane, index % 2] = query[sample, head, channel]
-                count = language.min(length - block * 64, 64)
+                count = language.min(length - block * attention_block_rows, attention_block_rows)
                 for stripe in language.unroll(stripes):
                     row = stripe * tile + warp
                     pointer = language.call_extern("uint64", "__shfl_sync", language.uint32(4294967295),
                                                    pointers[stripe * tile // 32], row % 32)
-                    if row < count:
+                    if not grouped or row < count:
                         values = language.make_tensor_from_addr(pointer, (512,), "bfloat16")
                         for index in language.unroll(16):
                             keys[stripe, index] = language.Cast("float32", values[index * 32 + lane])
@@ -563,9 +563,10 @@ def history_attention(grouped, projected=True):
                         for index in language.unroll(16):
                             keys[stripe, index] = -0.0
                 language.sync_threads()
-                if block * 64 + 64 < length:
+                following = (block + 1) * attention_block_rows
+                if following < length:
                     for section in language.unroll(2):
-                        pointers[section] = history[sample, language.min(block * 64 + 65 + section * 32 + lane, length)]
+                        pointers[section] = history[sample, language.min(following + section * 32 + lane + 1, length)]
                 for section in language.unroll(group // heads_per_section):
                     totals = language.alloc_local((8,), "float32")
                     for index in language.unroll(8):
@@ -605,7 +606,10 @@ def history_attention(grouped, projected=True):
                 for stripe in language.unroll(stripes):
                     if stripe * tile < count:
                         for index in language.unroll(16):
-                            rows[warp, index // 2, lane, index % 2] = keys[stripe, index]
+                            key = keys[stripe, index]
+                            rows[warp, index // 2, lane, index % 2] = (
+                                key if grouped else language.Select(stripe * tile + warp < count, key, -0.0)
+                            )
                         language.sync_threads()
                         for slot in slots(language.min(count - stripe * tile, tile) if grouped else tile):
                             row = stripe * tile + slot

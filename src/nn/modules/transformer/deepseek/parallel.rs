@@ -329,19 +329,21 @@ impl ParallelAttention {
     ) -> usize {
         let partitions = self.devices.len();
         let remote_heads = HEADS / partitions * (partitions - 1);
-        let groups = if self.grouped(batch) {
-            remote_heads / 8
+        let (groups, alignment) = if self.grouped(batch) {
+            (remote_heads / 8, 1)
         } else {
-            remote_heads
+            (remote_heads, super::index::ATTENTION_BLOCK_ROWS)
         };
         let rows = blocks
             .iter()
             .flat_map(|block| block.positions())
             .map(|position| {
                 let length = position + 1;
-                40 * length.min(128)
-                    + 18 * (length / 2).min(super::index::SELECTED_ROWS)
-                    + 20 * length.min(super::index::SELECTED_ROWS)
+                let window = length.min(128);
+                let fetched = |rows: usize| {
+                    (window + rows.min(super::index::SELECTED_ROWS)).next_multiple_of(alignment)
+                };
+                2 * fetched(0) + 18 * fetched(length / 2) + 20 * fetched(length)
             })
             .sum::<usize>();
         rows * groups * HEAD * size_of::<half::bf16>()

@@ -1,4 +1,5 @@
 page_rows = 128
+attention_block_rows = 64
 segment_rows = 32_768
 window_pages = 2
 context_tokens = 1_048_576
