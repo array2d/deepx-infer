@@ -120,16 +120,45 @@ def normalization():
 def greedy():
     select = library.select_greedy_tokens
     select.argtypes = [pointer, pointer, integer, integer]
-    for vocabulary in (1, 255, 257, 129280, 151936):
-        logits = torch.randn(8, vocabulary, device="cuda")
+    predict = library.select_greedy_stream
+    predict.argtypes = [pointer, pointer, pointer, integer, integer, pointer]
+    candidate = library.select_vocabulary_candidate
+    candidate.argtypes = [pointer, pointer, integer, integer, integer]
+    merge = library.merge_vocabulary_candidates
+    merge.argtypes = [pointer, pointer, integer, integer]
+    for vocabulary in (1, 31, 32, 33, 255, 257, 1023, 1024, 1025, 8191, 8192, 8193, 129280, 151936):
+        logits = torch.randn(9, vocabulary, device="cuda")
         logits[0, -1] = 20
         logits[1].fill_(-1)
         logits[2, -1] = torch.nan
+        logits[3, 0] = torch.inf
+        logits[4, vocabulary // 2] = -torch.inf
+        logits[5].fill_(-0.0)
+        logits[5, -1] = 0.0
+        logits[6, 0] = logits[6, -1] = 20
         expected = logits.argmax(1).int()
-        expected[2] = vocabulary
+        expected[2:5] = vocabulary
+        expected[5] = vocabulary - 1
         tokens = torch.empty_like(expected)
-        assert select(logits.data_ptr(), tokens.data_ptr(), len(tokens), vocabulary) == 0
+        selected = torch.empty_like(expected)
+        count = len(tokens)
+        assert select(logits.data_ptr(), tokens.data_ptr(), count, vocabulary) == 0
         torch.testing.assert_close(tokens, expected)
+        tokens.fill_(-1)
+        assert predict(logits.data_ptr(), selected.data_ptr(), tokens.data_ptr(), count, vocabulary,
+                       torch.cuda.current_stream().cuda_stream) == 0
+        torch.testing.assert_close(tokens, expected)
+        torch.testing.assert_close(selected, expected)
+        if vocabulary % 8 == 0:
+            columns = vocabulary // 8
+            candidates = torch.empty(8, count, dtype=torch.int64, device="cuda")
+            for rank, shard in enumerate(logits.chunk(8, dim=1)):
+                values = shard.contiguous()
+                assert candidate(values.data_ptr(), candidates[rank].data_ptr(), count, columns,
+                                 vocabulary - rank * columns) == 0
+            tokens.fill_(-1)
+            assert merge(candidates.data_ptr(), tokens.data_ptr(), count, vocabulary) == 0
+            torch.testing.assert_close(tokens, expected)
 
 
 if __name__ == "__main__":

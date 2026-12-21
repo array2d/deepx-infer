@@ -54,6 +54,7 @@ with target:
 sources.extend([experts.expert_launches, float8_launchers, *float32_launchers, mixing.mixing_launches, attention.launch_attention,
                 draft.launch_draft, dspark.dspark_launches, sampling.sampling_launches])
 sources.append(projection.launchers(quantized8_tiles))
+sources.append(f"constexpr int greedy_threads = {sampling.greedy_threads};")
 
 sources.append("""
 extern "C" int flash_attention(const half_t* query, const uint64_t* records, half_t* result, const int* spans, int batch, int groups, int heads, int layer, int tiles, cudaStream_t stream) {
@@ -61,7 +62,7 @@ extern "C" int flash_attention(const half_t* query, const uint64_t* records, hal
     return cudaGetLastError();
 }
 extern "C" int select_greedy_stream(const float* logits, uint32_t* selected, uint32_t* tokens, int scored, int vocabulary, cudaStream_t stream) {
-    predict_tokens_kernel<<<scored, 256, 8 * sizeof(uint64_t), stream>>>(logits, selected, tokens, scored, vocabulary);
+    predict_tokens_kernel<<<scored, greedy_threads, 32 * sizeof(uint64_t), stream>>>(logits, selected, tokens, scored, vocabulary);
     return cudaGetLastError();
 }
 extern "C" int gather_embedding(const void* weight, const int* inputs, const uint32_t* previous, float* output, int format, int batch, int capacity, int columns, int vocabulary, cudaStream_t stream) {
@@ -75,10 +76,10 @@ extern "C" int gather_embedding(const void* weight, const int* inputs, const uin
     return cudaGetLastError();
 }
 extern "C" int select_greedy_tokens(const float* logits, uint32_t* tokens, int scored, int vocabulary) {
-    return submit(greedy_tokens_kernel, scored, 256, 8 * sizeof(uint64_t), logits, tokens, scored, vocabulary);
+    return submit(greedy_tokens_kernel, scored, greedy_threads, 32 * sizeof(uint64_t), logits, tokens, scored, vocabulary);
 }
 extern "C" int select_vocabulary_candidate(const float* logits, uint64_t* candidates, int scored, int vocabulary, int remaining) {
-    return submit(vocabulary_candidate_kernel, scored, 256, 8 * sizeof(uint64_t), candidates, logits, remaining, scored, vocabulary);
+    return submit(vocabulary_candidate_kernel, scored, greedy_threads, 32 * sizeof(uint64_t), candidates, logits, remaining, scored, vocabulary);
 }
 extern "C" int merge_vocabulary_candidates(const uint64_t* candidates, uint32_t* tokens, int scored, int size) {
     return submit(merge_vocabulary_kernel, (scored + 31) / 32, 32, 0, candidates, tokens, scored, size);
