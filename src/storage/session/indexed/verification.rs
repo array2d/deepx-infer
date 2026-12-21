@@ -836,11 +836,14 @@ fn private_tails_after_shared_segments() -> Result<()> {
         root.commit(&mut store)?.published_pages,
         cached / SEGMENT_ROWS
     );
-    let mut expected = None;
+    let mut granularity = 0;
+    check(unsafe { crate::rwkernel::device_allocation_granularity(&mut granularity) })?;
+    let mut placements = Vec::new();
     for spread in [false, true] {
         let mut sessions = Vec::new();
-        for slot in 0..REQUESTS {
-            let name = format!("tail-{slot}");
+        let mut mapped = CacheReservation::default();
+        for slot in 0..32 {
+            let name = format!("tail-{spread}-{slot}");
             fork(&mut store, "root", &name)?;
             let placement = if spread {
                 layout.for_request(slot)
@@ -856,16 +859,50 @@ fn private_tails_after_shared_segments() -> Result<()> {
             for page in &mut session.history.pages {
                 page.upload_bytes(0, &window)?;
             }
+            let indexed = session.indexed.as_ref().unwrap();
+            let mut usage = CacheReservation::default();
+            for segments in &indexed.sources {
+                let tail = segments.last().unwrap();
+                for mapping in [&tail.compressed, &tail.index] {
+                    usage[mapping.device() as usize] +=
+                        mapping.bytes().next_multiple_of(granularity);
+                }
+            }
+            let shared = std::array::from_fn(|source| capacity / ratio(source) / SEGMENT_ROWS);
+            assert_eq!(
+                usage,
+                indexed.devices.unallocated(capacity, granularity, shared)
+            );
+            for (total, bytes) in mapped.iter_mut().zip(usage) {
+                *total += bytes;
+            }
             sessions.push(session);
+            let batch = sessions.len();
+            if matches!(batch, 8 | 32) {
+                println!(
+                    "private tails devices={count} spread={spread} batch={batch} granularity={granularity} mapped_bytes={mapped:?}"
+                );
+            }
         }
-        let (digest, elapsed) = measure_boundary(&sessions, &devices)?;
-        assert_eq!(*expected.get_or_insert(digest), digest);
-        println!(
-            "private tails devices={count} spread={spread} cached={cached} batch={REQUESTS} history_ms_per_step={elapsed:.6} matched"
-        );
-        drop(sessions);
-        for slot in 0..REQUESTS {
-            release(&mut store, &format!("tail-{slot}"))?;
+        placements.push(sessions);
+    }
+    for batch in [8, 32] {
+        let mut expected = None;
+        for trial in 0..4 {
+            for spread in [trial % 2 == 1, trial % 2 == 0] {
+                let (digest, elapsed) =
+                    measure_boundary(&placements[usize::from(spread)][..batch], &devices)?;
+                assert_eq!(*expected.get_or_insert(digest), digest);
+                println!(
+                    "private tails devices={count} spread={spread} cached={cached} batch={batch} trial={trial} history_ms_per_step={elapsed:.6} matched"
+                );
+            }
+        }
+    }
+    drop(placements);
+    for spread in [false, true] {
+        for slot in 0..32 {
+            release(&mut store, &format!("tail-{spread}-{slot}"))?;
         }
     }
     release(&mut store, "root")

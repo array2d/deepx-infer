@@ -81,6 +81,11 @@ impl DeviceMapping {
         self.bytes() / 4
     }
 
+    #[cfg(test)]
+    pub(super) fn device(&self) -> i32 {
+        self.0.device
+    }
+
     pub fn bytes(&self) -> usize {
         unsafe { self.0.handle.as_ref().length as usize }
     }
