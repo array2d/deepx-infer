@@ -49,9 +49,9 @@ def routed_projection(down):
         address = records[root, 0] + language.uint64(stride if down else 0)
         second_address = address + language.uint64(second_offset)
         weight = language.make_tensor_from_addr(address, (outputs, inputs // 2), "uint8")
-        scales = language.make_tensor_from_addr(address + scale_offset, (outputs, inputs // 256), "uint64")
+        scales = language.make_tensor_from_addr(address + scale_offset, (outputs, inputs // 128), "uint32")
         other_weight = language.make_tensor_from_addr(second_address, (outputs, inputs // 2), "uint8")
-        other_scales = language.make_tensor_from_addr(second_address + scale_offset, (outputs, inputs // 256), "uint64")
+        other_scales = language.make_tensor_from_addr(second_address + scale_offset, (outputs, inputs // 128), "uint32")
         samples = language.alloc_local((count,), "int32")
         total = language.alloc_local((2, count), "float32")
         language.clear(total)
@@ -60,14 +60,11 @@ def routed_projection(down):
             language.assume(0 < item and item <= assignments)
             samples[index] = item - 1 if down else language.Cast("int32", records[item, 1])
         for packet in language.unroll(inputs // 256, annotations={"pragma_unroll_factor": 1}):
-            first_exponents = scales[row, packet]
-            second_exponents = other_scales[other_row, packet]
             for position in language.unroll(8, annotations={"pragma_unroll_factor": 4} if count >= partial_unroll_threshold else None):
-                column = (packet * 8 + position) * 32 + lane
-                first_exponent = language.Cast("uint8", first_exponents >> (position * 8))
-                second_exponent = language.Cast("uint8", second_exponents >> (position * 8))
-                first_value = decode_float4_e2m1(weight[row, column // 2], lane, first_exponent)
-                second_value = decode_float4_e2m1(other_weight[other_row, column // 2], lane, second_exponent)
+                group = packet * 8 + position
+                column = group * 32 + lane
+                first_value = decode_float4_e2m1(weight[row, column // 2], lane, scales[row, group // 4], position)
+                second_value = decode_float4_e2m1(other_weight[other_row, column // 2], lane, other_scales[other_row, group // 4], position)
                 for index in language.unroll(count):
                     sample = samples[index]
                     language.assume(0 <= sample and sample < (assignments if down else batch))

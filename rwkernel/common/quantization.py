@@ -2,11 +2,13 @@ import tilelang.language as language
 
 
 @language.macro
-def decode_float4_e2m1(pair: language.uint8, lane: language.int32, scale: language.uint8) -> language.float32:
+def decode_float4_e2m1(pair: language.uint8, lane: language.int32, scales: language.uint32, position=0) -> language.float32:
     code = language.Cast("uint32", pair) >> ((lane % 2) * 4)
     lower_bits = language.call_extern("uint32", "__byte_perm", language.uint32(0xFFFEFC00), 0x03020100, code & 7)
     value = language.reinterpret("float32", ((code & 12) << 28) | (lower_bits << 22))
-    factor = language.reinterpret("float32", language.max(language.Cast("int32", scale) << 23, 4194304))
+    aligned = language.call_extern("uint32", "__funnelshift_r", scales, scales, (position * 8 + 32 - 23) % 32)
+    exponent = language.Cast("int32", aligned & 0x7F800000)
+    factor = language.reinterpret("float32", language.max(exponent, 0x400000))
     return value * factor
 
 

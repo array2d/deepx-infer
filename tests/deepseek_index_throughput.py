@@ -33,14 +33,13 @@ def compare_inputs(libraries, rotations, batch, ordered):
 
     def build(index, graph):
         library = libraries[index]
-        store = kernel(library, "store_index_keys", 4, 2) if index else kernel(library, "prepare_index_keys", 4, 3)
+        store = kernel(library, "store_index_keys", 4, 2)
         encode = kernel(library, "prepare_index_queries", 4, 1)
         with recording(library, graph):
             library.set_reduction_order(ordered)
             for layer in range(8):
                 if layer < 4:
-                    arguments = (layer,) if index else (int(layer < 3), layer)
-                    store(keys[index, layer], gains[layer], rotations, records[index], batch, *arguments)
+                    store(keys[index, layer], gains[layer], rotations, records[index], batch, layer)
                 encode(queries[index, layer], weights[index, layer], rotations, records[index], batch)
 
     positions = torch.arange(batch)
@@ -51,7 +50,7 @@ def compare_inputs(libraries, rotations, batch, ordered):
             prepare()
             for replay in graphs:
                 replay()
-            assert torch.equal(*packed) and torch.equal(keys[1], original[0])
+            assert torch.equal(*packed) and all(torch.equal(tensor, original[0]) for tensor in keys)
             for data in (queries, weights):
                 assert torch.equal(*data.view(torch.int32)), (batch, ordered, start)
             for tensor in original:

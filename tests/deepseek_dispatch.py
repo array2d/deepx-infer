@@ -172,7 +172,7 @@ if __name__ == "__main__":
         elements = 5120 * 2304
         weights = torch.randint(0, 256, (48, 3, elements * 17 // 32), device="cuda", dtype=torch.uint8)
         weights[:, :, elements // 2:].random_(115, 130)
-        for batch in (8, 32, 64, 1, 3, 7, 24):
+        for batch in (8, 32, 64, 1, 3, 7, 24, 16):
             for pattern in ("mixed", "clustered", "striped", "hot"):
                 compare_projection(libraries, weights, batch, pattern)
         raise SystemExit
