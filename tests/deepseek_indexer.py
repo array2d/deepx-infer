@@ -145,8 +145,8 @@ def segments(library):
     select = kernel(library, "select_index_history", 6, 5)
     lengths = [1026, 1039, 4095, 4097, 4104, 4105, 8192, 8193, 8194, 8209, 8210, 16383, 16384,
                16385, 16393, 32767, 32768,
-               32769, 65537, 131072, 131073, 262145, 524305, 1048561, 1048575, 1048576, 1048577,
-               1_384_000, layout.context_tokens - 1, layout.context_tokens]
+               32769, 65537, 131072, 131073, 262145, 524305, 655359, 655360, 655361, 1_000_000,
+               1048561, layout.context_tokens - 1, layout.context_tokens]
     total = lengths[-1]
     packed = torch.randint(256, (total, 68), device="cuda", dtype=torch.uint8)
     packed[:, 64:].random_(124, 131)

@@ -2,16 +2,11 @@ import argparse
 import json
 from pathlib import Path
 import signal
-import warnings
 from .modelloader import publication, publish
 
 
-def load(store, directory, complete=True, *, maximum_input_tokens=None, maximum_output_tokens=None):
+def load(store, directory, complete=True, *, maximum_context_tokens=None, maximum_output_tokens=None):
     limits = None
-    if maximum_input_tokens is not None or maximum_output_tokens is not None:
-        if not complete or maximum_input_tokens is None or maximum_output_tokens is None:
-            raise ValueError("text requires both maximum_input_tokens and maximum_output_tokens when setting limits")
-        limits = dict(maximum_input_tokens=maximum_input_tokens, maximum_output_tokens=maximum_output_tokens)
     configuration = json.loads((directory / "config.json").read_text())
     if configuration["model_type"] != "deepseek_v41" or configuration["quantization_config"]["expert_dtype"] != "fp4":
         raise ValueError("expected DeepSeek V4.1 with four-bit experts")
@@ -34,14 +29,8 @@ def load(store, directory, complete=True, *, maximum_input_tokens=None, maximum_
             actual = parameters[key][:40] if key == "compress_ratios" else parameters[key]
             if actual != value:
                 raise ValueError(f"unsupported DeepSeek text configuration {key}")
-    if limits:
-        requested = maximum_input_tokens + maximum_output_tokens
-        configured = parameters["max_position_embeddings"]
-        if requested > configured:
-            warnings.warn(f"requested context {requested} exceeds max_position_embeddings {configured}, "
-                          "position extrapolation is experimental", stacklevel=2)
-    return publish("deepseek_v41", store=store, directory=directory,
-                   parameters=parameters, complete=complete, limits=limits)
+        limits = dict(maximum_context_tokens=maximum_context_tokens, maximum_output_tokens=maximum_output_tokens)
+    return publish("deepseek_v41", store=store, directory=directory, parameters=parameters, limits=limits)
 
 
 def main():
@@ -52,7 +41,7 @@ def main():
         model.add_argument("store", type=Path)
         model.add_argument("directory", type=Path)
         if name == "text":
-            model.add_argument("--maximum-input-tokens", type=int)
+            model.add_argument("--maximum-context-tokens", type=int)
             model.add_argument("--maximum-output-tokens", type=int)
     rows = commands.add_parser("engram-rows")
     rows.add_argument("tokenizer", type=Path)

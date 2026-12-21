@@ -22,8 +22,8 @@ class NaturalStop(Exception):
 
 def output_limit(value):
     output = int(value)
-    if not 2 <= output <= 384_000 or lengths[-1] + output > layout.context_tokens:
-        raise ValueError("output tokens must be between 2 and 384000")
+    if not 2 <= output <= layout.maximum_output_tokens:
+        raise ValueError(f"output tokens must be between 2 and {layout.maximum_output_tokens}")
     return output
 
 
@@ -50,8 +50,7 @@ def measurements(log, length, batches, widths, output_tokens=16, prefix="shared"
         assert row["readback"] == "RejectInference" and row["decoding"] == "greedy" and row["workload"] == "context"
         assert row["decode_budget"] == max(32, batch * 2) and row["prefill_chunk"] == 32 // batch
         assert row["output_limit"] == output_tokens and row["request_capacity"] == length + output_tokens
-        assert row["context_capacity"] == (1_048_576 if output_tokens <= 16 else max(512, length + output_tokens))
-        assert row["context_capacity"] <= layout.context_tokens
+        assert row["request_capacity"] <= row["context_capacity"] == layout.context_tokens
         counts, stopped, digests = row["output_tokens"], row["stopped"], row["output_sha256"]
         assert len(counts) == len(stopped) == len(digests) == batch
         assert all(type(count) is int and 1 <= count <= output_tokens for count in counts)
@@ -101,6 +100,11 @@ def measurements(log, length, batches, widths, output_tokens=16, prefix="shared"
 def benchmark(measure, output_tokens=16, prefix="shared"):
     previous = {}
     for index, length in enumerate(lengths):
+        if length + output_tokens > layout.context_tokens:
+            remaining = layout.context_tokens - output_tokens
+            print(json.dumps(dict(untested=[length], reason="context_limit", boundary_input=remaining,
+                                  output_tokens=output_tokens)), flush=True)
+            length = remaining
         try:
             current = measure(length)
         except NaturalStop as error:
@@ -152,7 +156,7 @@ def run(directory, calibration, batches, widths, output_tokens=16, prefix="share
         return measurements(log, length, batches, widths, output_tokens, prefix, evidence)
 
     valid = benchmark(measure, output_tokens, prefix)
-    if valid and any(widths) and output_tokens > 2:
+    if valid and any(widths) and output_tokens > 2 and lengths[-1] + output_tokens <= layout.context_tokens:
         (directory / "context-calibration.json").write_text(json.dumps(evidence))
     return valid
 

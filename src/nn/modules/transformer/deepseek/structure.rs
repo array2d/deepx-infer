@@ -89,13 +89,18 @@ pub(crate) fn publish(
     store: &mut Store,
     directory: &Path,
     parameters: &Value,
-    complete: bool,
-    limits: Option<crate::inference::configuration::TokenLimits>,
+    deployment: Option<crate::inference::configuration::Deployment>,
 ) -> Result<usize> {
-    if let Some(limits) = limits {
-        ensure!(complete, "token limits require a text model");
-        limits.context()?;
-    }
+    let limits = deployment
+        .map(|deployment| {
+            deployment.limits(
+                parameters["max_position_embeddings"]
+                    .as_u64()
+                    .context("missing maximum positions")?,
+            )
+        })
+        .transpose()?;
+    let complete = limits.is_some();
     let _guard = catalog::publishing(store)?;
     let directory = directory.canonicalize()?;
     ensure!(
@@ -123,7 +128,7 @@ pub(crate) fn publish(
     for layer in 0..experts::LAYERS {
         loader::publish_bias(store, &directory, layer)?;
     }
-    if complete {
+    if let Some(limits) = limits {
         super::publish_tables(store, &directory)?;
         let tensor = Tensor::read(store, "/model/deepseek/embed/weight")?;
         let mapping = catalog::map(&directory.join(&tensor.shard))?;
@@ -135,9 +140,7 @@ pub(crate) fn publish(
             shape,
             Dtype::BF16,
         )?;
-        if let Some(limits) = limits {
-            limits.publish(store)?;
-        }
+        limits.publish(store)?;
         catalog::Catalog::publish_locked(
             store,
             super::super::Architecture::DeepSeekV41,

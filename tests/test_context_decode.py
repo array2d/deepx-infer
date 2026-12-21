@@ -41,8 +41,23 @@ class ContextDecode(TestCase):
         result = self.run_stages([500, 450, 550, 430])
         self.assertEqual(result["untested"], [1_000_000])
 
+    def test_full_output_skips_impossible_stage_and_labels_window_boundary(self):
+        measured = []
+        def measure(length):
+            measured.append(length)
+            return {(1, 0): 90}
+        stream = StringIO()
+        with redirect_stdout(stream):
+            self.assertTrue(benchmark(measure, 393_216))
+        self.assertEqual(measured, [100, 1000, 10_000, 100_000, 655_360])
+        records = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual(records[-2]["untested"], [1_000_000])
+        self.assertEqual(records[-2]["reason"], "context_limit")
+        self.assertEqual(records[-1]["request_capacity"], 1_048_576)
+        self.assertEqual(records[-1]["prompt_tokens"], 655_360)
+
     def test_short_run_ignores_stale_long_output_environment(self):
-        environment = dict(DEEPX_INFER_BENCHMARK_STORE="model", DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS="384000",
+        environment = dict(DEEPX_INFER_BENCHMARK_STORE="model", DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS="393216",
                            DEEPX_INFER_BENCHMARK_PREFIX="independent", DEEPX_INFER_PROJECTION_STORE="")
         with TemporaryDirectory() as directory, patch.dict(os.environ, environment), redirect_stdout(StringIO()), \
                 patch("context_decode.subprocess.run") as command, \
@@ -54,16 +69,17 @@ class ContextDecode(TestCase):
             self.assertEqual(stage["DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS"], "16")
             self.assertEqual(stage["DEEPX_INFER_BENCHMARK_PREFIX"], "shared")
 
-    def trials(self, output=384_000, prefix="independent"):
+    def trials(self, output=393_216, prefix="independent"):
         rows = []
+        length = min(1_000_000, 1_048_576 - output)
         for width in (0, 5):
             for trial, speed in enumerate((1000, 11, 9, 7)):
                 accepted = int(bool(width))
-                row = dict(batch=1, width=width, trial=trial, prompt_tokens=1_000_000,
-                           prefix=prefix, cached=999_872 if prefix == "shared" else 0, readback="RejectInference",
+                row = dict(batch=1, width=width, trial=trial, prompt_tokens=length,
+                           prefix=prefix, cached=length - 128 if prefix == "shared" else 0, readback="RejectInference",
                            decoding="greedy", workload="context", decode_budget=32, prefill_chunk=32,
-                           output_limit=output, request_capacity=1_000_000 + output,
-                           context_capacity=1_048_576 if output == 16 else 1_000_000 + output,
+                           output_limit=output, request_capacity=length + output,
+                           context_capacity=1_048_576,
                            output_tokens=[output], effective_output_tokens=[output], output_sha256=["a" * 64],
                            stopped=[False], complete=True, accepted=accepted, proposed=accepted, accepted_stops=0,
                            request_steps=output - 1 - accepted, decode_tokens=output - 1,
@@ -80,7 +96,7 @@ class ContextDecode(TestCase):
             lines = ["context-profile " + "c" * 64]
             lines.extend("batch-throughput " + json.dumps(row) for row in rows)
             log.write_text("\n".join(lines + ["test result: ok. 1 passed; 0 failed;"]))
-            return measurements(log, 1_000_000, [1], [0, 5], rows[0]["output_limit"], rows[0]["prefix"], evidence)
+            return measurements(log, rows[0]["prompt_tokens"], [1], [0, 5], rows[0]["output_limit"], rows[0]["prefix"], evidence)
 
     def test_calibration_uses_only_three_checked_trials_on_one_profile(self):
         evidence = dict(stages=[])
@@ -89,15 +105,15 @@ class ContextDecode(TestCase):
         stage, = evidence["stages"]
         self.assertEqual([sample["width"] for sample in stage["measurements"]], [0, 5])
         for sample in stage["measurements"]:
-            self.assertEqual(sample["decode_seconds"], [383_999 / speed for speed in (11, 9, 7)])
+            self.assertEqual(sample["decode_seconds"], [393_215 / speed for speed in (11, 9, 7)])
         evidence["profile"] = "b" * 64
         with self.assertRaises(AssertionError):
             self.measure(rows, evidence)
         self.assertEqual(len(evidence["stages"]), 1)
 
     def test_short_and_long_medians_exclude_warmup(self):
-        self.assertEqual(output_limit("384000"), 384_000)
-        for invalid in (1, 384_001):
+        self.assertEqual(output_limit("393216"), 393_216)
+        for invalid in (1, 393_217):
             with self.assertRaises(ValueError):
                 output_limit(invalid)
         for rows in (self.trials(), self.trials(16, "shared")):
@@ -105,7 +121,7 @@ class ContextDecode(TestCase):
 
     def test_reject_changed_tokens_invalid_capacity_or_accounting(self):
         for field, value in (("output_sha256", ["b" * 64]), ("decode_seconds", 1),
-                             ("context_capacity", 1_048_576), ("request_steps", 1),
+                             ("context_capacity", 1_048_577), ("request_steps", 1),
                              ("tokens", [[1]]), ("cached", 999_872)):
             rows = self.trials()
             rows[-1][field] = value
@@ -127,7 +143,7 @@ class ContextDecode(TestCase):
                             decode_seconds=decoded / 10)
             stream = StringIO()
             with redirect_stdout(stream):
-                self.assertFalse(benchmark(lambda _: self.measure(rows), 384_000, "independent"))
+                self.assertFalse(benchmark(lambda _: self.measure(rows), 393_216, "independent"))
             stop = json.loads(stream.getvalue())
             self.assertFalse(stop["valid"])
             self.assertEqual(stop["stop"], "natural_stop")

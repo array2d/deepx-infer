@@ -10,18 +10,17 @@ const ROOT: &str = "/execution/benchmarks/decoding/draft_limit_by_context_batch_
 const LENGTHS: [usize; 5] = [100, 1_000, 10_000, 100_000, 1_000_000];
 
 pub(crate) fn window(length: usize, output: usize) -> Result<usize> {
-    ensure!(LENGTHS.contains(&length), "invalid prompt length");
-    ensure!((2..=384_000).contains(&output), "invalid output limit");
-    let context = if output <= 16 {
-        1_048_576
-    } else {
-        length + output
-    };
+    use deepseek::index::{CONTEXT_TOKENS, MAXIMUM_OUTPUT_TOKENS};
     ensure!(
-        context <= deepseek::index::CONTEXT_TOKENS,
-        "context exceeds model capacity"
+        (2..=MAXIMUM_OUTPUT_TOKENS).contains(&output),
+        "invalid output limit"
     );
-    Ok(context)
+    let remaining = CONTEXT_TOKENS - output;
+    ensure!(
+        length <= remaining && (LENGTHS.contains(&length) || length == remaining.min(LENGTHS[4])),
+        "invalid input length for context benchmark"
+    );
+    Ok(CONTEXT_TOKENS)
 }
 
 pub(crate) fn hexadecimal(digest: Sha256) -> String {

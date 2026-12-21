@@ -261,9 +261,13 @@ fn decode() -> Result<()> {
 fn context_benchmark_window() -> Result<()> {
     assert_eq!(window(100, 16)?, 1_048_576);
     assert_eq!(window(1_000_000, 16)?, 1_048_576);
-    assert_eq!(window(100, 384_000)?, 384_100);
-    assert_eq!(window(1_000_000, 384_000)?, 1_384_000);
-    assert!(window(1_000_000, 384_001).is_err());
+    assert_eq!(window(100, 393_216)?, 1_048_576);
+    assert_eq!(window(655_360, 393_216)?, 1_048_576);
+    assert_eq!(window(1_000_000, 48_576)?, 1_048_576);
+    assert!(window(655_361, 393_216).is_err());
+    assert!(window(1_000_000, 48_577).is_err());
+    assert!(window(1_000_000, 393_216).is_err());
+    assert!(window(100, 393_217).is_err());
     assert!(window(1_000_000, 1).is_err());
     Ok(())
 }

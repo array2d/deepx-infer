@@ -45,7 +45,7 @@ def compare_inputs(libraries, rotations, batch, ordered):
     positions = torch.arange(batch)
     records[:, :, 1] = positions + layout.context_tokens - batch
     with paired_replay(build, prepare) as (graphs, (before, after)):
-        for start in (layout.context_tokens - batch, 1048576 - batch // 2, 65536 - batch // 2, 32768 - batch // 2, 0, 1):
+        for start in (layout.context_tokens - batch, 655360 - batch // 2, 65536 - batch // 2, 32768 - batch // 2, 0, 1):
             records[:, :, 1] = positions + start
             prepare()
             for replay in graphs:
@@ -129,6 +129,6 @@ if __name__ == "__main__":
     addresses = [segment.data_ptr() for segment in packed.flatten(0, 1).split(layout.segment_rows)]
     table = torch.tensor([0] * layout.index_offset + addresses, device="cuda", dtype=torch.int64)
     for count in (1, 32):
-        for context in (4096, 65536, 131072, 262144, 524288, 1048576, 1_384_000, layout.context_tokens):
+        for context in (4096, 65536, 131072, 262144, 524288, 655360, 1_000_000, layout.context_tokens):
             compare(libraries, table, range(context - count + 1, context + 1))
     compare(libraries, table, [layout.context_tokens, *range(8192, 8223)])

@@ -77,7 +77,7 @@ def verify_history(library, requests):
     attend = kernel(library, "project_draft_attention", 6, 2)
     reference = kernel(library, "attend_shared", 4, 1)
     pages = torch.randn(requests, 3, 256, 512, dtype=torch.bfloat16, device="cuda")
-    offsets = (0, 1, 127, 128, 129, 255, 256, layout.context_tokens - 1, 4095, 4096, 65535, 65536, 1048575, 1048576)
+    offsets = (0, 1, 127, 128, 129, 255, 256, layout.context_tokens - 1, 4095, 4096, 65535, 65536, 655360, 1000000)
     records = torch.tensor([[page.data_ptr(), offsets[index % len(offsets)]]
                             for index, page in enumerate(pages)], dtype=torch.int64, device="cuda")
     positions = records.repeat(5, 1)

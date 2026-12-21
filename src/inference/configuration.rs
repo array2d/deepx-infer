@@ -16,33 +16,46 @@ pub const DRAFT_LIMITS: &str = "/inference/decoding/draft_limit_by_batch";
 pub const REJECT_DOWNLOADS: &str = "/inference/device/transfers/reject_inference_downloads";
 pub const PAGE_LIMIT: &str = "/inference/cache/maximum_device_pages";
 
-const MAXIMUM_INPUT_TOKENS: &str = "/model/limits/maximum_input_tokens";
+const MAXIMUM_CONTEXT_TOKENS: &str = "/model/limits/maximum_context_tokens";
 const MAXIMUM_OUTPUT_TOKENS: &str = "/model/limits/maximum_output_tokens";
 
-#[derive(Clone, Copy, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct Deployment {
+    maximum_context_tokens: Option<usize>,
+    maximum_output_tokens: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct TokenLimits {
-    maximum_input_tokens: usize,
+    maximum_context_tokens: usize,
     maximum_output_tokens: usize,
 }
 
-impl TokenLimits {
-    pub(crate) fn context(self) -> Result<usize> {
-        let limit = crate::nn::modules::transformer::deepseek::index::CONTEXT_TOKENS;
-        self.maximum_input_tokens
-            .checked_add(self.maximum_output_tokens)
-            .filter(|&sum| {
-                self.maximum_input_tokens > 0 && self.maximum_output_tokens > 0 && sum <= limit
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "input and output token limits must be positive and total at most {limit}"
-                )
-            })
+impl Deployment {
+    pub(crate) fn limits(self, positions: u64) -> Result<TokenLimits> {
+        use crate::nn::modules::transformer::deepseek::index;
+        let context = self.maximum_context_tokens.unwrap_or(positions.try_into()?);
+        ensure!(
+            (2..=index::CONTEXT_TOKENS).contains(&context) && (context as u64) <= positions,
+            "invalid model context limit"
+        );
+        let output = index::MAXIMUM_OUTPUT_TOKENS.min(context - 1);
+        let maximum_output_tokens = self.maximum_output_tokens.unwrap_or(output);
+        ensure!(
+            (1..=output).contains(&maximum_output_tokens),
+            "invalid model output limit"
+        );
+        Ok(TokenLimits {
+            maximum_context_tokens: context,
+            maximum_output_tokens,
+        })
     }
+}
 
+impl TokenLimits {
     pub(crate) fn publish(self, store: &mut Store) -> Result<()> {
-        store.put(MAXIMUM_INPUT_TOKENS, self.maximum_input_tokens)?;
+        store.put(MAXIMUM_CONTEXT_TOKENS, self.maximum_context_tokens)?;
         store.put(MAXIMUM_OUTPUT_TOKENS, self.maximum_output_tokens)
     }
 
@@ -51,10 +64,9 @@ impl TokenLimits {
             return Ok(None);
         }
         let limits = Self {
-            maximum_input_tokens: store.scalar(MAXIMUM_INPUT_TOKENS)?,
+            maximum_context_tokens: store.scalar(MAXIMUM_CONTEXT_TOKENS)?,
             maximum_output_tokens: store.scalar(MAXIMUM_OUTPUT_TOKENS)?,
         };
-        limits.context()?;
         Ok(Some(limits))
     }
 }
@@ -275,7 +287,7 @@ impl InferenceStore {
     pub fn settings(&mut self) -> Result<serde_json::Value> {
         let mut settings = serde_json::to_value(self.load()?)?;
         if let Some(limits) = self.limits {
-            settings[MAXIMUM_INPUT_TOKENS] = limits.maximum_input_tokens.into();
+            settings[MAXIMUM_CONTEXT_TOKENS] = limits.maximum_context_tokens.into();
             settings[MAXIMUM_OUTPUT_TOKENS] = limits.maximum_output_tokens.into();
         }
         Ok(settings)
@@ -285,7 +297,7 @@ impl InferenceStore {
         configuration.validate()?;
         if let Some(limits) = self.limits {
             ensure!(
-                configuration.maximum_context_tokens <= limits.context()?
+                configuration.maximum_context_tokens <= limits.maximum_context_tokens
                     && configuration.maximum_new_tokens <= limits.maximum_output_tokens,
                 "generation exceeds published model limits"
             );
@@ -299,16 +311,15 @@ impl InferenceStore {
         output: usize,
         context: usize,
     ) -> Result<usize> {
-        if let Some(limits) = self.limits {
-            ensure!(
-                input <= limits.maximum_input_tokens,
-                "rendered prompt exceeds model input limit"
-            );
+        let context = if let Some(limits) = self.limits {
             ensure!(
                 output <= limits.maximum_output_tokens,
                 "requested tokens exceed model output limit"
             );
-        }
+            context.min(limits.maximum_context_tokens)
+        } else {
+            context
+        };
         let total = input
             .checked_add(output)
             .ok_or_else(|| anyhow::anyhow!("context overflow"))?;
@@ -416,14 +427,12 @@ impl Configuration {
         let mut configuration = Self::default();
         match architecture {
             Architecture::DeepSeekV41 => {
-                if let Some(limits) = TokenLimits::load(store)? {
-                    configuration.maximum_context_tokens = limits.context()?;
-                    configuration.maximum_new_tokens = configuration
-                        .maximum_new_tokens
-                        .min(limits.maximum_output_tokens);
-                } else {
-                    configuration.maximum_context_tokens = 512;
-                }
+                let limits = TokenLimits::load(store)?
+                    .ok_or_else(|| anyhow::anyhow!("missing DeepSeek limits"))?;
+                configuration.maximum_context_tokens = limits.maximum_context_tokens;
+                configuration.maximum_new_tokens = configuration
+                    .maximum_new_tokens
+                    .min(limits.maximum_output_tokens);
                 configuration.prefill_chunk = 1;
                 configuration.model_name = "DeepSeek-V4.1-Flash".into();
                 configuration.system_prompt.clear();
@@ -511,58 +520,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn published_input_and_output_limits_are_independent() -> Result<()> {
+    fn rendered_input_and_output_share_the_published_context() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
-        let limits = TokenLimits {
-            maximum_input_tokens: 1_000_000,
-            maximum_output_tokens: 384_000,
+        let limits = |maximum_context_tokens, maximum_output_tokens| {
+            Deployment {
+                maximum_context_tokens: Some(maximum_context_tokens),
+                maximum_output_tokens,
+            }
+            .limits(1_048_576)
         };
-        limits.publish(&mut store)?;
+        Deployment {
+            maximum_context_tokens: None,
+            maximum_output_tokens: None,
+        }
+        .limits(1_048_576)?
+        .publish(&mut store)?;
         Configuration::publish(&mut store, &Architecture::DeepSeekV41)?;
         drop(store);
         let mut reader = InferenceStore::open(Store::open(directory.path())?)?;
         let settings = reader.settings()?;
-        assert_eq!(settings[MAXIMUM_INPUT_TOKENS], 1_000_000);
-        assert_eq!(settings[MAXIMUM_OUTPUT_TOKENS], 384_000);
+        assert_eq!(settings[MAXIMUM_CONTEXT_TOKENS], 1_048_576);
+        assert_eq!(settings[MAXIMUM_OUTPUT_TOKENS], 393_216);
         let configuration = reader.load()?;
         let context = configuration.maximum_context_tokens;
-        assert_eq!(context, 1_384_000);
+        assert_eq!(context, 1_048_576);
         assert_eq!(configuration.maximum_new_tokens, 128);
-        assert_eq!(
-            reader.request_capacity(1_000_000, 384_000, context)?,
-            context
-        );
-        assert_eq!(reader.request_capacity(1_000_000, 16, context)?, 1_000_016);
-        assert!(reader.request_capacity(1_000_001, 16, context).is_err());
-        assert!(reader.request_capacity(16, 384_001, context).is_err());
+        for (input, output) in [(655_360, 393_216), (1_000_000, 48_576), (1_048_575, 1)] {
+            assert_eq!(reader.request_capacity(input, output, context)?, context);
+            assert!(reader.request_capacity(input + 1, output, context).is_err());
+            assert!(reader.request_capacity(input, output, context - 1).is_err());
+        }
         assert!(
             reader
-                .request_capacity(1_000_000, 384_000, context - 1)
+                .request_capacity(1_000_000, 393_216, usize::MAX)
                 .is_err()
         );
-        assert!(reader.set(MAXIMUM_INPUT_TOKENS, "1").is_err());
+        assert!(reader.request_capacity(1, 393_217, context).is_err());
+        assert!(reader.request_capacity(usize::MAX, 1, context).is_err());
+        assert!(reader.set(MAXIMUM_CONTEXT_TOKENS, "1").is_err());
         assert!(
             reader
-                .set("/inference/generation/maximum_new_tokens", "384001")
+                .set("/inference/generation/maximum_new_tokens", "393217")
                 .is_err()
         );
         assert!(
             reader
-                .set("/inference/generation/maximum_context_tokens", "1384001")
+                .set("/inference/generation/maximum_context_tokens", "1048577")
                 .is_err()
         );
-        for (maximum_input_tokens, maximum_output_tokens) in
-            [(0, 1), (1, 0), (usize::MAX, 1), (1_048_576, 393_217)]
-        {
-            assert!(
-                TokenLimits {
-                    maximum_input_tokens,
-                    maximum_output_tokens
-                }
-                .context()
-                .is_err()
-            );
+        assert_eq!(limits(512, None)?.maximum_output_tokens, 511);
+        assert_eq!(limits(8192, Some(256))?.maximum_output_tokens, 256);
+        for (context, output) in [
+            (0, 1),
+            (1, 1),
+            (512, 0),
+            (512, 512),
+            (1_048_577, 1),
+            (1_048_576, 393_217),
+        ] {
+            assert!(limits(context, Some(output)).is_err());
         }
         Ok(())
     }
@@ -626,7 +643,7 @@ mod tests {
         let metadata =
             64 * 3072 * size_of::<f32>() + (TABLE_SIZE + WINDOW_PAGES) * size_of::<u64>();
         let window = 2 * 3 * granularity;
-        let limit = 110 * 18 * granularity + window + metadata;
+        let limit = 80 * 18 * granularity + window + metadata;
         let budget = CacheBudget {
             layout: Layout::DEEPSEEK_INDEXED,
             granularity,
@@ -641,12 +658,8 @@ mod tests {
             2 * granularity
         );
         assert_eq!(
-            budget.reservation(1 << 20)?[0],
-            80 * 18 * granularity + window + metadata
-        );
-        assert_eq!(
-            budget.reservation(1_384_000)?[0],
-            1904 * granularity + window + metadata
+            budget.reservation(655_360)?[0],
+            50 * 18 * granularity + window + metadata
         );
         assert_eq!(budget.reservation(CONTEXT_TOKENS)?[0], limit);
         let tighter = CacheBudget {
@@ -668,7 +681,7 @@ mod tests {
         assert!(
             request
                 .iter()
-                .all(|bytes| *bytes >= 13 * 18 * granularity && *bytes < 15 * 18 * granularity)
+                .all(|bytes| *bytes >= 10 * 18 * granularity && *bytes < 11 * 18 * granularity)
         );
         let mut budget = CacheBudget {
             layout,

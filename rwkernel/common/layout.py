@@ -1,7 +1,8 @@
 page_rows = 128
 segment_rows = 32_768
 window_pages = 2
-context_tokens = 1_048_576 + 384 * 1024
+context_tokens = 1_048_576
+maximum_output_tokens = 384 * 1024
 segments = context_tokens // segment_rows
 index_offset = window_pages + 4 * segments
 table_size = index_offset + 4 * segments

@@ -205,7 +205,7 @@ fn synthetic_checkpoint() -> Result<()> {
         255,
         256,
         257,
-        (1 << 20) - 1,
+        655_360,
         CONTEXT_TOKENS - 1,
     ];
     for start in positions {
