@@ -149,6 +149,31 @@ def compare_projections(libraries, batch):
           f"candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
 
 
+def compare_activation(libraries, batch, channels):
+    from deepseek_indexer import kernel
+    from deepseek_mixing import recording
+
+    inputs = torch.randn(32, batch, channels, device="cuda")
+    outputs = torch.empty(2, *inputs.shape, device="cuda")
+
+    def build(index, graph):
+        library = libraries[index]
+        quantize = kernel(library, "quantize_vector", 2, 1)
+        with recording(library, graph):
+            for source, result in zip(inputs, outputs[index]):
+                quantize(source, result, batch * channels)
+
+    with paired_replay(build) as (graphs, (before, after)):
+        for _ in range(2):
+            inputs.neg_()
+            outputs.fill_(torch.nan)
+            for replay in graphs:
+                replay()
+            assert outputs.isfinite().all() and torch.equal(*outputs.view(torch.int32))
+    print(f"workload=activation batch={batch} channels={channels} baseline_ms={before:.6f} "
+          f"candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
+
+
 def compare_normalization(libraries, batch, channels, ordered):
     from deepseek_indexer import kernel
     from deepseek_mixing import recording
@@ -297,6 +322,8 @@ if __name__ == "__main__":
         assert arguments.devices == 1
         for count in (1, 2, 8, 16, 32, 64, 160):
             compare_projections(libraries, count)
+            for channels in (1280, 5120, 6144, 8192):
+                compare_activation(libraries, count, channels)
             for channels in (512, 1280, 5120):
                 for ordered in (0, 1):
                     compare_normalization(libraries, count, channels, ordered)

@@ -22,9 +22,10 @@ def quantize_activation(
     source: language.Tensor((columns,), "float32"),
     result: language.Tensor((columns,), "float32"),
 ):
-    with language.Kernel(columns // 32, threads=32) as group:
-        index = group * 32 + language.get_thread_binding()
-        result[index] = quantized_lane(source[index])
+    with language.Kernel(language.ceildiv(columns, 128), threads=128) as block:
+        index = block * 128 + language.get_thread_binding()
+        if index < columns:
+            result[index] = quantized_lane(source[index])
 
 
 routed_blocks = 32
@@ -499,7 +500,7 @@ extern "C" int route_experts(const float* logits, const float* bias, float* resu
     return submit(route_experts_kernel, batch, 384, (2 * 384 + 6) * sizeof(float), bias, logits, result, batch, scale);
 }
 extern "C" int quantize_vector(const float* source, float* result, int columns) {
-    return submit(quantize_activation_kernel, columns / 32, 32, 0, result, source, columns);
+    return submit(quantize_activation_kernel, (columns + 127) / 128, 128, 0, result, source, columns);
 }
 """ + f"""extern "C" int project_grouped_gate_up(const uint64_t* records, const void* input, float* gate, float* up, int assignments) {{
     return submit(routed_gate_up_kernel, dim3(576, min(assignments, {routed_blocks})), 128, 0, gate, records, up, static_cast<const bfloat16_t*>(input), assignments);

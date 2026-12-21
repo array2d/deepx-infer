@@ -71,6 +71,13 @@ def verify_projections(library):
     project.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5
     quantize = library.quantize_vector
     quantize.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    for groups in range(1, 10):
+        values = torch.randn(groups, 32, device="cuda").bfloat16().float()
+        values.mul_(torch.exp2(torch.arange(groups, device="cuda"))[:, None])
+        values[0].zero_()
+        expected = quantized_keys(values)
+        assert quantize(values.data_ptr(), values.data_ptr(), values.numel()) == 0
+        assert torch.equal(values.view(torch.int32), expected.view(torch.int32))
     for groups in (1, 8):
         rows, columns = groups * 64, 256
         weight = torch.randn(rows, columns, device="cuda").to(torch.float8_e4m3fn)
