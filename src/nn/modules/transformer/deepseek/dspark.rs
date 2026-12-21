@@ -29,7 +29,7 @@ const LAYERS: usize = 3;
 const RANK: usize = 256;
 const EXPERTS: usize = 128;
 pub(super) const ROUTES: usize = 3;
-pub(super) const BLOCK: usize = 5;
+pub(super) use super::index::DRAFT_BLOCK as BLOCK;
 const WINDOW: usize = 128;
 const NOISE: u32 = 128799;
 

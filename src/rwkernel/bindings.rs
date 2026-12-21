@@ -490,6 +490,28 @@ bindings! {
         scored: i32,
         vocabulary: i32,
     ) -> i32;
+    fn append_index_segment(
+        chain: *mut KernelChain,
+        records: *const u64,
+        queries: *const f32,
+        weights: *const f32,
+        scores: *mut f32,
+        candidates: *mut i32,
+        batch: i32,
+        ratio: i32,
+        source: i32,
+        number: i32,
+    ) -> i32;
+    fn select_index_groups(
+        records: *const u64,
+        scores: *mut f32,
+        candidates: *mut i32,
+        selected: *mut i32,
+        batch: i32,
+        ratio: i32,
+        source: i32,
+        peaks: i32,
+    ) -> i32;
     fn select_index_history(
         records: *const u64,
         queries: *const f32,
@@ -509,6 +531,7 @@ bindings! {
         bytes: usize,
         peers: *const i32,
         count: i32,
+        writer: i32,
     ) -> i32;
     fn silu_multiply(
         gate: *mut c_void,

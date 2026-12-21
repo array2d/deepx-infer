@@ -198,16 +198,21 @@ def verify_service():
         events = (line[6:].strip() for line in response if line.startswith(b"data: "))
         assert json.loads(next(events))["choices"][0]["delta"]["role"] == "assistant"
         first = json.loads(next(events))["choices"][0]["delta"]["content"]
-        try:
-            complete(0, "stream", 1)
-            raise AssertionError("duplicate active session")
-        except urllib.error.HTTPError as error:
-            assert error.code == 409
+        for session, options, status in [("stream", {}, 409), ("late", {"grammar": "["}, 400)]:
+            try:
+                complete(0, session, 1, **options)
+            except urllib.error.HTTPError as error:
+                assert error.code == status
+            else:
+                raise AssertionError((session, status))
         _, usage = complete(1, "late", 2)
         assert usage["decoding"]["peak_batch_requests"] == 2
         rest = list(events)
         assert rest[-1] == b"[DONE]"
-        text = first + "".join(json.loads(item)["choices"][0]["delta"].get("content", "") for item in rest[:-1])
+        choices = [json.loads(item)["choices"][0] for item in rest[:-1]]
+        assert choices[-1]["finish_reason"] in ("length", "stop")
+        assert all(choice["finish_reason"] is None for choice in choices[:-1])
+        text = first + "".join(choice["delta"].get("content", "") for choice in choices)
         assert text.startswith(serial[0])
     with ThreadPoolExecutor(4) as pool:
         jobs = [pool.submit(complete, index, None, 24, 3) for index in range(4)]

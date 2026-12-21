@@ -478,10 +478,11 @@ fn segmented_batch() -> Result<()> {
 }
 
 fn verify_context(measure_batches: bool) -> Result<()> {
+    use crate::nn::modules::transformer::deepseek::index::CONTEXT_TOKENS;
     let context = std::env::var("DEEPX_INFER_CONTEXT_TOKENS")?.parse()?;
     ensure!(
-        (4096..=1048576).contains(&context),
-        "benchmark context outside 4K..1M"
+        (4096..=CONTEXT_TOKENS).contains(&context),
+        "benchmark context outside 4096..={CONTEXT_TOKENS}"
     );
     let mut engine = indexed_engine(context)?;
     verify_retrieval(segmented_generation(&mut engine, context, measure_batches)?)

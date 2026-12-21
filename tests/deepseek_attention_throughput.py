@@ -1,4 +1,4 @@
-from kernel_library import kernel_library
+from kernel_library import indexed_library, kernel_library, layout
 import argparse
 import ctypes
 from pathlib import Path
@@ -27,16 +27,14 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
         pointers[:, 1:] = cache.data_ptr() + offsets * 512 * cache.element_size()
         pointers[:, 1:].masked_fill_(torch.arange(640, device="cuda") >= pointers[:, :1], 0)
     positions = torch.zeros(batch, 2, dtype=torch.int64, pin_memory=True)
-    positions[:, 1] = torch.arange(batch) + 1048576 - batch
+    positions[:, 1] = torch.arange(batch) + max(lengths)
     if draft:
         positions = positions.cuda()
         positions[:, 1] += 4
     sinks = torch.linspace(-10, 10, len(devices) * heads, device="cuda").view(-1, heads)
     original = [torch.randn(layers, projected, heads, 512, device=device).bfloat16().float() for device in devices]
     queries = [torch.empty_like(tensor) for tensor in original]
-    temporary = [torch.empty(layers, batch, heads, 512, device=device) for device in devices]
-    results = [torch.full((2, *tensor.shape), torch.nan, device=tensor.device) for tensor in temporary]
-    before, after = libraries
+    results = [torch.empty(2, layers, batch, heads, 512, device=device) for device in devices]
     for device in devices:
         torch.cuda.synchronize(device)
 
@@ -47,23 +45,14 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
             torch.cuda.synchronize(device)
 
     def build(index, graph):
+        library = libraries[index]
         if draft:
-            name = "project_draft_attention" if index else "attend_draft_positions"
-            attend = kernel(libraries[index], name, 6, 2)
-            with recording(libraries[index], graph):
-                output = results[0][1] if index else temporary[0]
-                attend(queries[0], history, sinks, rotations, positions, output, batch, projected)
-                if not index:
-                    kernel(before, "quantize_attention_output", 4, 2)(output, rotations, positions, results[0][0], batch, heads)
+            attend = kernel(library, "project_draft_attention", 6, 2)
+            with recording(library, graph):
+                attend(queries[0], history, sinks, rotations, positions, results[0][index], batch, projected)
             return
-        rotate = before.append_rotation
-        rotate.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 2 + [ctypes.c_float]
-        attend = before.append_attention
-        attend.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3
-        output = before.append_attention_output
-        output.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 2
-        fused = after.append_projected_attention
-        fused.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4
+        append = library.append_projected_attention
+        append.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4
         for device in devices:
             with torch.cuda.device(device):
                 chain = (ctypes.c_void_p * 2)(graph, None)
@@ -72,14 +61,8 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
                     query = queries[device][layer].data_ptr()
                     addresses = history[layer].data_ptr()
                     result = results[device][index, layer].data_ptr()
-                    if index:
-                        assert fused(chain, query, addresses, sink, rotations.data_ptr(), positions.data_ptr(),
-                                     result, batch, heads, batch, grouped) == 0
-                    else:
-                        raw = temporary[device][layer].data_ptr()
-                        assert rotate(chain, query, rotations.data_ptr(), positions.data_ptr(), batch, heads, 1.) == 0
-                        assert attend(chain, query, addresses, sink, raw, batch, heads, grouped) == 0
-                        assert output(chain, raw, rotations.data_ptr(), positions.data_ptr(), result, batch, heads) == 0
+                    assert append(chain, query, addresses, sink, rotations.data_ptr(), positions.data_ptr(),
+                                  result, batch, heads, batch, grouped) == 0
 
     with paired_replay(build, prepare) as (graphs, (baseline, candidate)):
         for changed in (False, True):
@@ -166,10 +149,10 @@ def compare_inputs(libraries, batch, indexed, ordered):
     from deepseek_mixing import recording
 
     layers = 40
-    limit = 1048576 if indexed else 512
-    page_count = 2 if indexed else 4
+    limit = layout.context_tokens if indexed else 512
+    page_count = layout.window_pages if indexed else 4
     page_rows = (40 if indexed else 44) * 128
-    segment_rows = 32768 if indexed else 0
+    segment_rows = layout.segment_rows if indexed else 0
     window_rows = page_count * page_rows
     selected = torch.arange(512, dtype=torch.int32, device="cuda").repeat(batch, 1) if indexed else None
     pair_data = torch.randn(batch, 2, 3, 2, 512, device="cuda")
@@ -187,13 +170,14 @@ def compare_inputs(libraries, batch, indexed, ordered):
     records = torch.empty(2, batch, 2, dtype=torch.int64, device="cuda")
     records[:, :, 1] = positions
     history = torch.zeros(2, layers, batch, 641, device="cuda", dtype=torch.int64)
-    tables = torch.zeros(2, 258, dtype=torch.int64, device="cuda")
+    tables = torch.zeros(2, layout.table_size, dtype=torch.int64, device="cuda")
     caches = torch.empty(2, window_rows + 4 * segment_rows, 512, dtype=torch.bfloat16, device="cuda")
     for index, cache in enumerate(caches):
         tables[index, :page_count] = torch.tensor([cache[i * page_rows].data_ptr() for i in range(page_count)], device="cuda")
         if indexed:
             for source in range(4):
-                tables[index, 2 + 32 * source:2 + 32 * (source + 1)] = cache[window_rows + source * segment_rows].data_ptr()
+                start = layout.window_pages + source * layout.segments
+                tables[index, start:start + layout.segments] = cache[window_rows + source * segment_rows].data_ptr()
         records[index, :, 0] = tables[index].data_ptr()
 
     def build(index, graph):
@@ -210,16 +194,8 @@ def compare_inputs(libraries, batch, indexed, ordered):
                     source = max(40, source + 1)
                     slot = source - 40
                     output = compressed[index, slot]
-                    if index:
-                        kernel(library, "normalize_compressed_projection", 4, 2)(
-                            pairs, records[index], gains[slot], output, batch, slot)
-                    else:
-                        kernel(library, "pool_projection", 3, 2)(pairs, records[index], output, batch, slot)
-                        kernel(library, "normalize_projection", 2, 2)(output, gains[slot], batch, 512)
-                        rotate_heads = library.rotate_heads
-                        rotate_heads.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 2 + [ctypes.c_float, ctypes.c_int]
-                        assert rotate_heads(output.data_ptr(), rotations.data_ptr(), records[index].data_ptr(),
-                                            batch, 1, 1., ratio - 1) == 0
+                    kernel(library, "normalize_compressed_projection", 4, 2)(
+                        pairs, records[index], gains[slot], output, batch, slot)
                 assert append(records[index].data_ptr(), keys[layer].data_ptr(), gain[layer].data_ptr(),
                               rotations.data_ptr(), compressed[index, source % 40].data_ptr(), history[index, layer].data_ptr(),
                               selected.data_ptr() if indexed else None, batch, layer, ratio, source, write) == 0
@@ -240,10 +216,7 @@ def compare_inputs(libraries, batch, indexed, ordered):
                 cache.fill_(17)
                 replay()
             original, candidate = caches
-            expected = compressed[1].clone()
-            for slot, row in enumerate(expected):
-                rotate(row, rotations[(records[1, :, 1] - int(slot < 3)).clamp_min(0)])
-            assert torch.equal(expected.view(torch.int32), compressed[0].view(torch.int32)), (batch, ordered, scale, "pool")
+            assert torch.equal(*compressed.view(torch.int32)), (batch, ordered, scale, "pool")
             assert torch.equal(original.view(torch.int16), candidate.view(torch.int16)), (batch, ordered, scale, "cache")
             addresses = history[1, :, :, 1:]
             active = addresses != 0
@@ -273,7 +246,8 @@ if __name__ == "__main__":
         with torch.cuda.device(device):
             assert torch.cuda.can_device_access_peer(device, 0)
             assert runtime.cudaDeviceEnablePeerAccess(0, 0) == 0
-    libraries = [ctypes.CDLL(str(path.resolve())) for path in (arguments.baseline, kernel_library())]
+    baseline = indexed_library(arguments.baseline) if arguments.inputs else ctypes.CDLL(str(arguments.baseline.resolve()))
+    libraries = [baseline, indexed_library(kernel_library())]
     if arguments.projections:
         assert arguments.devices == 1
         for count in (1, 2, 8, 16, 32, 64, 160):
@@ -290,7 +264,7 @@ if __name__ == "__main__":
                 for size in (1, 4, 8, 16, 32, 64):
                     compare_inputs(libraries, size, indexed, ordered)
         raise SystemExit
-    angles = torch.randn(1048581, 32, device="cuda")
+    angles = torch.randn(layout.rotation_rows, 32, device="cuda")
     rotations = torch.stack((angles.sin(), angles.cos()), -1)
     if arguments.draft:
         assert arguments.devices == 1
@@ -304,7 +278,7 @@ if __name__ == "__main__":
         for start in range(1, 641, 32):
             compare(libraries, devices, rotations, range(start, start + 32), mode, "boundary")
     for count in (1, 2, 4, 8, 16, 32, 64):
-        for length in (32, 128, 640):
+        for length in (32, 100, 128, 150, 200, 628, 640):
             compare(libraries, devices, rotations, [length] * count, int(count >= 4), "decode")
     compare(libraries, devices, rotations, [640] * 32, 1, "prefill")
     compare(libraries, devices, rotations, [640, *range(98, 129)], 1, "mixed")

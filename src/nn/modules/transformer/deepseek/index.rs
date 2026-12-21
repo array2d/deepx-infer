@@ -1,4 +1,14 @@
-pub const SEGMENT_ROWS: usize = 32768;
+include!(concat!(env!("OUT_DIR"), "/indexed_layout.rs"));
+
+const _: () = {
+    assert!(PAGE_ROWS == crate::storage::session::PAGE_ROWS);
+    assert!(CONTEXT_TOKENS == SEGMENTS * SEGMENT_ROWS);
+    assert!(INDEX_OFFSET == WINDOW_PAGES + super::SOURCES.len() * SEGMENTS);
+    assert!(TABLE_SIZE == INDEX_OFFSET + super::SOURCES.len() * SEGMENTS);
+    assert!(SCORE_ROWS < 1 << 18);
+    assert!(ROTATION_ROWS * 64 <= i32::MAX as usize);
+};
+
 pub const WIDTH: usize = 128;
 pub const KEY_BYTES: usize = WIDTH / 2 + WIDTH / 32;
 pub const SELECTED_ROWS: usize = 512;

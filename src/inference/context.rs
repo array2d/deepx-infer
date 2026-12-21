@@ -1,3 +1,4 @@
+use super::speculation::calibration::{hexadecimal, profile, window};
 use super::*;
 use sha2::{Digest, Sha256};
 
@@ -22,12 +23,24 @@ fn inputs(
     configuration: &Configuration,
     length: usize,
     batch: usize,
+    shared: bool,
 ) -> Result<Vec<Vec<u32>>> {
-    let code = engine.encode("fn sum(values: &[u32]) -> u32 { values.iter().sum() }\n")?;
+    let count = match configuration.maximum_new_tokens {
+        ..=16 => "一百".to_string(),
+        output => output.to_string(),
+    };
     (0..batch)
         .map(|index| {
+            let variant = if shared {
+                String::new()
+            } else {
+                format!("_{index}")
+            };
+            let code = engine.encode(&format!(
+                "fn sum{variant}(values: &[u32]) -> u32 {{ values.iter().sum() }}\n"
+            ))?;
             let message = Message::user(format!(
-                "{{source}}\n从 {} 开始连续列出一百个整数，用逗号分隔。",
+                "{{source}}\n从 {} 开始连续列出{count}个整数，用逗号分隔。",
                 11 + index
             ));
             let text = engine.plan.template.render(&[message], configuration)?;
@@ -52,36 +65,55 @@ fn stage(
     length: usize,
     batches: &[usize],
     widths: &[usize],
+    output: usize,
+    prefix: &str,
 ) -> Result<()> {
     let mut configuration = engine.configuration()?;
     ensure!(configuration.greedy(), "greedy benchmark required");
     configuration.maximum_context_tokens = engine.plan.context;
     configuration.matching_tokens = engine.plan.context;
-    configuration.maximum_new_tokens = 16;
+    configuration.maximum_new_tokens = output;
     configuration.maximum_batch_tokens = 32;
     configuration.prefill_chunk = 32;
     configuration.speculative_tokens = 0;
     configuration.reuse_prompt = false;
-    let inputs = inputs(engine, &configuration, length, *batches.last().unwrap())?;
-    engine.request_capacity(&inputs[0], &configuration)?;
-    let cached = length.saturating_sub(128);
+    let shared = prefix == "shared";
+    let inputs = inputs(
+        engine,
+        &configuration,
+        length,
+        *batches.last().unwrap(),
+        shared,
+    )?;
+    let capacity = engine.request_capacity(&inputs[0], &configuration)?;
+    let cached = if shared {
+        length.saturating_sub(128)
+    } else {
+        0
+    };
     ensure!(
         inputs
             .iter()
             .all(|tokens| tokens.len() == length && tokens[..cached] == inputs[0][..cached]),
         "unequal shared prefix"
     );
+    if !shared {
+        let prefixes: std::collections::HashSet<_> = inputs
+            .iter()
+            .map(|tokens| &tokens[..length.min(128)])
+            .collect();
+        ensure!(
+            prefixes.len() == inputs.len(),
+            "repeated independent prefix"
+        );
+    }
     let mut digest = Sha256::new();
     for input in &inputs {
         digest.update(bytemuck::cast_slice(input));
     }
     println!(
-        "context-input length={length} cached={cached} sha256={}",
-        digest
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
+        "context-input length={length} cached={cached} prefix={prefix} sha256={}",
+        hexadecimal(digest)
     );
     if cached > 0 {
         let started = Instant::now();
@@ -106,6 +138,7 @@ fn stage(
         configuration.prefill_chunk = 32 / batch;
         let budget = (2 * batch).max(32);
         let names: Vec<_> = (0..batch).map(|index| format!("{root}-{index}")).collect();
+        let mut reference = None;
         for &width in widths {
             configuration.speculative_tokens = width;
             for trial in 0..4 {
@@ -129,7 +162,41 @@ fn stage(
                 for name in &names {
                     engine.release(name)?;
                 }
-                result?;
+                let tests::MeasuredBatch {
+                    tokens,
+                    stopped,
+                    mut report,
+                } = result?;
+                let complete = !stopped.contains(&true);
+                if complete && let Some(expected) = &reference {
+                    ensure!(
+                        expected == &tokens,
+                        "token mismatch at {length}/{batch}/{width}/{trial}"
+                    );
+                }
+                let digests: Vec<_> = tokens
+                    .iter()
+                    .map(|row| hexadecimal(Sha256::new().chain_update(bytemuck::cast_slice(row))))
+                    .collect();
+                report["output_sha256"] = digests.into();
+                report["output_tokens"] = tokens.iter().map(Vec::len).collect::<Vec<_>>().into();
+                report["effective_output_tokens"] = tokens
+                    .iter()
+                    .zip(&stopped)
+                    .map(|(row, &stop)| row.len() - usize::from(stop))
+                    .collect::<Vec<_>>()
+                    .into();
+                report["stopped"] = stopped.into();
+                report["complete"] = complete.into();
+                report["output_limit"] = output.into();
+                report["request_capacity"] = capacity.into();
+                report["context_capacity"] = engine.plan.context.into();
+                report["prefix"] = prefix.into();
+                println!("batch-throughput {report}");
+                if !complete {
+                    return Ok(());
+                }
+                reference.get_or_insert(tokens);
             }
         }
     }
@@ -159,9 +226,44 @@ fn decode() -> Result<()> {
             && *widths.last().unwrap() <= 5,
         "invalid candidate counts"
     );
-    let mut engine = benchmark_engine(1_048_576)?;
+    let output = std::env::var("DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS")
+        .map_or(Ok(16), |value| value.parse::<usize>())?;
+    let prefix = std::env::var("DEEPX_INFER_BENCHMARK_PREFIX").unwrap_or_else(|_| "shared".into());
+    ensure!(
+        matches!(prefix.as_str(), "shared" | "independent"),
+        "invalid prefix mode"
+    );
+    let mut engine = benchmark_engine(window(length, output)?)?;
+    let mut private = engine
+        .store
+        .storage()
+        .private_plan()?
+        .context("isolated benchmark plan")?;
+    println!(
+        "\ncontext-profile {}",
+        profile(&mut private, &engine.configuration()?.model_name)?
+    );
     let root = format!("context-{:016x}", rand::random::<u64>());
-    let result = stage(&mut engine, &root, length, &batches, &widths);
+    let result = stage(
+        &mut engine,
+        &root,
+        length,
+        &batches,
+        &widths,
+        output,
+        &prefix,
+    );
     engine.release(&root)?;
     result
+}
+
+#[test]
+fn context_benchmark_window() -> Result<()> {
+    assert_eq!(window(100, 16)?, 1_048_576);
+    assert_eq!(window(1_000_000, 16)?, 1_048_576);
+    assert_eq!(window(100, 384_000)?, 384_100);
+    assert_eq!(window(1_000_000, 384_000)?, 1_384_000);
+    assert!(window(1_000_000, 384_001).is_err());
+    assert!(window(1_000_000, 1).is_err());
+    Ok(())
 }

@@ -1,9 +1,15 @@
 from contextlib import redirect_stdout
+from hashlib import sha256
 from io import StringIO
 import json
+import os
+from pathlib import Path
+import struct
+from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
-from context_decode import benchmark, lengths
+from context_decode import benchmark, lengths, measurements, output_limit, run
 
 
 class ContextDecode(TestCase):
@@ -34,3 +40,95 @@ class ContextDecode(TestCase):
     def test_decline_after_recovery(self):
         result = self.run_stages([500, 450, 550, 430])
         self.assertEqual(result["untested"], [1_000_000])
+
+    def test_short_run_ignores_stale_long_output_environment(self):
+        environment = dict(DEEPX_INFER_BENCHMARK_STORE="model", DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS="384000",
+                           DEEPX_INFER_BENCHMARK_PREFIX="independent", DEEPX_INFER_PROJECTION_STORE="")
+        with TemporaryDirectory() as directory, patch.dict(os.environ, environment), redirect_stdout(StringIO()), \
+                patch("context_decode.subprocess.run") as command, \
+                patch("context_decode.measurements", return_value={(1, 0): 100}):
+            self.assertTrue(run(Path(directory) / "logs", None, [1], [0]))
+        stages = [call.kwargs["env"] for call in command.call_args_list]
+        self.assertEqual([int(stage["DEEPX_INFER_BENCHMARK_PROMPT_TOKENS"]) for stage in stages], list(lengths))
+        for stage in stages:
+            self.assertEqual(stage["DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS"], "16")
+            self.assertEqual(stage["DEEPX_INFER_BENCHMARK_PREFIX"], "shared")
+
+    def trials(self, output=384_000, prefix="independent"):
+        rows = []
+        for width in (0, 5):
+            for trial, speed in enumerate((1000, 11, 9, 7)):
+                accepted = int(bool(width))
+                row = dict(batch=1, width=width, trial=trial, prompt_tokens=1_000_000,
+                           prefix=prefix, cached=999_872 if prefix == "shared" else 0, readback="RejectInference",
+                           decoding="greedy", workload="context", decode_budget=32, prefill_chunk=32,
+                           output_limit=output, request_capacity=1_000_000 + output,
+                           context_capacity=1_048_576 if output == 16 else 1_000_000 + output,
+                           output_tokens=[output], effective_output_tokens=[output], output_sha256=["a" * 64],
+                           stopped=[False], complete=True, accepted=accepted, proposed=accepted, accepted_stops=0,
+                           request_steps=output - 1 - accepted, decode_tokens=output - 1,
+                           decode_tokens_per_second=speed, decode_seconds=(output - 1) / speed)
+                if output == 16:
+                    row["tokens"] = [list(range(16))]
+                    row["output_sha256"] = [sha256(struct.pack("<16I", *range(16))).hexdigest()]
+                rows.append(row)
+        return rows
+
+    def measure(self, rows, evidence=None):
+        with TemporaryDirectory() as directory:
+            log = Path(directory) / "stage.log"
+            lines = ["context-profile " + "c" * 64]
+            lines.extend("batch-throughput " + json.dumps(row) for row in rows)
+            log.write_text("\n".join(lines + ["test result: ok. 1 passed; 0 failed;"]))
+            return measurements(log, 1_000_000, [1], [0, 5], rows[0]["output_limit"], rows[0]["prefix"], evidence)
+
+    def test_calibration_uses_only_three_checked_trials_on_one_profile(self):
+        evidence = dict(stages=[])
+        rows = self.trials()
+        self.measure(rows, evidence)
+        stage, = evidence["stages"]
+        self.assertEqual([sample["width"] for sample in stage["measurements"]], [0, 5])
+        for sample in stage["measurements"]:
+            self.assertEqual(sample["decode_seconds"], [383_999 / speed for speed in (11, 9, 7)])
+        evidence["profile"] = "b" * 64
+        with self.assertRaises(AssertionError):
+            self.measure(rows, evidence)
+        self.assertEqual(len(evidence["stages"]), 1)
+
+    def test_short_and_long_medians_exclude_warmup(self):
+        self.assertEqual(output_limit("384000"), 384_000)
+        for invalid in (1, 384_001):
+            with self.assertRaises(ValueError):
+                output_limit(invalid)
+        for rows in (self.trials(), self.trials(16, "shared")):
+            self.assertEqual(self.measure(rows), {(1, 0): 9, (1, 5): 9})
+
+    def test_reject_changed_tokens_invalid_capacity_or_accounting(self):
+        for field, value in (("output_sha256", ["b" * 64]), ("decode_seconds", 1),
+                             ("context_capacity", 1_048_576), ("request_steps", 1),
+                             ("tokens", [[1]]), ("cached", 999_872)):
+            rows = self.trials()
+            rows[-1][field] = value
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                self.measure(rows)
+        rows = self.trials(16, "shared")
+        rows[-1]["tokens"][0][-1] = 0
+        with self.assertRaises(AssertionError):
+            self.measure(rows)
+        with self.assertRaises(AssertionError):
+            self.measure(self.trials()[:-1])
+
+    def test_natural_stop_on_first_token_or_accepted_draft_invalidates_stage(self):
+        for decoded in (0, 1):
+            rows = self.trials()[:1 + 4 * decoded]
+            rows[-1].update(output_tokens=[1 + decoded], effective_output_tokens=[decoded], stopped=[True],
+                            complete=False, request_steps=decoded, accepted_stops=decoded,
+                            decode_tokens=decoded, decode_tokens_per_second=10 if decoded else None,
+                            decode_seconds=decoded / 10)
+            stream = StringIO()
+            with redirect_stdout(stream):
+                self.assertFalse(benchmark(lambda _: self.measure(rows), 384_000, "independent"))
+            stop = json.loads(stream.getvalue())
+            self.assertFalse(stop["valid"])
+            self.assertEqual(stop["stop"], "natural_stop")
+            self.assertEqual(stop["untested"], list(lengths[1:]))

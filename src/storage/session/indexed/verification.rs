@@ -1,13 +1,13 @@
 use super::*;
 use crate::{
     nn::modules::transformer::deepseek::{
-        cache_attention_input,
-        index::{SELECTED_ROWS, reference::encode_key},
+        IndexSearch, cache_attention_input,
+        index::{CONTEXT_TOKENS as CONTEXT, SCORE_ROWS, SELECTED_ROWS, reference::encode_key},
         select_index_history,
     },
     rwkernel::{append_projected_attention, attend_shared},
     storage::{
-        cuda_graph::KernelChain,
+        cuda_graph::{Graph, KernelChain},
         cuda_memory::check,
         session::{Session, fork, release},
     },
@@ -15,7 +15,6 @@ use crate::{
 use half::bf16 as Float16E8M7;
 use std::{env, path::Path, process::Command};
 
-const CONTEXT: usize = SEGMENT_ROWS * SEGMENTS;
 const HEADS: usize = 64;
 const REQUESTS: usize = 8;
 const DIRECTORY: &str = "DEEPX_INFER_LONG_CONTEXT_TEST_DIRECTORY";
@@ -68,12 +67,17 @@ fn fill(session: &mut Session, start: usize, end: usize) -> Result<()> {
             let keys: Vec<_> = (first..stop)
                 .map(|row| encode_key(&expand(features(layer, row))))
                 .collect();
-            segment
-                .compressed
-                .upload_bytes(offset * COMPRESSED_ROW_BYTES, bytemuck::cast_slice(&values))?;
-            segment
-                .index
-                .upload_bytes(offset * KEY_BYTES, keys.as_flattened())?;
+            indexed
+                .devices
+                .segment(indexed.capacity, source, first / SEGMENT_ROWS, || {
+                    segment.compressed.upload_bytes(
+                        offset * COMPRESSED_ROW_BYTES,
+                        bytemuck::cast_slice(&values),
+                    )?;
+                    segment
+                        .index
+                        .upload_bytes(offset * KEY_BYTES, keys.as_flattened())
+                })?;
             first = stop;
         }
     }
@@ -86,7 +90,7 @@ fn window_value(request: usize, position: usize) -> f32 {
     1. - 2. * u8::from(position % PAGE_ROWS < boundary) as f32
 }
 
-fn verify(sessions: &mut [Session]) -> Result<()> {
+fn verify(sessions: &mut [Session], peers: &[i32]) -> Result<()> {
     let batch = sessions.len();
     let mut chain = KernelChain {
         graph: std::ptr::null_mut(),
@@ -94,7 +98,7 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
     };
     let mut addresses = Vec::with_capacity(batch);
     for (request, session) in sessions.iter_mut().enumerate() {
-        addresses.push([session.attention_table(CONTEXT, &[])?, 0]);
+        addresses.push([session.attention_table(CONTEXT, peers)?, 0]);
         fill(session, CONTEXT - 1, CONTEXT)?;
         for (page, mapping) in session.history.pages.iter_mut().enumerate() {
             let values: Vec<_> = (0..LAYERS * PAGE_ROWS)
@@ -112,7 +116,7 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
     let mut records = DeviceBuffer::new(batch * 2)?;
     let mut query = DeviceBuffer::new(batch * 32 * 128)?;
     let mut weights = DeviceBuffer::new(batch * 32)?;
-    let scores = DeviceBuffer::new(batch * CONTEXT / 8)?;
+    let scores = DeviceBuffer::new(batch * SCORE_ROWS)?;
     let candidates = DeviceBuffer::new(batch * 2048)?;
     let selected = DeviceBuffer::new(batch * SELECTED_ROWS)?;
     let mut zero = DeviceBuffer::new(batch * HEADS * WIDTH)?;
@@ -146,6 +150,10 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
         131072,
         262144,
         524288,
+        (1 << 20) - 1,
+        1 << 20,
+        (1 << 20) + 1,
+        1_384_000,
         CONTEXT - 1,
         CONTEXT,
     ] {
@@ -165,20 +173,24 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
                 let gains: [_; 32] = std::array::from_fn(|head| (head % 7) as f32 - 2.);
                 query.upload(0, &heads.map(expand).as_flattened().repeat(batch))?;
                 weights.upload(0, &gains.repeat(batch))?;
+                let search = IndexSearch {
+                    records: records.address,
+                    queries: &query,
+                    weights: &weights,
+                    scores: &scores,
+                    candidates: &candidates,
+                    selected: &selected,
+                    batch: batch as i32,
+                    ratio: ratio(source) as i32,
+                    source: source as i32,
+                    extent: length,
+                };
+                let devices = sessions[0].indexed.as_ref().unwrap().devices;
+                let graph = Graph::define(|recording| {
+                    search.select(recording, devices.ranks(), base == layer)
+                })?;
+                graph.launch()?;
                 unsafe {
-                    check(select_index_history(
-                        records.address,
-                        query.address,
-                        weights.address,
-                        scores.address,
-                        candidates.address,
-                        selected.address,
-                        batch as i32,
-                        ratio(source) as i32,
-                        source as i32,
-                        (base == layer).into(),
-                        length as i32,
-                    ))?;
                     check(cache_attention_input(
                         records.address,
                         keys.address,
@@ -296,6 +308,113 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
 #[test]
 #[ignore = "requires nine GiB each of free device memory and KVSpace storage"]
 fn million_token_page_addresses_across_processes() -> Result<()> {
+    verify_processes(&[0])
+}
+
+#[test]
+#[ignore = "requires eight CUDA devices with peer access and isolated storage"]
+fn distributed_history_across_processes() -> Result<()> {
+    let devices = [0, 1, 2, 3, 4, 5, 6, 7];
+    cuda_memory::connect(&devices)?;
+    cuda_memory::select(devices[0])?;
+    verify_processes(&devices)
+}
+
+fn verify_segment_writes(session: &Session, table: u64) -> Result<()> {
+    let mut records = DeviceBuffer::new(2)?;
+    let mut values = DeviceBuffer::new(WIDTH)?;
+    values.upload(0, &[6.; WIDTH])?;
+    let mut gain = DeviceBuffer::new(WIDTH)?;
+    gain.upload(0, &[1.; WIDTH])?;
+    let indexed = session.indexed.as_ref().unwrap();
+    let devices = indexed.devices.ranks();
+    let mut rotations = DeviceBuffer::new((devices.len() * 2 * SEGMENT_ROWS + 2) * 64)?;
+    let mut selected = DeviceBuffer::new(SELECTED_ROWS)?;
+    selected.upload(0, &[0; SELECTED_ROWS])?;
+    let history = DeviceBuffer::new(1 + PAGE_ROWS + SELECTED_ROWS)?;
+    let mut tested = [false; 8];
+    for (source, layer) in SOURCES.into_iter().enumerate() {
+        for number in 0..devices.len() * 2 {
+            let rank = indexed.devices.owner(CONTEXT, source, number);
+            if number != 0 && (source != 3 || tested[rank]) {
+                continue;
+            }
+            tested[rank] = true;
+            let position = (number * SEGMENT_ROWS + 1) * ratio(source) - 1;
+            rotations.upload((position + 1 - ratio(source)) * 64, &[0., 1.].repeat(64))?;
+            records.upload(0, &[table, position as u64])?;
+            unsafe {
+                check(crate::rwkernel::store_index_keys(
+                    values.address,
+                    gain.address,
+                    rotations.address,
+                    records.address,
+                    1,
+                    source as i32,
+                ))?;
+                check(cache_attention_input(
+                    records.address,
+                    values.address,
+                    gain.address,
+                    rotations.address,
+                    values.address,
+                    history.address,
+                    selected.address,
+                    1,
+                    layer as i32,
+                    ratio(source) as i32,
+                    (LAYERS + source) as i32,
+                    1,
+                ))?;
+            }
+            cuda_memory::synchronize()?;
+            let segment = &indexed.sources[source][number];
+            cuda_memory::on_device(devices[rank], || {
+                let mut key = [0; KEY_BYTES];
+                download_bytes(&segment.index, &mut key)?;
+                assert_eq!(key, encode_key(&[1.; 128]));
+                let mut row = [0u16; WIDTH];
+                download_bytes(&segment.compressed, bytemuck::cast_slice_mut(&mut row))?;
+                assert_eq!(row, [Float16E8M7::from_f32(6.).to_bits(); WIDTH]);
+                Ok(())
+            })?;
+            for &device in &devices[1..] {
+                cuda_memory::on_device(device, || {
+                    let mut history = DeviceBuffer::new(1 + PAGE_ROWS + SELECTED_ROWS)?;
+                    history.upload(0, &[1, segment.compressed.address() as u64])?;
+                    let mut query = DeviceBuffer::new(HEADS * WIDTH)?;
+                    query.upload(0, &vec![0.; query.size])?;
+                    let output = DeviceBuffer::new(query.size)?;
+                    check(unsafe {
+                        attend_shared(
+                            query.address,
+                            history.address,
+                            query.address,
+                            output.address,
+                            1,
+                        )
+                    })?;
+                    assert!(
+                        output
+                            .download(output.size)?
+                            .iter()
+                            .all(|&value| value == 3.)
+                    );
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    assert!(tested[..devices.len()].iter().all(|&seen| seen));
+    println!(
+        "cross-device segment writers and readers matched devices={}",
+        devices.len()
+    );
+    Ok(())
+}
+
+fn verify_processes(devices: &[i32]) -> Result<()> {
+    let layout = Layout::indexed_on(devices);
     let tokens = vec![3; CONTEXT];
     if let Some(directory) = env::var_os(DIRECTORY) {
         let mut store = Store::open(Path::new(&directory))?;
@@ -306,20 +425,16 @@ fn million_token_page_addresses_across_processes() -> Result<()> {
             fork(&mut store, "million", &name)?;
             names.push(name);
         }
+        let shared_mappings = (0..SOURCES.len())
+            .map(|source| (CONTEXT - 1) / ratio(source) / SEGMENT_ROWS * 2)
+            .sum::<usize>();
         for name in &names {
-            let reader = Session::start(
-                &mut store,
-                name,
-                &tokens,
-                CONTEXT,
-                Layout::DEEPSEEK_INDEXED,
-                true,
-            )?;
+            let reader = Session::start(&mut store, name, &tokens, CONTEXT, layout, true)?;
             assert_eq!(reader.position(), CONTEXT - 1);
-            assert_eq!(reader.activity.device_page_hits, 152);
+            assert_eq!(reader.activity.device_page_hits, shared_mappings);
             readers.push(reader);
         }
-        assert_eq!(store.prefix_mappings.len(), 152);
+        assert_eq!(store.prefix_mappings.len(), shared_mappings);
         assert!(
             store
                 .prefix_mappings
@@ -354,7 +469,7 @@ fn million_token_page_addresses_across_processes() -> Result<()> {
             reader.position(),
             reader.activity.device_page_hits
         );
-        verify(&mut readers)?;
+        verify(&mut readers, &devices[1..])?;
         let mut reader = readers.remove(0);
         reader.advance_device(&[3]);
         assert_eq!(reader.commit(&mut store)?.published_pages, 1);
@@ -372,16 +487,10 @@ fn million_token_page_addresses_across_processes() -> Result<()> {
     }
     let directory = tempfile::tempdir()?;
     let mut store = Store::open(directory.path())?;
-    let mut writer = Session::start(
-        &mut store,
-        "million",
-        &tokens,
-        CONTEXT,
-        Layout::DEEPSEEK_INDEXED,
-        false,
-    )?;
+    let mut writer = Session::start(&mut store, "million", &tokens, CONTEXT, layout, false)?;
     writer.advance_device(&tokens[..CONTEXT - 2]);
-    writer.attention_table(CONTEXT - 1, &[])?;
+    let table = writer.attention_table(CONTEXT - 1, &devices[1..])?;
+    verify_segment_writes(&writer, table)?;
     fill(&mut writer, 0, CONTEXT - 1)?;
     writer.advance_device(&[3]);
     for mapping in &mut writer.history.pages {
@@ -399,7 +508,13 @@ fn million_token_page_addresses_across_processes() -> Result<()> {
         .unwrap()
         .0
         .upload(62 * PAIRED_WIDTH, &[1.; PAIRED_WIDTH])?;
-    assert_eq!(writer.commit(&mut store)?.published_pages, 31);
+    {
+        let _scope = cuda_memory::Readback::RejectInference.enter();
+        writer.publish_completed(&mut store)?;
+        assert!(!store.has_children("/prefixes/")?);
+        assert_eq!(writer.activity.published_pages, 0);
+    }
+    assert_eq!(writer.commit(&mut store)?.published_pages, SEGMENTS - 1);
     let status = Command::new(env::current_exe()?)
         .args([
             "--ignored",
@@ -445,7 +560,7 @@ fn latest_partial_block_is_reranked_without_future_rows() -> Result<()> {
     let mut query = DeviceBuffer::new(32 * 128)?;
     let mut weights = DeviceBuffer::new(32)?;
     weights.upload(0, &[1.; 32])?;
-    let scores = DeviceBuffer::new(CONTEXT / 8)?;
+    let scores = DeviceBuffer::new(SCORE_ROWS)?;
     let candidates = DeviceBuffer::new(2048)?;
     let selected = DeviceBuffer::new(SELECTED_ROWS)?;
     for (first, direction, last) in [(true, 1., 511), (false, -1., 16384)] {

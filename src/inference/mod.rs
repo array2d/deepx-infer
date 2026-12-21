@@ -24,15 +24,19 @@ use crate::{
     },
     weight::Weights,
 };
-use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use configuration::{Configuration, InferenceStore};
 use sampling::Sampler;
 use speculation::DecodingActivity;
+pub use speculation::calibration::record_context_benchmark;
 use std::time::Instant;
 use tokenizers::Tokenizer;
 
 pub struct Engine {
     draft_limits: [u8; configuration::BATCH_LIMIT],
+    calibration: speculation::calibration::Calibration,
     readback: Readback,
     decoder: Box<dyn TransformerDecoder>,
     plan: Plan,
@@ -75,13 +79,17 @@ impl Prompt {
         plan: &Plan,
         tokenizer: &Tokenizer,
         vocabulary: &grammar::Vocabulary,
-    ) -> Result<usize> {
-        self.verification
+        reject: impl FnOnce(anyhow::Error) -> Result<()>,
+    ) -> Result<bool> {
+        let mut device_failure = false;
+        let result = self
+            .verification
             .verify(&mut self.session, &mut self.activity, |index| {
                 let token = {
                     measure!("sample");
                     self.sampler
-                        .draw_at(logits, first + index, plan.vocabulary)?
+                        .draw_at(logits, first + index, plan.vocabulary)
+                        .inspect_err(|_| device_failure = matches!(logits, Logits::Device(..)))?
                 };
                 self.first_sample.get_or_insert_with(Instant::now);
                 self.history.push(token);
@@ -103,7 +111,15 @@ impl Prompt {
                     }
                 }
                 Ok((token, self.stopped))
-            })
+            });
+        match result {
+            Ok(_) => Ok(true),
+            Err(error) if device_failure => Err(error),
+            Err(error) => {
+                reject(error)?;
+                Ok(false)
+            }
+        }
     }
 
     pub(crate) fn maximum_requests(&self) -> usize {
@@ -151,6 +167,7 @@ impl Engine {
         let work = Workspace::new(plan.maximum)?;
         Ok(Self {
             draft_limits: InferenceStore::draft_limits(store.storage())?,
+            calibration: speculation::calibration::Calibration::load(store.storage())?,
             readback: if InferenceStore::reject_downloads(store.storage())? {
                 Readback::RejectInference
             } else {
@@ -170,6 +187,10 @@ impl Engine {
         crate::storage::session::release(self.store.storage(), name)
     }
 
+    pub(crate) fn release_uncommitted(&mut self, name: &str) -> Result<()> {
+        crate::storage::session::release_uncommitted(self.store.storage(), name)
+    }
+
     pub fn configuration(&mut self) -> Result<Configuration> {
         self.store.load()
     }
@@ -183,16 +204,11 @@ impl Engine {
         input: &[u32],
         configuration: &Configuration,
     ) -> Result<usize> {
-        let capacity = input
-            .len()
-            .checked_add(configuration.maximum_new_tokens)
-            .context("context overflow")?;
-        ensure!(
-            !input.is_empty()
-                && capacity <= self.plan.context.min(configuration.maximum_context_tokens),
-            "invalid prompt or context length"
-        );
-        Ok(capacity)
+        self.store.request_capacity(
+            input.len(),
+            configuration.maximum_new_tokens,
+            self.plan.context.min(configuration.maximum_context_tokens),
+        )
     }
 
     pub(crate) fn chat_input(
@@ -200,13 +216,25 @@ impl Engine {
         messages: &[Message],
         configuration: &Configuration,
     ) -> Result<Vec<u32>> {
-        let prompt = self.plan.template.render(messages, configuration)?;
-        self.encode(&prompt)
+        self.encode(&self.plan.template.render(messages, configuration)?)
+    }
+
+    pub(crate) fn chat_encoder(
+        &self,
+    ) -> impl Fn(&[Message], &Configuration) -> Result<Vec<u32>> + Send + Sync + 'static {
+        let tokenizer = self.tokenizer.clone();
+        let template = self.plan.template;
+        move |messages, configuration| {
+            Self::tokenize(&tokenizer, &template.render(messages, configuration)?)
+        }
     }
 
     fn encode(&self, prompt: &str) -> Result<Vec<u32>> {
-        Ok(self
-            .tokenizer
+        Self::tokenize(&self.tokenizer, prompt)
+    }
+
+    fn tokenize(tokenizer: &Tokenizer, prompt: &str) -> Result<Vec<u32>> {
+        Ok(tokenizer
             .encode(prompt, false)
             .map_err(anyhow::Error::from_boxed)?
             .get_ids()
@@ -287,6 +315,14 @@ impl Engine {
     }
 
     pub(crate) fn step(&mut self, prompts: &mut [Prompt]) -> Result<()> {
+        self.step_with_rejections(prompts, |_, error| Err(error))
+    }
+
+    pub(crate) fn step_with_rejections(
+        &mut self,
+        prompts: &mut [Prompt],
+        mut reject: impl FnMut(usize, anyhow::Error) -> Result<()>,
+    ) -> Result<()> {
         let _phase = self.readback.enter();
         #[cfg(feature = "inference-profile")]
         let start_time = crate::inference_profile::begin();
@@ -299,7 +335,7 @@ impl Engine {
             .count();
         let mut blocks = {
             measure!("schedule");
-            speculation::schedule(prompts, &self.draft_limits, |requests| {
+            speculation::schedule(prompts, &self.draft_limits, &self.calibration, |requests| {
                 self.decoder
                     .propose(self.store.storage(), &self.weights, requests)
             })?
@@ -320,10 +356,12 @@ impl Engine {
             .iter()
             .map(|block| (block.tokens.len() - block.score_from).saturating_sub(1))
             .sum();
-        let expected: usize = blocks
-            .iter()
-            .map(|block| block.tokens.len() - block.score_from)
-            .sum();
+        let mut offsets = [0; configuration::BATCH_LIMIT];
+        let mut expected = 0;
+        for (block, offset) in blocks.iter().zip(&mut offsets) {
+            *offset = expected;
+            expected += block.tokens.len() - block.score_from;
+        }
         drop(blocks);
         let vocabulary = self.plan.vocabulary;
         ensure!(
@@ -334,15 +372,17 @@ impl Engine {
             },
             "unexpected decoder output"
         );
-        let mut offset = 0;
-        for prompt in prompts {
-            offset += prompt.verify(
+        for (index, prompt) in prompts.iter_mut().enumerate() {
+            if !prompt.verify(
                 &mut logits,
-                offset,
+                offsets[index],
                 &self.plan,
                 &self.tokenizer,
                 &self.vocabulary,
-            )?;
+                |error| reject(index, error),
+            )? {
+                continue;
+            }
             measure!("publish_cache");
             prompt.session.publish_completed(self.store.storage())?;
         }
@@ -522,7 +562,16 @@ mod tests {
             .zip(names)
             .map(|(message, name)| engine.chat(name, &[message], configuration.clone()))
             .collect::<Result<Vec<_>>>()?;
-        measure_batch(engine, prompts, trial, budget, &workload, &decoding, 0)
+        let measured = measure_batch(engine, prompts, trial, budget, &workload, &decoding, 0)?;
+        ensure!(!measured.stopped.contains(&true), "incomplete batch");
+        println!("batch-throughput {}", measured.report);
+        Ok(())
+    }
+
+    pub(super) struct MeasuredBatch {
+        pub tokens: Vec<Vec<u32>>,
+        pub stopped: Vec<bool>,
+        pub report: serde_json::Value,
     }
 
     pub(super) fn measure_batch(
@@ -533,8 +582,9 @@ mod tests {
         workload: &str,
         decoding: &str,
         cached: usize,
-    ) -> Result<()> {
+    ) -> Result<MeasuredBatch> {
         let batch = prompts.len();
+        let limit = prompts[0].configuration.maximum_new_tokens;
         let width = prompts[0].configuration.speculative_tokens;
         let chunk = prompts[0].configuration.prefill_chunk;
         let length = prompts[0].prompt_tokens;
@@ -546,27 +596,28 @@ mod tests {
         );
         let mut order: Vec<_> = (0..batch).collect();
         let mut active = batch;
-        let mut times = Vec::with_capacity(15);
+        let mut times = Vec::with_capacity(limit - 1);
         let mut request_steps = 0;
+        let prefill_steps = (length - cached).div_ceil(chunk);
         let start = Instant::now();
-        for _ in 0..(length - cached).div_ceil(chunk) {
+        for _ in 0..prefill_steps {
             engine.step(&mut prompts)?;
         }
-        for prompt in &mut prompts {
-            ensure!(
-                prompt.history.len() == length + 1 && !prompt.done(),
-                "first token boundary"
-            );
-            prompt.configuration.maximum_batch_tokens = budget;
-        }
         let first = Instant::now();
-        while active > 0 {
+        let mut natural_stop = false;
+        for prompt in &mut prompts {
+            ensure!(prompt.history.len() == length + 1, "first token boundary");
+            prompt.configuration.maximum_batch_tokens = budget;
+            natural_stop |= prompt.stopped;
+        }
+        while active > 0 && !natural_stop {
             request_steps += active;
             let step = Instant::now();
             engine.step(&mut prompts[..active])?;
             times.push(step.elapsed().as_secs_f64() * 1000.);
             for index in (0..active).rev() {
                 if prompts[index].done() {
+                    natural_stop |= prompts[index].stopped;
                     active -= 1;
                     prompts.swap(index, active);
                     order.swap(index, active);
@@ -575,35 +626,67 @@ mod tests {
         }
         let end = Instant::now();
         let mut tokens = vec![Vec::new(); batch];
+        let mut stopped = vec![false; batch];
         let mut proposed = 0;
         let mut accepted = 0;
+        let mut accepted_stops = 0;
         for (mut prompt, index) in prompts.into_iter().zip(order) {
             ensure!(
                 prompt.session.position() + 1 == prompt.history.len(),
                 "unverified cache tail"
             );
-            proposed += prompt.activity.model_proposals;
-            accepted += prompt.activity.model_accepted_tokens;
+            let activity = prompt.activity;
+            let steps = activity.iterations - prefill_steps;
+            let decoded = prompt.history.len() - length - 1;
+            let accepted_stop = usize::from(
+                prompt.stopped && steps + activity.model_accepted_tokens == decoded + 1,
+            );
+            ensure!(
+                steps + activity.model_accepted_tokens == decoded + accepted_stop
+                    && activity.model_accepted_tokens <= activity.model_proposals
+                    && activity.model_proposals <= steps * width,
+                "draft accounting mismatch for request {index}"
+            );
+            accepted_stops += accepted_stop;
+            proposed += activity.model_proposals;
+            accepted += activity.model_accepted_tokens;
             tokens[index] = prompt.history.split_off(length);
+            stopped[index] = prompt.stopped;
         }
-        ensure!(tokens.iter().all(|row| row.len() == 16), "incomplete batch");
+        let generated = tokens.iter().map(Vec::len).sum::<usize>();
+        let decoded = generated - batch;
         ensure!(
-            (width > 0) == (proposed > 0) && request_steps + accepted == 15 * batch,
+            (natural_stop || generated == limit * batch)
+                && (natural_stop || (width > 0 && limit > 2) == (proposed > 0))
+                && request_steps + accepted == decoded + accepted_stops,
             "draft accounting mismatch"
         );
         times.sort_unstable_by(f64::total_cmp);
-        let report = serde_json::json!({
+        let decode_seconds = if decoded == 0 {
+            0.0
+        } else {
+            (end - first).as_secs_f64()
+        };
+        let mut report = serde_json::json!({
             "decoding":decoding, "readback":format!("{:?}", engine.readback),
             "width":width,"decode_budget":budget,"steps":times.len(),"request_steps":request_steps,
-            "proposed":proposed,"accepted":accepted,"step_p95_ms":times[(times.len()*95).div_ceil(100)-1],
-            "cached":cached,"prefill_chunk":chunk,"decode_seconds":(end-first).as_secs_f64(),
-            "batch":batch, "trial":trial, "tokens":tokens, "prompt_tokens":length,"workload":workload,
+            "proposed":proposed,"accepted":accepted,"accepted_stops":accepted_stops,
+            "step_p95_ms":times.get((times.len()*95).div_ceil(100).saturating_sub(1)),
+            "cached":cached,"prefill_chunk":chunk,"decode_seconds":decode_seconds,
+            "batch":batch, "trial":trial, "prompt_tokens":length,"workload":workload,
             "first_seconds":(first-start).as_secs_f64(),
-            "decode_tokens_per_second": (batch*15) as f64 / (end-first).as_secs_f64(),
-            "tokens_per_second": (batch*16) as f64 / (end-start).as_secs_f64()
+            "decode_tokens":decoded,
+            "decode_tokens_per_second": (decoded > 0).then(|| decoded as f64 / decode_seconds),
+            "tokens_per_second": generated as f64 / (end-start).as_secs_f64()
         });
-        println!("batch-throughput {report}");
-        Ok(())
+        if limit <= 16 {
+            report["tokens"] = serde_json::to_value(&tokens)?;
+        }
+        Ok(MeasuredBatch {
+            tokens,
+            stopped,
+            report,
+        })
     }
 
     #[test]

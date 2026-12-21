@@ -85,12 +85,17 @@ impl Tensor {
     }
 }
 
-pub fn publish(
+pub(crate) fn publish(
     store: &mut Store,
     directory: &Path,
     parameters: &Value,
     complete: bool,
+    limits: Option<crate::inference::configuration::TokenLimits>,
 ) -> Result<usize> {
+    if let Some(limits) = limits {
+        ensure!(complete, "token limits require a text model");
+        limits.context()?;
+    }
     let _guard = catalog::publishing(store)?;
     let directory = directory.canonicalize()?;
     ensure!(
@@ -130,6 +135,9 @@ pub fn publish(
             shape,
             Dtype::BF16,
         )?;
+        if let Some(limits) = limits {
+            limits.publish(store)?;
+        }
         catalog::Catalog::publish_locked(
             store,
             super::super::Architecture::DeepSeekV41,

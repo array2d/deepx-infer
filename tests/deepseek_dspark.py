@@ -1,4 +1,4 @@
-from kernel_library import kernel_library
+from kernel_library import indexed_library, kernel_library, layout
 import argparse
 import ctypes
 import json
@@ -77,13 +77,13 @@ def verify_history(library, requests):
     attend = kernel(library, "project_draft_attention", 6, 2)
     reference = kernel(library, "attend_shared", 4, 1)
     pages = torch.randn(requests, 3, 256, 512, dtype=torch.bfloat16, device="cuda")
-    offsets = (0, 1, 127, 128, 129, 255, 256, 1048575, 4095, 4096, 65535, 65536)
+    offsets = (0, 1, 127, 128, 129, 255, 256, layout.context_tokens - 1, 4095, 4096, 65535, 65536, 1048575, 1048576)
     records = torch.tensor([[page.data_ptr(), offsets[index % len(offsets)]]
                             for index, page in enumerate(pages)], dtype=torch.int64, device="cuda")
     positions = records.repeat(5, 1)
     positions[:, 1] += torch.arange(5, device="cuda").repeat_interleave(requests)
     unique = positions[:, 1].unique()
-    rotations = torch.empty(1048576 + 5, 32, 2, device="cuda")
+    rotations = torch.empty(layout.rotation_rows, 32, 2, device="cuda")
     angles = torch.randn(len(unique), 32, device="cuda")
     rotations[unique] = torch.stack((angles.sin(), angles.cos()), -1)
     verify_history_storage(library, pages, records, rotations)
@@ -211,7 +211,7 @@ def kernels(checkpoint, requests, baseline):
     from deepseek_indexer import kernel
     from deepseek_mixing import group_routes
     torch.manual_seed(408)
-    library = ctypes.CDLL(str(kernel_library().resolve()))
+    library = indexed_library(kernel_library())
     rows = 5 * requests
     dispatch = kernel(library, "dispatch_draft_groups", 9, 1)
     inputs = torch.full((rows, 5120), torch.nan, device="cuda")

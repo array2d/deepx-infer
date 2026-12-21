@@ -302,11 +302,7 @@ impl ParallelAttention {
         &mut self.workers[0].first
     }
 
-    pub(super) fn prepare_queries(
-        &mut self,
-        gain: *const f32,
-        batch: i32,
-    ) -> Result<&DeviceBuffer> {
+    pub(super) fn prepare_queries(&self, gain: *const f32, batch: i32) -> Result<&DeviceBuffer> {
         let count = self.workers.len();
         let values = &self.workers[0].first;
         check(unsafe {

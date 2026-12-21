@@ -50,6 +50,7 @@ enum Request {
         directory: PathBuf,
         parameters: Value,
         complete: bool,
+        limits: Option<crate::inference::configuration::TokenLimits>,
     },
     Engram {
         store: PathBuf,
@@ -148,12 +149,14 @@ impl Request {
                 directory,
                 parameters,
                 complete,
+                limits,
             } => {
                 let count = deepseek::structure::publish(
                     &mut Store::open(&store)?,
                     &directory,
                     &parameters,
                     complete,
+                    limits,
                 )?;
                 return Ok((json!({"tensors":count}), None));
             }

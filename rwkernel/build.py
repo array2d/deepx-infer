@@ -3,7 +3,7 @@ import re
 import sys
 import tilelang
 from rwkernel.resolve import resolve
-from rwkernel.common.layout import page_rows
+from rwkernel.common.layout import context_tokens, page_rows
 
 
 architecture, destination = sys.argv[1:]
@@ -51,6 +51,7 @@ functions = [
 if capability >= 80:
     functions.extend(float8.tensor_core_projection(tile) for tile in (8, 16, 32))
 sources = [sampling.sampling_headers, f"#define RWKERNEL_BFLOAT16 {int(capability >= 80)}"]
+sources.append(f'extern "C" const int indexed_context_tokens = {context_tokens};')
 with target:
     sources.extend(tilelang.lower(function, target=target).kernel_source for function in functions)
 sources.extend([experts.expert_launches, float8_launchers, *float32_launchers, mixing.mixing_launches, attention.launch_attention,

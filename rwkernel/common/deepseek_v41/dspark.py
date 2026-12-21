@@ -1,5 +1,6 @@
 import tilelang.language as language
-from .attention import cache_row_bytes, normalize_row, rotated_lane, rotation_rows, store_key_row
+from rwkernel.common.layout import context_tokens, draft_block, rotation_rows
+from .attention import cache_row_bytes, normalize_row, rotated_lane, store_key_row
 from .experts import quantized_lane, routing
 
 batch = language.dynamic("batch")
@@ -24,7 +25,7 @@ def capture_streams(
 def store_draft_keys(
     keys: language.Tensor((batch, 512), "float32"),
     gain: language.Tensor((512,), "float32"),
-    rotations: language.Tensor((1048576, 32, 2), "float32"),
+    rotations: language.Tensor((context_tokens, 32, 2), "float32"),
     records: language.Tensor((batch, 2), "uint64"),
     layer: language.int32,
     ordered: language.int32,
@@ -45,11 +46,11 @@ def prepare_draft_inputs(
     noise: language.Tensor((5120,), "float32"),
     metadata: language.Tensor((requests, 3), "uint64"),
     tokens: language.Tensor((requests,), "uint32"),
-    hidden: language.Tensor((5, requests, 4, 5120), "float32"),
+    hidden: language.Tensor((draft_block, requests, 4, 5120), "float32"),
     inputs: language.Tensor((requests + 1, 5120), "float32"),
-    positions: language.Tensor((5, requests, 2), "uint64"),
+    positions: language.Tensor((draft_block, requests, 2), "uint64"),
 ):
-    with language.Kernel(20, requests, 5, threads=256) as (group, request, position):
+    with language.Kernel(20, requests, draft_block, threads=256) as (group, request, position):
         column = group * 256 + language.get_thread_binding()
         value = language.if_then_else(position == 0, anchors[request, column], noise[column])
         if position * requests + request <= requests:
@@ -66,15 +67,15 @@ def prepare_draft_inputs(
 @language.prim_func
 def index_draft_history(
     records: language.Tensor((requests, 2), "uint64"),
-    history: language.Tensor((5, requests, 641), "uint64"),
+    history: language.Tensor((draft_block, requests, 641), "uint64"),
     source: language.Tensor((batch, 512), "float32"),
     rotations: language.Tensor((rotation_rows, 32, 2), "float32"),
     keys: language.uint64,
     layer: language.int32,
 ):
-    with language.Kernel(5, requests, threads=256) as (sample, request):
+    with language.Kernel(draft_block, requests, threads=256) as (sample, request):
         index = language.get_thread_binding()
-        packed = language.make_tensor_from_addr(keys, (5, requests, 512), "bfloat16")
+        packed = language.make_tensor_from_addr(keys, (draft_block, requests, 512), "bfloat16")
         row = language.min(sample * requests + request, batch - 1)
         position = language.Cast("int32", records[request, 1])
         for part in language.unroll(2):
@@ -86,12 +87,12 @@ def index_draft_history(
             packed[sample, request, column] = language.Cast("bfloat16", quantized_lane(value[0]))
         count = language.min(128, position)
         if index == 0:
-            history[sample, request, 0] = language.Cast("uint64", count + 5)
+            history[sample, request, 0] = language.Cast("uint64", count + draft_block)
         if index < count:
             row = (position - 1) // 128 * 128 + index
             slot = language.if_then_else(row < position, row, row - 128) % 256
             history[sample, request, 1 + index] = records[request, 0] + language.Cast("uint64", (layer * 256 + slot) * cache_row_bytes)
-        if index < 5:
+        if index < draft_block:
             history[sample, request, 1 + count + index] = keys + language.Cast("uint64", (index * requests + request) * cache_row_bytes)
 
 
@@ -194,12 +195,12 @@ def normalize_draft(
 @language.prim_func
 def draft_confidence(
     embedding: language.Tensor((129280, 256), "float32"),
-    hidden: language.Tensor((5, requests, 5120), "float32"),
-    previous: language.Tensor((6, requests), "uint32"),
+    hidden: language.Tensor((draft_block, requests, 5120), "float32"),
+    previous: language.Tensor((draft_block + 1, requests), "uint32"),
     weight: language.Tensor((5376,), "float32"),
-    result: language.Tensor((requests, 5, 2), "uint32"),
+    result: language.Tensor((requests, draft_block, 2), "uint32"),
 ):
-    with language.Kernel(5, requests, threads=32) as (position, request):
+    with language.Kernel(draft_block, requests, threads=32) as (position, request):
         lane = language.get_thread_binding()
         token = language.Cast("int32", previous[position, request])
         score = language.alloc_local((1,), "float32")
@@ -219,7 +220,7 @@ def draft_confidence(
 
 dspark_functions = [prepare_draft_inputs, capture_streams, store_draft_keys, index_draft_history, routing(128, 3, "route_draft"),
                     dispatch_draft_groups, normalize_draft, markov_bias(1, 1), markov_bias(8, 2), draft_confidence]
-dspark_launches = """
+dspark_launches = f"constexpr int draft_block = {draft_block};\n" + """
 extern "C" int capture_streams(const float* hidden, float* result, int batch, int layer) {
     return submit(capture_streams_kernel, dim3(20, batch), 256, 0, hidden, result, batch, layer);
 }
@@ -229,11 +230,11 @@ extern "C" int normalize_and_store_draft_keys(const float* keys, const float* ga
 }
 extern "C" int prepare_draft_inputs(const float* anchors, const float* noise, const uint64_t* metadata, uint32_t* tokens,
                                     float* hidden, float* inputs, uint64_t* positions, int requests) {
-    return submit(prepare_draft_inputs_kernel, dim3(20, requests, 5), 256, 0, anchors, hidden, inputs, metadata, noise, positions, tokens, requests);
+    return submit(prepare_draft_inputs_kernel, dim3(20, requests, draft_block), 256, 0, anchors, hidden, inputs, metadata, noise, positions, tokens, requests);
 }
 extern "C" int index_draft_history(const uint64_t* records, uint64_t* history, const float* source, const float* rotations,
                                    uint16_t* keys, int layer, int requests, int projected) {
-    return submit(index_draft_history_kernel, dim3(5, requests), 256, 0, history, records, rotations, source,
+    return submit(index_draft_history_kernel, dim3(draft_block, requests), 256, 0, history, records, rotations, source,
                   projected, reinterpret_cast<uint64_t>(keys), layer, requests);
 }
 extern "C" int project_draft_attention(const float* query, const uint64_t* history, const float* sink, const float* rotations,
@@ -259,7 +260,7 @@ extern "C" int markov_bias(const float* embedding, const float* head, float* log
 }
 extern "C" int draft_prefix_confidence(const float* embedding, const float* hidden, const uint32_t* previous,
                                         const float* weight, uint32_t* result, int requests, int width) {
-    if (width < 1 || width > 5) return cudaErrorInvalidValue;
+    if (width < 1 || width > draft_block) return cudaErrorInvalidValue;
     return submit(draft_confidence_kernel, dim3(width, requests), 32, 0, embedding, hidden, previous, result, weight, requests);
 }
 """

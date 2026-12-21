@@ -9,6 +9,30 @@ mod shared_prefix;
 pub use key_value_cache::{CacheActivity, PAGE_ROWS};
 use shared_prefix::PageHash;
 
+pub(crate) type CacheReservation = [usize; 8];
+
+#[derive(Clone, Copy)]
+pub struct CacheDevices {
+    devices: [i32; 8],
+    count: usize,
+}
+
+impl CacheDevices {
+    pub(crate) fn new(devices: &[i32]) -> Self {
+        assert!(matches!(devices.len(), 1 | 2 | 4 | 8));
+        let mut placement = Self {
+            devices: [0; 8],
+            count: devices.len(),
+        };
+        placement.devices[..devices.len()].copy_from_slice(devices);
+        placement
+    }
+
+    pub(crate) fn ranks(&self) -> &[i32] {
+        &self.devices[..self.count]
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Restoration {
     CommonPrefix,
@@ -18,6 +42,7 @@ pub enum Restoration {
     },
     Indexed {
         paired_width: usize,
+        devices: CacheDevices,
     },
 }
 
@@ -72,19 +97,38 @@ impl Layout {
         (PAGE_ROWS * self.layers * self.row_bytes()).next_multiple_of(granularity)
     }
 
-    pub(crate) fn cache_bytes(self, capacity: usize, granularity: usize) -> usize {
+    pub(crate) fn cache_devices(self) -> Result<CacheDevices> {
+        let primary = super::cuda_memory::current_device()?;
+        match self.restoration {
+            Restoration::Indexed { devices, .. } if devices.count > 1 => {
+                ensure!(devices.devices[0] == primary, "cache primary mismatch");
+                Ok(devices)
+            }
+            _ => Ok(CacheDevices::new(&[primary])),
+        }
+    }
+
+    pub(crate) fn cache_bytes(self, capacity: usize, granularity: usize) -> CacheReservation {
         let page = self.page_bytes(granularity);
-        let (paired_width, indexed_bytes) = match self.restoration {
-            Restoration::CommonPrefix => return (capacity - 1).div_ceil(PAGE_ROWS) * page,
-            Restoration::Checkpoint { paired_width, .. } => (paired_width, 0),
-            Restoration::Indexed { paired_width } => {
-                (paired_width, indexed::history_bytes(capacity, granularity))
+        let mut bytes = CacheReservation::default();
+        let paired_width = match self.restoration {
+            Restoration::CommonPrefix => {
+                bytes[0] = (capacity - 1).div_ceil(PAGE_ROWS) * page;
+                return bytes;
+            }
+            Restoration::Checkpoint { paired_width, .. } => paired_width,
+            Restoration::Indexed {
+                paired_width,
+                devices,
+            } => {
+                bytes = indexed::history_bytes(capacity, granularity, devices);
+                paired_width
             }
         };
         let rows = self.resident_rows(capacity);
-        rows.div_ceil(PAGE_ROWS) * (page + size_of::<u64>())
-            + paired_slots(rows) * paired_width * size_of::<f32>()
-            + indexed_bytes
+        bytes[0] += rows.div_ceil(PAGE_ROWS) * (page + size_of::<u64>())
+            + paired_slots(rows) * paired_width * size_of::<f32>();
+        bytes
     }
 }
 
@@ -109,6 +153,19 @@ impl SessionLock {
             committed: format!("/sessions/{name}/ready"),
         })
     }
+
+    fn clear(&self, store: &mut Store) -> Result<()> {
+        self.release_prefix(store)?;
+        store.delete_tree(&format!("/sessions/{}/", self.name))
+    }
+}
+
+pub(crate) fn release_uncommitted(store: &mut Store, name: &str) -> Result<()> {
+    let lock = SessionLock::acquire(store, name)?;
+    if store.contains(&lock.committed)? {
+        return Ok(());
+    }
+    lock.clear(store)
 }
 
 pub fn release(store: &mut Store, name: &str) -> Result<()> {
@@ -116,8 +173,7 @@ pub fn release(store: &mut Store, name: &str) -> Result<()> {
     if store.contains(&lock.committed)? {
         store.invalidate(&lock.committed)?;
     }
-    lock.release_prefix(store)?;
-    store.delete_tree(&format!("/sessions/{name}/"))
+    lock.clear(store)
 }
 
 pub fn fork(store: &mut Store, source: &str, destination: &str) -> Result<()> {
@@ -212,12 +268,14 @@ impl Session {
                     "session cache layout changed, start a new session"
                 );
             }
-            store.invalidate(&lock.committed)?;
+            if !indexed {
+                store.invalidate(&lock.committed)?;
+            }
             length
         } else {
             0
         };
-        if previous == 0 && !matches!(layout.restoration, Restoration::CommonPrefix) {
+        if previous == 0 && matches!(layout.restoration, Restoration::Checkpoint { .. }) {
             store.delete_tree(&format!("{}/", lock.cache))?;
             lock.release_prefix(store)?;
         }
@@ -253,6 +311,7 @@ impl Session {
             }
             | Restoration::Indexed {
                 paired_width: width,
+                ..
             } if width > 0 => {
                 let slots = paired_slots(resident);
                 let mut rows = DeviceBuffer::new(slots * width)?;
@@ -271,6 +330,7 @@ impl Session {
                     store,
                     &lock,
                     &mut history,
+                    layout.cache_devices()?,
                     position,
                     capacity,
                     &mut activity,
@@ -294,10 +354,12 @@ impl Session {
         })
     }
 
-    pub(crate) fn remaining_cache_bytes(&self, granularity: usize) -> usize {
+    pub(crate) fn remaining_cache_bytes(&self, granularity: usize) -> CacheReservation {
         self.indexed
             .as_ref()
-            .map_or(0, |history| history.remaining_bytes(granularity))
+            .map_or_else(CacheReservation::default, |history| {
+                history.remaining_bytes(granularity)
+            })
     }
 
     pub(crate) fn attention_table(&mut self, end: usize, peers: &[i32]) -> Result<u64> {
@@ -373,12 +435,11 @@ impl Session {
     }
 
     pub(crate) fn publish_completed(&mut self, store: &mut Store) -> Result<()> {
-        let _phase = super::cuda_memory::Readback::Checkpoint.enter();
         ensure!(self.speculative_start == usize::MAX, "unverified session");
-        if let Some(indexed) = &mut self.indexed {
-            self.activity.published_pages += indexed.seal(store, &self.lock, &self.tokens)?;
+        if self.indexed.is_some() {
             return Ok(());
         }
+        let _phase = super::cuda_memory::Readback::Checkpoint.enter();
         self.flush_device_rows(store, self.position() / PAGE_ROWS * PAGE_ROWS)?;
         if let Some(pages) = &mut self.shared {
             self.history.seal(self.tokens.len() / PAGE_ROWS);
@@ -396,8 +457,16 @@ impl Session {
     pub fn commit(mut self, store: &mut Store) -> Result<CacheActivity> {
         let _phase = super::cuda_memory::Readback::Checkpoint.enter();
         self.publish_completed(store)?;
-        if let Some(indexed) = &self.indexed {
-            indexed.commit(store, &self.lock.cache, &self.history, self.position())?;
+        let position = self.position();
+        if let Some(indexed) = &mut self.indexed {
+            if store.contains(&self.lock.committed)? {
+                store.invalidate(&self.lock.committed)?;
+            }
+            if indexed.shared.is_empty() {
+                self.lock.release_prefix(store)?;
+            }
+            self.activity.published_pages += indexed.seal(store, &self.lock, &self.tokens)?;
+            indexed.commit(store, &self.lock.cache, &self.history, position)?;
         } else {
             self.flush_device_rows(store, self.position())?;
         }
@@ -430,16 +499,24 @@ mod tests {
         let mut store = Store::open(directory.path())?;
         store.put_slice("/sessions/example/cache/pages/0/values", &[5u8; 8192])?;
         store.put_slice("/sessions/example2/cache/pages/0/values", &[3u8; 8192])?;
+        store.put("/sessions/example2/ready", true)?;
         store.put_slice("/weights/embedding", &[7u8; 8192])?;
         assert!(release(&mut store, "").is_err());
         assert!(release(&mut store, "../weights").is_err());
-        release(&mut store, "example")?;
+        let active = SessionLock::acquire(&store, "example")?;
+        assert!(release_uncommitted(&mut store, "example").is_err());
+        drop(active);
+        release_uncommitted(&mut store, "example")?;
+        release_uncommitted(&mut store, "example2")?;
+        assert!(store.contains("/sessions/example2/ready")?);
         assert!(!store.contains("/sessions/example/cache/pages/0/values")?);
         assert_eq!(
             store.read("/sessions/example2/cache/pages/0/values")?,
             &[3; 8192]
         );
         assert_eq!(store.read("/weights/embedding")?, &[7; 8192]);
+        release(&mut store, "example2")?;
+        assert!(!store.contains("/sessions/example2/ready")?);
         Ok(())
     }
 

@@ -1,3 +1,4 @@
+pub(crate) use crate::storage::session::CacheReservation;
 use crate::{
     nn::modules::transformer::Architecture,
     storage::{
@@ -14,6 +15,49 @@ pub(super) const PROPOSAL_LIMIT: usize = 8;
 pub const DRAFT_LIMITS: &str = "/inference/decoding/draft_limit_by_batch";
 pub const REJECT_DOWNLOADS: &str = "/inference/device/transfers/reject_inference_downloads";
 pub const PAGE_LIMIT: &str = "/inference/cache/maximum_device_pages";
+
+const MAXIMUM_INPUT_TOKENS: &str = "/model/limits/maximum_input_tokens";
+const MAXIMUM_OUTPUT_TOKENS: &str = "/model/limits/maximum_output_tokens";
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TokenLimits {
+    maximum_input_tokens: usize,
+    maximum_output_tokens: usize,
+}
+
+impl TokenLimits {
+    pub(crate) fn context(self) -> Result<usize> {
+        let limit = crate::nn::modules::transformer::deepseek::index::CONTEXT_TOKENS;
+        self.maximum_input_tokens
+            .checked_add(self.maximum_output_tokens)
+            .filter(|&sum| {
+                self.maximum_input_tokens > 0 && self.maximum_output_tokens > 0 && sum <= limit
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "input and output token limits must be positive and total at most {limit}"
+                )
+            })
+    }
+
+    pub(crate) fn publish(self, store: &mut Store) -> Result<()> {
+        store.put(MAXIMUM_INPUT_TOKENS, self.maximum_input_tokens)?;
+        store.put(MAXIMUM_OUTPUT_TOKENS, self.maximum_output_tokens)
+    }
+
+    fn load(store: &mut Store) -> Result<Option<Self>> {
+        if store.children("/model/limits/")?.is_empty() {
+            return Ok(None);
+        }
+        let limits = Self {
+            maximum_input_tokens: store.scalar(MAXIMUM_INPUT_TOKENS)?,
+            maximum_output_tokens: store.scalar(MAXIMUM_OUTPUT_TOKENS)?,
+        };
+        limits.context()?;
+        Ok(Some(limits))
+    }
+}
 
 trait Parameter: Sized {
     type Binding;
@@ -102,13 +146,14 @@ macro_rules! parameters {
 
         pub struct InferenceStore {
             $( $field: <$kind as Parameter>::Binding, )+
+            limits: Option<TokenLimits>,
             store: Store,
         }
 
         impl InferenceStore {
             pub fn open(mut store: Store) -> Result<Self> {
                 let _guard = store.lock("inference")?;
-                Ok(Self { $($field: <$kind>::bind(&mut store, $path)?,)+ store })
+                Ok(Self { $($field: <$kind>::bind(&mut store, $path)?,)+ limits: TokenLimits::load(&mut store)?, store })
             }
 
             pub(super) fn storage(&mut self) -> &mut Store {
@@ -122,7 +167,7 @@ macro_rules! parameters {
             pub fn load(&mut self) -> Result<Configuration> {
                 let _guard = self.store.lock("inference")?;
                 let configuration = self.snapshot()?;
-                configuration.validate()?;
+                self.validate_limits(&configuration)?;
                 Ok(configuration)
             }
 
@@ -152,7 +197,7 @@ macro_rules! parameters {
                 match path {
                     $($path => {
                         next.$field = input.parse::<$kind>()?;
-                        next.validate()?;
+                        self.validate_limits(&next)?;
                         next.$field.update(&mut self.store, &mut self.$field)
                     },)+
                     _ => bail!("unknown inference parameter {path}"),
@@ -165,18 +210,40 @@ macro_rules! parameters {
 pub(crate) struct CacheBudget {
     layout: Layout,
     granularity: usize,
-    bytes: usize,
+    bytes: CacheReservation,
+}
+
+fn combined(
+    mut request: CacheReservation,
+    active: impl Iterator<Item = CacheReservation>,
+) -> CacheReservation {
+    for reservation in active {
+        for (total, bytes) in request.iter_mut().zip(reservation) {
+            *total += bytes;
+        }
+    }
+    request
 }
 
 impl CacheBudget {
-    pub(crate) fn reservation(&self, capacity: usize) -> Result<usize> {
+    pub(crate) fn reservation(&self, capacity: usize) -> Result<CacheReservation> {
         let bytes = self.layout.cache_bytes(capacity, self.granularity);
-        ensure!(bytes <= self.bytes, "request exceeds device page budget");
+        ensure!(
+            self.can_admit(std::iter::empty(), bytes),
+            "request exceeds device page budget"
+        );
         Ok(bytes)
     }
 
-    pub(crate) fn can_admit(&self, active: impl Iterator<Item = usize>, request: usize) -> bool {
-        active.sum::<usize>() <= self.bytes - request
+    pub(crate) fn can_admit(
+        &self,
+        active: impl Iterator<Item = CacheReservation>,
+        request: CacheReservation,
+    ) -> bool {
+        combined(request, active)
+            .into_iter()
+            .zip(self.bytes)
+            .all(|(required, limit)| required <= limit)
     }
 
     fn available_bytes() -> Result<usize> {
@@ -186,19 +253,72 @@ impl CacheBudget {
     pub(crate) fn can_allocate<'a>(
         &self,
         active: impl Iterator<Item = &'a Session>,
-        request: usize,
+        request: CacheReservation,
     ) -> Result<bool> {
         if matches!(self.layout.restoration, Restoration::CommonPrefix) {
             return Ok(true);
         }
-        let growth = active
-            .map(|session| session.remaining_cache_bytes(self.granularity))
-            .sum::<usize>();
-        Ok(growth + request <= Self::available_bytes()?)
+        let growth = combined(
+            request,
+            active.map(|session| session.remaining_cache_bytes(self.granularity)),
+        );
+        for (&device, bytes) in self.layout.cache_devices()?.ranks().iter().zip(growth) {
+            if bytes > 0 && bytes > cuda_memory::on_device(device, Self::available_bytes)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
 impl InferenceStore {
+    pub fn settings(&mut self) -> Result<serde_json::Value> {
+        let mut settings = serde_json::to_value(self.load()?)?;
+        if let Some(limits) = self.limits {
+            settings[MAXIMUM_INPUT_TOKENS] = limits.maximum_input_tokens.into();
+            settings[MAXIMUM_OUTPUT_TOKENS] = limits.maximum_output_tokens.into();
+        }
+        Ok(settings)
+    }
+
+    fn validate_limits(&self, configuration: &Configuration) -> Result<()> {
+        configuration.validate()?;
+        if let Some(limits) = self.limits {
+            ensure!(
+                configuration.maximum_context_tokens <= limits.context()?
+                    && configuration.maximum_new_tokens <= limits.maximum_output_tokens,
+                "generation exceeds published model limits"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn request_capacity(
+        &self,
+        input: usize,
+        output: usize,
+        context: usize,
+    ) -> Result<usize> {
+        if let Some(limits) = self.limits {
+            ensure!(
+                input <= limits.maximum_input_tokens,
+                "rendered prompt exceeds model input limit"
+            );
+            ensure!(
+                output <= limits.maximum_output_tokens,
+                "requested tokens exceed model output limit"
+            );
+        }
+        let total = input
+            .checked_add(output)
+            .ok_or_else(|| anyhow::anyhow!("context overflow"))?;
+        ensure!(
+            input > 0 && output > 0 && total <= context,
+            "invalid prompt or context length"
+        );
+        Ok(total)
+    }
+
     pub fn draft_limits(store: &mut Store) -> Result<[u8; BATCH_LIMIT]> {
         let _guard = store.lock("inference")?;
         if store.contains(DRAFT_LIMITS)? {
@@ -226,31 +346,37 @@ impl InferenceStore {
     }
 
     pub(super) fn cache_budget(&mut self, layout: Layout) -> Result<CacheBudget> {
-        let identity = cuda_memory::identity(cuda_memory::current_device()?)?;
-        let directory = format!("/device/cuda/{identity}/cache");
-        let granularity = match layout.restoration {
-            Restoration::CommonPrefix => 1,
-            Restoration::Checkpoint { .. } | Restoration::Indexed { .. } => {
-                let mut granularity = 0;
-                cuda_memory::check(unsafe {
-                    crate::rwkernel::device_allocation_granularity(&mut granularity)
-                })?;
-                granularity
-            }
-        };
-        let bytes = layout.page_bytes(granularity);
-        let available = CacheBudget::available_bytes()? / bytes;
-        let limit = Self::page_limit(&mut self.store)?
-            .unwrap_or(available)
-            .min(available);
+        let maximum = Self::page_limit(&mut self.store)?.unwrap_or(usize::MAX);
+        let mut bytes = CacheReservation::default();
+        let mut granularity = 0;
         let _guard = self.store.lock("inference")?;
-        ensure!(limit > 0, "insufficient device memory for a cache page");
-        bytes.publish(&mut self.store, &format!("{directory}/page_bytes"))?;
-        limit.publish(&mut self.store, &format!("{directory}/maximum_pages"))?;
+        for (&device, budget) in layout.cache_devices()?.ranks().iter().zip(&mut bytes) {
+            let (unit, available) = cuda_memory::on_device(device, || {
+                let mut unit = 1;
+                if !matches!(layout.restoration, Restoration::CommonPrefix) {
+                    cuda_memory::check(unsafe {
+                        crate::rwkernel::device_allocation_granularity(&mut unit)
+                    })?;
+                }
+                Ok((unit, CacheBudget::available_bytes()?))
+            })?;
+            ensure!(
+                granularity == 0 || granularity == unit,
+                "mixed cache allocation granularity"
+            );
+            granularity = unit;
+            let page = layout.page_bytes(unit);
+            let limit = maximum.min(available / page);
+            ensure!(limit > 0, "insufficient cache memory on GPU {device}");
+            let directory = format!("/device/cuda/{}/cache", cuda_memory::identity(device)?);
+            page.publish(&mut self.store, &format!("{directory}/page_bytes"))?;
+            limit.publish(&mut self.store, &format!("{directory}/maximum_pages"))?;
+            *budget = page * limit;
+        }
         Ok(CacheBudget {
             layout,
             granularity,
-            bytes: bytes * limit,
+            bytes,
         })
     }
 }
@@ -290,7 +416,14 @@ impl Configuration {
         let mut configuration = Self::default();
         match architecture {
             Architecture::DeepSeekV41 => {
-                configuration.maximum_context_tokens = 512;
+                if let Some(limits) = TokenLimits::load(store)? {
+                    configuration.maximum_context_tokens = limits.context()?;
+                    configuration.maximum_new_tokens = configuration
+                        .maximum_new_tokens
+                        .min(limits.maximum_output_tokens);
+                } else {
+                    configuration.maximum_context_tokens = 512;
+                }
                 configuration.prefill_chunk = 1;
                 configuration.model_name = "DeepSeek-V4.1-Flash".into();
                 configuration.system_prompt.clear();
@@ -378,6 +511,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn published_input_and_output_limits_are_independent() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let limits = TokenLimits {
+            maximum_input_tokens: 1_000_000,
+            maximum_output_tokens: 384_000,
+        };
+        limits.publish(&mut store)?;
+        Configuration::publish(&mut store, &Architecture::DeepSeekV41)?;
+        drop(store);
+        let mut reader = InferenceStore::open(Store::open(directory.path())?)?;
+        let settings = reader.settings()?;
+        assert_eq!(settings[MAXIMUM_INPUT_TOKENS], 1_000_000);
+        assert_eq!(settings[MAXIMUM_OUTPUT_TOKENS], 384_000);
+        let configuration = reader.load()?;
+        let context = configuration.maximum_context_tokens;
+        assert_eq!(context, 1_384_000);
+        assert_eq!(configuration.maximum_new_tokens, 128);
+        assert_eq!(
+            reader.request_capacity(1_000_000, 384_000, context)?,
+            context
+        );
+        assert_eq!(reader.request_capacity(1_000_000, 16, context)?, 1_000_016);
+        assert!(reader.request_capacity(1_000_001, 16, context).is_err());
+        assert!(reader.request_capacity(16, 384_001, context).is_err());
+        assert!(
+            reader
+                .request_capacity(1_000_000, 384_000, context - 1)
+                .is_err()
+        );
+        assert!(reader.set(MAXIMUM_INPUT_TOKENS, "1").is_err());
+        assert!(
+            reader
+                .set("/inference/generation/maximum_new_tokens", "384001")
+                .is_err()
+        );
+        assert!(
+            reader
+                .set("/inference/generation/maximum_context_tokens", "1384001")
+                .is_err()
+        );
+        for (maximum_input_tokens, maximum_output_tokens) in
+            [(0, 1), (1, 0), (usize::MAX, 1), (1_048_576, 393_217)]
+        {
+            assert!(
+                TokenLimits {
+                    maximum_input_tokens,
+                    maximum_output_tokens
+                }
+                .context()
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dense_admission_keeps_the_last_sample_out_of_cache() -> Result<()> {
         let layout = Layout {
             layers: 1,
@@ -389,10 +579,10 @@ mod tests {
         let budget = CacheBudget {
             layout,
             granularity: 1,
-            bytes: 2 * page,
+            bytes: [2 * page; 8],
         };
-        assert_eq!(budget.reservation(129)?, page);
-        assert_eq!(budget.reservation(130)?, 2 * page);
+        assert_eq!(budget.reservation(129)?[0], page);
+        assert_eq!(budget.reservation(130)?[0], 2 * page);
         assert!(budget.reservation(258).is_err());
         Ok(())
     }
@@ -414,13 +604,13 @@ mod tests {
         let budget = CacheBudget {
             layout,
             granularity,
-            bytes: 4 * page + 64 * paired,
+            bytes: [4 * page + 64 * paired; 8],
         };
         let small = budget.reservation(3)?;
         let large = budget.reservation(512)?;
-        assert_eq!(small, page + 4 * paired);
-        assert_eq!(budget.reservation(129)?, 2 * page + 64 * paired);
-        assert_eq!(large, budget.bytes);
+        assert_eq!(small[0], page + 4 * paired);
+        assert_eq!(budget.reservation(129)?[0], 2 * page + 64 * paired);
+        assert_eq!(large[0], budget.bytes[0]);
         assert_eq!(budget.reservation(1024)?, large);
         assert!(!budget.can_admit([small].into_iter(), large));
         assert!(budget.can_admit(std::iter::empty(), large));
@@ -429,29 +619,66 @@ mod tests {
 
     #[test]
     fn indexed_reservation_rounds_each_mapping_separately() -> Result<()> {
+        use crate::nn::modules::transformer::deepseek::index::{
+            CONTEXT_TOKENS, TABLE_SIZE, WINDOW_PAGES,
+        };
         let granularity = 2 * 1024 * 1024;
-        let metadata = 64 * 3072 * size_of::<f32>() + 260 * size_of::<u64>();
+        let metadata =
+            64 * 3072 * size_of::<f32>() + (TABLE_SIZE + WINDOW_PAGES) * size_of::<u64>();
         let window = 2 * 3 * granularity;
-        let limit = 80 * 18 * granularity + window + metadata;
+        let limit = 110 * 18 * granularity + window + metadata;
         let budget = CacheBudget {
             layout: Layout::DEEPSEEK_INDEXED,
             granularity,
-            bytes: limit,
+            bytes: [limit; 8],
         };
         assert_eq!(
-            budget.reservation(129)?,
+            budget.reservation(129)?[0],
             8 * granularity + window + metadata
         );
         assert_eq!(
-            budget.reservation(32769)? - budget.reservation(32768)?,
+            budget.reservation(32769)?[0] - budget.reservation(32768)?[0],
             2 * granularity
         );
-        assert_eq!(budget.reservation(1_048_576)?, limit);
+        assert_eq!(
+            budget.reservation(1 << 20)?[0],
+            80 * 18 * granularity + window + metadata
+        );
+        assert_eq!(
+            budget.reservation(1_384_000)?[0],
+            1904 * granularity + window + metadata
+        );
+        assert_eq!(budget.reservation(CONTEXT_TOKENS)?[0], limit);
         let tighter = CacheBudget {
-            bytes: limit - 1,
+            bytes: [limit - 1; 8],
             ..budget
         };
-        assert!(tighter.reservation(1_048_576).is_err());
+        assert!(tighter.reservation(CONTEXT_TOKENS).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_reservation_requires_room_on_every_device() -> Result<()> {
+        use crate::nn::modules::transformer::deepseek::index::CONTEXT_TOKENS;
+        let granularity = 2 * 1024 * 1024;
+        let layout = Layout::indexed_on(&[7, 1, 3, 4, 0, 5, 6, 2]);
+        let request = layout.cache_bytes(CONTEXT_TOKENS, granularity);
+        let local = Layout::DEEPSEEK_INDEXED.cache_bytes(CONTEXT_TOKENS, granularity);
+        assert_eq!(request.iter().sum::<usize>(), local[0]);
+        assert!(
+            request
+                .iter()
+                .all(|bytes| *bytes >= 13 * 18 * granularity && *bytes < 15 * 18 * granularity)
+        );
+        let mut budget = CacheBudget {
+            layout,
+            granularity,
+            bytes: request.map(|bytes| 2 * bytes),
+        };
+        assert!(budget.can_admit([request].into_iter(), request));
+        budget.bytes[6] -= 1;
+        assert!(!budget.can_admit([request].into_iter(), request));
+        assert_eq!(layout.cache_bytes(1016, granularity)[1..], [0; 7]);
         Ok(())
     }
 

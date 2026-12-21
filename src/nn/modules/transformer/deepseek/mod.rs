@@ -9,7 +9,10 @@ pub mod experts;
 pub(crate) mod index;
 mod indexer;
 #[cfg(test)]
-pub(crate) use {attention::cache_attention_input, indexer::select_index_history};
+pub(crate) use {
+    attention::cache_attention_input,
+    indexer::{IndexSearch, select_index_history},
+};
 pub mod loader;
 mod mixing;
 mod parallel;

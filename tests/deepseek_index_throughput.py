@@ -1,6 +1,5 @@
-from kernel_library import kernel_library
+from kernel_library import indexed_library, kernel_library, layout
 import argparse
-import ctypes
 from functools import partial
 from pathlib import Path
 
@@ -14,14 +13,15 @@ def compare_inputs(libraries, rotations, batch, ordered):
     from deepseek_mixing import recording
 
     gains = torch.randn(4, 128, device="cuda").bfloat16().float()
-    packed = torch.empty(2, 4, 2, 32768, 68, dtype=torch.uint8, device="cuda")
-    tables = torch.zeros(2, 258, dtype=torch.int64, device="cuda")
+    packed = torch.empty(2, 4, 2, layout.segment_rows, 68, dtype=torch.uint8, device="cuda")
+    tables = torch.zeros(2, layout.table_size, dtype=torch.int64, device="cuda")
     records = torch.empty(2, batch, 2, dtype=torch.int64, pin_memory=True)
     for index, table in enumerate(tables):
         records[index, :, 0] = table.data_ptr()
         for source in range(4):
             pages = [page.data_ptr() for page in packed[index, source]]
-            table[130 + source * 32:162 + source * 32] = torch.tensor(pages * 16)
+            start = layout.index_offset + source * layout.segments
+            table[start:start + layout.segments] = torch.tensor(pages * (layout.segments // 2))
     original = (torch.randn(4, batch, 128, device="cuda"), torch.randn(8, batch, 32, 128, device="cuda"),
                 torch.randn(8, batch, 32, device="cuda"))
     keys, queries, weights = (torch.empty(2, *tensor.shape, device="cuda") for tensor in original)
@@ -43,9 +43,9 @@ def compare_inputs(libraries, rotations, batch, ordered):
                 encode(queries[index, layer], weights[index, layer], rotations, records[index], batch)
 
     positions = torch.arange(batch)
-    records[:, :, 1] = positions + 1048576 - batch
+    records[:, :, 1] = positions + layout.context_tokens - batch
     with paired_replay(build, prepare) as (graphs, (before, after)):
-        for start in (1048576 - batch, 65536 - batch // 2, 32768 - batch // 2, 0, 1):
+        for start in (layout.context_tokens - batch, 1048576 - batch // 2, 65536 - batch // 2, 32768 - batch // 2, 0, 1):
             records[:, :, 1] = positions + start
             prepare()
             for replay in graphs:
@@ -65,7 +65,7 @@ def compare(libraries, table, lengths):
     records = torch.tensor([[table.data_ptr(), size - 1] for size in lengths], dtype=torch.int64, pin_memory=True)
     queries = quantize(torch.randn(8, batch, 32, 128, device="cuda"))[0]
     weights = torch.randn(8, batch, 32, device="cuda").bfloat16().float() / 64
-    scores = torch.zeros(2, batch, 131072, device="cuda")
+    scores = torch.zeros(2, batch, layout.score_rows, device="cuda")
     candidates = torch.full((2, batch, 2048), -1, device="cuda", dtype=torch.int32)
     selected = torch.full((2, 8, batch, 512), -1, device="cuda", dtype=torch.int32)
     calls = [[], []]
@@ -117,18 +117,18 @@ if __name__ == "__main__":
     parser.add_argument("--inputs", action="store_true")
     arguments = parser.parse_args()
     torch.manual_seed(33451)
-    libraries = [ctypes.CDLL(str(path.resolve())) for path in (arguments.baseline, kernel_library())]
+    libraries = [indexed_library(path) for path in (arguments.baseline, kernel_library())]
     if arguments.inputs:
-        rotations = torch.randn(1048576, 32, 2, device="cuda")
+        rotations = torch.randn(layout.context_tokens, 32, 2, device="cuda")
         for ordered in (0, 1):
             for count in (1, 8, 32, 64, 160):
                 compare_inputs(libraries, rotations, count, ordered)
         raise SystemExit
-    packed = torch.randint(0, 256, (4, 1048576, 68), dtype=torch.uint8, device="cuda")
+    packed = torch.randint(0, 256, (4, layout.context_tokens, 68), dtype=torch.uint8, device="cuda")
     packed[:, :, 64:].random_(110, 136)
-    addresses = [segment.data_ptr() for segment in packed.flatten(0, 1).split(32768)]
-    table = torch.tensor([0] * 130 + addresses, device="cuda", dtype=torch.int64)
+    addresses = [segment.data_ptr() for segment in packed.flatten(0, 1).split(layout.segment_rows)]
+    table = torch.tensor([0] * layout.index_offset + addresses, device="cuda", dtype=torch.int64)
     for count in (1, 32):
-        for context in (4096, 65536, 131072, 262144, 524288, 1048576):
+        for context in (4096, 65536, 131072, 262144, 524288, 1048576, 1_384_000, layout.context_tokens):
             compare(libraries, table, range(context - count + 1, context + 1))
-    compare(libraries, table, [1048576, *range(8192, 8223)])
+    compare(libraries, table, [layout.context_tokens, *range(8192, 8223)])

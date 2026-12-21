@@ -1,52 +1,120 @@
 import argparse
 from contextlib import nullcontext
+from hashlib import sha256
 import json
 import math
 import os
 from pathlib import Path
 from statistics import median
+import struct
 import subprocess
 
 from deepseek_expert_balance import combined_plan, histogram
+from kernel_library import layout
 
 
 lengths = (100, 1_000, 10_000, 100_000, 1_000_000)
 
 
-def measurements(log, length, batches, widths):
-    lines = log.read_text().splitlines()
-    assert sum(line.startswith("test result: ok. 1 passed; 0 failed;") for line in lines) == 1
-    rows = [json.loads(line.removeprefix("batch-throughput ")) for line in lines if line.startswith("batch-throughput ")]
-    assert [(row["batch"], row["width"], row["trial"]) for row in rows] == [
-        (batch, width, trial) for batch in batches for width in widths for trial in range(4)]
+class NaturalStop(Exception):
+    pass
+
+
+def output_limit(value):
+    output = int(value)
+    if not 2 <= output <= 384_000 or lengths[-1] + output > layout.context_tokens:
+        raise ValueError("output tokens must be between 2 and 384000")
+    return output
+
+
+def measurements(log, length, batches, widths, output_tokens=16, prefix="shared", evidence=None):
+    rows = []
+    profiles = []
+    passed = 0
+    with log.open() as stream:
+        for line in stream:
+            passed += line.startswith("test result: ok. 1 passed; 0 failed;")
+            if line.startswith("batch-throughput "):
+                rows.append(json.loads(line.removeprefix("batch-throughput ")))
+            if line.startswith("context-profile "):
+                profiles.append(line.split()[1])
+    assert passed == 1
+    expected = [(batch, width, trial) for batch in batches for width in widths for trial in range(4)]
+    assert [(row["batch"], row["width"], row["trial"]) for row in rows] == expected[:len(rows)]
     reference = {}
     samples = {}
     for row in rows:
         batch, width = row["batch"], row["width"]
-        assert row["prompt_tokens"] == length and row["cached"] == max(0, length - 128)
+        assert row["prompt_tokens"] == length and row["prefix"] == prefix
+        assert row["cached"] == (max(0, length - 128) if prefix == "shared" else 0)
         assert row["readback"] == "RejectInference" and row["decoding"] == "greedy" and row["workload"] == "context"
         assert row["decode_budget"] == max(32, batch * 2) and row["prefill_chunk"] == 32 // batch
-        assert len(row["tokens"]) == batch and all(len(tokens) == 16 for tokens in row["tokens"])
-        assert row["tokens"] == reference.setdefault(batch, row["tokens"]), (length, batch, width, row["trial"])
-        assert row["accepted"] + row["request_steps"] == 15 * batch
+        assert row["output_limit"] == output_tokens and row["request_capacity"] == length + output_tokens
+        assert row["context_capacity"] == (1_048_576 if output_tokens <= 16 else max(512, length + output_tokens))
+        assert row["context_capacity"] <= layout.context_tokens
+        counts, stopped, digests = row["output_tokens"], row["stopped"], row["output_sha256"]
+        assert len(counts) == len(stopped) == len(digests) == batch
+        assert all(type(count) is int and 1 <= count <= output_tokens for count in counts)
+        assert all(type(stop) is bool for stop in stopped)
+        assert row["effective_output_tokens"] == [count - stop for count, stop in zip(counts, stopped)]
+        assert all(len(digest) == 64 and bytes.fromhex(digest).hex() == digest for digest in digests)
+        if output_tokens <= 16:
+            assert [len(tokens) for tokens in row["tokens"]] == counts
+            assert [sha256(struct.pack(f"<{len(tokens)}I", *tokens)).hexdigest() for tokens in row["tokens"]] == digests
+        else:
+            assert "tokens" not in row
+        decoded = sum(counts) - batch
+        assert decoded == row["decode_tokens"]
+        assert 0 <= row["accepted_stops"] <= min(sum(stopped), row["accepted"])
+        assert row["accepted"] + row["request_steps"] == decoded + row["accepted_stops"]
         assert 0 <= row["accepted"] <= row["proposed"] <= row["request_steps"] * width
-        assert bool(row["proposed"]) == bool(width)
         speed = row["decode_tokens_per_second"]
-        assert math.isfinite(speed) and speed > 0 and math.isclose(speed * row["decode_seconds"], 15 * batch)
+        if decoded:
+            assert math.isfinite(speed) and speed > 0 and math.isclose(speed * row["decode_seconds"], decoded)
+        else:
+            assert speed is None and row["decode_seconds"] == 0
+        assert row["complete"] is (not any(stopped))
+        if not row["complete"]:
+            assert row is rows[-1]
+            raise NaturalStop(row)
+        assert counts == [output_tokens] * batch
+        assert bool(row["proposed"]) == bool(width and output_tokens > 2)
+        assert digests == reference.setdefault(batch, digests), (length, batch, width, row["trial"])
         if row["trial"]:
             samples.setdefault((batch, width), []).append(speed)
+    assert len(rows) == len(expected)
+    if evidence is not None:
+        profile, = profiles
+        assert len(profile) == 64 and bytes.fromhex(profile).hex() == profile
+        assert evidence.setdefault("profile", profile) == profile
+        measurements = []
+        for start in range(0, len(rows), 4):
+            baseline, *trials = rows[start:start + 4]
+            measurements.append(dict(batch=baseline["batch"], width=baseline["width"],
+                                     decode_budget=baseline["decode_budget"], decode_tokens=baseline["decode_tokens"],
+                                     output_sha256=baseline["output_sha256"],
+                                     decode_seconds=[row["decode_seconds"] for row in trials]))
+        evidence["stages"].append(dict(prompt_tokens=length, measurements=measurements))
     return {key: median(values) for key, values in samples.items()}
 
 
-def benchmark(measure):
+def benchmark(measure, output_tokens=16, prefix="shared"):
     previous = {}
     for index, length in enumerate(lengths):
-        current = measure(length)
+        try:
+            current = measure(length)
+        except NaturalStop as error:
+            result, = error.args
+            print(json.dumps(dict(stop="natural_stop", valid=False, interrupted=result,
+                                  untested=lengths[index + 1:])), flush=True)
+            return False
         assert current and (index == 0 or current.keys() == previous.keys())
         stop = []
         for (batch, width), speed in current.items():
             prior = previous.get((batch, width))
-            row = dict(prompt_tokens=length, batch=batch, speculative_tokens=width,
+            row = dict(prompt_tokens=length, batch=batch, speculative_tokens=width, prefix=prefix,
+                       output_tokens=output_tokens, request_capacity=length + output_tokens,
+                       decode_tokens=batch * (output_tokens - 1), decode_seconds=batch * (output_tokens - 1) / speed,
                        decode_tokens_per_second=speed, previous_decode_tokens_per_second=prior)
             print(json.dumps(row), flush=True)
             if prior is not None and 5 * speed <= 4 * prior:
@@ -54,19 +122,25 @@ def benchmark(measure):
         if stop:
             print(json.dumps(dict(stop="decode_drop_at_least_20_percent", triggers=stop,
                                   untested=lengths[index + 1:])), flush=True)
-            return
+            return True
         previous = current
+    return True
 
 
-def run(directory, calibration, batches, widths):
+def run(directory, calibration, batches, widths, output_tokens=16, prefix="shared"):
+    output_limit(output_tokens)
+    assert prefix in ("shared", "independent")
     directory.mkdir(parents=True, exist_ok=False)
     store = os.environ["DEEPX_INFER_BENCHMARK_STORE"]
     assert store and not os.environ.get("DEEPX_INFER_PROJECTION_STORE")
+    evidence = dict(output_limit=output_tokens, prefix=prefix, batches=batches, widths=widths, stages=[])
 
     def measure(length):
         log = directory / f"{length}.log"
         with combined_plan(log, calibration) if calibration else nullcontext() as private:
             environment = dict(os.environ, DEEPX_INFER_BENCHMARK_PROMPT_TOKENS=str(length),
+                               DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS=str(output_tokens),
+                               DEEPX_INFER_BENCHMARK_PREFIX=prefix,
                                DEEPX_INFER_BENCHMARK_BATCHES=",".join(map(str, batches)),
                                DEEPX_INFER_BENCHMARK_DRAFT_WIDTHS=",".join(map(str, widths)))
             if private:
@@ -75,9 +149,12 @@ def run(directory, calibration, batches, widths):
                 subprocess.run(["cargo", "test", "--release", "--locked", "--lib", "inference::context::decode",
                                 "--", "--ignored", "--exact", "--nocapture"],
                                env=environment, stdout=output, stderr=subprocess.STDOUT, check=True)
-        return measurements(log, length, batches, widths)
+        return measurements(log, length, batches, widths, output_tokens, prefix, evidence)
 
-    benchmark(measure)
+    valid = benchmark(measure, output_tokens, prefix)
+    if valid and any(widths) and output_tokens > 2:
+        (directory / "context-calibration.json").write_text(json.dumps(evidence))
+    return valid
 
 
 if __name__ == "__main__":
@@ -88,6 +165,9 @@ if __name__ == "__main__":
     parser.add_argument("--calibration", type=Path)
     parser.add_argument("--batches", type=int, choices=[1, 8, 32], nargs="+", default=[1, 8, 32])
     parser.add_argument("--draft-widths", type=int, choices=range(6), nargs="+", default=[0, 5])
+    parser.add_argument("--output-tokens", type=output_limit, default=16)
+    parser.add_argument("--prefix", choices=("shared", "independent"), default="shared")
     arguments = parser.parse_args()
-    run(arguments.directory, histogram(arguments.calibration) if arguments.calibration else None,
-        arguments.batches, arguments.draft_widths)
+    if not run(arguments.directory, histogram(arguments.calibration) if arguments.calibration else None,
+               arguments.batches, arguments.draft_widths, arguments.output_tokens, arguments.prefix):
+        raise SystemExit(1)

@@ -13,6 +13,12 @@ use std::{env, path::Path};
 fn main() -> Result<()> {
     let arguments: Vec<_> = env::args().skip(1).collect();
     match arguments.as_slice() {
+        [command, path, directory] if command == "record-context-benchmark" => {
+            deepx_infer::inference::record_context_benchmark(
+                &mut Store::open(Path::new(path))?,
+                Path::new(directory),
+            )
+        }
         [command, path] if command == "record-expert-load" => {
             use std::io::Read;
             let mut data = Vec::new();
@@ -59,7 +65,7 @@ fn main() -> Result<()> {
             let mut settings = if placement.is_some() && !store.contains("/model/published")? {
                 serde_json::json!({})
             } else {
-                serde_json::to_value(InferenceStore::open(store)?.load()?)?
+                InferenceStore::open(store)?.settings()?
             };
             settings[deepx_infer::inference::configuration::DRAFT_LIMITS] =
                 serde_json::json!(draft_limits);
@@ -176,7 +182,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | record-projection-benchmark STORE | record-expert-load STORE | kernel-plan STORE | initialize-decoding STORE | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] (PROMPT | --stdin) | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
+            "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | record-projection-benchmark STORE | record-context-benchmark STORE DIRECTORY | record-expert-load STORE | kernel-plan STORE | initialize-decoding STORE | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] (PROMPT | --stdin) | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"
         ),
     }
 }

@@ -1,4 +1,4 @@
-from kernel_library import kernel_library
+from kernel_library import indexed_library, kernel_library, layout
 import argparse
 import ctypes
 from pathlib import Path
@@ -30,10 +30,10 @@ def verify_index(library):
     packed = torch.cat((codes[:, ::2] | (codes[:, 1::2] << 4), scales), dim=1)
     keys = values[(codes & 7).long()] * torch.where(codes < 8, 1., -1.)
     keys *= torch.exp2(scales.float() - 127).repeat_interleave(32, 1)
-    table = torch.zeros(258, dtype=torch.int64, device="cuda")
+    table = torch.zeros(layout.table_size, dtype=torch.int64, device="cuda")
     for source in (0, 3):
-        start = 130 + source * 32
-        table[start], table[start + 1] = packed.data_ptr(), packed[32768].data_ptr()
+        start = layout.index_offset + source * layout.segments
+        table[start], table[start + 1] = packed.data_ptr(), packed[layout.segment_rows].data_ptr()
     query = torch.randint(-3, 4, (32, 128), device="cuda").float()
     weights = torch.randint(-4, 5, (32,), device="cuda").float()
     expected = ((keys @ query.T).relu() @ weights).bfloat16().float()
@@ -42,7 +42,7 @@ def verify_index(library):
         for count in counts:
             length = count * ratio
             record = torch.tensor([table.data_ptr(), length - 1], dtype=torch.int64, device="cuda")
-            scores = torch.full((131072,), torch.nan, device="cuda")
+            scores = torch.full((layout.score_rows,), torch.nan, device="cuda")
             candidates = torch.full((2048,), -1, dtype=torch.int32, device="cuda")
             selected = torch.full((512,), -1, dtype=torch.int32, device="cuda")
             select(record, query, weights, scores, candidates, selected, 1, ratio, source, 1, length)
@@ -151,7 +151,7 @@ def main():
     baseline = parser.parse_args().float32_cache_baseline
     torch.manual_seed(257)
     torch.backends.cuda.matmul.allow_tf32 = False
-    library = ctypes.CDLL(str(kernel_library().resolve()))
+    library = indexed_library(kernel_library())
     cache = library.cache_attention_input
     cache.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 5
     append = library.append_projected_attention

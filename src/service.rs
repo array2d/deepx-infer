@@ -1,7 +1,7 @@
 use crate::inference::{
     Engine, Generation, Prompt,
     chat::Message,
-    configuration::{CacheBudget, Configuration},
+    configuration::{CacheBudget, CacheReservation, Configuration},
 };
 use anyhow::{Result, ensure};
 use serde::Deserialize;
@@ -11,13 +11,14 @@ use std::{
     io::{Read, Write},
     sync::{
         Arc,
-        mpsc::{self, Sender, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const CONNECTIONS: usize = crate::inference::configuration::BATCH_LIMIT + 2;
+const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,7 +57,7 @@ fn event(writer: &mut dyn Write, data: &str) -> Result<()> {
 }
 
 enum Reply {
-    Start,
+    Start(Sender<()>),
     Text(String),
     Finish(Generation),
     Error(u16, String),
@@ -64,9 +65,10 @@ enum Reply {
 
 struct Submission {
     session: Option<String>,
-    messages: Vec<Message>,
+    input: Vec<u32>,
     configuration: Configuration,
-    reply: SyncSender<Reply>,
+    reply: Sender<Reply>,
+    started: Instant,
 }
 
 enum Command {
@@ -74,7 +76,11 @@ enum Command {
     Generate(Box<Submission>),
 }
 
-fn serve_request(mut request: Request, commands: &Sender<Command>) -> Result<()> {
+fn serve_request(
+    mut request: Request,
+    commands: &Sender<Command>,
+    encode: &impl Fn(&[Message], &Configuration) -> Result<Vec<u32>>,
+) -> Result<()> {
     let configuration = || -> Result<Configuration> {
         let (sender, receiver) = mpsc::sync_channel(1);
         commands.send(Command::Configuration(sender))?;
@@ -133,12 +139,22 @@ fn serve_request(mut request: Request, commands: &Sender<Command>) -> Result<()>
         .speculative_tokens
         .unwrap_or(settings.speculative_tokens);
     settings.stream = body.stream.unwrap_or(settings.stream);
-    let (reply, events) = mpsc::sync_channel(64);
+    let started = Instant::now();
+    let input = match settings
+        .validate()
+        .and_then(|()| encode(&body.messages, &settings))
+    {
+        Ok(input) => input,
+        Err(error) => return respond(request, 400, json!({"error":{"message":error.to_string()}})),
+    };
+    drop(body.messages);
+    let (reply, events) = mpsc::channel();
     commands.send(Command::Generate(Box::new(Submission {
         session: body.session,
-        messages: body.messages,
+        input,
         configuration: settings,
         reply,
+        started,
     })))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let identifier = format!("chatcmpl-{}", now.as_nanos());
@@ -161,63 +177,142 @@ fn serve_request(mut request: Request, commands: &Sender<Command>) -> Result<()>
                 "decoding":generation.decoding,"prompt_tokens_details":{"cached_tokens":generation.cached,"key_value_cache":generation.key_value_cache}}}),
             )
         }
-        Reply::Start => {
+        Reply::Start(ready) => {
             let mut output = request.into_writer();
             write!(
                 output,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n"
             )?;
-            event(&mut output, &chunk(json!({"role":"assistant"}), None))?;
-            loop {
-                match events.recv()? {
-                    Reply::Text(text) => event(&mut output, &chunk(json!({"content":text}), None))?,
-                    Reply::Finish(generation) => {
-                        event(
-                            &mut output,
-                            &chunk(json!({}), Some(generation.finish_reason())),
-                        )?;
-                        event(&mut output, "[DONE]")?;
-                        output.write_all(b"0\r\n\r\n")?;
-                        return Ok(());
-                    }
-                    Reply::Error(_, message) => anyhow::bail!(message),
-                    Reply::Start => unreachable!(),
-                }
-            }
+            stream_reply(&mut output, events, ready, chunk)
         }
         Reply::Text(_) => unreachable!(),
     }
 }
 
-struct Pending {
-    submission: Submission,
-    input: Vec<u32>,
-    cache_bytes: usize,
-    started: Instant,
+fn stream_reply(
+    output: &mut dyn Write,
+    events: Receiver<Reply>,
+    ready: Sender<()>,
+    chunk: impl Fn(Value, Option<&str>) -> String,
+) -> Result<()> {
+    event(output, &chunk(json!({"role":"assistant"}), None))?;
+    let mut delivered = 0;
+    let _ = ready.send(());
+    loop {
+        match events.recv_timeout(Duration::from_secs(5)) {
+            Ok(Reply::Text(text)) => {
+                event(output, &chunk(json!({"content":text}), None))?;
+                delivered += text.len();
+                let _ = ready.send(());
+            }
+            Ok(Reply::Finish(generation)) => {
+                let mut tail = &generation.text[delivered..];
+                while !tail.is_empty() {
+                    let (piece, rest) = tail.split_at(tail.floor_char_boundary(STREAM_CHUNK_BYTES));
+                    event(output, &chunk(json!({"content":piece}), None))?;
+                    tail = rest;
+                }
+                event(output, &chunk(json!({}), Some(generation.finish_reason())))?;
+                break;
+            }
+            Ok(Reply::Error(status, message)) => {
+                event(
+                    output,
+                    &json!({"error":{"code":status,"message":message}}).to_string(),
+                )?;
+                break;
+            }
+            Ok(Reply::Start(_)) => unreachable!(),
+            Err(RecvTimeoutError::Timeout) => {
+                output.write_all(b"3\r\n:\n\n\r\n")?;
+                output.flush()?;
+            }
+            Err(RecvTimeoutError::Disconnected) => anyhow::bail!("inference worker stopped"),
+        }
+    }
+    event(output, "[DONE]")?;
+    output.write_all(b"0\r\n\r\n")?;
+    output.flush()?;
+    Ok(())
 }
 
-impl Pending {
-    fn prepare(engine: &Engine, submission: Submission, budget: &CacheBudget) -> Result<Self> {
-        let started = Instant::now();
-        let input = engine.chat_input(&submission.messages, &submission.configuration)?;
-        let capacity = engine.request_capacity(&input, &submission.configuration)?;
-        let cache_bytes = budget.reservation(capacity)?;
-        Ok(Self {
-            submission,
-            input,
-            cache_bytes,
-            started,
-        })
+struct Pending {
+    submission: Submission,
+    reservation: CacheReservation,
+    bypasses: usize,
+}
+
+fn next_request(
+    waiting: &mut VecDeque<Pending>,
+    active: usize,
+    mut fits: impl FnMut(CacheReservation) -> Result<bool>,
+) -> Result<Option<Pending>> {
+    let mut index = 0;
+    while let Some(pending) = waiting.get(index) {
+        let limit = pending.submission.configuration.maximum_requests;
+        if active < limit && fits(pending.reservation)? {
+            for skipped in waiting.iter_mut().take(index) {
+                skipped.bypasses += 1;
+            }
+            return Ok(waiting.remove(index));
+        }
+        if active == 0 {
+            let rejected = waiting.pop_front().unwrap();
+            let _ = rejected.submission.reply.send(Reply::Error(
+                503,
+                "insufficient device memory for request cache".into(),
+            ));
+            continue;
+        }
+        if pending.bypasses >= limit {
+            break;
+        }
+        index += 1;
+    }
+    Ok(None)
+}
+
+struct Progress {
+    flushed: Receiver<()>,
+    ready: bool,
+    sent: usize,
+}
+
+impl Progress {
+    fn open(reply: &Sender<Reply>) -> Self {
+        let (ready, flushed) = mpsc::channel();
+        let _ = reply.send(Reply::Start(ready));
+        Self {
+            flushed,
+            ready: false,
+            sent: 0,
+        }
+    }
+
+    fn advance(&mut self, reply: &Sender<Reply>, text: &str) -> bool {
+        match self.flushed.try_recv() {
+            Ok(()) => self.ready = true,
+            Err(TryRecvError::Disconnected) => return false,
+            Err(TryRecvError::Empty) => (),
+        }
+        if self.ready && self.sent < text.len() {
+            let end = text.floor_char_boundary(self.sent + STREAM_CHUNK_BYTES);
+            let piece = text[self.sent..end].to_owned();
+            self.sent = end;
+            self.ready = false;
+            return reply.send(Reply::Text(piece)).is_ok();
+        }
+        true
     }
 }
 
 struct Client {
-    cache_bytes: usize,
+    reservation: CacheReservation,
     name: String,
     temporary: bool,
-    streaming: bool,
-    sent: usize,
-    reply: SyncSender<Reply>,
+    progress: Option<Progress>,
+    reply: Sender<Reply>,
+    failure: Option<anyhow::Error>,
 }
 
 fn admit(
@@ -229,9 +324,10 @@ fn admit(
 ) {
     let Submission {
         session,
+        input,
         configuration,
         reply,
-        ..
+        started,
     } = pending.submission;
     let busy = |name: &str| clients.iter().any(|client| client.name == name);
     let temporary = session.is_none() && busy(&configuration.default_session);
@@ -244,46 +340,82 @@ fn admit(
         session.unwrap_or_else(|| configuration.default_session.clone())
     };
     if busy(&name) {
-        let _ = reply.try_send(Reply::Error(409, "session already active".into()));
+        let _ = reply.send(Reply::Error(409, "session already active".into()));
         return;
     }
     let streaming = configuration.stream;
-    match engine.prepare_tokens(&name, &pending.input, configuration, pending.started) {
+    match engine.prepare_tokens(&name, &input, configuration, started) {
         Ok(prompt) => {
-            if streaming {
-                let _ = reply.try_send(Reply::Start);
-            }
+            let progress = streaming.then(|| Progress::open(&reply));
             prompts.push(prompt);
             clients.push(Client {
-                cache_bytes: pending.cache_bytes,
+                reservation: pending.reservation,
                 name,
                 temporary,
-                streaming,
-                sent: 0,
+                progress,
                 reply,
+                failure: None,
             });
         }
         Err(error) => {
             let status = if error.is::<std::fs::TryLockError>() {
                 409
             } else {
+                if let Err(failure) = engine.release_uncommitted(&name) {
+                    eprintln!("release session {name}: {failure:#}");
+                }
                 400
             };
-            let _ = reply.try_send(Reply::Error(status, error.to_string()));
+            let _ = reply.send(Reply::Error(status, error.to_string()));
+        }
+    }
+}
+
+fn enqueue(
+    engine: &Engine,
+    budget: &CacheBudget,
+    waiting: &mut VecDeque<Pending>,
+    clients: &[Client],
+    submission: Submission,
+) {
+    if let Some(name) = &submission.session
+        && (clients.iter().any(|client| &client.name == name)
+            || waiting
+                .iter()
+                .any(|entry| entry.submission.session.as_ref() == Some(name)))
+    {
+        let _ = submission
+            .reply
+            .send(Reply::Error(409, "session already active".into()));
+        return;
+    }
+    match engine
+        .request_capacity(&submission.input, &submission.configuration)
+        .and_then(|capacity| budget.reservation(capacity))
+    {
+        Ok(reservation) => waiting.push_back(Pending {
+            submission,
+            reservation,
+            bypasses: 0,
+        }),
+        Err(error) => {
+            let _ = submission.reply.send(Reply::Error(400, error.to_string()));
         }
     }
 }
 
 pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
     let cache_budget = engine.cache_budget()?;
+    let encoder = Arc::new(engine.chat_encoder());
     let server = Arc::new(Server::http(("127.0.0.1", port)).map_err(anyhow::Error::from_boxed)?);
     let (sender, commands) = mpsc::channel();
     for _ in 0..CONNECTIONS {
         let server = server.clone();
         let sender = sender.clone();
+        let encoder = encoder.clone();
         std::thread::spawn(move || {
             for request in server.incoming_requests() {
-                if let Err(error) = serve_request(request, &sender) {
+                if let Err(error) = serve_request(request, &sender, &*encoder) {
                     eprintln!("{error:#}");
                 }
             }
@@ -294,7 +426,7 @@ pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
     let mut clients: Vec<Client> = Vec::new();
     let mut prompts: Vec<Prompt> = Vec::new();
     let mut waiting = VecDeque::new();
-    let mut waiting_for_memory = false;
+    let mut admission_changed = false;
     loop {
         let first = if prompts.is_empty() && waiting.is_empty() {
             Some(commands.recv()?)
@@ -308,84 +440,207 @@ pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
         {
             match command {
                 Command::Configuration(reply) => {
-                    let _ = reply.try_send(engine.configuration()?);
+                    let _ = reply.send(engine.configuration()?);
                 }
                 Command::Generate(submission) => {
-                    let reply = submission.reply.clone();
-                    match Pending::prepare(&engine, *submission, &cache_budget) {
-                        Ok(pending) => waiting.push_back(pending),
-                        Err(error) => {
-                            let _ = reply.try_send(Reply::Error(400, error.to_string()));
-                        }
-                    }
+                    enqueue(&engine, &cache_budget, &mut waiting, &clients, *submission);
+                    admission_changed = true;
                 }
             }
         }
-        while !waiting_for_memory
-            && waiting.front().is_some_and(|pending| {
-                prompts.len() < pending.submission.configuration.maximum_requests
-                    && cache_budget.can_admit(
-                        clients.iter().map(|client| client.cache_bytes),
-                        pending.cache_bytes,
-                    )
-            })
+        while admission_changed
             && prompts
                 .iter()
                 .all(|prompt| prompts.len() < prompt.maximum_requests())
         {
-            let pending = waiting.pop_front().unwrap();
-            if !cache_budget.can_allocate(
-                prompts.iter().map(|prompt| &prompt.session),
-                pending.cache_bytes,
-            )? {
-                if clients.is_empty() {
-                    let _ = pending.submission.reply.try_send(Reply::Error(
-                        503,
-                        "insufficient device memory for request cache".into(),
-                    ));
-                } else {
-                    waiting.push_front(pending);
-                    waiting_for_memory = true;
-                }
-                continue;
-            }
+            let Some(pending) =
+                next_request(&mut waiting, prompts.len(), |request| {
+                    Ok(cache_budget
+                        .can_admit(clients.iter().map(|client| client.reservation), request)
+                        && cache_budget
+                            .can_allocate(prompts.iter().map(|prompt| &prompt.session), request)?)
+                })?
+            else {
+                break;
+            };
             admit(&mut engine, nonce, pending, &mut clients, &mut prompts);
         }
+        admission_changed = false;
         if prompts.is_empty() {
             continue;
         }
-        let result = engine.step(&mut prompts);
+        let result = engine.step_with_rejections(&mut prompts, |index, error| {
+            clients[index].failure = Some(error);
+            Ok(())
+        });
         for index in (0..prompts.len()).rev() {
             let client = &mut clients[index];
             let prompt = &prompts[index];
-            let mut disconnected = false;
-            if result.is_ok() && client.streaming && client.sent < prompt.text.len() {
-                disconnected = client
-                    .reply
-                    .try_send(Reply::Text(prompt.text[client.sent..].into()))
-                    .is_err();
-                client.sent = prompt.text.len();
-            }
-            if result.is_ok() && !disconnected && !prompt.done() {
+            let error = result.as_ref().err().or(client.failure.as_ref());
+            let disconnected = error.is_none()
+                && client
+                    .progress
+                    .as_mut()
+                    .is_some_and(|progress| !progress.advance(&client.reply, &prompt.text));
+            if error.is_none() && !disconnected && !prompt.done() {
                 continue;
             }
-            let client = clients.swap_remove(index);
-            waiting_for_memory = false;
-            let reply = {
+            let mut reply = {
                 let prompt = prompts.swap_remove(index);
-                match &result {
-                    Err(error) => Reply::Error(500, error.to_string()),
-                    Ok(()) if disconnected => Reply::Error(499, "stream closed".into()),
-                    Ok(()) => match engine.finish(prompt, client.temporary) {
+                match error {
+                    Some(error) => Reply::Error(500, error.to_string()),
+                    None if disconnected => Reply::Error(499, "stream closed".into()),
+                    None => match engine.finish(prompt, client.temporary) {
                         Ok(generation) => Reply::Finish(generation),
                         Err(error) => Reply::Error(500, error.to_string()),
                     },
                 }
             };
-            let _ = client.reply.try_send(reply);
-            if client.temporary {
-                engine.release(&client.name)?;
+            let client = clients.swap_remove(index);
+            admission_changed = true;
+            let cleanup = if matches!(reply, Reply::Error(..)) {
+                engine.release_uncommitted(&client.name)
+            } else if client.temporary {
+                engine.release(&client.name)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = cleanup {
+                eprintln!("release session {}: {error:#}", client.name);
+                if matches!(reply, Reply::Finish(_)) {
+                    reply = Reply::Error(500, error.to_string());
+                }
             }
+            let _ = client.reply.send(reply);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(bytes: usize) -> (Pending, Receiver<Reply>) {
+        let (reply, events) = mpsc::channel();
+        let mut reservation = CacheReservation::default();
+        reservation[0] = bytes;
+        (
+            Pending {
+                submission: Submission {
+                    session: None,
+                    input: vec![1],
+                    configuration: Configuration {
+                        maximum_requests: 2,
+                        ..Configuration::default()
+                    },
+                    reply,
+                    started: Instant::now(),
+                },
+                reservation,
+                bypasses: 0,
+            },
+            events,
+        )
+    }
+
+    #[test]
+    fn blocked_request_yields_one_batch_then_gets_priority() -> Result<()> {
+        let mut queue: VecDeque<_> = [4, 1, 1, 1].map(|bytes| pending(bytes).0).into();
+        let fits = |reservation: CacheReservation| Ok(reservation[0] <= 3);
+        for _ in 0..2 {
+            assert_eq!(
+                next_request(&mut queue, 1, fits)?.unwrap().reservation[0],
+                1
+            );
+        }
+        assert!(next_request(&mut queue, 1, fits)?.is_none());
+        assert_eq!(
+            next_request(&mut queue, 0, |_| Ok(true))?
+                .unwrap()
+                .reservation[0],
+            4
+        );
+        assert_eq!(queue.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_idle_device_rejects_only_the_oversized_request() -> Result<()> {
+        let (large, events) = pending(4);
+        let mut queue = VecDeque::from([large, pending(1).0]);
+        let accepted = next_request(&mut queue, 0, |reservation| Ok(reservation[0] < 4))?;
+        assert_eq!(accepted.unwrap().reservation[0], 1);
+        assert!(matches!(events.try_recv()?, Reply::Error(503, _)));
+        assert!(queue.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_stream_keeps_one_chunk_and_delivers_the_complete_tail() -> Result<()> {
+        let (reply, events) = mpsc::channel();
+        let mut progress = Progress::open(&reply);
+        let Reply::Start(ready) = events.recv()? else {
+            unreachable!()
+        };
+        let text = "月".repeat(384 * 1024);
+        ready.send(())?;
+        for end in (3..=text.len()).step_by(3) {
+            assert!(progress.advance(&reply, &text[..end]));
+        }
+        assert_eq!(progress.sent, 3);
+        drop(progress);
+        reply.send(Reply::Finish(Generation {
+            tokens: Vec::new(),
+            text: text.clone(),
+            prompt_tokens: 1,
+            cached: 0,
+            stopped: false,
+            decoding: Default::default(),
+            key_value_cache: Default::default(),
+            first_token_seconds: 0.,
+            decode_tokens_per_second: None,
+        }))?;
+        let mut output = Vec::new();
+        stream_reply(&mut output, events, ready, |delta, finish| {
+            json!({"delta":delta,"finish":finish}).to_string()
+        })?;
+        let response = String::from_utf8(output)?;
+        let mut frames = response
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "));
+        let mut received = String::new();
+        let mut terminal = 0;
+        for frame in frames.by_ref().take_while(|frame| *frame != "[DONE]") {
+            let event: Value = serde_json::from_str(frame)?;
+            if let Some(piece) = event["delta"]["content"].as_str() {
+                assert!(piece.len() <= STREAM_CHUNK_BYTES);
+                received.push_str(piece);
+            }
+            terminal += usize::from(event["finish"] == "length");
+        }
+        assert_eq!(received, text);
+        assert_eq!(terminal, 1);
+        assert!(response.ends_with("data: [DONE]\n\n\r\n0\r\n\r\n"));
+        assert!(frames.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_during_prefill_and_stream_errors_are_explicit() -> Result<()> {
+        let (reply, events) = mpsc::channel();
+        let mut progress = Progress::open(&reply);
+        let Reply::Start(ready) = events.recv()? else {
+            unreachable!()
+        };
+        drop(ready);
+        assert!(!progress.advance(&reply, ""));
+        let (ready, _) = mpsc::channel();
+        reply.send(Reply::Error(500, "device failed".into()))?;
+        let mut output = Vec::new();
+        stream_reply(&mut output, events, ready, |_, _| String::new())?;
+        let response = String::from_utf8(output)?;
+        assert!(response.contains(r#"data: {"error":{"code":500,"message":"device failed"}}"#));
+        assert!(response.contains("data: [DONE]"));
+        Ok(())
     }
 }

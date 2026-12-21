@@ -37,9 +37,10 @@ fn verify(store: &mut Store, device: i32) -> Result<()> {
     )?;
     let mut table = DeviceBuffer::<u8>::new(extent * index::KEY_BYTES * 4)?;
     table.upload(0, &vec![0; table.size])?;
-    let mut addresses = DeviceBuffer::<u64>::mapped(258)?;
-    for source in 0..4 {
-        addresses.host_mut(258)?[130 + source * 32] = table
+    let mut addresses = DeviceBuffer::<u64>::mapped(index::TABLE_SIZE)?;
+    let slots = addresses.host_mut(index::TABLE_SIZE)?;
+    for source in 0..SOURCES.len() {
+        slots[index::INDEX_OFFSET + source * index::SEGMENTS] = table
             .address
             .wrapping_add(source * extent * index::KEY_BYTES)
             as u64;
@@ -62,11 +63,11 @@ fn verify(store: &mut Store, device: i32) -> Result<()> {
             extent,
             source: source as i32,
         };
-        let graph = Graph::define(|_| {
+        let graph = Graph::define(|recording| {
             if SOURCES.contains(&layer) {
                 indexer.key(&inputs, &compressed)?;
             }
-            indexer.query(&inputs, &hidden, &latent)
+            indexer.query(recording, &[device], &inputs, &hidden, &latent)
         })?;
         let scales = store
             .weight_page(&format!("deepseek/{root}/wq_b/scale"), 0)?

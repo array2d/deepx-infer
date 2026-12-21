@@ -85,6 +85,17 @@ pub fn select(device: i32) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn on_device<T>(device: i32, run: impl FnOnce() -> Result<T>) -> Result<T> {
+    let previous = current_device()?;
+    if previous == device {
+        return run();
+    }
+    select(device)?;
+    let result = run();
+    select(previous)?;
+    result
+}
+
 pub(crate) fn device_count() -> Result<usize> {
     let mut count = 0;
     check(unsafe { cudaGetDeviceCount(&mut count) })?;

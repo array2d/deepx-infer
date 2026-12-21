@@ -1,8 +1,5 @@
 use proc_macro2::{TokenStream, TokenTree};
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-};
+use std::{env, fs, path::PathBuf, process::Command};
 use syn::{
     Ident,
     visit::{self, Visit},
@@ -115,6 +112,17 @@ impl<'tree> Visit<'tree> for Transfers {
 }
 
 fn main() {
+    let layout = "rwkernel/common/layout.py";
+    println!("cargo:rerun-if-changed={layout}");
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("indexed_layout.rs");
+    assert!(
+        Command::new("python3")
+            .arg(layout)
+            .stdout(fs::File::create(output).unwrap())
+            .status()
+            .unwrap()
+            .success()
+    );
     println!("cargo:rerun-if-changed=src");
     for entry in ["src/lib.rs", "src/main.rs"] {
         Transfers::inspect(entry.into(), "src".into());

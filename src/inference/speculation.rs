@@ -1,3 +1,4 @@
+pub(super) mod calibration;
 #[cfg(test)]
 mod verification;
 use super::{Prompt, configuration::PROPOSAL_LIMIT};
@@ -185,6 +186,7 @@ fn model_draft_depth(available: usize, limits: impl Iterator<Item = usize> + Clo
 pub(super) fn schedule<'a>(
     prompts: &'a mut [Prompt],
     draft_limits: &[u8; super::configuration::BATCH_LIMIT],
+    calibration: &calibration::Calibration,
     propose: impl FnOnce(&mut [DraftRequest<'_>]) -> Result<()>,
 ) -> Result<Vec<TokenBlock<'a>>> {
     let batch = prompts.len();
@@ -203,6 +205,10 @@ pub(super) fn schedule<'a>(
     super::distribute(rows, budget);
     let available = budget - rows.iter().sum::<usize>();
     let draft_limit = available.min(usize::from(draft_limits[batch - 1]));
+    let calibrated = calibration.active()
+        && prompts
+            .iter()
+            .all(|prompt| prompt.first_sample.is_some() && prompt.configuration.greedy());
     let mut outputs = [(0, [1.; PROPOSAL_LIMIT]); super::configuration::BATCH_LIMIT];
     let mut requests = Vec::new();
     for ((prompt, &count), (proposed, conditional)) in
@@ -211,7 +217,11 @@ pub(super) fn schedule<'a>(
         let allowance = if prompt.session.position() + 1 == prompt.history.len() {
             let remaining = prompt.configuration.maximum_new_tokens
                 - (prompt.history.len() - prompt.prompt_tokens);
-            remaining.min(1 + draft_limit.min(prompt.configuration.speculative_tokens))
+            let mut limit = draft_limit.min(prompt.configuration.speculative_tokens);
+            if calibrated {
+                limit = calibration.limit(batch, budget, prompt.session.position(), limit);
+            }
+            remaining.min(1 + limit)
         } else {
             count
         };

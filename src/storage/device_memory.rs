@@ -35,7 +35,7 @@ unsafe extern "C" {
 pub(super) struct DeviceAllocation {
     handle: NonNull<Mapping>,
     device: i32,
-    readers: OnceCell<Vec<i32>>,
+    access: OnceCell<(Vec<i32>, i32)>,
 }
 
 pub struct DeviceMapping(Rc<DeviceAllocation>);
@@ -47,7 +47,7 @@ impl DeviceMapping {
         Self(Rc::new(DeviceAllocation {
             handle: NonNull::new(mapping).unwrap(),
             device,
-            readers: OnceCell::new(),
+            access: OnceCell::new(),
         }))
     }
 
@@ -86,10 +86,15 @@ impl DeviceMapping {
     }
 
     pub(crate) fn share(&self, peers: &[i32]) -> Result<()> {
+        self.grant_access(peers, -1)
+    }
+
+    pub(super) fn grant_access(&self, peers: &[i32], writer: i32) -> Result<()> {
         if peers.is_empty() {
             return Ok(());
         }
-        if let Some(readers) = self.0.readers.get() {
+        if let Some((readers, active_writer)) = self.0.access.get() {
+            assert_eq!(*active_writer, writer);
             assert_eq!(readers, peers);
             return Ok(());
         }
@@ -101,13 +106,14 @@ impl DeviceMapping {
                 self.bytes(),
                 peers.as_ptr(),
                 peers.len().try_into()?,
+                writer,
             )
         };
         ensure!(
             status == 0,
             "map device memory on {peers:?} returned {status}"
         );
-        self.0.readers.set(peers.to_vec()).unwrap();
+        self.0.access.set((peers.to_vec(), writer)).unwrap();
         Ok(())
     }
 

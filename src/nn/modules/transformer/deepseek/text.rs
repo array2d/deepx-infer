@@ -98,7 +98,7 @@ impl Decoder {
 
     pub(crate) fn with_context(store: &mut Store, context: usize) -> Result<Self> {
         ensure!(
-            context <= super::indexer::CONTEXT,
+            context <= super::index::CONTEXT_TOKENS,
             "DeepSeek context exceeds the indexed attention limit"
         );
         let indexed = context > CONTEXT;
@@ -274,7 +274,7 @@ impl TransformerDecoder for Decoder {
             vocabulary: VOCABULARY,
             stops: vec![1],
             layout: if self.attention.indexer.is_some() {
-                Layout::DEEPSEEK_INDEXED
+                Layout::indexed_on(&self.attention.parallel.devices)
             } else {
                 Layout {
                     layers: LAYERS + SOURCES.len(),

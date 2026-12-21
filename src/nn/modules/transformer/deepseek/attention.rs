@@ -76,7 +76,7 @@ pub(super) struct Attention {
     pub(super) context: usize,
     pub(super) extent: usize,
     prepared_positions: usize,
-    parallel: ParallelAttention,
+    pub(super) parallel: ParallelAttention,
     sink: DeviceBuffer,
     records: DeviceBuffer<u64>,
     query_gain: DeviceBuffer,
@@ -284,7 +284,13 @@ impl Attention {
             && self.extent / ratio as usize > index::SELECTED_ROWS
             && index::LAYERS.contains(&layer)
         {
-            indexer.query(&inputs, &work.output, latent)?;
+            indexer.query(
+                recording,
+                &self.parallel.devices,
+                &inputs,
+                &work.output,
+                latent,
+            )?;
         }
         {
             measure!("cache_batch");

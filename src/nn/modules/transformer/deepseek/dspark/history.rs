@@ -141,6 +141,7 @@ impl DSpark {
 #[ignore = "requires the isolated DSpark fixture from tests/deepseek_dspark.py"]
 fn synthetic_checkpoint() -> Result<()> {
     use super::super::attention::rotations;
+    use super::super::index::{CONTEXT_TOKENS, ROTATION_ROWS};
     use super::super::projection::Matrix;
     use super::{BLOCK, Batch, DraftRequest, Graph, Plan, Store, VOCABULARY};
     use crate::storage::cuda_memory::download_bytes;
@@ -150,7 +151,7 @@ fn synthetic_checkpoint() -> Result<()> {
     let cache = &mut history.pages.pages[0];
     cache.upload_bytes(0, &vec![0; cache.bytes()])?;
     let base = cache.address() as u64;
-    let mut angles = DeviceBuffer::new((1048576 + BLOCK) * 64)?;
+    let mut angles = DeviceBuffer::new(ROTATION_ROWS * 64)?;
     angles.upload(0, &rotations(0, false))?;
     let mut hidden = DeviceBuffer::new(4 * WIDTH)?;
     hidden.upload(0, &vec![1.; 4 * WIDTH])?;
@@ -194,7 +195,19 @@ fn synthetic_checkpoint() -> Result<()> {
         cache.upload_bytes(0, &vec![0; cache.bytes()])?;
         histories.push(history);
     }
-    let positions = [1usize, 127, 128, 129, 134, 130, 255, 256, 257, 1048575];
+    let positions = [
+        1usize,
+        127,
+        128,
+        129,
+        134,
+        130,
+        255,
+        256,
+        257,
+        (1 << 20) - 1,
+        CONTEXT_TOKENS - 1,
+    ];
     for start in positions {
         let values: [_; BLOCK] = std::array::from_fn(|offset| rotations(start + offset, false));
         angles.upload(start * 64, values.as_flattened())?;
