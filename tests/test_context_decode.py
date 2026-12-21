@@ -63,7 +63,7 @@ class ContextDecode(TestCase):
         environment = dict(DEEPX_INFER_BENCHMARK_STORE="model", DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS="393216",
                            DEEPX_INFER_BENCHMARK_PREFIX="independent", DEEPX_INFER_PROJECTION_STORE="",
                            DEEPX_INFER_BENCHMARK_SCHEDULE="1", DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION="stale",
-                           DEEPX_INFER_BENCHMARK_PREFILL_ROWS="128")
+                           DEEPX_INFER_BENCHMARK_PREFILL_ROWS="32")
         with TemporaryDirectory() as directory, patch.dict(os.environ, environment), redirect_stdout(StringIO()) as events, \
                 patch("context_decode.subprocess.run") as command, \
                 patch("context_decode.measurements", return_value={(1, 0): 100}):
@@ -77,7 +77,7 @@ class ContextDecode(TestCase):
         for stage in stages:
             self.assertEqual(stage["DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS"], "16")
             self.assertEqual(stage["DEEPX_INFER_BENCHMARK_PREFIX"], "shared")
-            self.assertEqual(stage["DEEPX_INFER_BENCHMARK_PREFILL_ROWS"], "32")
+            self.assertEqual(stage["DEEPX_INFER_BENCHMARK_PREFILL_ROWS"], "128")
             self.assertNotIn("DEEPX_INFER_BENCHMARK_SCHEDULE", stage)
             self.assertNotIn("DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION", stage)
 
@@ -98,13 +98,13 @@ class ContextDecode(TestCase):
             plan = Path(directory) / "heads.txt"
             plan.write_text(",".join(map(str, groups)))
             logs = Path(directory) / "logs"
-            self.assertTrue(run(logs, b"calibration", [1], [0], head_plan=plan, prefill_rows=128))
+            self.assertTrue(run(logs, b"calibration", [1], [0], head_plan=plan, prefill_rows=64))
             for length, configure, measure in zip(lengths, command.call_args_list[::2], command.call_args_list[1::2], strict=True):
                 private = str(logs / f"{length}.log")
                 self.assertEqual(configure.args[0][1:], ["configure", private,
                                  "/inference/device/attention/history/heads_per_block_by_batch", plan.read_text()])
                 self.assertEqual(measure.kwargs["env"]["DEEPX_INFER_PROJECTION_STORE"], private)
-                self.assertEqual(measure.kwargs["env"]["DEEPX_INFER_BENCHMARK_PREFILL_ROWS"], "128")
+                self.assertEqual(measure.kwargs["env"]["DEEPX_INFER_BENCHMARK_PREFILL_ROWS"], "64")
             groups[0] = 8
             with self.assertRaises(AssertionError):
                 run(Path(directory) / "drift", b"calibration", [1], [0], head_plan=plan)

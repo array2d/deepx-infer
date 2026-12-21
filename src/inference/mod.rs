@@ -135,18 +135,27 @@ fn distribute(
     prefill_rows: usize,
 ) {
     assert!(budget >= rows.len());
-    let mut available = prefill_rows.min(budget - decoding.count_ones() as usize);
-    if rows.iter().sum::<usize>() <= available + decoding.count_ones() as usize {
+    let decode_count = decoding.count_ones() as usize;
+    let available = prefill_rows.min(budget - decode_count);
+    if rows.iter().sum::<usize>() <= available + decode_count {
         return;
     }
-    let mut indices: [usize; configuration::BATCH_LIMIT] = std::array::from_fn(|index| index);
-    let order = &mut indices[..rows.len()];
+    let mut indices = [0; configuration::BATCH_LIMIT];
+    let order = &mut indices[..rows.len() - decode_count];
+    let share = available / order.len();
+    let mut spare = available;
+    for (slot, index) in order
+        .iter_mut()
+        .zip((0..rows.len()).filter(|index| decoding & (1 << index) == 0))
+    {
+        *slot = index;
+        spare -= rows[index].min(share);
+    }
     order.sort_unstable_by_key(|&index| (arrivals[index], index));
     for &index in order.iter() {
-        if decoding & (1 << index) == 0 {
-            rows[index] = rows[index].min(available);
-            available -= rows[index];
-        }
+        let extra = rows[index].saturating_sub(share).min(spare);
+        rows[index] = rows[index].min(share) + extra;
+        spare -= extra;
     }
 }
 
@@ -579,6 +588,7 @@ mod tests {
         );
         configuration.maximum_requests = batch;
         configuration.maximum_batch_tokens = batch;
+        configuration.decode_rows = budget;
         configuration.prefill_chunk = 1;
         configuration.maximum_new_tokens = 16;
         configuration.speculative_tokens = width;
@@ -730,17 +740,26 @@ mod tests {
     fn mixed_batches_reserve_decode_and_share_prefill_capacity() {
         let start = Instant::now();
         let arrivals = [start; 32];
-        for chunk in [1, 4, 8, 16, 32] {
-            let mut rows = [chunk; 32];
-            distribute(&mut rows, &arrivals, 0, 64, 32);
-            assert_eq!(&rows[..32 / chunk], vec![chunk; 32 / chunk]);
-            assert!(rows[32 / chunk..].iter().all(|&count| count == 0));
+        let configuration = crate::modelloader::deepseek_defaults();
+        for (batch, expected) in [(1, 128), (8, 16), (32, 4)] {
+            let mut rows = vec![configuration.prefill_chunk; batch];
+            distribute(
+                &mut rows,
+                &arrivals,
+                0,
+                configuration.maximum_batch_tokens,
+                configuration.prefill_rows,
+            );
+            assert_eq!(rows, vec![expected; batch]);
         }
-        let mut rows = [8, 1, 8, 1];
+        let mut rows = [128, 1, 128, 1, 2];
         let mut order = arrivals;
         order[0] += std::time::Duration::from_secs(1);
-        distribute(&mut rows, &order, 0b1010, 8, 32);
-        assert_eq!(rows, [0, 1, 6, 1]);
+        distribute(&mut rows, &order, 0b1010, 128, 128);
+        assert_eq!(rows, [42, 1, 82, 1, 2]);
+        let mut rows = [8, 1, 8, 1];
+        distribute(&mut rows, &order, 0b1010, 8, 1);
+        assert_eq!(rows, [0, 1, 1, 1]);
         for count in 1..=configuration::BATCH_LIMIT {
             for budget in count..=count * 32 {
                 let mut requests = [1; 32];

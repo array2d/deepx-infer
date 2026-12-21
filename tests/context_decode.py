@@ -14,6 +14,7 @@ from deepseek_batch_throughput import binary
 from kernel_library import layout
 
 
+default_prefill_rows = 128
 lengths = (100, 1_000, 10_000)
 long_lengths = lengths + (100_000, 1_000_000)
 
@@ -33,7 +34,7 @@ def output_limit(value):
     return output
 
 
-def measurements(log, length, batches, widths, output_tokens=16, prefix="shared", evidence=None, prefill_rows=32):
+def measurements(log, length, batches, widths, output_tokens=16, prefix="shared", evidence=None, prefill_rows=default_prefill_rows):
     rows = []
     profiles = []
     passed = 0
@@ -197,7 +198,7 @@ def scheduling_results(log, stage, scheduling, calibration):
 
 
 def run(directory, calibration, batches, widths, output_tokens=16, prefix="shared",
-        scheduling=False, draft_calibration=None, head_plan=None, prefill_rows=32, input_lengths=lengths):
+        scheduling=False, draft_calibration=None, head_plan=None, prefill_rows=default_prefill_rows, input_lengths=lengths):
     output_limit(output_tokens)
     assert prefix in ("shared", "independent")
     assert not scheduling or 32 in batches
@@ -271,7 +272,7 @@ if __name__ == "__main__":
     parser.add_argument("--scheduling", action="store_true")
     parser.add_argument("--draft-calibration", type=Path)
     parser.add_argument("--head-plan", type=Path)
-    parser.add_argument("--prefill-rows", choices=(32, 64, 128), default=32, type=int)
+    parser.add_argument("--prefill-rows", choices=(32, 64, 128), default=default_prefill_rows, type=int)
     arguments = parser.parse_args()
     if not run(arguments.directory, histogram(arguments.calibration) if arguments.calibration else None,
                arguments.batches, arguments.draft_widths, arguments.output_tokens, arguments.prefix,

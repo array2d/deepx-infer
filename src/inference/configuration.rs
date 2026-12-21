@@ -607,6 +607,10 @@ mod tests {
         let context = configuration.maximum_context_tokens;
         assert_eq!(context, 1_048_576);
         assert_eq!(configuration.maximum_new_tokens, 65_536);
+        assert_eq!(configuration.maximum_batch_tokens, PAGE_ROWS);
+        assert_eq!(configuration.prefill_chunk, PAGE_ROWS);
+        assert_eq!(configuration.prefill_rows, PAGE_ROWS);
+        assert_eq!(configuration.decode_rows, 32);
         assert_eq!(reader.flash_benchmark(context)?.maximum_new_tokens, 65_536);
         reader.set("/inference/chat/reasoning_effort", "50")?;
         assert_eq!(reader.flash_benchmark(context)?.reasoning_effort, 50);

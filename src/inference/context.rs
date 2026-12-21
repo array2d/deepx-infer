@@ -182,7 +182,9 @@ fn stage(
     configuration.matching_tokens = engine.plan.context;
     configuration.maximum_new_tokens = output;
     let prefill_rows = std::env::var("DEEPX_INFER_BENCHMARK_PREFILL_ROWS")
-        .map_or(Ok(32), |value| value.parse::<usize>())?;
+        .map_or(Ok(configuration.prefill_rows), |value| {
+            value.parse::<usize>()
+        })?;
     ensure!(
         matches!(prefill_rows, 32 | 64 | 128),
         "invalid prefill rows"

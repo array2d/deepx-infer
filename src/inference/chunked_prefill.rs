@@ -4,7 +4,7 @@ mod batch;
 
 fn prepare(engine: &mut Engine, name: &str, length: usize, chunk: usize) -> Result<Prompt> {
     let mut configuration = engine.benchmark_configuration()?;
-    configuration.maximum_requests = 2;
+    configuration.maximum_requests = 3;
     configuration.maximum_batch_tokens = chunk.max(32);
     configuration.prefill_rows = configuration.maximum_batch_tokens;
     configuration.prefill_chunk = chunk;
@@ -94,20 +94,26 @@ fn measure(
     Ok(matches)
 }
 
-fn mixed(engine: &mut Engine, names: &[String; 2], references: &[Vec<u32>; 2]) -> Result<()> {
-    let mut decoder = prepare(engine, &names[1], 496, 32)?;
+fn mixed(engine: &mut Engine, names: &[String; 3], references: &[Vec<u32>; 2]) -> Result<()> {
+    let mut decoder = prepare(engine, &names[2], 496, 128)?;
     prefill(engine, &mut decoder)?;
-    let mut prompts = [prepare(engine, &names[0], 129, 32)?, decoder];
-    for (index, position) in [31, 62, 93, 124, 129].into_iter().enumerate() {
-        ensure!(!prompts[1].done(), "early stop during mixed batch");
+    let mut prompts = [
+        prepare(engine, &names[0], 129, 128)?,
+        prepare(engine, &names[1], 129, 128)?,
+        decoder,
+    ];
+    for expected in [[64, 63, 497], [128, 126, 498], [129, 129, 499]] {
         engine.step(&mut prompts)?;
-        ensure!(
-            prompts[0].session.position() == position
-                && prompts[1].session.position() == 497 + index,
-            "mixed batch dropped a token at step {index}"
+        assert_eq!(
+            prompts.each_ref().map(|prompt| prompt.session.position()),
+            expected
         );
     }
-    for (prompt, reference) in prompts.into_iter().zip(references) {
+    for (prompt, reference) in
+        prompts
+            .into_iter()
+            .zip([&references[0], &references[0], &references[1]])
+    {
         let generation = engine.generate(prompt, |_| Ok(()))?;
         ensure!(
             generation.tokens == *reference,
@@ -124,7 +130,11 @@ fn mixed(engine: &mut Engine, names: &[String; 2], references: &[Vec<u32>; 2]) -
 fn throughput() -> Result<()> {
     let mut engine = Engine::load(Store::benchmark()?)?;
     let run = rand::random::<u64>();
-    let names = [format!("prefill-{run}"), format!("decode-{run}")];
+    let names = [
+        format!("prefill-{run}"),
+        format!("second-{run}"),
+        format!("decode-{run}"),
+    ];
     let mut references = [Vec::new(), Vec::new()];
     let mut mismatches = 0;
     for (length, reference) in [129usize, 496].into_iter().zip(&mut references) {

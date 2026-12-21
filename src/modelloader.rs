@@ -2,7 +2,7 @@ use crate::{
     catalog::{Catalog, map},
     inference::configuration::Configuration,
     nn::modules::transformer::{Architecture, deepseek, dense_qwen, qwen4},
-    storage::Store,
+    storage::{Store, session::PAGE_ROWS},
     weight::{Source, gguf, safe_tensors},
 };
 use anyhow::Result;
@@ -22,7 +22,10 @@ pub(crate) fn deepseek_defaults() -> Configuration {
         top_p: 1.0,
         reasoning_effort: HIGH_EFFORT,
         maximum_new_tokens: 65_536,
-        prefill_chunk: 1,
+        maximum_batch_tokens: PAGE_ROWS,
+        prefill_rows: PAGE_ROWS,
+        prefill_chunk: PAGE_ROWS,
+        decode_rows: 32,
         model_name: "DeepSeek-V4.1-Flash".into(),
         system_prompt: String::new(),
         ..Configuration::default()
