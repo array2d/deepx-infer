@@ -2,32 +2,22 @@ import argparse
 import json
 import os
 import subprocess
-import tempfile
 from itertools import zip_longest
 from pathlib import Path
 from statistics import median
 
-from deepseek_expert_balance import binary, cases, histogram, placement, threshold
+from deepseek_expert_balance import combined_plan, histogram
 
 
 def run(directory, calibration, width):
-    with tempfile.TemporaryDirectory() as store:
-        settings = cases["combined"]
-        for key, value in {threshold: 0, **settings}.items():
-            subprocess.run([binary, "configure", store, key, str(value)], check=True)
-        subprocess.run([binary, "record-expert-load", store], input=calibration, check=True)
+    log = directory / f"draft-{width}.log"
+    with combined_plan(log, calibration) as store:
         environment = dict(os.environ, DEEPX_INFER_PROJECTION_STORE=store,
                            DEEPX_INFER_BENCHMARK_DRAFT_WIDTH=str(width))
-        log = directory / f"draft-{width}.log"
         with log.open("x") as output:
             subprocess.run(["cargo", "test", "--release", "--locked", "--lib", "inference::coding::multi_turn",
                             "--", "--ignored", "--exact", "--nocapture"],
                            env=environment, stdout=output, stderr=subprocess.STDOUT, check=True)
-        plan = json.loads(subprocess.check_output([binary, "kernel-plan", store]))
-        log.with_suffix(".json").write_text(json.dumps(plan))
-        assert all(plan[key] == (True if value == "true" else value) for key, value in settings.items())
-        assert any(expert < 384 for expert in plan[placement + "replica_experts"])
-        assert plan[placement + "updates"] == 1
 
 
 def read_turns(directory, width):

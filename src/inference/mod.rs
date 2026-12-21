@@ -4,6 +4,8 @@ mod chunked_prefill;
 #[cfg(test)]
 mod coding;
 pub mod configuration;
+#[cfg(test)]
+mod context;
 mod grammar;
 mod sampling;
 pub use sampling::DeviceSampling;
@@ -515,24 +517,39 @@ mod tests {
             }
             _ => anyhow::bail!("unknown benchmark decoding"),
         }
-        let mut prompts = messages
+        let prompts = messages
             .into_iter()
             .zip(names)
             .map(|(message, name)| engine.chat(name, &[message], configuration.clone()))
             .collect::<Result<Vec<_>>>()?;
+        measure_batch(engine, prompts, trial, budget, &workload, &decoding, 0)
+    }
+
+    pub(super) fn measure_batch(
+        engine: &mut Engine,
+        mut prompts: Vec<Prompt>,
+        trial: usize,
+        budget: usize,
+        workload: &str,
+        decoding: &str,
+        cached: usize,
+    ) -> Result<()> {
+        let batch = prompts.len();
+        let width = prompts[0].configuration.speculative_tokens;
+        let chunk = prompts[0].configuration.prefill_chunk;
         let length = prompts[0].prompt_tokens;
         ensure!(
             prompts
                 .iter()
-                .all(|p| p.cached == 0 && p.prompt_tokens == length),
-            "expected equal fresh prompts"
+                .all(|p| p.cached == cached && p.prompt_tokens == length),
+            "unexpected prompt or cached length"
         );
         let mut order: Vec<_> = (0..batch).collect();
         let mut active = batch;
         let mut times = Vec::with_capacity(15);
         let mut request_steps = 0;
         let start = Instant::now();
-        for _ in 0..length {
+        for _ in 0..(length - cached).div_ceil(chunk) {
             engine.step(&mut prompts)?;
         }
         for prompt in &mut prompts {
@@ -579,6 +596,7 @@ mod tests {
             "decoding":decoding, "readback":format!("{:?}", engine.readback),
             "width":width,"decode_budget":budget,"steps":times.len(),"request_steps":request_steps,
             "proposed":proposed,"accepted":accepted,"step_p95_ms":times[(times.len()*95).div_ceil(100)-1],
+            "cached":cached,"prefill_chunk":chunk,"decode_seconds":(end-first).as_secs_f64(),
             "batch":batch, "trial":trial, "tokens":tokens, "prompt_tokens":length,"workload":workload,
             "first_seconds":(first-start).as_secs_f64(),
             "decode_tokens_per_second": (batch*15) as f64 / (end-first).as_secs_f64(),

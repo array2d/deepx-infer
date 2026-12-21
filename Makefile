@@ -36,6 +36,7 @@ target/rwkernel/sm%/libinference.so: target/rwkernel/sm%/inference.cu Makefile
 
 test: kernels $(KVSPACE_LIBRARY)/libkvspace.so.2
 	$(PYTHON) -m unittest discover -s tests -p kernel_resolution.py
+	$(PYTHON) -m unittest discover -s tests -p test_context_decode.py
 	cargo test --locked --release
 
 .PHONY: build test kernels

@@ -69,18 +69,7 @@ fn conversation(engine: &mut Engine, session: &str, width: usize, trial: usize) 
 #[ignore = "requires a published model and a private benchmark plan"]
 fn multi_turn() -> Result<()> {
     let width = std::env::var("DEEPX_INFER_BENCHMARK_DRAFT_WIDTH")?.parse()?;
-    let mut store = Store::benchmark()?;
-    let (catalog, tokenizer) = Catalog::load(&mut store)?;
-    let decoder = catalog
-        .architecture
-        .load(&mut store, &catalog.weights, CONTEXT)?;
-    let mut engine = Engine::from_decoder(
-        InferenceStore::open(store)?,
-        catalog.weights,
-        tokenizer,
-        decoder,
-    )?;
-    engine.readback = Readback::RejectInference;
+    let mut engine = context::benchmark_engine(CONTEXT)?;
     for trial in 0..4 {
         let session = format!("coding-{:016x}", rand::random::<u64>());
         let result = conversation(&mut engine, &session, width, trial);

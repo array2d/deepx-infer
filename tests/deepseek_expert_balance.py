@@ -2,6 +2,7 @@ import argparse
 import gzip
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import struct
 import subprocess
@@ -50,6 +51,21 @@ def histogram(path):
             assert 0 <= expert < 384
             counts[position // (32 * 6) * 384 + expert] += 1
     return struct.pack("<15360I", *counts)
+
+
+@contextmanager
+def combined_plan(log, calibration):
+    with tempfile.TemporaryDirectory() as store:
+        settings = cases["combined"]
+        for key, value in {threshold: 0, **settings}.items():
+            subprocess.run([binary, "configure", store, key, str(value)], check=True)
+        subprocess.run([binary, "record-expert-load", store], input=calibration, check=True)
+        yield store
+        plan = json.loads(subprocess.check_output([binary, "kernel-plan", store]))
+        log.with_suffix(".json").write_text(json.dumps(plan))
+        assert all(plan[key] == (True if value == "true" else value) for key, value in settings.items())
+        assert any(expert < 384 for expert in plan[placement + "replica_experts"])
+        assert plan[placement + "updates"] == 1
 
 
 def run(name, directory, calibration, batches, workload, width, budget, profile):
