@@ -435,7 +435,7 @@ mod tests {
                 .collect();
             mapping.upload_bytes(rows * columns, &scale)?;
             mapping.publish_typed(
-                &store,
+                &mut store,
                 &format!("/device/deepseek/{identity}/{path}"),
                 &matrix.langtype(),
             )?;

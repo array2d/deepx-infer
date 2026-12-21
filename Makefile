@@ -1,21 +1,32 @@
 PYTHON ?= python3
 CUDA_HOME ?= /usr/local/cuda
-KVSPACE_COMMIT := 49f1765299bda13251fe88db4c6547f42e8e8138
+KVSPACE_COMMIT := 2a22076c654576bc6eb87e719f90b119ee03ba68
 KVSPACE_SOURCE := $(abspath target/kvspace-$(KVSPACE_COMMIT))
-KVSPACE_LIBRARY ?= $(KVSPACE_SOURCE)/build-library
+KVSPACE_LIBRARY := $(KVSPACE_SOURCE)/build-library
+HEAP_COMMIT := 94997817cc4aa14e66b8321fce2718d1dfa260e7
+HEAP_SOURCE := $(abspath target/deepx-heap-cuda-$(HEAP_COMMIT))
+HEAP_LIBRARY := $(HEAP_SOURCE)/build-library
+STORAGE_LIBRARIES := $(KVSPACE_LIBRARY)/libkvspace.so.4 $(HEAP_LIBRARY)/libdeepx_heap_cuda.a
 ARCHITECTURES ?= sm75 sm80 sm90 sm100
 KERNEL_LIBRARIES := $(foreach architecture,$(ARCHITECTURES),target/rwkernel/$(architecture)/libinference.so)
 KERNEL_SOURCES := $(shell find rwkernel -name '*.py')
-export CUDA_HOME KVSPACE_LIBRARY
+export CUDA_HOME KVSPACE_LIBRARY HEAP_LIBRARY
 
 kernels: $(KERNEL_LIBRARIES)
 
 .DEFAULT_GOAL := build
 
-build: kernels $(KVSPACE_LIBRARY)/libkvspace.so.2
+build: kernels $(STORAGE_LIBRARIES)
 	cargo build --release --locked
 
-$(KVSPACE_SOURCE)/build-library/libkvspace.so.2:
+$(HEAP_LIBRARY)/libdeepx_heap_cuda.a:
+	git init -q "$(HEAP_SOURCE)"
+	git -C "$(HEAP_SOURCE)" fetch --depth 1 https://github.com/array2d/deepx-heap-cuda.git $(HEAP_COMMIT)
+	git -C "$(HEAP_SOURCE)" checkout --detach $(HEAP_COMMIT)
+	cmake -S "$(HEAP_SOURCE)" -B "$(HEAP_LIBRARY)" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+	cmake --build "$(HEAP_LIBRARY)" --target deepx_heap_cuda -j
+
+$(KVSPACE_LIBRARY)/libkvspace.so.4:
 	git init -q "$(KVSPACE_SOURCE)"
 	git -C "$(KVSPACE_SOURCE)" fetch --depth 1 https://github.com/array2d/kvspace.git $(KVSPACE_COMMIT)
 	git -C "$(KVSPACE_SOURCE)" checkout --detach $(KVSPACE_COMMIT)
@@ -34,7 +45,7 @@ target/rwkernel/sm%/libinference.so: target/rwkernel/sm%/inference.cu Makefile
 	$(CUDA_HOME)/bin/nvcc --shared --cudart shared -Xcompiler -fPIC -gencode 'arch=compute_$*,code=[sm_$*,compute_$*]' -O3 -std=c++17 -I$$root/src -I$$root/3rdparty/cutlass/include $(@D)/inference.cu -l:libcuda.so.1 -o $@.new
 	mv $@.new $@
 
-test: kernels $(KVSPACE_LIBRARY)/libkvspace.so.2
+test: kernels $(STORAGE_LIBRARIES)
 	$(PYTHON) -m unittest discover -s tests -p kernel_resolution.py
 	$(PYTHON) -m unittest discover -s tests -p test_context_decode.py
 	cargo test --locked --release

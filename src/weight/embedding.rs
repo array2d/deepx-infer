@@ -137,7 +137,7 @@ mod tests {
             &factors,
         )?;
         let weights = source.publish(&mut Store::open(directory.path())?)?;
-        let mut reader = Store::open(directory.path())?;
+        let reader = Store::open(directory.path())?;
         assert_eq!(
             reader.langtype("/weights/table/weight/1")?,
             "[1,256]float8/e4m3"

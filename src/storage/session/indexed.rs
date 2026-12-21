@@ -196,17 +196,7 @@ impl Segment {
                 return restore(store);
             }
             let device = device_key(&key)?;
-            if store.contains(&device)? {
-                ensure!(
-                    store.langtype(&device)? == langtype,
-                    "invalid segment device type at {device}"
-                );
-            }
-            let (mapping, hit) = store.prefix_device(&device, bytes, |store| {
-                let mapping = restore(store)?;
-                mapping.publish_typed(store, &device, &langtype)?;
-                Ok(mapping)
-            })?;
+            let (mapping, hit) = store.prefix_device(&device, bytes, &langtype, restore)?;
             activity.device_page_hits += usize::from(hit);
             Ok(mapping)
         };

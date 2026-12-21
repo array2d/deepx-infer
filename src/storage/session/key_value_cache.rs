@@ -61,16 +61,15 @@ impl Session {
                     let _guard = store.lock("prefixes")?;
                     let path = directory(hash);
                     let key = format!("{path}/device");
-                    let (mapping, hit) = store.prefix_device(&key, page_bytes, |store| {
-                        let source = match layout.restoration {
-                            Restoration::CommonPrefix => format!("{path}/layers"),
-                            Restoration::Checkpoint { .. } => private,
-                            Restoration::Indexed { .. } => unreachable!(),
-                        };
-                        let mapping = load_page(store, &source, layout, rows, pool.as_ref())?;
-                        mapping.publish_typed(store, &key, &layout.page_type())?;
-                        Ok(mapping)
-                    })?;
+                    let (mapping, hit) =
+                        store.prefix_device(&key, page_bytes, &layout.page_type(), |store| {
+                            let source = match layout.restoration {
+                                Restoration::CommonPrefix => format!("{path}/layers"),
+                                Restoration::Checkpoint { .. } => private,
+                                Restoration::Indexed { .. } => unreachable!(),
+                            };
+                            load_page(store, &source, layout, rows, pool.as_ref())
+                        })?;
                     activity.device_page_hits += usize::from(hit);
                     mapping
                 }

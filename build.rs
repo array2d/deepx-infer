@@ -135,11 +135,22 @@ fn main() {
         cuda.display()
     );
     println!("cargo:rustc-link-lib=dylib=cudart");
+    println!("cargo:rerun-if-env-changed=HEAP_LIBRARY");
+    let heap = PathBuf::from(env::var("HEAP_LIBRARY").unwrap())
+        .canonicalize()
+        .unwrap();
+    println!(
+        "cargo:rerun-if-changed={}/libdeepx_heap_cuda.a",
+        heap.display()
+    );
+    println!("cargo:rustc-link-search=native={}", heap.display());
+    println!("cargo:rustc-link-lib=static=deepx_heap_cuda");
+    println!("cargo:rustc-link-lib=dylib:+verbatim=libcuda.so.1");
     println!("cargo:rerun-if-env-changed=KVSPACE_LIBRARY");
     let directory = PathBuf::from(env::var("KVSPACE_LIBRARY").unwrap())
         .canonicalize()
         .unwrap();
     println!("cargo:rustc-link-search=native={}", directory.display());
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", directory.display());
-    println!("cargo:rustc-link-lib=dylib:+verbatim=libkvspace.so.2");
+    println!("cargo:rustc-link-lib=dylib:+verbatim=libkvspace.so.4");
 }

@@ -1,7 +1,8 @@
-use super::{DeviceMapping, device_memory::DeviceAllocation};
+mod path;
+use super::device_memory::{DeviceAllocation, Handle};
 use anyhow::{Context, Result, ensure};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -17,44 +18,8 @@ unsafe extern "C" {
         size: *mut u16,
     ) -> c_int;
     fn kvspaceConnect(address: *const c_char) -> *mut c_void;
-    fn kvspaceFree(handle: *mut c_void, key: *const c_char, anchor: *const c_void) -> c_int;
-    fn kvspaceCpdir(
-        handle: *mut c_void,
-        source: *const c_char,
-        destination: *const c_char,
-    ) -> c_int;
-    fn kvspaceList(
-        handle: *mut c_void,
-        key: *const c_char,
-        names: *mut c_char,
-        capacity: u32,
-        length: *mut u32,
-        count: *mut u32,
-        generation: *mut u64,
-    ) -> c_int;
-    fn kvspaceListlen(
-        handle: *mut c_void,
-        key: *const c_char,
-        count: *mut i64,
-        maximum_name: *mut u32,
-    ) -> c_int;
-    fn kvspaceDeltree(handle: *mut c_void, key: *const c_char) -> c_int;
     fn kvspaceClose(handle: *mut c_void);
     fn kvspaceXvalueInProcessAddress(handle: *mut c_void) -> *mut u8;
-    fn kvspaceResolveOffset(
-        handle: *mut c_void,
-        key: *const c_char,
-        anchor: *const c_void,
-        offset: *mut u64,
-    ) -> c_int;
-    fn kvspaceRealloc(
-        handle: *mut c_void,
-        key: *const c_char,
-        anchor: *const c_void,
-        length: u64,
-        attributes: u64,
-        offset: *mut u64,
-    ) -> c_int;
 }
 
 pub trait Scalar: bytemuck::NoUninit + bytemuck::CheckedBitPattern {
@@ -106,15 +71,16 @@ pub(super) fn langtype_attribute(langtype: &str, bytes: usize) -> Result<Vec<u8>
 type WeightPages = HashMap<String, HashMap<usize, NonNull<[u8]>>>;
 
 pub struct Store {
-    pub(super) handle: NonNull<c_void>,
+    handle: NonNull<c_void>,
+    anchors: HashMap<&'static str, path::Anchor>,
+    pub(super) devices: super::device_memory::Publications,
     base: NonNull<u8>,
     directory: PathBuf,
     #[cfg(test)]
     temporary_plan: Option<tempfile::TempDir>,
-    published_blocks: VecDeque<String>,
     weight_pages: RefCell<WeightPages>,
     pub(super) page_pools: HashMap<(i32, usize), super::PagePool>,
-    pub(super) prefix_mappings: HashMap<(i32, String), Weak<DeviceAllocation>>,
+    pub(super) prefix_mappings: HashMap<(i32, Handle), Weak<DeviceAllocation>>,
 }
 
 impl Store {
@@ -128,17 +94,20 @@ impl Store {
             .context("kvspaceConnect")?;
         let base = NonNull::new(unsafe { kvspaceXvalueInProcessAddress(handle.as_ptr()) })
             .context("KVSpace mapping")?;
-        Ok(Self {
+        let mut store = Self {
             handle,
+            anchors: HashMap::new(),
+            devices: Default::default(),
             base,
             directory,
             #[cfg(test)]
             temporary_plan: None,
-            published_blocks: VecDeque::new(),
             weight_pages: RefCell::default(),
             page_pools: HashMap::new(),
             prefix_mappings: HashMap::new(),
-        })
+        };
+        store.anchor_roots()?;
+        Ok(store)
     }
 
     #[cfg(test)]
@@ -182,21 +151,6 @@ impl Store {
             .transpose()
     }
 
-    pub fn publish_block(
-        &mut self,
-        key: String,
-        mapping: &DeviceMapping,
-        retained_blocks: usize,
-    ) -> Result<()> {
-        while self.published_blocks.len() >= retained_blocks {
-            let oldest = self.published_blocks.pop_front().unwrap();
-            self.invalidate(&oldest)?;
-        }
-        mapping.publish_typed(self, &key, &format!("[{}]float32", mapping.elements()))?;
-        self.published_blocks.push_back(key);
-        Ok(())
-    }
-
     pub(super) fn try_lock(&self, name: &str) -> Result<File> {
         let file = lock_file(&self.directory, name)?;
         file.try_lock()?;
@@ -207,36 +161,26 @@ impl Store {
         exclusive(&self.directory, name)
     }
 
-    pub(super) fn resolve(&self, key: &str) -> Result<Option<usize>> {
-        let name = CString::new(key)?;
-        let mut offset = 0;
-        let status = unsafe {
-            kvspaceResolveOffset(
-                self.handle.as_ptr(),
-                name.as_ptr(),
-                ptr::null(),
-                &mut offset,
-            )
-        };
-        match status {
-            0 => Ok(Some(offset as usize)),
-            -2 => Ok(None),
-            _ => anyhow::bail!("resolve {key} returned {status}"),
-        }
-    }
-
     pub fn contains(&mut self, key: &str) -> Result<bool> {
         Ok(self.resolve(key)?.is_some())
     }
 
     fn body(&self, key: &str) -> Result<(*mut u8, usize)> {
+        self.record(key, 0)
+    }
+
+    pub(super) fn record(&self, key: &str, storage: u8) -> Result<(*mut u8, usize)> {
         let offset = self
             .resolve(key)?
             .with_context(|| format!("missing {key}"))?;
+        self.body_at(key, offset, storage)
+    }
+
+    fn body_at(&self, key: &str, offset: usize, storage: u8) -> Result<(*mut u8, usize)> {
         let header = self.base.as_ptr().wrapping_add(offset);
         ensure!(
-            unsafe { *header.add(10) } == 0,
-            "expected host data for {key}"
+            unsafe { std::slice::from_raw_parts(header.add(10), 6) } == [storage, 0, 0, 0, 0, 0],
+            "invalid xvalue storage or padding at {key}"
         );
         let length = unsafe { header.cast::<u64>().read_unaligned() } as usize;
         ensure!(length <= i32::MAX as usize, "invalid length for {key}");
@@ -256,7 +200,9 @@ impl Store {
         let address = match weights.get(name).and_then(|pages| pages.get(&page)) {
             Some(&address) => address,
             None => {
-                let address = self.bind_body(&format!("/weights/{name}/{page}"))?;
+                let root = format!("/weights/{name}/");
+                let (address, length) = self.body_at(&root, self.page_offset(&root, page)?, 0)?;
+                let address = NonNull::slice_from_raw_parts(NonNull::new(address).unwrap(), length);
                 weights
                     .entry(name.to_owned())
                     .or_default()
@@ -284,92 +230,37 @@ impl Store {
         length: usize,
         langtype: &str,
     ) -> Result<&mut [u8]> {
+        ensure!(
+            !Self::device_key(key),
+            "device publication required at {key}"
+        );
         let attributes = langtype_attribute(langtype, length)?;
+        self.allocate_record(key, length, &attributes, 0)
+    }
+
+    pub(super) fn allocate_record(
+        &mut self,
+        key: &str,
+        length: usize,
+        attributes: &[u8],
+        storage: u8,
+    ) -> Result<&mut [u8]> {
         self.forget_weight(key);
         ensure!(
             length <= i32::MAX as usize - 16 - attributes.len(),
             "{key} exceeds one KVSpace value"
         );
-        let name = CString::new(key)?;
-        let mut offset = 0;
-        let status = unsafe {
-            kvspaceRealloc(
-                self.handle.as_ptr(),
-                name.as_ptr(),
-                ptr::null(),
-                length as u64,
-                u16::try_from(attributes.len())? as u64,
-                &mut offset,
-            )
-        };
-        ensure!(
-            status == 0,
-            "allocate {key} ({length} bytes) returned {status}"
-        );
+        let offset = self.reserve(key, length, attributes.len())?;
         let value = unsafe {
+            self.base.as_ptr().add(offset + 10).write(storage);
             std::slice::from_raw_parts_mut(
-                self.base.as_ptr().add(offset as usize + 16),
+                self.base.as_ptr().add(offset + 16),
                 length + attributes.len(),
             )
         };
         let (body, tail) = value.split_at_mut(length);
-        tail.copy_from_slice(&attributes);
+        tail.copy_from_slice(attributes);
         Ok(body)
-    }
-
-    pub fn invalidate(&mut self, key: &str) -> Result<()> {
-        self.forget_weight(key);
-        let name = CString::new(key)?;
-        let status = unsafe { kvspaceFree(self.handle.as_ptr(), name.as_ptr(), ptr::null()) };
-        ensure!(status == 0, "release {key} returned {status}");
-        Ok(())
-    }
-
-    pub fn children(&self, path: &str) -> Result<Vec<String>> {
-        let key = CString::new(path)?;
-        let list = |buffer: *mut c_char, capacity, length: &mut u32| unsafe {
-            kvspaceList(
-                self.handle.as_ptr(),
-                key.as_ptr(),
-                buffer,
-                capacity,
-                length,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        let mut length = 0;
-        match list(ptr::null_mut(), 0, &mut length) {
-            -2 => return Ok(Vec::new()),
-            0 => (),
-            status => anyhow::bail!("list {path} returned {status}"),
-        }
-        let mut names = vec![0u8; length as usize];
-        let status = list(names.as_mut_ptr().cast(), length, &mut length);
-        ensure!(status == 0, "list {path} returned {status}");
-        Ok(std::str::from_utf8(&names[..length as usize])?
-            .split_terminator('\0')
-            .map(|name| format!("{path}{name}"))
-            .collect())
-    }
-
-    pub(super) fn has_children(&self, path: &str) -> Result<bool> {
-        let name = CString::new(path)?;
-        let mut count = 0;
-        let mut maximum_name = 0;
-        let status = unsafe {
-            kvspaceListlen(
-                self.handle.as_ptr(),
-                name.as_ptr(),
-                &mut count,
-                &mut maximum_name,
-            )
-        };
-        match status {
-            0 => Ok(count > 0),
-            -2 => Ok(false),
-            _ => anyhow::bail!("list {path} returned {status}"),
-        }
     }
 
     fn forget_weight(&mut self, key: &str) {
@@ -385,24 +276,6 @@ impl Store {
         if path.starts_with("/weights/") || "/weights/".starts_with(path) {
             self.weight_pages.get_mut().clear();
         }
-    }
-
-    pub(super) fn copy_tree(&mut self, source: &str, destination: &str) -> Result<()> {
-        self.forget_weight_pages(destination);
-        let source = CString::new(source)?;
-        let destination = CString::new(destination)?;
-        let status =
-            unsafe { kvspaceCpdir(self.handle.as_ptr(), source.as_ptr(), destination.as_ptr()) };
-        ensure!(status == 0, "copy subtree returned {status}");
-        Ok(())
-    }
-
-    pub fn delete_tree(&mut self, path: &str) -> Result<()> {
-        self.forget_weight_pages(path);
-        let prefix = CString::new(path)?;
-        let status = unsafe { kvspaceDeltree(self.handle.as_ptr(), prefix.as_ptr()) };
-        ensure!(status == 0, "release subtree returned {status}");
-        Ok(())
     }
 
     pub(crate) fn write_typed(&mut self, key: &str, bytes: &[u8], langtype: &str) -> Result<()> {
@@ -456,7 +329,11 @@ impl Store {
             .map_err(|error| anyhow::anyhow!("invalid {key}: {error}"))
     }
 
-    pub fn langtype(&mut self, key: &str) -> Result<&str> {
+    pub fn langtype(&self, key: &str) -> Result<&str> {
+        self.attribute(key, 1)
+    }
+
+    pub(super) fn attribute(&self, key: &str, tag: u8) -> Result<&str> {
         let offset = self
             .resolve(key)?
             .with_context(|| format!("missing {key}"))?;
@@ -469,12 +346,12 @@ impl Store {
             kvspaceXvalueGetAttr(
                 header,
                 16 + length + u64::from(attributes),
-                1,
+                tag,
                 &mut value,
                 &mut size,
             )
         };
-        ensure!(status == 0 && size > 0, "missing langtype at {key}");
+        ensure!(status == 0 && size > 0, "missing attribute {tag} at {key}");
         Ok(std::str::from_utf8(unsafe {
             std::slice::from_raw_parts(value, usize::from(size))
         })?)
@@ -505,6 +382,9 @@ fn lock_file(directory: &Path, name: &str) -> Result<File> {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        if let Err(error) = self.close_publications() {
+            eprintln!("close device publications: {error}");
+        }
         unsafe { kvspaceClose(self.handle.as_ptr()) }
     }
 }
