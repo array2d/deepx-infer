@@ -109,6 +109,15 @@ def quantized_compression(values):
     return ((scaled / step).round() * step * scale).bfloat16().float().reshape_as(values)
 
 
+def projection_input(values, angles):
+    from deepseek_indexer import rotate
+
+    inverse = angles.clone()
+    inverse[..., 0].neg_()
+    rotate(values, inverse)
+    return quantized_keys(values)
+
+
 def verify_partial_stripes(append):
     rows = torch.zeros(2, 512, device="cuda", dtype=torch.bfloat16)
     rows[0, 0] = 2048
@@ -117,11 +126,14 @@ def verify_partial_stripes(append):
     history[0, :3] = torch.tensor([2, rows[0].data_ptr(), rows[1].data_ptr()], device="cuda")
     query = torch.ones(1, 8, 512, device="cuda")
     sink = torch.zeros(8, device="cuda")
+    positions = torch.zeros(1, 2, device="cuda", dtype=torch.int64)
+    rotations = torch.zeros(1, 32, 2, device="cuda")
+    rotations[:, :, 1] = 1
     results = torch.full((2, *query.shape), torch.nan, device="cuda")
     for grouped, output in enumerate(results):
         chain = (ctypes.c_void_p * 2)()
-        assert append(chain, query.data_ptr(), history.data_ptr(), sink.data_ptr(), output.data_ptr(),
-                      1, 8, grouped) == 0
+        assert append(chain, query.data_ptr(), history.data_ptr(), sink.data_ptr(), rotations.data_ptr(),
+                      positions.data_ptr(), output.data_ptr(), 1, 8, 1, grouped) == 0
     assert torch.isfinite(results).all() and torch.equal(*results.view(torch.int32))
     assert (results[:, :, :, 1] == 0).all() and results[:, :, :, 1].signbit().all()
 
@@ -135,8 +147,8 @@ def main():
     library = ctypes.CDLL(str(kernel_library().resolve()))
     cache = library.cache_attention_input
     cache.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 5
-    append = library.append_attention
-    append.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3
+    append = library.append_projected_attention
+    append.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4
     verify_partial_stripes(append)
     chain = (ctypes.c_void_p * 2)()
     attention = library.attend_shared
@@ -176,11 +188,17 @@ def main():
                      compressed.data_ptr(), history.data_ptr(), None,
                      batch, layer, ratio, source, write) == 0
         assert attention(query.data_ptr(), history.data_ptr(), sink.data_ptr(), result.data_ptr(), batch) == 0
+        selected_angles = rotations[records[:, 1], None]
+        heads = query.clone()
+        rotate(heads, selected_angles)
+        projected = torch.empty_like(heads)
+        assert attention(heads.data_ptr(), history.data_ptr(), sink.data_ptr(), projected.data_ptr(), batch) == 0
+        projected = projection_input(projected, selected_angles)
         for grouped in (0, 1):
             candidate = torch.full_like(result, torch.nan)
-            assert append(chain, query.data_ptr(), history.data_ptr(), sink.data_ptr(), candidate.data_ptr(),
-                          batch, 64, grouped) == 0
-            torch.testing.assert_close(candidate, result, rtol=0, atol=0)
+            assert append(chain, query.data_ptr(), history.data_ptr(), sink.data_ptr(), rotations.data_ptr(),
+                          records.data_ptr(), candidate.data_ptr(), batch, 64, batch, grouped) == 0
+            assert torch.equal(candidate.view(torch.int32), projected.view(torch.int32))
         if baseline:
             before = torch.empty_like(query)
             original_pages = pages.float()

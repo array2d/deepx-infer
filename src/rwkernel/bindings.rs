@@ -11,15 +11,15 @@ pub(crate) type Projection =
 pub(crate) type Precision = [Option<Projection>; 3];
 
 macro_rules! bindings {
-    ($(fn $name:ident($($argument:ident: $kind:ty),* $(,)?) $(-> $result:ty)?;)*) => {
+    ($($(#[$condition:meta])* fn $name:ident($($argument:ident: $kind:ty),* $(,)?) $(-> $result:ty)?;)*) => {
         pub(super) struct Bindings {
-            $($name: unsafe extern "C" fn($($kind),*) $(-> $result)?,)*
+            $($(#[$condition])* $name: unsafe extern "C" fn($($kind),*) $(-> $result)?,)*
         }
 
         impl Bindings {
             pub(super) fn load(library: &Library) -> Result<Self> {
                 Ok(Self {
-                    $($name: unsafe {
+                    $($(#[$condition])* $name: unsafe {
                         std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($kind),*) $(-> $result)?>(
                             library.symbol(concat!(stringify!($name), "\0"))?
                         )
@@ -28,31 +28,33 @@ macro_rules! bindings {
             }
         }
 
-        $(pub(crate) unsafe extern "C" fn $name($($argument: $kind),*) $(-> $result)? {
+        $($(#[$condition])* pub(crate) unsafe extern "C" fn $name($($argument: $kind),*) $(-> $result)? {
             unsafe { (super::active().bindings.$name)($($argument),*) }
         })*
     }
 }
 
 bindings! {
-    fn append_attention(
-        chain: &mut KernelChain,
+    #[cfg(test)]
+    fn attend_shared(
         query: *const f32,
         history: *const u64,
         sink: *const f32,
         result: *mut f32,
         batch: i32,
-        heads: i32,
-        grouped: i32,
     ) -> i32;
-    fn append_attention_output(
+    fn append_projected_attention(
         chain: &mut KernelChain,
-        source: *const f32,
+        query: *const f32,
+        history: *const u64,
+        sink: *const f32,
         rotations: *const f32,
-        records: *const u64,
+        positions: *const u64,
         result: *mut f32,
         batch: i32,
         heads: i32,
+        sources: i32,
+        grouped: i32,
     ) -> i32;
     fn append_gather(
         chain: &mut KernelChain,
@@ -77,17 +79,8 @@ bindings! {
         tensor_core_minimum: i32,
         narrow_tile: i32,
     ) -> i32;
-    fn append_rotation(
-        chain: &mut KernelChain,
-        values: *mut f32,
-        rotations: *const f32,
-        records: *const u64,
-        batch: i32,
-        heads: i32,
-        direction: f32,
-    ) -> i32;
     fn attend_draft(query: *const f32, records: *const u64, output: *mut f32, layer: i32) -> i32;
-    fn attend_draft_positions(
+    fn project_draft_attention(
         query: *const f32,
         history: *const u64,
         sink: *const f32,
@@ -417,14 +410,6 @@ bindings! {
         tokens: *mut u32,
         scored: i32,
         size: i32,
-    ) -> i32;
-    fn quantize_attention_output(
-        source: *const f32,
-        rotations: *const f32,
-        records: *const u64,
-        result: *mut f32,
-        batch: i32,
-        heads: i32,
     ) -> i32;
     fn quantize_vector(source: *const f32, result: *mut f32, columns: i32) -> i32;
     fn record_kernels(graph: Handle, previous: Handle);

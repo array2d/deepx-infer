@@ -8,48 +8,101 @@ import torch
 from cuda_graph import paired_replay
 
 
-def compare(libraries, devices, lengths, grouped, workload):
+def compare(libraries, devices, rotations, lengths, grouped, workload, sources=None):
+    from deepseek_indexer import kernel
+    from deepseek_mixing import recording
+
+    draft = workload == "draft"
     batch = len(lengths)
-    rows = torch.randn(batch * 640, 512, device="cuda").bfloat16()
-    caches = (rows.float(), rows)
-    history = torch.zeros(2, batch, 641, device="cuda", dtype=torch.int64)
+    heads = 64 if draft else 8
+    layers = 1 if draft else 8
+    projected = sources if draft else batch
+    rows = torch.randn(layers, batch, 640, 512, device="cuda").bfloat16()
+    history = torch.zeros(layers, batch, 641, device="cuda", dtype=torch.int64)
     history[:, :, 0] = torch.tensor(lengths, device="cuda")
-    offsets = torch.randperm(len(rows), device="cuda").view(batch, 640)
+    offsets = torch.randperm(batch * 640, device="cuda").view(batch, 640)
     if workload == "prefill":
         offsets[:, :128] = torch.arange(batch, device="cuda")[:, None] + torch.arange(128, device="cuda")
-    for pointers, cache in zip(history, caches):
-        pointers[:, 1:] = cache.data_ptr() + offsets * cache.stride(0) * cache.element_size()
+    for pointers, cache in zip(history, rows):
+        pointers[:, 1:] = cache.data_ptr() + offsets * 512 * cache.element_size()
         pointers[:, 1:].masked_fill_(torch.arange(640, device="cuda") >= pointers[:, :1], 0)
-    sinks = torch.linspace(-10, 10, len(devices) * 8, device="cuda").view(-1, 8)
-    queries = [torch.randn(batch, 8, 512, device=device) for device in devices]
-    results = [torch.full((2, *query.shape), torch.nan, device=query.device) for query in queries]
+    positions = torch.zeros(batch, 2, dtype=torch.int64, pin_memory=True)
+    positions[:, 1] = torch.arange(batch) + 1048576 - batch
+    if draft:
+        positions = positions.cuda()
+        positions[:, 1] += 4
+    sinks = torch.linspace(-10, 10, len(devices) * heads, device="cuda").view(-1, heads)
+    original = [torch.randn(layers, projected, heads, 512, device=device).bfloat16().float() for device in devices]
+    queries = [torch.empty_like(tensor) for tensor in original]
+    temporary = [torch.empty(layers, batch, heads, 512, device=device) for device in devices]
+    results = [torch.full((2, *tensor.shape), torch.nan, device=tensor.device) for tensor in temporary]
+    before, after = libraries
     for device in devices:
         torch.cuda.synchronize(device)
 
+    def prepare():
+        for device in devices:
+            queries[device].copy_(original[device])
+        for device in devices[1:]:
+            torch.cuda.synchronize(device)
+
     def build(index, graph):
-        append = libraries[index].append_attention
-        append.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3
+        if draft:
+            name = "project_draft_attention" if index else "attend_draft_positions"
+            attend = kernel(libraries[index], name, 6, 2)
+            with recording(libraries[index], graph):
+                output = results[0][1] if index else temporary[0]
+                attend(queries[0], history, sinks, rotations, positions, output, batch, projected)
+                if not index:
+                    kernel(before, "quantize_attention_output", 4, 2)(output, rotations, positions, results[0][0], batch, heads)
+            return
+        rotate = before.append_rotation
+        rotate.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 2 + [ctypes.c_float]
+        attend = before.append_attention
+        attend.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3
+        output = before.append_attention_output
+        output.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 2
+        fused = after.append_projected_attention
+        fused.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4
         for device in devices:
             with torch.cuda.device(device):
                 chain = (ctypes.c_void_p * 2)(graph, None)
-                assert append(chain, queries[device].data_ptr(), history[index].data_ptr(), sinks[device].data_ptr(),
-                              results[device][index].data_ptr(), batch, 8, grouped) == 0
+                sink = sinks[device].data_ptr()
+                for layer in range(layers):
+                    query = queries[device][layer].data_ptr()
+                    addresses = history[layer].data_ptr()
+                    result = results[device][index, layer].data_ptr()
+                    if index:
+                        assert fused(chain, query, addresses, sink, rotations.data_ptr(), positions.data_ptr(),
+                                     result, batch, heads, batch, grouped) == 0
+                    else:
+                        raw = temporary[device][layer].data_ptr()
+                        assert rotate(chain, query, rotations.data_ptr(), positions.data_ptr(), batch, heads, 1.) == 0
+                        assert attend(chain, query, addresses, sink, raw, batch, heads, grouped) == 0
+                        assert output(chain, raw, rotations.data_ptr(), positions.data_ptr(), result, batch, heads) == 0
 
-    with paired_replay(build) as (graphs, (before, after)):
-        for output in results:
-            assert torch.isfinite(output).all() and torch.equal(*output.view(torch.int32)), (workload, batch, grouped, output.device, "initial")
-        previous = [output[0].clone() for output in results]
-        for device in devices:
-            torch.cuda.synchronize(device)
-        for cache in caches:
-            cache.neg_()
-        for replay in graphs:
-            replay()
-        torch.cuda.synchronize()
-        for output, prior in zip(results, previous):
-            assert torch.equal(*output.view(torch.int32)) and not torch.equal(output[0], prior), (workload, batch, grouped, output.device, "replay")
+    with paired_replay(build, prepare) as (graphs, (baseline, candidate)):
+        for changed in (False, True):
+            if changed:
+                previous = [output[0].clone() for output in results]
+                rows.neg_()
+                positions[:, 1] = torch.arange(batch)
+                for query in original:
+                    query.neg_()
+            for output in results:
+                output.fill_(torch.nan)
+            for replay in graphs:
+                prepare()
+                replay()
+                torch.cuda.synchronize()
+            for device, output in enumerate(results):
+                assert torch.isfinite(output).all() and torch.equal(*output.view(torch.int32)), (workload, batch, grouped, device)
+                assert torch.equal(queries[device].view(torch.int32), original[device].view(torch.int32))
+                if changed:
+                    assert not torch.equal(output[0], previous[device])
     print(f"workload={workload} devices={len(devices)} batch={batch} rows={max(lengths)} grouped={grouped} "
-          f"baseline_ms={before:.5f} candidate_ms={after:.5f} speedup={before / after:.3f}", flush=True)
+          f"sources={projected} heads={heads} layers={layers} baseline_ms={baseline:.6f} candidate_ms={candidate:.6f} "
+          f"speedup={baseline / candidate:.4f}", flush=True)
 
 
 def compare_inputs(libraries, batch, indexed, ordered):
@@ -150,7 +203,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--devices", type=int, choices=(1, 8), required=True)
-    parser.add_argument("--inputs", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--inputs", action="store_true")
+    modes.add_argument("--draft", action="store_true")
     arguments = parser.parse_args()
     torch.manual_seed(9261)
     devices = range(arguments.devices)
@@ -169,11 +224,21 @@ if __name__ == "__main__":
                 for size in (1, 4, 8, 16, 32, 64):
                     compare_inputs(libraries, size, indexed, ordered)
         raise SystemExit
+    angles = torch.randn(1048581, 32, device="cuda")
+    rotations = torch.stack((angles.sin(), angles.cos()), -1)
+    if arguments.draft:
+        assert arguments.devices == 1
+        for requests in (1, 8, 32):
+            for length in (30, 133):
+                for sources in (requests + 1, requests * 5):
+                    compare(libraries, devices, rotations, [length] * (requests * 5), 1, "draft", sources)
+                compare(libraries, devices, rotations, [length] * requests, 1, "draft", requests)
+        raise SystemExit
     for mode in (0, 1):
         for start in range(1, 641, 32):
-            compare(libraries, devices, range(start, start + 32), mode, "boundary")
-    for count in (1, 2, 4, 8, 16, 32):
-        for length in (128, 640):
-            compare(libraries, devices, [length] * count, int(count >= 4), "decode")
-    compare(libraries, devices, [640] * 32, 1, "prefill")
-    compare(libraries, devices, [640, *range(98, 129)], 1, "mixed")
+            compare(libraries, devices, rotations, range(start, start + 32), mode, "boundary")
+    for count in (1, 2, 4, 8, 16, 32, 64):
+        for length in (32, 128, 640):
+            compare(libraries, devices, rotations, [length] * count, int(count >= 4), "decode")
+    compare(libraries, devices, rotations, [640] * 32, 1, "prefill")
+    compare(libraries, devices, rotations, [640, *range(98, 129)], 1, "mixed")

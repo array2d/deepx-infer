@@ -1,5 +1,5 @@
 import tilelang.language as language
-from .attention import cache_row_bytes, history_attention, normalize_row, rotated_lane, rotation_rows, store_key_row
+from .attention import cache_row_bytes, normalize_row, rotated_lane, rotation_rows, store_key_row
 from .experts import quantized_lane, routing
 
 batch = language.dynamic("batch")
@@ -217,7 +217,7 @@ def draft_confidence(
             result[request, position, 1] = language.reinterpret("uint32", 1.0 / (1.0 + language.exp(-total)))
 
 
-dspark_functions = [history_attention(True, draft=True), prepare_draft_inputs, capture_streams, store_draft_keys, index_draft_history, routing(128, 3, "route_draft"),
+dspark_functions = [prepare_draft_inputs, capture_streams, store_draft_keys, index_draft_history, routing(128, 3, "route_draft"),
                     dispatch_draft_groups, normalize_draft, markov_bias(1, 1), markov_bias(8, 2), draft_confidence]
 dspark_launches = """
 extern "C" int capture_streams(const float* hidden, float* result, int batch, int layer) {
@@ -236,9 +236,9 @@ extern "C" int index_draft_history(const uint64_t* records, uint64_t* history, c
     return submit(index_draft_history_kernel, dim3(5, requests), 256, 0, history, records, rotations, source,
                   projected, reinterpret_cast<uint64_t>(keys), layer, requests);
 }
-extern "C" int attend_draft_positions(const float* query, const uint64_t* history, const float* sink, const float* rotations,
+extern "C" int project_draft_attention(const float* query, const uint64_t* history, const float* sink, const float* rotations,
                                        const uint64_t* positions, float* result, int batch, int projected) {
-    return submit(dspark_attention_kernel, dim3(8, batch), 512, shared_attention_bytes, history, positions, query, result, rotations, sink, batch, projected);
+    return append_projected_attention(&recording, query, history, sink, rotations, positions, result, batch, 64, projected, 1);
 }
 extern "C" int dispatch_draft_groups(const float* inputs, const float* logits, const float* bias, const void* experts,
                               float* routes, uint64_t* records, int* indices, void* routed, float* shared, int batch) {

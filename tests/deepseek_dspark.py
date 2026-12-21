@@ -71,11 +71,10 @@ def verify_history_storage(library, pages, records, rotations):
 
 def verify_history(library, requests):
     import torch
-    from deepseek_attention import quantized_keys
+    from deepseek_attention import projection_input, quantized_keys
     from deepseek_indexer import kernel, rotate
     pack = kernel(library, "index_draft_history", 5, 3)
-    attend = kernel(library, "attend_draft_positions", 6, 2)
-    output = kernel(library, "quantize_attention_output", 4, 2)
+    attend = kernel(library, "project_draft_attention", 6, 2)
     reference = kernel(library, "attend_shared", 4, 1)
     pages = torch.randn(requests, 3, 256, 512, dtype=torch.bfloat16, device="cuda")
     offsets = (0, 1, 127, 128, 129, 255, 256, 1048575, 4095, 4096, 65535, 65536)
@@ -91,8 +90,6 @@ def verify_history(library, requests):
     history = torch.zeros(5, requests, 641, dtype=torch.int64, device="cuda")
     rows = requests * 5
     selected = rotations[positions[:, 1]]
-    relative = torch.zeros_like(positions)
-    relative[:, 1] = torch.arange(rows, device="cuda")
     sink = torch.linspace(-8, 8, 64, device="cuda")
     candidates = torch.empty(5, requests, 512, device="cuda", dtype=torch.bfloat16)
     for layer, projected in enumerate((requests + 1, rows, rows)):
@@ -112,10 +109,8 @@ def verify_history(library, requests):
             result = torch.empty_like(full)
             reference(full, history, sink, original, active)
             attend(queries, history, sink, rotations, positions, result, active, len(queries))
-            assert torch.equal(result.view(torch.int32), original.view(torch.int32))
-            output(original, selected, relative, full, active, 64)
-            output(result, rotations, positions, original, active, 64)
-            assert torch.equal(full.view(torch.int32), original.view(torch.int32))
+            expected = projection_input(original, selected[:active, None])
+            assert torch.equal(result.view(torch.int32), expected.view(torch.int32))
     for index, position in enumerate(records[:, 1].tolist()):
         window = pages[index, 2]
         prior = sorted(range(max(0, position - 128), position), key=lambda row: row % 128)

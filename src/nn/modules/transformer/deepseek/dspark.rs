@@ -34,8 +34,8 @@ const WINDOW: usize = 128;
 const NOISE: u32 = 128799;
 
 use crate::rwkernel::{
-    attend_draft_positions, dispatch_draft_groups, draft_prefix_confidence, index_draft_history,
-    markov_bias, prepare_draft_inputs, quantize_attention_output,
+    dispatch_draft_groups, draft_prefix_confidence, index_draft_history, markov_bias,
+    prepare_draft_inputs, project_draft_attention,
 };
 
 fn normalize(values: &DeviceBuffer, gain: *const f32, batch: usize, width: usize) -> Result<()> {
@@ -216,42 +216,32 @@ impl Batch {
         parameters.project(
             &format!("{root}.wq_a.weight"),
             &self.input,
-            &mut self.first,
+            &mut self.second,
             queries,
         )?;
         normalize(
-            &self.first,
+            &self.second,
             parameters.address(&format!("{root}.q_norm.weight")),
             queries,
             LATENT,
         )?;
-        quantize(&self.first, queries * LATENT)?;
+        quantize(&self.second, queries * LATENT)?;
         parameters.project(
             &format!("{root}.wq_b.weight"),
-            &self.first,
-            &mut self.second,
+            &self.second,
+            &mut self.first,
             queries,
         )?;
         check(unsafe {
-            attend_draft_positions(
-                self.second.address,
+            project_draft_attention(
+                self.first.address,
                 self.addresses.address,
                 parameters.address(&format!("{root}.attn_sink")),
                 rotations.address,
                 self.positions.address,
-                self.first.address,
-                rows.try_into()?,
-                queries.try_into()?,
-            )
-        })?;
-        check(unsafe {
-            quantize_attention_output(
-                self.first.address,
-                rotations.address,
-                self.positions.address,
                 self.second.address,
                 rows.try_into()?,
-                64,
+                queries.try_into()?,
             )
         })?;
         parameters.project(

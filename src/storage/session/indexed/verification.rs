@@ -5,7 +5,7 @@ use crate::{
         index::{SELECTED_ROWS, reference::encode_key},
         select_index_history,
     },
-    rwkernel::append_attention,
+    rwkernel::{append_projected_attention, attend_shared},
     storage::{
         cuda_graph::KernelChain,
         cuda_memory::check,
@@ -122,7 +122,8 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
     let mut rotations = DeviceBuffer::new(CONTEXT * 64)?;
     let mut keys = DeviceBuffer::new(batch * WIDTH)?;
     let history = DeviceBuffer::new(batch * (1 + PAGE_ROWS + SELECTED_ROWS))?;
-    let result = DeviceBuffer::new(batch * HEADS * WIDTH)?;
+    let elements = batch * HEADS * WIDTH;
+    let result = DeviceBuffer::new(2 * elements)?;
     for length in [
         511,
         512,
@@ -192,14 +193,24 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
                         (LAYERS + source) as i32,
                         0,
                     ))?;
-                    check(append_attention(
-                        &mut chain,
+                    check(attend_shared(
                         zero.address,
                         history.address,
                         zero.address,
                         result.address,
                         batch as i32,
+                    ))?;
+                    check(append_projected_attention(
+                        &mut chain,
+                        zero.address,
+                        history.address,
+                        zero.address,
+                        rotations.address,
+                        records.address,
+                        result.address.add(elements),
+                        batch as i32,
                         HEADS as i32,
+                        batch as i32,
                         1,
                     ))?;
                 }
@@ -235,9 +246,8 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
                 }
                 let compressed = rows.iter().map(|&row| signal(base, row)).sum::<f32>();
                 let output = result.download(result.size)?;
-                for (request, values) in
-                    output.as_chunks::<{ HEADS * WIDTH }>().0.iter().enumerate()
-                {
+                let (raw, projected) = output.split_at(elements);
+                for (request, values) in raw.as_chunks::<{ HEADS * WIDTH }>().0.iter().enumerate() {
                     let window: f32 = (length - PAGE_ROWS..length)
                         .map(|row| window_value(request, row))
                         .sum();
@@ -248,6 +258,16 @@ fn verify(sessions: &mut [Session]) -> Result<()> {
                     assert!(
                         values.iter().all(|&value| value == expected),
                         "attention at layer {layer} length {length} request {request}"
+                    );
+                    let scale = (expected.abs().max(0.0001) / 448.).log2().ceil().exp2();
+                    let step = (expected.abs() / scale).log2().floor().max(-6.).exp2() * scale / 8.;
+                    let quantized = (expected / step).round_ties_even() * step;
+                    let start = request * HEADS * WIDTH;
+                    assert!(
+                        projected[start..start + HEADS * WIDTH]
+                            .iter()
+                            .all(|&value| value == quantized),
+                        "projected attention at layer {layer} length {length} request {request}"
                     );
                 }
                 if layer == 20 && visible > 16384 {

@@ -98,8 +98,7 @@ pub(super) fn publish(store: &mut Store, devices: &[i32], layers: usize) -> Resu
 }
 
 use crate::rwkernel::{
-    append_attention, append_attention_output, append_gather, append_grouped, append_rotation,
-    distribute_queries,
+    append_gather, append_grouped, append_projected_attention, distribute_queries,
 };
 
 struct Worker {
@@ -209,38 +208,23 @@ impl Worker {
         let second = self.second.address;
         unsafe {
             self.project(&mut chain, input, 0, &self.first, &self.second)?;
-            check(append_rotation(
-                &mut chain,
-                second,
-                input.rotations,
-                input.records,
-                batch,
-                heads,
-                1.,
-            ))?;
-            check(append_attention(
+            check(append_projected_attention(
                 &mut chain,
                 second,
                 input.history,
                 input.sink.add(self.rank * heads as usize),
-                first,
-                batch,
-                heads,
-                grouped.into(),
-            ))?;
-            check(append_attention_output(
-                &mut chain,
-                first,
                 input.rotations,
                 input.records,
-                second,
+                first,
                 batch,
                 heads,
+                batch,
+                grouped.into(),
             ))?;
-            self.project(&mut chain, input, 1, &self.second, &self.first)?;
+            self.project(&mut chain, input, 1, &self.first, &self.second)?;
             check(append_gather(
                 &mut chain,
-                first,
+                second,
                 destinations.address,
                 batch,
                 self.count as i32,

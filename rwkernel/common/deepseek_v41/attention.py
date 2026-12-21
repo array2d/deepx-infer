@@ -220,31 +220,6 @@ def normalize_projection(
         normalize_row(values, sample, gain, values, sample, width, ordered)
 
 
-@language.prim_func
-def rotate_heads(
-    queries: language.Tensor((batch, heads, 512), "float32"),
-    rotations: language.Tensor((1048576, 32, 2), "float32"),
-    records: language.Tensor((batch, 2), "uint64"),
-    direction: language.float32,
-):
-    with language.Kernel(heads, batch, threads=32) as (head, sample):
-        lane = language.get_thread_binding()
-        channel = 448 + lane * 2
-        position = language.Cast("int32", records[sample, 1])
-        sine = rotations[position, lane, 0] * direction
-        cosine = rotations[position, lane, 1]
-        left = language.alloc_local((1,), "float32")
-        right = language.alloc_local((1,), "float32")
-        left[0] = queries[sample, head, channel]
-        right[0] = queries[sample, head, channel + 1]
-        first = (language.call_extern("float32", "__fmul_rn", left[0], cosine)
-                 - language.call_extern("float32", "__fmul_rn", right[0], sine))
-        second = (language.call_extern("float32", "__fmul_rn", left[0], sine)
-                  + language.call_extern("float32", "__fmul_rn", right[0], cosine))
-        queries[sample, head, channel] = language.Cast("float32", language.Cast("bfloat16", first))
-        queries[sample, head, channel + 1] = language.Cast("float32", language.Cast("bfloat16", second))
-
-
 partitions = language.dynamic("partitions")
 
 
@@ -278,24 +253,6 @@ def rotated_lane(value, rotations, position, column, direction, start=448):
     diagonal = product(value, cosine)
     cross = product(other, sine)
     return language.if_then_else(column % 2 == 0, diagonal - cross, diagonal + cross)
-
-
-@language.prim_func
-def quantize_attention_output(
-    source: language.Tensor((batch, heads, 512), "float32"),
-    rotations: language.Tensor((rotation_rows, 32, 2), "float32"),
-    records: language.Tensor((batch, 2), "uint64"),
-    result: language.Tensor((batch, heads, 512), "float32"),
-):
-    with language.Kernel(16, heads, batch, threads=32) as (group, head, sample):
-        lane = language.get_thread_binding()
-        column = group * 32 + lane
-        value = language.alloc_local((1,), "float32")
-        value[0] = source[sample, head, column]
-        if group >= 14:
-            position = language.Cast("int32", records[sample, 1])
-            value[0] = rotated_lane(value[0], rotations, position, column, -1.0)
-        result[sample, head, column] = quantized_lane(value[0])
 
 
 @language.macro
@@ -527,7 +484,7 @@ def history_cache(indexed):
     return cache_shared.with_attr("global_symbol", "cache_indexed" if indexed else "cache_shared")
 
 
-def history_attention(grouped, draft=False):
+def history_attention(grouped, projected=True):
     group = 8 if grouped else 1
     tile = 16 if grouped else 8
     warps_per_head = tile // group
@@ -555,10 +512,10 @@ def history_attention(grouped, draft=False):
             denominator[0] = 0.0
             for index in language.unroll(channels):
                 output[index] = 0.0
-            if draft:
+            if projected:
                 rotated = language.alloc_local((channels,), "float32")
                 source = language.min(sample, query.shape[0] - 1)
-                position = language.Cast("int32", positions[sample, 1])
+                position = language.if_then_else(start + channels * 32 > 448, language.Cast("int32", positions[sample, 1]), 0)
                 for index in language.unroll(channels):
                     channel = start + index * 32 + lane
                     rotated[index] = query[source, head, channel]
@@ -567,7 +524,7 @@ def history_attention(grouped, draft=False):
             for block in language.serial(language.ceildiv(length, 64)):
                 for index in language.unroll(channels):
                     channel = start + index * 32 + lane
-                    if draft:
+                    if projected:
                         rows[owner, channel] = rotated[index]
                     else:
                         rows[owner, channel] = query[sample, head, channel]
@@ -625,22 +582,28 @@ def history_attention(grouped, draft=False):
                         language.sync_threads()
             denominator[0] += language.exp(sink[head] - maximum[0])
             for index in language.unroll(channels):
-                result[sample, head, start + index * 32 + lane] = language.Cast("float32", language.Cast("bfloat16", output[index] / denominator[0]))
+                channel = start + index * 32 + lane
+                output[index] = rounded(output[index] / denominator[0])
+                if projected:
+                    if channel >= 448:
+                        output[index] = rotated_lane(output[index], rotations, position, channel, -1.0)
+                    output[index] = quantized_lane(output[index])
+                result[sample, head, channel] = output[index]
 
-    if draft:
-        projected = language.dynamic("projected")
+    if projected:
+        sources = language.dynamic("sources")
 
         @language.prim_func
-        def dspark_attention(
-            query: language.Tensor((projected, 64, 512), "float32"),
+        def project_attention(
+            query: language.Tensor((sources, heads, 512), "float32"),
             history: language.Tensor((batch, 641), "uint64"),
-            sink: language.Tensor((64,), "float32"),
-            result: language.Tensor((batch, 64, 512), "float32"),
+            sink: language.Tensor((heads,), "float32"),
+            result: language.Tensor((batch, heads, 512), "float32"),
             rotations: language.Tensor((rotation_rows, 32, 2), "float32"),
             positions: language.Tensor((batch, 2), "uint64"),
         ):
             apply(query, history, sink, result, rotations, positions)
-        return dspark_attention
+        return project_attention.with_attr("global_symbol", "project_shared_attention" if grouped else "project_direct_attention")
 
     @language.prim_func
     def attend(
@@ -650,7 +613,7 @@ def history_attention(grouped, draft=False):
         result: language.Tensor((batch, heads, 512), "float32"),
     ):
         apply(query, history, sink, result, None, None)
-    return attend.with_attr("global_symbol", "shared_attention" if grouped else "direct_attention")
+    return attend.with_attr("global_symbol", "shared_attention")
 
 
 @language.prim_func
@@ -734,25 +697,12 @@ static constexpr unsigned shared_attention_bytes = (16 * 512 + 8 * 64) * sizeof(
 extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int batch) {
     return submit(shared_attention_kernel, dim3(8, batch), 512, shared_attention_bytes, history, query, result, sink, batch, 64);
 }
-extern "C" int append_rotation(KernelChain* chain, float* queries, const float* rotations, const uint64_t* records,
-                               int batch, int heads, float direction) {
-    void* arguments[] = {&queries, &records, &rotations, &batch, &direction, &heads};
-    return chain->append(reinterpret_cast<const void*>(rotate_heads_kernel), dim3(heads, batch), 32, arguments);
-}
-extern "C" int append_attention(KernelChain* chain, const float* query, const uint64_t* history, const float* sink,
-                                float* result, int batch, int heads, int grouped) {
-    void* arguments[] = {&history, &query, &result, &sink, &batch, &heads};
-    if (!grouped) return chain->append(reinterpret_cast<const void*>(direct_attention_kernel), dim3(heads, batch), 256, arguments, (8 * 512 + 64) * sizeof(float));
-    return chain->append(reinterpret_cast<const void*>(shared_attention_kernel), dim3(heads / 8, batch), 512, arguments, shared_attention_bytes);
-}
-extern "C" int append_attention_output(KernelChain* chain, const float* source, const float* rotations,
-                                      const uint64_t* records, float* result, int batch, int heads) {
-    void* arguments[] = {&records, &result, &rotations, &source, &batch, &heads};
-    return chain->append(reinterpret_cast<const void*>(quantize_attention_output_kernel), dim3(16, heads, batch), 32, arguments);
-}
-extern "C" int quantize_attention_output(const float* source, const float* rotations, const uint64_t* records,
-                                        float* result, int batch, int heads) {
-    return append_attention_output(&recording, source, rotations, records, result, batch, heads);
+extern "C" int append_projected_attention(KernelChain* chain, const float* query, const uint64_t* history,
+                                           const float* sink, const float* rotations, const uint64_t* positions,
+                                           float* result, int batch, int heads, int sources, int grouped) {
+    void* arguments[] = {&history, &positions, &query, &result, &rotations, &sink, &batch, &heads, &sources};
+    if (!grouped) return chain->append(reinterpret_cast<const void*>(project_direct_attention_kernel), dim3(heads, batch), 256, arguments, (8 * 512 + 64) * sizeof(float));
+    return chain->append(reinterpret_cast<const void*>(project_shared_attention_kernel), dim3(heads / 8, batch), 512, arguments, shared_attention_bytes);
 }
 extern "C" int append_gather(KernelChain* chain, const float* source, const uint64_t* destinations,
                              int batch, int partitions, int rank, int width) {

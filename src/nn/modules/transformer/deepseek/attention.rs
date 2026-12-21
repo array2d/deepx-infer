@@ -360,21 +360,9 @@ mod tests {
 
     #[test]
     fn device_projection_preparation_matches_host() -> Result<()> {
-        let positions = [0, 1, 127, 128, 511, 65536, 1048575];
-        let batch = positions.len();
-        let mut values = DeviceBuffer::new(batch * 64 * HEAD)?;
+        let batch = 7;
+        let mut values = DeviceBuffer::new(batch * LATENT)?;
         let mut gain = DeviceBuffer::new(LATENT)?;
-        let mut angles = DeviceBuffer::new(CONTEXT * 64)?;
-        let mut records = DeviceBuffer::mapped(batch * 2)?;
-        for (sample, row) in records
-            .host_mut(batch * 2)?
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            row[1] = sample as u64;
-        }
         let samples = |count| {
             (0..count)
                 .map(|index| round((index as f32 * 0.017).sin()))
@@ -391,36 +379,6 @@ mod tests {
             })?;
             for row in input.chunks_exact_mut(width) {
                 normalize(row, &weight);
-            }
-            assert_eq!(values.download(input.len())?, input);
-        }
-        let mut chain = crate::storage::cuda_graph::KernelChain {
-            graph: std::ptr::null_mut(),
-            previous: std::ptr::null_mut(),
-        };
-        for (heads, direction) in [(1, 1.), (64, 1.), (64, -1.)] {
-            let mut input = samples(batch * heads * HEAD);
-            let mut pairs = positions.map(|position| rotations(position, heads == 64));
-            values.upload(0, &input)?;
-            angles.upload(0, pairs.as_flattened())?;
-            check(unsafe {
-                crate::rwkernel::append_rotation(
-                    &mut chain,
-                    values.address,
-                    angles.address,
-                    records.address,
-                    batch as i32,
-                    heads as i32,
-                    direction,
-                )
-            })?;
-            for (sample, rotations) in input.chunks_exact_mut(heads * HEAD).zip(&mut pairs) {
-                for sine in rotations.iter_mut().step_by(2) {
-                    *sine *= direction;
-                }
-                for row in sample.as_chunks_mut::<HEAD>().0 {
-                    rotate(row, rotations);
-                }
             }
             assert_eq!(values.download(input.len())?, input);
         }
