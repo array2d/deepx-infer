@@ -48,7 +48,7 @@ target/rwkernel/sm%/libinference.so: target/rwkernel/sm%/inference.cu Makefile
 test: kernels $(STORAGE_LIBRARIES)
 	$(PYTHON) -m unittest discover -s tests -p kernel_resolution.py
 	$(PYTHON) -m unittest discover -s tests -p test_context_decode.py
-	cargo test --locked --release
+	cargo test --locked --release -- --test-threads=1
 
 .PHONY: build test kernels
 
