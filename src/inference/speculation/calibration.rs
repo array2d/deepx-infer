@@ -16,9 +16,13 @@ fn input_lengths(output: usize) -> Result<[usize; 5]> {
         (2..=MAXIMUM_OUTPUT_TOKENS).contains(&output),
         "invalid output limit"
     );
-    Ok(std::array::from_fn(|stage| {
-        (256 << (3 * stage)).min(CONTEXT_TOKENS - output)
-    }))
+    Ok([
+        256,
+        2_048,
+        16_384,
+        131_072,
+        1_000_000.min(CONTEXT_TOKENS - output),
+    ])
 }
 
 #[cfg(test)]
@@ -384,11 +388,11 @@ mod tests {
         assert!(evidence.select().is_err());
         evidence.stages[1] = stage(2_048, 1.0);
         assert_eq!(evidence.select()?.0.len(), 3);
-        evidence.maximum_input_tokens = 1_048_560;
+        evidence.maximum_input_tokens = 1_000_000;
         assert!(evidence.select().is_err());
         evidence
             .stages
-            .extend([stage(131_072, 1.0), stage(1_048_560, 1.0)]);
+            .extend([stage(131_072, 1.0), stage(1_000_000, 1.0)]);
         assert_eq!(evidence.select()?.0.len(), 5);
         evidence.maximum_input_tokens = 16_384;
         assert!(evidence.select().is_err());

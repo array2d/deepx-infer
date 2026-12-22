@@ -433,11 +433,11 @@ fn scheduled_generation() -> Result<()> {
 
 #[test]
 fn context_benchmark_window() -> Result<()> {
-    for length in [256, 2_048, 16_384, 131_072, 1_048_476] {
+    for length in [256, 2_048, 16_384, 131_072, 1_000_000] {
         assert_eq!(window(length, 100)?, 1_048_576);
     }
     assert_eq!(window(655_360, 393_216)?, 1_048_576);
-    for length in [100, 1_000_000, 1_048_475, 1_048_477, 1_048_576] {
+    for length in [100, 999_999, 1_000_001, 1_048_476, 1_048_576] {
         assert!(window(length, 100).is_err());
     }
     assert!(window(256, 393_217).is_err());

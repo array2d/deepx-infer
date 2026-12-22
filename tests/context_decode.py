@@ -35,7 +35,8 @@ def output_limit(value):
 
 def input_lengths(output_tokens, long_context):
     remaining = layout.context_tokens - output_limit(output_tokens)
-    return tuple(min(256 * 8**stage, remaining) for stage in range(5 if long_context else 3))
+    stages = (256, 2_048, 16_384, 131_072, min(1_000_000, remaining))
+    return stages if long_context else stages[:3]
 
 
 def measurements(log, length, batches, widths, output_tokens=16, prefix="shared", evidence=None, prefill_rows=default_prefill_rows):
@@ -263,7 +264,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("--long-context", action="store_true",
-                        help="Extend the 256, 2048, 16384 prompt sweep to 131072 and the remaining context window")
+                        help="Extend the 256, 2048, 16384 prompt sweep to 131072 and 1000000 within the context window")
     parser.add_argument("--calibration", type=Path)
     parser.add_argument("--batches", type=int, choices=[1, 8, 32], nargs="+", default=[1, 8, 32])
     parser.add_argument("--draft-widths", type=int, choices=range(6), nargs="+", default=[0, 5])

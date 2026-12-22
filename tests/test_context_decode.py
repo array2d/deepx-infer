@@ -41,20 +41,20 @@ class ContextDecode(TestCase):
         self.assertEqual(result["prompt_tokens"], 16_384)
         self.assertNotIn("stop", result)
         result = self.run_stages([500, 401, 322, 258, 207], True)
-        self.assertEqual(result["prompt_tokens"], 1_048_560)
+        self.assertEqual(result["prompt_tokens"], 1_000_000)
 
     def test_decline_after_recovery(self):
         result = self.run_stages([500, 450, 550, 430], True)
-        self.assertEqual(result["untested"], [1_048_560])
+        self.assertEqual(result["untested"], [1_000_000])
 
-    def test_full_window_reserves_the_requested_output(self):
-        for output, boundary in [(100, 1_048_476), (393_216, 655_360)]:
+    def test_million_input_respects_the_output_budget(self):
+        for output, boundary in [(100, 1_000_000), (48_576, 1_000_000), (48_577, 999_999), (393_216, 655_360)]:
             stream = StringIO()
             with redirect_stdout(stream):
                 self.assertTrue(benchmark(lambda length: {(1, 0): 90}, output, long_context=True))
             records = [json.loads(line) for line in stream.getvalue().splitlines()]
             self.assertEqual([row["prompt_tokens"] for row in records], [256, 2048, 16_384, 131_072, boundary])
-            self.assertEqual(records[-1]["request_capacity"], 1_048_576)
+            self.assertEqual(records[-1]["request_capacity"], boundary + output)
 
     def test_short_run_ignores_stale_long_output_environment(self):
         environment = dict(DEEPX_INFER_BENCHMARK_STORE="model", DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS="393216",
@@ -126,7 +126,7 @@ class ContextDecode(TestCase):
 
     def trials(self, output=393_216, prefix="independent"):
         rows = []
-        length = 1_048_576 - output
+        length = input_lengths(output, True)[-1]
         for width in (0, 5):
             for trial, speed in enumerate((1000, 11, 9, 7)):
                 accepted = int(bool(width))
