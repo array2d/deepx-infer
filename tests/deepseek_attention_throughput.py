@@ -19,7 +19,7 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
     control = 8 if grouped else 1
     groups = (control, candidate_heads or control)
     draft = workload == "draft"
-    locality = workload == "locality"
+    locality = workload in ("locality", "matrix_locality")
     matrix = workload == "matrix"
     batch = len(lengths)
     heads = 64 if draft else 8
@@ -46,7 +46,7 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
     else:
         offsets = torch.randperm(batch * 640, device="cuda").view(batch, 640)
     if locality:
-        replicas = [cache_rows(device) for device in devices]
+        replicas = [rows, *(cache_rows(device) for device in devices[1:])]
         local_addresses = torch.empty((len(devices), *history.shape), device="cuda", dtype=torch.int64)
     if workload == "prefill" or locality or matrix:
         offsets[:, :128] = torch.arange(batch, device="cuda")[:, None] + torch.arange(128, device="cuda")
@@ -94,8 +94,8 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
             with recording(library, graph):
                 attend(queries[0], history, sinks, rotations, positions, results[0][index], batch, projected)
             return
-        if matrix:
-            assert library.set_attention_matrices(0, index) == 0
+        if matrix or workload == "matrix_locality":
+            assert library.set_attention_matrices(0, index if matrix else 1) == 0
         append = library.append_history_attention
         append.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4
         for device in devices:
@@ -118,7 +118,7 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
                 previous = [output[0].clone() for output in results]
                 rows.neg_()
                 if locality:
-                    for replica in replicas:
+                    for replica in replicas[1:]:
                         replica.neg_()
                 if window is not None:
                     for cache in placements:
@@ -147,8 +147,9 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
                 assert torch.equal(queries[device].view(torch.int32), original[device].view(torch.int32))
                 if changed:
                     assert not torch.equal(output[0], previous[device])
-    if matrix:
+    if matrix or workload == "matrix_locality":
         assert libraries[1].set_attention_matrices(0, 0) == 0
+    if matrix:
         print(f"minimum_cosine={minimum_cosine:.8f} maximum_relative_error={maximum_relative_error:.8f}", flush=True)
         assert minimum_cosine >= 0.9999 and maximum_relative_error <= 0.01
     print(f"workload={workload} devices={len(devices)} batch={batch} rows={max(lengths)} grouped={grouped} "
@@ -476,6 +477,9 @@ if __name__ == "__main__":
         for count in (1, 32, 128, 256, 512, 1024):
             for length in (128, 640):
                 compare(libraries, devices, rotations, [length] * count, int(count >= 4), "matrix", candidate_heads=8)
+        for count in (128, 256, 512, 1024):
+            for length in (128, 640):
+                compare(libraries, devices, rotations, [length] * count, 1, "matrix_locality")
         raise SystemExit
     if arguments.head_plan:
         assert arguments.baseline.samefile(kernel_library())

@@ -154,6 +154,10 @@ def project_history_matrix(
         factors = language.alloc_shared((8,), "float32")
         products = language.alloc_fragment((attention_block_rows, 8), "float32")
         output = language.alloc_fragment((512, 8), "float32")
+        pointer = language.alloc_local((1,), "uint64")
+        first_row = thread // 64 * 32
+        offset = first_row + lane + 1
+        pointer[0] = history[sample, language.min(offset, length)]
         maximum = language.alloc_local((2,), "float32")
         denominator = language.alloc_local((2,), "float32")
         for index in language.unroll(2):
@@ -170,10 +174,16 @@ def project_history_matrix(
         language.clear(output)
         for block in language.serial(language.ceildiv(length, attention_block_rows)):
             count = language.min(length - block * attention_block_rows, attention_block_rows)
-            for row, column in language.Parallel(attention_block_rows, 512):
-                address = history[sample, language.min(block * attention_block_rows + row + 1, length)]
+            for index in language.unroll(32):
+                row = first_row + index
+                address = language.call_extern("uint64", "__shfl_sync", language.uint32(4294967295), pointer[0], index)
                 values = language.make_tensor_from_addr(address, (512,), "bfloat16")
-                keys[row, column] = language.if_then_else(row < count, values[column], language.bfloat16(0))
+                for item in language.vectorized(8):
+                    column = thread % 64 * 8 + item
+                    keys[row, column] = language.if_then_else(row < count, values[column], language.bfloat16(0))
+            following = (block + 1) * attention_block_rows
+            if following < length:
+                pointer[0] = history[sample, language.min(following + offset, length)]
             language.clear(products)
             language.gemm(keys, projected, products, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
             for row, head in language.Parallel(attention_block_rows, 8):
