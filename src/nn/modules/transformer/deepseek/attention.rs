@@ -389,7 +389,7 @@ impl Attention {
                 latent,
             )?;
             #[cfg(feature = "inference-profile")]
-            recording.section("gpu_attention_indexer_and_query_wait")?;
+            recording.section("gpu_attention_index_selection")?;
         }
         {
             measure!("cache_batch");

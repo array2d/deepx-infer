@@ -35,7 +35,8 @@ def graphics_intervals(step):
     intervals = {}
     for block, prefix, required, optional, remainder in (
         ("gpu_attention_block", "gpu_attention_", ("prepare", "projections", "cache_path", "heads_and_gather"),
-         ("indexer_and_query_wait", "owned_history"), "output_and_mix"),
+         ("index_query_and_wait", "index_segments", "index_candidates", "index_selection", "owned_history"),
+         "output_and_mix"),
         ("gpu_feed_forward_block", "gpu_expert_",
          ("prepare", "router_projection", "selection", "dispatch", "distribute", "compute", "combine"), (), "mix"),
     ):

@@ -779,7 +779,7 @@ fn compare_index_partitions(owners: &[i32], readers: &[i32], matrix: bool) -> Re
         let mut candidates = DeviceBuffer::new(batch * 2048)?;
         let mut selected = DeviceBuffer::new(batch * SELECTED_ROWS)?;
         for source in [0, 3] {
-            let capture = |minimum| {
+            let capture = |readers: &[i32], minimum| {
                 let mut devices = CacheDevices::new(readers);
                 devices.index_parallel_minimum = minimum;
                 Graph::define(|recording| {
@@ -801,7 +801,8 @@ fn compare_index_partitions(owners: &[i32], readers: &[i32], matrix: bool) -> Re
                     search.select(recording, devices, false)
                 })
             };
-            let graphs = [capture(0)?, capture(2)?];
+            let graphs = [capture(readers, 0)?, capture(readers, 2)?];
+            let primary = capture(&readers[..1], 0)?;
             for spacing in [extent / batch, 1] {
                 let positions: Vec<_> = (0..batch)
                     .flat_map(|i| [table, (extent - 1 - i * spacing) as u64])
@@ -818,11 +819,26 @@ fn compare_index_partitions(owners: &[i32], readers: &[i32], matrix: bool) -> Re
                     digest.update(bytemuck::cast_slice(&selected.download(selected.size)?));
                     Ok(digest.finalize())
                 };
-                assert_eq!(
-                    evaluate(&graphs[0])?,
-                    evaluate(&graphs[1])?,
-                    "source={source} extent={extent} batch={batch} spacing={spacing}"
-                );
+                let expected = evaluate(&primary)?;
+                for graph in &graphs {
+                    assert_eq!(
+                        evaluate(graph)?,
+                        expected,
+                        "source={source} extent={extent} batch={batch} spacing={spacing}"
+                    );
+                }
+                if source == 3 && extent == 2 * SEGMENT_ROWS + 3 && spacing == 1 {
+                    let length = SEGMENT_ROWS - 1;
+                    let layout = Layout::indexed_on(CacheDevices::new(owners)).for_request(1);
+                    let mut short =
+                        Session::start(&mut store, "short", &[3], length, layout, false)?;
+                    short.advance_device(&vec![3; length - 1]);
+                    let address = short.attention_table(length, &owners[1..])?;
+                    fill(&mut short, 0, length)?;
+                    records.upload(0, &[address, (length - 1) as u64])?;
+                    assert_eq!(evaluate(&graphs[0])?, evaluate(&primary)?);
+                    records.upload(0, &positions[..2])?;
+                }
             }
             if matrix {
                 let _scope = cuda_memory::Readback::RejectInference.enter();

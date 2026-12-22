@@ -115,23 +115,20 @@ impl CacheDevices {
         self.history_owner_minimum > 0 && batch >= self.history_owner_minimum && self.count > 1
     }
 
-    fn shared_rank(self, source: usize, number: usize) -> usize {
+    pub(crate) fn shared_rank(self, source: usize, number: usize) -> usize {
         let group = number * ratio(source);
         (group / 2 * 5 + source + group % 2) % self.count
     }
 
-    pub(crate) fn index_reader(self, source: usize, number: usize) -> usize {
-        match number {
-            0 => 0,
-            _ => self.shared_rank(source, number),
-        }
-    }
-
     fn owner(self, capacity: usize, source: usize, number: usize) -> usize {
+        let rank = self.shared_rank(source, number);
         if (number + 1) * SEGMENT_ROWS <= capacity / ratio(source) {
-            return self.shared_rank(source, number);
+            return rank;
         }
-        (self.index_reader(source, number) + self.private_rank) % self.count
+        match number {
+            0 => self.private_rank,
+            _ => (rank + self.private_rank) % self.count,
+        }
     }
 
     fn history_owner(self, capacity: usize, source: usize, end: usize) -> Option<usize> {
@@ -422,7 +419,7 @@ impl IndexedHistory {
                     } else {
                         primary
                     };
-                    let scorer = self.devices.index_reader(source, number);
+                    let scorer = self.devices.shared_rank(source, number);
                     let peers = [primary, self.devices.devices[scorer]];
                     let start = usize::from(rank == 0);
                     let end = 1 + usize::from(scorer != 0 && scorer != rank);
@@ -632,8 +629,10 @@ mod tests {
                     }
                     let rows = capacity / ratio(source) % SEGMENT_ROWS;
                     if rows > 0 {
-                        let reader = devices.index_reader(source, segments);
-                        let rank = (reader + slot) % 8;
+                        let rank = match segments {
+                            0 => slot % 8,
+                            _ => (devices.shared_rank(source, segments) + slot) % 8,
+                        };
                         assert_eq!(devices.owner(capacity, source, segments), rank);
                         private[rank] += (rows * COMPRESSED_ROW_BYTES)
                             .next_multiple_of(granularity)

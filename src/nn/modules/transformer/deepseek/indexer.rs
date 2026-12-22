@@ -45,7 +45,7 @@ impl IndexSearch<'_> {
             let previous = recording.last();
             let mut dependencies = Vec::with_capacity(rows.div_ceil(SEGMENT_ROWS));
             for number in 0..rows.div_ceil(SEGMENT_ROWS) {
-                let rank = placement.index_reader(self.source as usize, number);
+                let rank = placement.shared_rank(self.source as usize, number);
                 let mut chain = KernelChain {
                     graph: recording.graph,
                     previous,
@@ -69,6 +69,8 @@ impl IndexSearch<'_> {
                 dependencies.push(chain.previous);
             }
             recording.join(&dependencies)?;
+            #[cfg(feature = "inference-profile")]
+            recording.section("gpu_attention_index_segments")?;
             check(unsafe {
                 select_index_groups(
                     self.records,
@@ -81,6 +83,8 @@ impl IndexSearch<'_> {
                     1,
                 )
             })?;
+            #[cfg(feature = "inference-profile")]
+            recording.section("gpu_attention_index_candidates")?;
         }
         let batch = self.batch as usize;
         let candidates = write_candidates && !segmented;
@@ -221,6 +225,8 @@ impl Indexer {
                 inputs.batch as i32,
             )
         })?;
+        #[cfg(feature = "inference-profile")]
+        recording.section("gpu_attention_index_query_and_wait")?;
         IndexSearch {
             records: inputs.records,
             queries: &self.queries,
