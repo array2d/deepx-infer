@@ -24,7 +24,8 @@ float32_projections, float32_launchers = resolve(architecture, deepseek, "deepse
 float8 = resolve(architecture, deepseek, "float8")
 float8_projections, float8_launchers = float8.grouped_projections()
 narrow = resolve(architecture, deepseek, "narrow")
-quantized8_tiles = resolve(architecture, dense, "geometry").quantized8_tiles
+geometry = resolve(architecture, dense, "geometry")
+quantized8_tiles = geometry.quantized8_tiles
 padded_load = capability != 80
 widths = (64, 128, 256)
 formats = ("float32", "float16")
@@ -35,7 +36,7 @@ functions = [
     *(quantization.embedding(format) for format in ("quantized8", "float16_e8m7", "float32")),
     *float32_projections,
     *(projection.projection("uint8", tile, "float16", output) for output in formats for tile in (1, 4)),
-    *(function(width, dtype) for dtype in formats for width in widths for function in (decoder.attention, decoder.prepare_heads)),
+    *(decoder.prepare_heads(width, dtype) for dtype in formats for width in widths),
     *(function(dtype) for dtype in formats for function in (decoder.residual_normalization, decoder.silu_multiply)),
     attention.gather_projection, attention.project_pair, attention.normalize_compressed_projection, attention.history_cache(False),
     attention.history_cache(True), attention.score_index_history, attention.select_index_rows,
@@ -50,6 +51,13 @@ functions = [
     decoder.flash_attention(),
     *(quantization.quantized8_tensor_core(output, tile) for output in formats for tile in quantized8_tiles),
 ]
+attention_variants = {}
+for dtype in formats:
+    for width in widths:
+        variants = geometry.attention_rows_per_warp if decoder.attention_partitions(width, dtype) > 1 else (1,)
+        attention_variants[width, dtype] = variants
+        for rows in variants:
+            functions.append(decoder.attention(width, dtype, rows_per_warp=rows))
 if capability >= 80:
     functions.extend(float8.tensor_core_projection(tile) for tile in (8, 16, 32))
 sources = [sampling.sampling_headers, f"#define RWKERNEL_BFLOAT16 {int(capability >= 80)}"]
@@ -96,9 +104,12 @@ for dtype, scalar in [("float32", "float"), ("float16", "half_t")]:
     for width in widths:
         partitions = decoder.attention_partitions(width, dtype)
         shared_bytes = partitions * (width + 2) * 4 if partitions > 1 else 0
+        variants = attention_variants[width, dtype]
+        launches = [f"attention{width}_{dtype}_{rows}_kernel<<<dim3(heads, batch), {32 * partitions}, {shared_bytes}, stream>>>((const {scalar}*)query, records, ({scalar}*)result, batch, groups, heads, layer);" for rows in variants]
+        launch = launches[0] if len(launches) == 1 else f"if (batch == 1) {launches[0]} else {launches[1]}"
         sources.append(f"""
 extern "C" int attend{width}_{dtype}(const void* query, const uint64_t* records, void* result, int heads, int groups, int layer, int batch, cudaStream_t stream) {{
-    attention{width}_{dtype}_kernel<<<dim3(heads, batch), {32 * partitions}, {shared_bytes}, stream>>>((const {scalar}*)query, records, ({scalar}*)result, batch, groups, heads, layer);
+    {launch}
     return cudaGetLastError();
 }}
 """)

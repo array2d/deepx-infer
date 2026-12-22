@@ -140,8 +140,11 @@ def attention_partitions(width, dtype):
     return 16 if dtype == "float16" and width == 128 else 1
 
 
-def attention(width, dtype, draft=False):
+def attention(width, dtype, draft=False, rows_per_warp=1):
     partitions = attention_partitions(width, dtype)
+    assert page_rows % (partitions * rows_per_warp) == 0
+    assert not draft or rows_per_warp == 1
+    symbol = "draft_attention" if draft else f"attention{width}_{dtype}_{rows_per_warp}"
     element_bytes = 2 if dtype == "float16" else 4
 
     @language.prim_func
@@ -168,25 +171,34 @@ def attention(width, dtype, draft=False):
             for index in language.unroll(width // 32):
                 output[index] = 0.0
             start = language.Cast("int32", records[sample, 2]) if draft else 0
-            for step in language.serial(language.ceildiv(language.max(length - start - partition, 0), partitions)):
-                absolute = start + step * partitions + partition
-                position = absolute % (17 * page_rows) if draft else absolute
+            keys = language.alloc_local((rows_per_warp, width // 32), dtype)
+            values = language.alloc_local((rows_per_warp, width // 32), dtype)
+            for tile in language.serial(language.ceildiv(length - start, partitions * rows_per_warp)):
+                base = start + tile * partitions * rows_per_warp
+                position = base % (17 * page_rows) if draft else base
                 history = language.make_tensor_from_addr(
                     table[language.truncdiv(position, page_rows)] + offset, (page_rows, 2, groups, width), dtype
                 )
-                row = language.truncmod(position, page_rows)
-                score[0] = 0.0
-                for index in language.unroll(width // 32):
-                    channel = index * 32 + lane
-                    score[0] += language.Cast("float32", query[sample, head, channel]) * language.Cast("float32", history[row, 0, group, channel])
-                score[0] = language.warp_reduce_sum(score[0]) * (width ** -0.5)
-                peak = language.max(maximum[0], score[0])
-                previous = language.exp(maximum[0] - peak)
-                current = language.exp(score[0] - peak)
-                denominator[0] = previous * denominator[0] + current
-                for index in language.unroll(width // 32):
-                    output[index] = previous * output[index] + current * language.Cast("float32", history[row, 1, group, index * 32 + lane])
-                maximum[0] = peak
+                for item in language.unroll(rows_per_warp):
+                    row = language.truncmod(position, page_rows) + partition + item * partitions
+                    if base + partition + item * partitions < length:
+                        for index in language.unroll(width // 32):
+                            keys[item, index] = history[row, 0, group, index * 32 + lane]
+                            values[item, index] = history[row, 1, group, index * 32 + lane]
+                for item in language.unroll(rows_per_warp):
+                    if base + partition + item * partitions < length:
+                        score[0] = 0.0
+                        for index in language.unroll(width // 32):
+                            channel = index * 32 + lane
+                            score[0] += language.Cast("float32", query[sample, head, channel]) * language.Cast("float32", keys[item, index])
+                        score[0] = language.warp_reduce_sum(score[0]) * (width ** -0.5)
+                        peak = language.max(maximum[0], score[0])
+                        previous = language.exp(maximum[0] - peak)
+                        current = language.exp(score[0] - peak)
+                        denominator[0] = previous * denominator[0] + current
+                        for index in language.unroll(width // 32):
+                            output[index] = previous * output[index] + current * language.Cast("float32", values[item, index])
+                        maximum[0] = peak
             if partitions == 1:
                 for index in language.unroll(width // 32):
                     result[sample, head, index * 32 + lane] = output[index] / denominator[0]
@@ -216,7 +228,7 @@ def attention(width, dtype, draft=False):
                         mass[0] += factor * sums[part]
                     result[sample, head, column] = numerator[0] / mass[0]
 
-    return attend.with_attr("global_symbol", "draft_attention" if draft else f"attention{width}_{dtype}")
+    return attend.with_attr("global_symbol", symbol)
 
 
 def flash_attention():

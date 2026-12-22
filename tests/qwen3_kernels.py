@@ -79,15 +79,19 @@ def decode_attention():
     library.resolve_paged_attention.restype = ctypes.CFUNCTYPE(integer, *([pointer] * 3 + [integer] * 4 + [pointer]))
     attend = library.resolve_paged_attention(128, 128, 1)
     heads, groups = 8, 2
-    lengths = [1, 2, 15, 16, 17, 127, 128, 129, 4099]
+    lengths = [1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1000, 2000, 4099]
     query = torch.randn(len(lengths), heads, 128, device="cuda").half()
-    pages = torch.randn(33, 128, 2, groups, 128, device="cuda").half()
-    table = torch.tensor([page.data_ptr() for page in pages], device="cuda", dtype=torch.int64)
+    pages = torch.randn(33, 2, 128, 2, groups, 128, device="cuda").half()
+    table = torch.tensor([pages[index].data_ptr() for index in reversed(range(len(pages)))], device="cuda", dtype=torch.int64)
     records = torch.tensor([[table.data_ptr(), length - 1, 0] for length in lengths], device="cuda", dtype=torch.int64)
     result = torch.empty_like(query)
-    assert attend(query.data_ptr(), records.data_ptr(), result.data_ptr(), heads, groups, 0, len(lengths), None) == 0
+    assert attend(query.data_ptr(), records.data_ptr(), result.data_ptr(), heads, groups, 1, len(lengths), None) == 0
+    single = torch.empty_like(query[0])
+    cache = pages.flip(0)[:, 1].flatten(0, 1)
     for row, length in enumerate(lengths):
-        history = pages.flatten(0, 1)[:length].float().repeat_interleave(heads // groups, dim=2)
+        assert attend(query[row].data_ptr(), records[row].data_ptr(), single.data_ptr(), heads, groups, 1, 1, None) == 0
+        assert torch.equal(single, result[row])
+        history = cache[:length].float().repeat_interleave(heads // groups, dim=2)
         keys, values = history.unbind(1)
         scores = torch.einsum("hd,khd->hk", query[row].float(), keys) / 128**0.5
         expected = torch.einsum("hk,khd->hd", scores.softmax(-1), values)
