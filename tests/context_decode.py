@@ -14,7 +14,8 @@ from deepseek_batch_throughput import binary
 from kernel_library import layout
 
 
-default_prefill_rows = 128
+page_rows = 128
+default_prefill_rows = 2 * page_rows
 lengths = (100, 1_000, 10_000)
 long_lengths = lengths + (100_000, 1_000_000)
 
@@ -56,7 +57,7 @@ def measurements(log, length, batches, widths, output_tokens=16, prefix="shared"
         assert row["cached"] == (max(0, length - 128) if prefix == "shared" else 0)
         assert row["readback"] == "RejectInference" and row["decoding"] == "sampling" and row["workload"] == "context"
         assert row["sampling"] == flash_sampling
-        assert row["decode_budget"] == max(32, batch * 2) and row["prefill_chunk"] == prefill_rows // batch
+        assert row["decode_budget"] == max(32, batch * 2) and row["prefill_chunk"] == min(page_rows, prefill_rows // batch)
         assert row["output_limit"] == output_tokens and row["request_capacity"] == length + output_tokens
         assert row["request_capacity"] <= row["context_capacity"] == layout.context_tokens
         counts, stopped, digests = row["output_tokens"], row["stopped"], row["output_sha256"]
@@ -272,7 +273,7 @@ if __name__ == "__main__":
     parser.add_argument("--scheduling", action="store_true")
     parser.add_argument("--draft-calibration", type=Path)
     parser.add_argument("--head-plan", type=Path)
-    parser.add_argument("--prefill-rows", choices=(32, 64, 128), default=default_prefill_rows, type=int)
+    parser.add_argument("--prefill-rows", choices=(32, 64, 128, 256), default=default_prefill_rows, type=int)
     arguments = parser.parse_args()
     if not run(arguments.directory, histogram(arguments.calibration) if arguments.calibration else None,
                arguments.batches, arguments.draft_widths, arguments.output_tokens, arguments.prefix,

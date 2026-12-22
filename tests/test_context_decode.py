@@ -77,7 +77,7 @@ class ContextDecode(TestCase):
         for stage in stages:
             self.assertEqual(stage["DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS"], "16")
             self.assertEqual(stage["DEEPX_INFER_BENCHMARK_PREFIX"], "shared")
-            self.assertEqual(stage["DEEPX_INFER_BENCHMARK_PREFILL_ROWS"], "128")
+            self.assertEqual(stage["DEEPX_INFER_BENCHMARK_PREFILL_ROWS"], "256")
             self.assertNotIn("DEEPX_INFER_BENCHMARK_SCHEDULE", stage)
             self.assertNotIn("DEEPX_INFER_BENCHMARK_DRAFT_CALIBRATION", stage)
 
@@ -159,9 +159,9 @@ class ContextDecode(TestCase):
 
     def test_larger_prefill_preserves_the_decode_budget(self):
         rows = self.trials()
-        for size in (64, 128):
+        for size in (64, 128, 256):
             for row in rows:
-                row["prefill_chunk"] = size
+                row["prefill_chunk"] = min(128, size)
             self.measure(rows, prefill_rows=size)
             with self.assertRaises(AssertionError):
                 self.measure(rows)
