@@ -534,6 +534,20 @@ fn enqueue(
     }
 }
 
+fn step_submissions(
+    submissions: &Receiver<Submission>,
+    idle: bool,
+) -> Result<impl FnMut() -> Option<Submission> + '_> {
+    let mut first = idle.then(|| submissions.recv()).transpose()?;
+    let mut remaining = CONNECTIONS;
+    Ok(move || {
+        let next = remaining.checked_sub(1)?;
+        let submission = first.take().or_else(|| submissions.try_recv().ok())?;
+        remaining = next;
+        Some(submission)
+    })
+}
+
 pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
     let mut engine = Engine::load(Store::open(directory)?)?;
     let directory = directory.to_owned();
@@ -578,16 +592,8 @@ pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
     let mut waiting = VecDeque::new();
     let mut admission_changed = false;
     loop {
-        let first = if prompts.is_empty() && waiting.is_empty() {
-            Some(submissions.recv()?)
-        } else {
-            None
-        };
-        for submission in first
-            .into_iter()
-            .chain(submissions.try_iter())
-            .take(CONNECTIONS)
-        {
+        let mut receive = step_submissions(&submissions, prompts.is_empty() && waiting.is_empty())?;
+        while let Some(submission) = receive() {
             enqueue(&engine, &cache_budget, &mut waiting, &clients, submission);
             admission_changed = true;
         }
@@ -602,6 +608,9 @@ pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
                 .iter()
                 .all(|prompt| prompts.len() < prompt.maximum_requests())
             {
+                while let Some(submission) = receive() {
+                    enqueue(&engine, &cache_budget, &mut waiting, &clients, submission);
+                }
                 let active = prompts.len();
                 let Some(pending) =
                     next_request(&mut waiting, active, |request| remaining.fits(request))
@@ -708,6 +717,24 @@ mod tests {
             },
             events,
         )
+    }
+
+    #[test]
+    fn submissions_during_admission_share_one_bounded_step() -> Result<()> {
+        let (sender, receiver) = mpsc::channel();
+        sender.send(pending(1).0.submission).unwrap();
+        let mut receive = step_submissions(&receiver, true)?;
+        assert!(receive().is_some());
+        assert!(receive().is_none());
+        for _ in 0..CONNECTIONS {
+            sender.send(pending(1).0.submission).unwrap();
+        }
+        assert_eq!(std::iter::from_fn(&mut receive).count(), CONNECTIONS - 1);
+        assert!(receive().is_none());
+        let mut next = step_submissions(&receiver, false)?;
+        assert!(next().is_some());
+        assert!(next().is_none());
+        Ok(())
     }
 
     #[test]
