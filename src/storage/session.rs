@@ -400,6 +400,14 @@ impl Session {
         Ok(self.history.table())
     }
 
+    pub(crate) fn pair_storage(&self) -> (u64, u64) {
+        let pairs = self.paired.as_ref().unwrap();
+        (
+            pairs.rows.address as u64,
+            (pairs.rows.size / (2 * pairs.width)) as u64,
+        )
+    }
+
     pub(crate) fn pair_address(&self, position: usize) -> u64 {
         let pairs = self.paired.as_ref().unwrap();
         pairs.rows.address.wrapping_add(pairs.offset(position)) as u64

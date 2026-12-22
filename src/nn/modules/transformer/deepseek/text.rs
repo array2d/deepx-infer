@@ -177,6 +177,7 @@ impl Decoder {
         unsafe {
             set_reduction_order(matches!(self.reduction, super::ReductionOrder::Ordered).into())
         };
+        self.attention.expand_positions(batch)?;
         self.experts.decoding = scored == batch;
         let elements = batch * 6144;
         for layer in 0..LAYERS {

@@ -100,6 +100,12 @@ bindings! {
         positions: *mut u64,
         requests: i32,
     ) -> i32;
+    fn expand_attention_positions(
+        requests: *const u64,
+        records: *mut u64,
+        pairs: *mut u64,
+        batch: i32,
+    ) -> i32;
     fn cache_attention_input(
         records: *const u64,
         keys: *const f32,

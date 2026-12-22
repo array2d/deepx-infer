@@ -356,6 +356,32 @@ def encode_index_queries(heads_per_block):
 
 
 @language.prim_func
+def attention_positions(
+    requests: language.Tensor((1,), "uint64"),
+    spans: language.Tensor((batch, 6), "uint64"),
+    records: language.Tensor((batch, 2), "uint64"),
+    pairs: language.Tensor((batch,), "uint64"),
+):
+    with language.Kernel(language.ceildiv(batch, 4), threads=128) as block:
+        thread = language.get_thread_binding()
+        request = block * 4 + thread // 32
+        if request < language.Cast("int32", requests[0]):
+            table = spans[request, 0]
+            first = language.Cast("int32", spans[request, 1])
+            destination = language.Cast("int32", spans[request, 2])
+            length = language.Cast("int32", spans[request, 3])
+            base = spans[request, 4]
+            capacity = language.Cast("int32", spans[request, 5])
+            for offset in language.serial(thread % 32, length, 32):
+                position = first + offset
+                row = destination + offset
+                records[row, 0] = table
+                records[row, 1] = language.Cast("uint64", position)
+                slot = position // 2 % capacity
+                pairs[row] = base + language.Cast("uint64", slot * 2 * 3 * 2 * 512 * 4)
+
+
+@language.prim_func
 def project_pair(
     inputs: language.Tensor((batch, 5120), "float32"),
     weights: language.Tensor((512, 5120), "float32"),
@@ -759,6 +785,9 @@ extern "C" int select_index_history(const uint64_t* records, const float* querie
         if (status) return status;
     }
     return 0;
+}
+extern "C" int expand_attention_positions(const uint64_t* requests, uint64_t* records, uint64_t* pairs, int batch) {
+    return submit(attention_positions_kernel, (batch + 3) / 4, 128, 0, pairs, records, requests, requests + 1, batch);
 }
 extern "C" int project_pair(const float* inputs, const float* weights, const float* gates, const uint64_t* pairs,
                             const uint64_t* records, int batch, int source) {

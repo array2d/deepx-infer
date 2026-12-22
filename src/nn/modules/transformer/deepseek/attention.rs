@@ -78,6 +78,7 @@ pub(super) struct Attention {
     prepared_positions: usize,
     pub(super) parallel: ParallelAttention,
     sink: DeviceBuffer,
+    requests: DeviceBuffer<u64>,
     records: DeviceBuffer<u64>,
     query_gain: DeviceBuffer,
     key_gain: DeviceBuffer,
@@ -123,12 +124,13 @@ impl Attention {
                 .transpose()?,
             parallel: ParallelAttention::load(store, devices, LAYERS)?,
             sink,
-            records: DeviceBuffer::mapped(2)?,
+            requests: DeviceBuffer::mapped(7)?,
+            records: DeviceBuffer::new(2)?,
             query_gain,
             key_gain,
             keys: DeviceBuffer::new(HEAD)?,
             compressed: DeviceBuffer::new(HEAD)?,
-            pairs: DeviceBuffer::mapped(1)?,
+            pairs: DeviceBuffer::new(1)?,
             compressor_gain,
             rotations,
             addresses: DeviceBuffer::new(HISTORY)?,
@@ -140,10 +142,11 @@ impl Attention {
         self.parallel.reserve(batch)?;
         if batch * HISTORY > self.addresses.size {
             self.addresses = DeviceBuffer::new(batch * HISTORY)?;
-            self.records = DeviceBuffer::mapped(batch * 2)?;
+            self.requests = DeviceBuffer::mapped(1 + 6 * batch)?;
+            self.records = DeviceBuffer::new(batch * 2)?;
             self.keys = DeviceBuffer::new(batch * HEAD)?;
             self.compressed = DeviceBuffer::new(batch * HEAD)?;
-            self.pairs = DeviceBuffer::mapped(batch)?;
+            self.pairs = DeviceBuffer::new(batch)?;
         }
         let end = blocks
             .iter()
@@ -173,24 +176,42 @@ impl Attention {
             "remote_history_read",
             self.parallel.remote_history_bytes(batch, blocks)
         );
-        measure!("position_records", batch * 3 * size_of::<u64>());
-        let mut pairs = self.pairs.host_mut(batch)?.iter_mut();
-        let records = self.records.host_mut(batch * 2)?;
-        let mut rows = records.as_chunks_mut::<2>().0.iter_mut();
-        for block in blocks {
-            let end = block.positions().end;
+        let length = 1 + blocks.len() * 6;
+        measure!("position_records", length * size_of::<u64>());
+        let requests = self.requests.host_mut(length)?;
+        requests[0] = blocks.len() as u64;
+        let mut destination = 0;
+        for (block, span) in blocks.iter_mut().zip(requests[1..].as_chunks_mut::<6>().0) {
+            let positions = block.positions();
             let table = block
                 .session
-                .attention_table(end, &self.parallel.devices[1..])?;
-            for position in block.positions() {
-                *rows.next().unwrap() = [table, position as u64];
-                *pairs.next().unwrap() = block.session.pair_address(position);
-            }
+                .attention_table(positions.end, &self.parallel.devices[1..])?;
+            let (base, capacity) = block.session.pair_storage();
+            *span = [
+                table,
+                positions.start as u64,
+                destination,
+                positions.len() as u64,
+                base,
+                capacity,
+            ];
+            destination += positions.len() as u64;
         }
         match &mut self.indexer {
             Some(indexer) => indexer.reserve(batch, self.extent),
             None => Ok(false),
         }
+    }
+
+    pub(super) fn expand_positions(&self, batch: usize) -> Result<()> {
+        check(unsafe {
+            crate::rwkernel::expand_attention_positions(
+                self.requests.address,
+                self.records.address,
+                self.pairs.address,
+                batch.try_into()?,
+            )
+        })
     }
 
     pub(super) fn forward(
@@ -364,6 +385,61 @@ mod tests {
                 assert_eq!(row[448 + 2 * index..450 + 2 * index], pair);
             }
         }
+    }
+
+    #[test]
+    fn replay_attention_positions_across_request_boundaries() -> Result<()> {
+        let batch = 1920;
+        let mut requests = DeviceBuffer::mapped(1 + 6 * batch)?;
+        let records = DeviceBuffer::new(2 * batch)?;
+        let pairs = DeviceBuffer::new(batch)?;
+        let graph = crate::storage::cuda_graph::Graph::define(|_| {
+            check(unsafe {
+                crate::rwkernel::expand_attention_positions(
+                    requests.address,
+                    records.address,
+                    pairs.address,
+                    batch as i32,
+                )
+            })
+        })?;
+        for length in [1920, 1, 127, 32, 65] {
+            let count = batch.div_ceil(length);
+            let descriptions = requests.host_mut(1 + 6 * count)?;
+            descriptions[0] = count as u64;
+            let mut positions = Vec::new();
+            let mut addresses = Vec::new();
+            for (index, span) in descriptions[1..]
+                .as_chunks_mut::<6>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let first = 1_000_001 + index;
+                let start = index * length;
+                let rows = length.min(batch - start);
+                let capacity = rows / 2 + 1;
+                let table = (1_u64 << 37) + index as u64;
+                let base = table << 8;
+                *span = [
+                    table,
+                    first as u64,
+                    start as u64,
+                    rows as u64,
+                    base,
+                    capacity as u64,
+                ];
+                for position in first..first + rows {
+                    positions.extend([table, position as u64]);
+                    let slot = (position & !1) % (2 * capacity);
+                    addresses.push(base + (slot * PAIRED_WIDTH * size_of::<f32>()) as u64);
+                }
+            }
+            graph.launch()?;
+            assert_eq!(records.download(2 * batch)?, positions);
+            assert_eq!(pairs.download(batch)?, addresses);
+        }
+        Ok(())
     }
 
     #[test]
