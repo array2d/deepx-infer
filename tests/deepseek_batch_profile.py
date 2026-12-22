@@ -65,9 +65,9 @@ def verify_transfers(step, shared_minimum=0):
     distributed = 0 < shared_minimum <= positions and positions % partitions == 0
     workers = partitions if distributed else 1
     assert calls["shared_expert"] == 40 * calls["graph_definition"] * workers + 3 * calls["dspark_definition"]
-    assert measurements["position_records"]["bytes"] == positions * 3 * 8
+    assert measurements["position_records"]["bytes"] == (1 + 6 * step["requests"]) * 8
     assert measurements["embedding_input"]["bytes"] == positions * 5120 * 4
-    assert measurements["engram_input"]["bytes"] == positions * 2 * 6144 * 4
+    assert measurements["engram_input"]["bytes"] == positions * 2 * 6144 * 2
     assert measurements["score_indices"]["bytes"] == scored * 4
     assert measurements.get("logits_output", {}).get("bytes", 0) == scored * 4
     stripe = 5120 * 4 // partitions

@@ -153,28 +153,34 @@ def select_groups(libraries, devices, rotations, output):
     print("heads_per_block_by_batch", plan, flush=True)
 
 
-def compare_activation(libraries, batch, channels):
+def compare_activation(libraries, batch, channels, engram=False):
     from deepseek_indexer import kernel
     from deepseek_mixing import recording
 
-    inputs = torch.randn(32, batch, channels, device="cuda")
-    outputs = torch.empty(2, *inputs.shape, device="cuda")
+    if engram:
+        source = torch.randn(2, batch, channels, dtype=torch.bfloat16, pin_memory=True)
+        inputs = [source.float().pin_memory(), source]
+    else:
+        inputs = [torch.randn(32, batch, channels, device="cuda")] * 2
+    outputs = torch.empty(2, *inputs[0].shape, device="cuda")
 
     def build(index, graph):
         library = libraries[index]
-        quantize = kernel(library, "quantize_vector", 2, 1)
+        quantize = kernel(library, "quantize_engram" if index and engram else "quantize_vector", 2, 1)
         with recording(library, graph):
-            for source, result in zip(inputs, outputs[index]):
+            for source, result in zip(inputs[index], outputs[index]):
                 quantize(source, result, batch * channels)
 
     with paired_replay(build) as (graphs, (before, after)):
         for _ in range(2):
-            inputs.neg_()
+            inputs[0].neg_()
+            if engram:
+                inputs[1].neg_()
             outputs.fill_(torch.nan)
             for replay in graphs:
                 replay()
             assert outputs.isfinite().all() and torch.equal(*outputs.view(torch.int32))
-    print(f"workload=activation batch={batch} channels={channels} baseline_ms={before:.6f} "
+    print(f"workload=activation engram={int(engram)} batch={batch} channels={channels} baseline_ms={before:.6f} "
           f"candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
 
 
@@ -317,6 +323,8 @@ if __name__ == "__main__":
     libraries = [baseline, indexed_library(kernel_library())]
     if arguments.projections:
         assert arguments.devices == 1
+        for count in (1, 8, 32, 128, 256, 512, 1024, 1920):
+            compare_activation(libraries, count, 6144, engram=True)
         for count in (1, 2, 8, 16, 32, 64, 160):
             for channels in (1280, 5120, 6144, 8192):
                 compare_activation(libraries, count, channels)

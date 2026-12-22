@@ -440,6 +440,7 @@ bindings! {
         scored: i32,
         size: i32,
     ) -> i32;
+    fn quantize_engram(source: *const u16, result: *mut f32, columns: i32) -> i32;
     fn quantize_vector(source: *const f32, result: *mut f32, columns: i32) -> i32;
     fn record_kernels(graph: Handle, previous: Handle);
     fn residual_normalization(

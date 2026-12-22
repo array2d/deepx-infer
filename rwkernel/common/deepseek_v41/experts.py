@@ -17,15 +17,18 @@ def quantized_lane(source: language.float32) -> language.float32:
     return language.round(scaled / step) * step * scale
 
 
-@language.prim_func
-def quantize_activation(
-    source: language.Tensor((columns,), "float32"),
-    result: language.Tensor((columns,), "float32"),
-):
-    with language.Kernel(language.ceildiv(columns, 128), threads=128) as block:
-        index = block * 128 + language.get_thread_binding()
-        if index < columns:
-            result[index] = quantized_lane(source[index])
+def quantize_activation(precision):
+    @language.prim_func
+    def quantize(
+        source: language.Tensor((columns,), precision),
+        result: language.Tensor((columns,), "float32"),
+    ):
+        with language.Kernel(language.ceildiv(columns, 128), threads=128) as block:
+            index = block * 128 + language.get_thread_binding()
+            if index < columns:
+                result[index] = quantized_lane(language.Cast("float32", source[index]))
+
+    return quantize.with_attr("global_symbol", "quantize_engram" if precision == "bfloat16" else "quantize_activation")
 
 
 routed_blocks = 32
@@ -530,7 +533,7 @@ def combine_balanced(
         result[sample, channel] = total[0] + partial[0]
 
 
-expert_functions = [routed_projection(False), routed_projection(True), reduce_experts, quantize_activation, gated_activation, routing(384, 6, "route_experts"), *(dispatch(balanced, tiled) for balanced in (False, True) for tiled in (False, True)), distribute_experts, combine_experts, combine_balanced]
+expert_functions = [routed_projection(False), routed_projection(True), reduce_experts, quantize_activation("float32"), quantize_activation("bfloat16"), gated_activation, routing(384, 6, "route_experts"), *(dispatch(balanced, tiled) for balanced in (False, True) for tiled in (False, True)), distribute_experts, combine_experts, combine_balanced]
 
 
 expert_launches = """
@@ -588,6 +591,9 @@ extern "C" int combine_balanced(const uint64_t* outputs, float* result, int batc
 }
 extern "C" int route_experts(const float* logits, const float* bias, float* result, int batch, float scale) {
     return submit(route_experts_kernel, batch, 384, (2 * 384 + 6) * sizeof(float), bias, logits, result, batch, scale);
+}
+extern "C" int quantize_engram(const bfloat16_t* source, float* result, int columns) {
+    return submit(quantize_engram_kernel, (columns + 127) / 128, 128, 0, result, source, columns);
 }
 extern "C" int quantize_vector(const float* source, float* result, int columns) {
     return submit(quantize_activation_kernel, (columns + 127) / 128, 128, 0, result, source, columns);

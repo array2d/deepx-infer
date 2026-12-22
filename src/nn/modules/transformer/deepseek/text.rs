@@ -85,7 +85,7 @@ pub struct Decoder {
     vocabulary: Option<ParallelVocabulary>,
     attention: Attention,
     memory: Engram,
-    inputs: DeviceBuffer,
+    engram_inputs: DeviceBuffer<u16>,
     sampling: Option<DeviceSampling>,
     tokens: DeviceBuffer<u32>,
     gates: Vec<DeviceBuffer>,
@@ -154,7 +154,7 @@ impl Decoder {
             attention: Attention::new(store, experts.devices(), context.max(CONTEXT))?,
             streams: Streams::load(store)?,
             memory,
-            inputs: DeviceBuffer::mapped(6144 * engram::LAYERS.len())?,
+            engram_inputs: DeviceBuffer::mapped(6144 * engram::LAYERS.len())?,
             sampling: None,
             tokens: DeviceBuffer::mapped(1)?,
             gates,
@@ -184,8 +184,8 @@ impl Decoder {
             if let Ok(index) = engram::LAYERS.binary_search(&layer) {
                 measure!("engram");
                 check(unsafe {
-                    super::computation::quantize_vector(
-                        self.inputs.address.add(index * elements),
+                    crate::rwkernel::quantize_engram(
+                        self.engram_inputs.address.add(index * elements),
                         work.output.address,
                         elements.try_into()?,
                     )
@@ -365,13 +365,13 @@ impl TransformerDecoder for Decoder {
         work.reserve(extent, extent.max(scored * rows))?;
         let elements = batch * 6144;
         let length = elements * engram::LAYERS.len();
-        if self.inputs.size < length {
+        if self.engram_inputs.size < length {
             self.graphs.clear();
-            self.inputs = DeviceBuffer::mapped(length)?;
+            self.engram_inputs = DeviceBuffer::mapped(length)?;
         }
         {
-            measure!("engram_input", length * size_of::<f32>());
-            let inputs = self.inputs.host_mut(length)?;
+            measure!("engram_input", length * size_of::<u16>());
+            let inputs = self.engram_inputs.host_mut(length)?;
             let mut sample = 0;
             for block in blocks.iter() {
                 let mut history = engram::History::new(&self.memory.mapping);
@@ -384,7 +384,7 @@ impl TransformerDecoder for Decoder {
                         let start = index * elements + sample * 6144;
                         let mut row = inputs[start..start + 6144].iter_mut();
                         embedding.visit(store, &rows[index], |value| {
-                            *row.next().unwrap() = value.to_f32()
+                            *row.next().unwrap() = value.to_bits()
                         })?;
                         ensure!(row.len() == 0, "incomplete engram embedding");
                     }
