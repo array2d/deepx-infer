@@ -1,5 +1,5 @@
 import tilelang.language as language
-from rwkernel.common.quantization import decode_float4_e2m1
+from rwkernel.common.quantization import decode_float4_e2m1, unpack_float4_e2m1_bfloat16
 
 rows = language.dynamic("rows")
 columns = language.dynamic("columns")
@@ -63,7 +63,7 @@ def expert_matrix(down):
             coefficients = language.alloc_shared((64, 64), "bfloat16")
             activation = language.alloc_shared((16, 64), "bfloat16")
             total = language.alloc_fragment((64, 16), "float32")
-            packed = language.alloc_local((16,), "uint8")
+            packed = language.alloc_local((4,), "uint32")
             decoded = language.alloc_local((8,), "bfloat16")
             for group in language.serial(first, language.Cast("int32", records[0, 1]), 64):
                 language.assume(0 <= group and group < groups)
@@ -71,7 +71,7 @@ def expert_matrix(down):
                 root = tiles[group, 1]
                 language.assume(0 < root and root <= assignments)
                 address = records[root, 0] + language.Cast("uint64", offset)
-                weight = language.make_tensor_from_addr(address, (outputs, inputs // 2), "uint8")
+                weight = language.make_tensor_from_addr(address, (outputs, inputs // 8), "uint32")
                 scales = language.make_tensor_from_addr(address + scale_offset, (outputs, inputs // 128), "uint32")
                 item = thread // 8
                 entry = tiles[group, language.min(item + 1, length)]
@@ -83,18 +83,16 @@ def expert_matrix(down):
                     exponent = scales[row * 64 + thread // 2, pair]
                     for half in language.unroll(2):
                         column = pair * 2 + half
-                        for index in language.vectorized(16):
-                            packed[index] = weight[row * 64 + thread // 2, column * 32 + thread % 2 * 16 + index]
+                        for index in language.vectorized(4):
+                            packed[index] = weight[row * 64 + thread // 2, column * 8 + thread % 2 * 4 + index]
+                        scale = (exponent >> ((half * 2 + thread % 2) * 8)) & 255
+                        for section in language.unroll(4):
+                            unpack_float4_e2m1_bfloat16(packed[section], scale, decoded)
+                            for lane in language.vectorized(8):
+                                coefficients[thread // 2, thread % 2 * 32 + section * 8 + lane] = decoded[lane]
                         for lane in language.vectorized(8):
                             position = thread % 8 * 8 + lane
                             activation[item, position] = language.Cast("bfloat16", vector[sample, column * 64 + position])
-                        for section in language.unroll(4):
-                            for lane in language.unroll(8):
-                                index = section * 8 + lane
-                                value = decode_float4_e2m1(packed[index // 2], index, exponent, half * 2 + thread % 2)
-                                decoded[lane] = language.Cast("bfloat16", value)
-                            for lane in language.vectorized(8):
-                                coefficients[thread // 2, thread % 2 * 32 + section * 8 + lane] = decoded[lane]
                         language.gemm(coefficients, activation, total, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
                 for channel, slot in language.Parallel(64, 16):
                     if slot < length:

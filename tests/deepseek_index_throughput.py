@@ -108,7 +108,7 @@ def verify_cancellation(library):
         assert scores[513:].isnan().all()
 
 
-def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0, matrix=False):
+def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0, matrix=()):
     batch = len(lengths)
     length = max(lengths)
     records = torch.tensor([[table.data_ptr(), size - 1] for size in lengths], dtype=torch.int64, pin_memory=True)
@@ -131,7 +131,7 @@ def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0
             arguments = (records, queries[layer], weights[layer], scores[index], candidates[index, source],
                          selected[index, layer], batch, 1 if source == 3 else 2, source, int(layer < 4), length)
             if matrix:
-                assert library.set_attention_matrices(index, 0) == 0
+                assert library.set_attention_matrices(matrix[index], 0) == 0
             select(*arguments)
             if rescore:
                 arguments = (*arguments[:-2], 0, length)
@@ -156,7 +156,7 @@ def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0
         choose = kernel(library, "select_index_groups", 4, 4)
         with recording(library, graph):
             if matrix:
-                assert library.set_attention_matrices(index, 0) == 0
+                assert library.set_attention_matrices(matrix[index], 0) == 0
             for arguments in calls[index]:
                 ratio, source, write_candidates, extent = arguments[-4:]
                 if devices and write_candidates and extent // ratio > layout.segment_rows:
@@ -194,7 +194,7 @@ def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0
           f"speedup={before / after:.3f} selected_rows={selected[0].numel()}", flush=True)
 
 
-def compare_segments(libraries, devices, matrix=False):
+def compare_segments(libraries, devices, matrix=()):
     runtime = ctypes.CDLL("libcudart.so.12")
     for device in range(1, devices):
         for reader, owner in ((device, 0), (0, device)):
@@ -229,7 +229,7 @@ def compare_segments(libraries, devices, matrix=False):
 
         def build(index, graph):
             if matrix:
-                assert libraries[index].set_attention_matrices(index, 0) == 0
+                assert libraries[index].set_attention_matrices(matrix[index], 0) == 0
             scan_segments(libraries[index], graph, devices, None, records, queries, weights, scores[index],
                           candidates, batch, 1, 3, length)
 
@@ -256,7 +256,7 @@ def compare_segments(libraries, devices, matrix=False):
     if matrix:
         def prefill():
             for count in (1, 32, 128, 256, 512, 1024):
-                compare(libraries, table, range(10_001 - count, 10_001), None, matrix=True)
+                compare(libraries, table, range(10_001 - count, 10_001), None, matrix=matrix)
 
         prefill()
         print("quantized normal inputs", flush=True)
@@ -269,13 +269,13 @@ def compare_segments(libraries, devices, matrix=False):
         for count in (1, 32, 64):
             for length in (100_000, 1_000_000):
                 measure(length, count)
-                compare(libraries, table, range(length - count + 1, length + 1), None, devices=devices, matrix=True)
+                compare(libraries, table, range(length - count + 1, length + 1), None, devices=devices, matrix=matrix)
         print("mixed scales", flush=True)
         keys = history[3 * layout.segments]
         keys[512:1024, 64] = 115
         keys[512:1024, 67] = 135
         torch.cuda.synchronize(keys.device)
-        compare(libraries, table, range(1409, 1537), None, matrix=True)
+        compare(libraries, table, range(1409, 1537), None, matrix=matrix)
 
 
 if __name__ == "__main__":
@@ -284,7 +284,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--baseline-full-scores", dest="baseline_score_stride", action="store_const", const=layout.score_rows)
-    parser.add_argument("--matrix", action="store_true")
+    matrices = parser.add_mutually_exclusive_group()
+    matrices.add_argument("--matrix", action="store_const", const=(0, 1))
+    matrices.add_argument("--matrix-baseline", dest="matrix", action="store_const", const=(1, 1))
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--rescore", action="store_true")
     modes.add_argument("--inputs", action="store_true")
@@ -296,7 +298,7 @@ if __name__ == "__main__":
         from deepseek_attention import verify_index
         from deepseek_indexer import segments
 
-        assert arguments.segments and arguments.baseline.samefile(kernel_library())
+        assert arguments.segments and arguments.baseline.samefile(kernel_library()) == (arguments.matrix[0] == 0)
         verify_cancellation(libraries[1])
         verify_index(libraries[1])
         segments(libraries[1])

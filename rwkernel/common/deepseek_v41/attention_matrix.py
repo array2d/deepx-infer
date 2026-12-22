@@ -1,6 +1,6 @@
 import tilelang.language as language
 from rwkernel.common.layout import attention_block_rows, index_offset, rotation_rows, segment_rows
-from rwkernel.common.quantization import decode_float4_e2m1
+from rwkernel.common.quantization import unpack_float4_e2m1_bfloat16
 from .attention import batch, heads, rotated_lane, score_stride, segment_address, score_index_block
 from .experts import quantized_lane
 from .mixing import rounded
@@ -104,9 +104,10 @@ def score_index_matrix(
                         codes = packed[offset]
                         row_scales = language.call_extern(
                             "uint32", "__shfl_sync", language.uint32(4294967295), scales, offset, 16)
-                        for piece in language.unroll(8):
-                            value = decode_float4_e2m1(language.Cast("uint8", codes >> (piece * 4)), 0, row_scales, lane // 4)
-                            keys[row, lane * 8 + piece] = language.Cast("bfloat16", value)
+                        decoded = language.alloc_local((8,), "bfloat16")
+                        unpack_float4_e2m1_bfloat16(codes, (row_scales >> (lane // 4 * 8)) & 255, decoded)
+                        for piece in language.vectorized(8):
+                            keys[row, lane * 8 + piece] = decoded[piece]
                     language.clear(products_fragment)
                     language.gemm(keys, query, products_fragment, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
                     score = language.alloc_local((1,), "float32")

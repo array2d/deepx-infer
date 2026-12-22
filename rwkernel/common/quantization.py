@@ -12,6 +12,21 @@ def decode_float4_e2m1(pair: language.uint8, lane: language.int32, scales: langu
     return value * factor
 
 
+@language.macro
+def unpack_float4_e2m1_bfloat16(packed, exponent, decoded):
+    pairs = language.view(decoded, (4,), "uint32")
+    scale = language.max(exponent << 7, language.uint32(64)) * 0x10001
+    for part in language.unroll(2):
+        codes = packed >> (part * 16)
+        low = language.call_extern("uint32", "__byte_perm", language.uint32(0xC0800000), language.uint32(0xC0804000), codes)
+        high = language.call_extern("uint32", "__byte_perm", 0x3F3F3F00, 0x40404040, codes)
+        signs = language.call_extern("uint32", "__byte_perm", 0, language.uint32(0x80808080), codes >> 1)
+        for index in language.unroll(2):
+            bits = language.call_extern("uint32", "__byte_perm", low, high | signs, 0x5140 + 0x2222 * index)
+            value = language.reinterpret("bfloat16x2", bits) * language.reinterpret("bfloat16x2", scale)
+            pairs[part * 2 + index] = language.reinterpret("uint32", value)
+
+
 batch = language.dynamic("batch")
 rows = language.dynamic("rows")
 columns = language.dynamic("columns")
