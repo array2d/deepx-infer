@@ -426,7 +426,7 @@ def attention_positions(
                 position = first + offset
                 row = destination + offset
                 records[row, 0] = table
-                records[row, 1] = language.Cast("uint64", position)
+                records[row, 1] = spans[request, 1] + language.Cast("uint64", offset)
                 slot = position // 2 % capacity
                 pairs[row] = base + language.Cast("uint64", slot * 2 * 3 * 2 * 512 * 4)
 
@@ -570,7 +570,8 @@ def history_cache(indexed):
                             segment[row % segment_rows, index] = compressed_lane(compressed, sample, index, rotations, position, ratio)
                     else:
                         page[source, position % page_rows, index] = compressed_lane(compressed, sample, index, rotations, position, ratio)
-                window = language.min(length, 128)
+                floor = language.if_then_else(layer > 20, language.Cast("int32", records[sample, 1] >> 32), 0)
+                window = language.min(length - floor, page_rows)
                 visible = language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
                 count = window + language.min(visible, 512)
                 if index == 0:
@@ -885,7 +886,7 @@ extern "C" int select_index_history(const uint64_t* records, const float* querie
     }
     return 0;
 }
-extern "C" int expand_attention_positions(const uint64_t* requests, uint64_t* records, uint64_t* pairs, int batch) {
+extern "C" int expand_attention_windows(const uint64_t* requests, uint64_t* records, uint64_t* pairs, int batch) {
     return submit(attention_positions_kernel, (batch + 3) / 4, 128, 0, pairs, records, requests, requests + 1, batch);
 }
 extern "C" int project_pair(const float* inputs, const float* weights, const float* gates, const uint64_t* pairs,

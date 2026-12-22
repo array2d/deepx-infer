@@ -100,7 +100,7 @@ bindings! {
         positions: *mut u64,
         requests: i32,
     ) -> i32;
-    fn expand_attention_positions(
+    fn expand_attention_windows(
         requests: *const u64,
         records: *mut u64,
         pairs: *mut u64,

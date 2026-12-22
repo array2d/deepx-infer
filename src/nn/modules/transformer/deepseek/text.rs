@@ -74,6 +74,7 @@ use crate::rwkernel::set_reduction_order;
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum ForwardStage {
     Prefill {
+        layers: usize,
         extent: usize,
         capture: bool,
     },
@@ -95,17 +96,22 @@ impl ForwardStage {
         extent: usize,
         capture: bool,
         greedy: bool,
+        layers: usize,
     ) -> impl Iterator<Item = Self> + Clone {
-        let layers = if scored == batch {
+        let stage = if scored == batch {
             Self::Decode {
                 extent,
                 capture,
                 greedy,
             }
         } else {
-            Self::Prefill { extent, capture }
+            Self::Prefill {
+                extent,
+                capture,
+                layers,
+            }
         };
-        std::iter::once(layers)
+        std::iter::once(stage)
             .chain((0 < scored && scored < batch).then_some(Self::Output { scored, greedy }))
     }
 }
@@ -207,12 +213,13 @@ impl Decoder {
         recording: &Recording,
         work: &mut Workspace,
         batch: usize,
+        layers: usize,
         capture: bool,
         #[cfg(feature = "inference-profile")] timeline: &mut crate::inference_profile::Timeline,
     ) -> Result<()> {
         self.attention.expand_positions(batch)?;
         let elements = batch * 6144;
-        for layer in 0..LAYERS {
+        for layer in 0..layers {
             if let Ok(index) = engram::LAYERS.binary_search(&layer) {
                 measure!("engram");
                 check(unsafe {
@@ -381,7 +388,8 @@ impl TransformerDecoder for Decoder {
     ) -> Result<Logits<'a>> {
         let batch: usize = blocks.iter().map(|block| block.tokens.len()).sum();
         self.experts.reserve(batch)?;
-        if self.attention.prepare(blocks)? {
+        let (resized, layers) = self.attention.prepare(blocks)?;
+        if resized {
             self.graphs.clear();
         }
         let scored = self.streams.begin(store, weights, blocks)?;
@@ -447,7 +455,14 @@ impl TransformerDecoder for Decoder {
         {
             self.graphs.clear();
         }
-        let stages = ForwardStage::sequence(batch, scored, self.attention.extent, capture, greedy);
+        let stages = ForwardStage::sequence(
+            batch,
+            scored,
+            self.attention.extent,
+            capture,
+            greedy,
+            layers,
+        );
         for stage in stages.clone() {
             let key = (batch, stage);
             if self.graphs.contains_key(&key) {
@@ -471,6 +486,7 @@ impl TransformerDecoder for Decoder {
                         recording,
                         work,
                         batch,
+                        layers,
                         capture,
                         #[cfg(feature = "inference-profile")]
                         &mut timeline,
@@ -497,7 +513,7 @@ impl TransformerDecoder for Decoder {
             for stage in stages.clone() {
                 self.graphs[&(batch, stage)].executable.launch()?;
             }
-            self.experts.verify_schedule(0..LAYERS, batch)?;
+            self.experts.verify_schedule(0..layers, batch)?;
             self.experts.observe(store, scored == batch)?;
         }
         #[cfg(feature = "inference-profile")]
@@ -528,10 +544,14 @@ mod tests {
 
     #[test]
     fn mixed_prefill_reuses_layers_across_score_counts() {
-        let stages = |scored, greedy| ForwardStage::sequence(256, scored, 512, false, greedy);
+        let stages =
+            |scored, greedy| ForwardStage::sequence(256, scored, 512, false, greedy, LAYERS);
         let layers = stages(0, false).next().unwrap();
         assert!(matches!(layers, ForwardStage::Prefill { .. }));
         assert_eq!(stages(0, false).count(), 1);
+        let prefix = ForwardStage::sequence(256, 0, 512, false, false, super::super::SOURCE_LAYERS);
+        assert!(prefix.clone().next() != Some(layers));
+        assert_eq!(prefix.count(), 1);
         for greedy in [false, true] {
             for scored in [1, 2, 3, 4, 7, 32] {
                 assert!(
@@ -544,8 +564,8 @@ mod tests {
                 greedy
             }]));
         }
-        assert!(ForwardStage::sequence(256, 0, 1024, false, false).next() != Some(layers));
-        assert!(ForwardStage::sequence(256, 0, 512, true, false).next() != Some(layers));
+        assert!(ForwardStage::sequence(256, 0, 1024, false, false, LAYERS).next() != Some(layers));
+        assert!(ForwardStage::sequence(256, 0, 512, true, false, LAYERS).next() != Some(layers));
     }
 
     #[test]

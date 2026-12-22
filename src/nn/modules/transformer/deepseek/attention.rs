@@ -137,7 +137,12 @@ impl Attention {
         })
     }
 
-    pub(super) fn prepare(&mut self, blocks: &mut [TokenBlock<'_>]) -> Result<bool> {
+    pub(super) fn prepare(&mut self, blocks: &mut [TokenBlock<'_>]) -> Result<(bool, usize)> {
+        let layers = self.parallel.history.layers(
+            blocks
+                .iter()
+                .map(|block| (block.transient_prompt, block.positions().end)),
+        );
         let batch = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
         self.parallel.reserve(batch)?;
         if batch * HISTORY > self.addresses.size {
@@ -174,7 +179,7 @@ impl Attention {
         }
         measure!(
             "remote_history_read",
-            self.parallel.remote_history_bytes(batch, blocks)
+            self.parallel.remote_history_bytes(batch, blocks, layers)
         );
         let length = 1 + blocks.len() * 6;
         measure!("position_records", length * size_of::<u64>());
@@ -187,9 +192,10 @@ impl Attention {
                 .session
                 .attention_table(positions.end, &self.parallel.devices[1..])?;
             let (base, capacity) = block.session.pair_storage();
+            let floor = self.parallel.history.window_floor(block);
             *span = [
                 table,
-                positions.start as u64,
+                positions.start as u64 | (floor as u64) << 32,
                 destination,
                 positions.len() as u64,
                 base,
@@ -197,15 +203,16 @@ impl Attention {
             ];
             destination += positions.len() as u64;
         }
-        match &mut self.indexer {
-            Some(indexer) => indexer.reserve(batch, self.extent),
-            None => Ok(false),
-        }
+        let resized = match &mut self.indexer {
+            Some(indexer) => indexer.reserve(batch, self.extent)?,
+            None => false,
+        };
+        Ok((resized, layers))
     }
 
     pub(super) fn expand_positions(&self, batch: usize) -> Result<()> {
         check(unsafe {
-            crate::rwkernel::expand_attention_positions(
+            crate::rwkernel::expand_attention_windows(
                 self.requests.address,
                 self.records.address,
                 self.pairs.address,
@@ -398,7 +405,7 @@ mod tests {
         let pairs = DeviceBuffer::new(batch)?;
         let graph = crate::storage::cuda_graph::Graph::define(|_| {
             check(unsafe {
-                crate::rwkernel::expand_attention_positions(
+                crate::rwkernel::expand_attention_windows(
                     requests.address,
                     records.address,
                     pairs.address,
@@ -419,6 +426,7 @@ mod tests {
                 .enumerate()
             {
                 let first = 1_000_001 + index;
+                let floor = ((first - index % 129) as u64) << 32;
                 let start = index * length;
                 let rows = length.min(batch - start);
                 let capacity = rows / 2 + 1;
@@ -426,14 +434,14 @@ mod tests {
                 let base = table << 8;
                 *span = [
                     table,
-                    first as u64,
+                    floor | first as u64,
                     start as u64,
                     rows as u64,
                     base,
                     capacity as u64,
                 ];
                 for position in first..first + rows {
-                    positions.extend([table, position as u64]);
+                    positions.extend([table, floor | position as u64]);
                     let slot = (position & !1) % (2 * capacity);
                     addresses.push(base + (slot * PAIRED_WIDTH * size_of::<f32>()) as u64);
                 }

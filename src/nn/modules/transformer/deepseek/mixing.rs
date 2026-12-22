@@ -292,6 +292,7 @@ mod tests {
             configuration: &configuration,
             tokens: &[1, 0, 1],
             score_from: 1,
+            transient_prompt: None,
             draft_prompt_remaining: None,
             draft_history: &mut history,
         }];

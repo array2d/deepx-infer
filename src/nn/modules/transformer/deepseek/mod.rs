@@ -34,6 +34,11 @@ use std::path::Path;
 
 pub const READY: &str = "/model/deepseek/ready";
 pub const PLACEMENT: &str = "/inference/device/expert_placement";
+pub const BOUNDED_REPLAY: &str = "/inference/device/attention/history/bounded_replay";
+pub const REPLAY_ROWS: &str = "/execution/graphs/attention/history/replay_rows";
+const SOURCE_LAYERS: usize = SOURCES[SOURCES.len() - 1] + 1;
+const DECODER_LAYERS: usize = experts::LAYERS - SOURCE_LAYERS;
+const REPLAY_TAIL: usize = DECODER_LAYERS * (index::PAGE_ROWS - 1) + index::PAGE_ROWS + 1;
 pub const HISTORY_HEADS: &str = "/inference/device/attention/history/heads_per_block_by_batch";
 pub const HISTORY_HEADS_PLAN: &str = "/execution/graphs/attention/history/heads_per_block_by_batch";
 pub const SHARED_HISTORY_PLAN: &str = "/execution/graphs/attention/history/shared/minimum_batch";
@@ -97,10 +102,31 @@ fn graph_setting<Setting, Plan>(
 
 struct HistoryPlan {
     heads: [u8; 8],
+    bounded_replay: bool,
     minimum: usize,
 }
 
 impl HistoryPlan {
+    fn replay_start(&self, transient_prompt: Option<usize>) -> usize {
+        match transient_prompt {
+            Some(tokens) if self.bounded_replay => tokens.saturating_sub(REPLAY_TAIL),
+            _ => 0,
+        }
+    }
+
+    fn window_floor(&self, block: &super::TokenBlock<'_>) -> usize {
+        self.replay_start(block.transient_prompt)
+            .min(block.session.position())
+    }
+
+    fn layers(&self, mut requests: impl Iterator<Item = (Option<usize>, usize)>) -> usize {
+        if requests.all(|(prompt, end)| end <= self.replay_start(prompt)) {
+            SOURCE_LAYERS
+        } else {
+            experts::LAYERS
+        }
+    }
+
     fn group(&self, batch: usize) -> usize {
         match self.heads.get(batch - 1) {
             Some(&heads) => heads as usize,
@@ -132,7 +158,18 @@ fn history_plan(store: &mut Store) -> Result<HistoryPlan> {
         };
         plan.put(SHARED_HISTORY_PLAN, minimum)?;
         plan.put_slice(HISTORY_HEADS_PLAN, &heads)?;
+        let bounded_replay =
+            plan.contains(BOUNDED_REPLAY)? && plan.scalar::<bool>(BOUNDED_REPLAY)?;
+        plan.put(
+            REPLAY_ROWS,
+            if bounded_replay {
+                REPLAY_TAIL as u32
+            } else {
+                0
+            },
+        )?;
         Ok(HistoryPlan {
+            bounded_replay,
             heads,
             minimum: minimum as usize,
         })
@@ -149,7 +186,9 @@ pub(super) fn parallel_vocabulary(store: &mut Store) -> Result<bool> {
 pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
     let _guard = store.lock("inference")?;
     match path {
-        PARALLEL_VOCABULARY | experts::RELOCATE => store.put(path, value.parse::<bool>()?),
+        BOUNDED_REPLAY | PARALLEL_VOCABULARY | experts::RELOCATE => {
+            store.put(path, value.parse::<bool>()?)
+        }
         experts::REPLICAS
         | experts::INTERVAL
         | experts::ROUTED_MINIMUM
@@ -274,6 +313,56 @@ impl Engram {
 }
 
 #[test]
+fn replay_covers_every_decoder_dependency() {
+    let mut plan = HistoryPlan {
+        heads: [8; 8],
+        minimum: 4,
+        bounded_replay: true,
+    };
+    for prompt in [
+        REPLAY_TAIL - 1,
+        REPLAY_TAIL,
+        REPLAY_TAIL + 1,
+        10_000,
+        100_000,
+        1_000_000,
+    ] {
+        let start = plan.replay_start(Some(prompt));
+        let mut earliest = prompt - index::PAGE_ROWS - 1;
+        for _ in SOURCE_LAYERS..experts::LAYERS {
+            earliest = earliest.saturating_sub(index::PAGE_ROWS - 1);
+        }
+        assert_eq!(earliest, start);
+        for chunk in [1, 127, 128, 129, 256, 1024, 1920] {
+            let skipped = start / chunk * chunk;
+            let request = |end| (Some(prompt), end);
+            if skipped > 0 {
+                assert_eq!(plan.layers([request(skipped)].into_iter()), SOURCE_LAYERS);
+                assert_eq!(
+                    plan.layers([request(skipped), (None, 1)].into_iter()),
+                    experts::LAYERS
+                );
+                assert_eq!(
+                    plan.layers([request(skipped), request(prompt)].into_iter()),
+                    experts::LAYERS
+                );
+            }
+            assert_eq!(
+                plan.layers([request(skipped + chunk)].into_iter()),
+                experts::LAYERS
+            );
+            assert!(skipped <= earliest);
+        }
+    }
+    assert_eq!(plan.replay_start(None), 0);
+    plan.bounded_replay = false;
+    assert_eq!(
+        plan.layers([(Some(1_000_000), 1024)].into_iter()),
+        experts::LAYERS
+    );
+}
+
+#[test]
 fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     use crate::nn::linear::float8;
     let directory = tempfile::tempdir()?;
@@ -288,8 +377,13 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     let mut plan = model.private_plan()?.unwrap();
     assert!(configure(&mut plan, HISTORY_HEADS, "2,4").is_err());
     assert!(configure(&mut plan, HISTORY_HEADS, "1,2,3,4,4,8,8,8").is_err());
+    assert_eq!(plan.scalar::<u32>(REPLAY_ROWS)?, 0);
+    configure(&mut plan, BOUNDED_REPLAY, "true")?;
     configure(&mut plan, HISTORY_HEADS, "2,4,4,4,8,8,8,8")?;
     let selected = history_plan(&mut model)?;
+    assert!(selected.bounded_replay);
+    assert_eq!(plan.scalar::<u32>(REPLAY_ROWS)? as usize, REPLAY_TAIL);
+    assert!(!model.contains(BOUNDED_REPLAY)?);
     assert_eq!(selected.group(1), 2);
     assert_eq!(selected.group(2), 4);
     assert_eq!(selected.group(16), 8);

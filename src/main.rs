@@ -39,9 +39,10 @@ fn main() -> Result<()> {
                 plan[deepseek::HISTORY_HEADS_PLAN] =
                     serde_json::json!(store.read(deepseek::HISTORY_HEADS_PLAN)?);
             }
-            if store.contains(deepseek::SHARED_HISTORY_PLAN)? {
-                plan[deepseek::SHARED_HISTORY_PLAN] =
-                    store.scalar::<u32>(deepseek::SHARED_HISTORY_PLAN)?.into();
+            for key in [deepseek::SHARED_HISTORY_PLAN, deepseek::REPLAY_ROWS] {
+                if store.contains(key)? {
+                    plan[key] = store.scalar::<u32>(key)?.into();
+                }
             }
             println!("{}", serde_json::to_string_pretty(&plan)?);
             Ok(())
@@ -99,6 +100,7 @@ fn main() -> Result<()> {
             if matches!(
                 key.as_str(),
                 float8::MINIMUM
+                    | deepseek::BOUNDED_REPLAY
                     | deepseek::HISTORY_HEADS
                     | deepseek::PARALLEL_VOCABULARY
                     | deepseek::experts::RELOCATE

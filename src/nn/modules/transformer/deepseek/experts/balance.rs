@@ -49,7 +49,11 @@ pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
             settings.insert(key.into(), read(store, key)?.into());
         }
     }
-    for key in [super::super::PARALLEL_VOCABULARY, RELOCATE] {
+    for key in [
+        super::super::BOUNDED_REPLAY,
+        super::super::PARALLEL_VOCABULARY,
+        RELOCATE,
+    ] {
         if store.contains(key)? {
             settings.insert(key.into(), store.scalar::<bool>(key)?.into());
         }

@@ -132,6 +132,8 @@ impl Prompt {
             configuration: &self.configuration,
             tokens,
             score_from: tokens.len() - verification.scores,
+            transient_prompt: (self.temporary && !self.configuration.reuse_prompt)
+                .then_some(self.prompt_tokens),
             draft_prompt_remaining: (self.configuration.speculative_tokens > 0
                 && (calibrated != Some(0) || self.draft_history.is_some()))
             .then_some(self.prompt_tokens.saturating_sub(position + rows)),

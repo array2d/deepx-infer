@@ -249,7 +249,7 @@ pub(super) struct Inputs<'a> {
 }
 
 pub(super) struct ParallelAttention {
-    history: super::HistoryPlan,
+    pub(super) history: super::HistoryPlan,
     workers: Vec<Worker>,
     pub output: DeviceBuffer,
     pub devices: Vec<i32>,
@@ -318,6 +318,7 @@ impl ParallelAttention {
         &self,
         batch: usize,
         blocks: &[super::super::TokenBlock<'_>],
+        layers: usize,
     ) -> usize {
         let partitions = self.devices.len();
         let remote_heads = HEADS / partitions * (partitions - 1);
@@ -330,14 +331,20 @@ impl ParallelAttention {
         };
         let rows = blocks
             .iter()
-            .flat_map(|block| block.positions())
-            .map(|position| {
-                let length = position + 1;
-                let window = length.min(128);
-                let fetched = |rows: usize| {
-                    (window + rows.min(super::index::SELECTED_ROWS)).next_multiple_of(alignment)
-                };
-                2 * fetched(0) + 18 * fetched(length / 2) + 20 * fetched(length)
+            .flat_map(|block| {
+                let floor = self.history.window_floor(block);
+                block.positions().map(move |position| {
+                    let length = position + 1;
+                    let fetched = |rows: usize, first: usize| {
+                        ((length - first).min(super::index::PAGE_ROWS)
+                            + rows.min(super::index::SELECTED_ROWS))
+                        .next_multiple_of(alignment)
+                    };
+                    2 * fetched(0, 0)
+                        + 18 * fetched(length / 2, 0)
+                        + fetched(length, 0)
+                        + (layers - super::SOURCE_LAYERS) * fetched(length, floor)
+                })
             })
             .sum::<usize>();
         rows * groups * HEAD * size_of::<half::bf16>()

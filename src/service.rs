@@ -430,7 +430,6 @@ struct Client {
     slot: usize,
     reservation: CacheReservation,
     name: String,
-    temporary: bool,
     progress: Option<Progress>,
     reply: Sender<Reply>,
     failure: Option<anyhow::Error>,
@@ -467,14 +466,14 @@ fn admit(
     }
     let streaming = configuration.stream;
     match engine.prepare_batch_tokens(&name, &input, configuration, started, pending.slot) {
-        Ok(prompt) => {
+        Ok(mut prompt) => {
+            prompt.temporary = temporary;
             let progress = streaming.then(|| Progress::open(&reply));
             prompts.push(prompt);
             clients.push(Client {
                 slot: pending.slot,
                 reservation: pending.reservation,
                 name,
-                temporary,
                 progress,
                 reply,
                 failure: None,
@@ -636,12 +635,13 @@ pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
             if error.is_none() && !disconnected && !prompt.done() {
                 continue;
             }
+            let temporary = prompt.temporary;
             let mut reply = {
                 let prompt = prompts.swap_remove(index);
                 match error {
                     Some(error) => Reply::Error(500, error.to_string()),
                     None if disconnected => Reply::Error(499, "stream closed".into()),
-                    None => match engine.finish(prompt, client.temporary) {
+                    None => match engine.finish(prompt, temporary) {
                         Ok(generation) => Reply::Finish(generation),
                         Err(error) => Reply::Error(500, error.to_string()),
                     },
@@ -651,7 +651,7 @@ pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
             admission_changed = true;
             let cleanup = if matches!(reply, Reply::Error(..)) {
                 engine.release_uncommitted(&client.name)
-            } else if client.temporary {
+            } else if temporary {
                 engine.release(&client.name)
             } else {
                 Ok(())
