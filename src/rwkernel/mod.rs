@@ -94,6 +94,10 @@ fn resolve<T>(
 }
 
 impl DeviceKernels {
+    fn supports_bfloat16(&self) -> bool {
+        self.target >= 80
+    }
+
     fn open(device: i32) -> Result<Self> {
         let capability = cuda_memory::compute_capability(device)?;
         let directory = std::env::var_os("DEEPX_INFER_KERNEL_DIRECTORY")
@@ -160,17 +164,27 @@ pub(crate) fn direct_attention_alignment() -> usize {
     active().direct_attention_alignment
 }
 
+pub(crate) fn attention_supports_bfloat16(devices: &[i32]) -> Result<bool> {
+    let image = device_kernels()?;
+    for &device in devices {
+        if !cuda_memory::on_device(device, || Ok(device_kernels()?.target == image.target))? {
+            return Ok(false);
+        }
+    }
+    Ok(image.supports_bfloat16())
+}
+
 pub(crate) fn prepare_attention_kernels(devices: &[i32], index: bool, history: bool) -> Result<()> {
-    let target = device_kernels()?.target;
+    let image = device_kernels()?;
     ensure!(
-        !(index || history) || target >= 80,
+        !(index || history) || image.supports_bfloat16(),
         "float16/e8m7 attention matrices require sm80 or later"
     );
     for &device in devices {
         cuda_memory::on_device(device, || {
             let kernels = device_kernels()?;
             ensure!(
-                kernels.target == target,
+                kernels.target == image.target,
                 "parallel attention requires the same kernel image on every device"
             );
             if history {
@@ -216,7 +230,7 @@ impl KernelPlan {
     }
 
     pub(crate) fn supports_bfloat16(&self) -> bool {
-        self.kernels.target >= 80
+        self.kernels.supports_bfloat16()
     }
 
     pub(crate) fn publish(&self, store: &mut Store) -> Result<()> {

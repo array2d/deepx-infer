@@ -186,18 +186,24 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
         } else {
             std::array::from_fn(|i| if i + 1 >= minimum as usize { 8 } else { 1 })
         };
-        let mut threshold = |key| -> Result<u32> {
-            Ok(if plan.contains(key)? {
-                plan.scalar::<u32>(key)?
-            } else {
-                0
-            })
+        let automatic = if crate::rwkernel::attention_supports_bfloat16(devices)? {
+            128
+        } else {
+            0
         };
-        let index_parallel = threshold(INDEX_PARALLEL_MINIMUM)?;
-        let index_matrix = threshold(INDEX_MATRIX_MINIMUM)?;
-        let owner_minimum = threshold(OWNER_HISTORY_MINIMUM)?;
-        let primary_minimum = threshold(PRIMARY_HISTORY_MINIMUM)?;
-        let history_matrix = threshold(HISTORY_MATRIX_MINIMUM)?;
+        let mut threshold = |key| -> Result<Option<u32>> {
+            plan.contains(key)?.then(|| plan.scalar(key)).transpose()
+        };
+        let index_parallel = threshold(INDEX_PARALLEL_MINIMUM)?.unwrap_or(0);
+        let index_matrix = threshold(INDEX_MATRIX_MINIMUM)?.unwrap_or(automatic);
+        let owner_minimum = threshold(OWNER_HISTORY_MINIMUM)?.unwrap_or(0);
+        let history = threshold(HISTORY_MATRIX_MINIMUM)?;
+        let primary_minimum =
+            threshold(PRIMARY_HISTORY_MINIMUM)?.unwrap_or(match (history, owner_minimum) {
+                (None, 0) => automatic,
+                _ => 0,
+            });
+        let history_matrix = history.unwrap_or(automatic);
         anyhow::ensure!(
             owner_minimum == 0 || (history_matrix > 0 && owner_minimum >= history_matrix),
             "owner routing requires float16/e8m7 history matrices"
@@ -446,10 +452,27 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     model.put_text("/execution/devices", "resident")?;
     float8::bind(&mut model, &[0])?;
     let default = history_plan(&mut model, &[0])?;
-    assert_eq!(default.matrices(1024), (false, false));
+    let supported = crate::rwkernel::KernelPlan::bind("deepseek_v41", 0)?.supports_bfloat16();
+    assert_eq!(default.matrices(127), (false, false));
+    assert_eq!(default.matrices(128), (supported, supported));
+    assert_eq!(default.matrices(1024), (supported, supported));
     assert_eq!(default.group(8), 1);
     assert_eq!(default.group(9), 8);
     let mut plan = model.private_plan()?.unwrap();
+    for key in [INDEX_MATRIX_PLAN, HISTORY_MATRIX_PLAN, PRIMARY_HISTORY_PLAN] {
+        assert_eq!(plan.scalar::<u32>(key)?, if supported { 128 } else { 0 });
+        assert_eq!(plan.langtype(key)?, "uint32");
+        assert!(!model.contains(key)?);
+    }
+    configure(&mut plan, HISTORY_MATRIX_MINIMUM, "0")?;
+    let index_only = history_plan(&mut model, &[0])?;
+    assert_eq!(index_only.matrices(128), (supported, false));
+    assert_eq!(index_only.primary_minimum, 0);
+    configure(&mut plan, INDEX_MATRIX_MINIMUM, "0")?;
+    assert_eq!(
+        history_plan(&mut model, &[0])?.matrices(1024),
+        (false, false)
+    );
     assert!(configure(&mut plan, HISTORY_HEADS, "2,4").is_err());
     assert!(configure(&mut plan, HISTORY_HEADS, "1,2,3,4,4,8,8,8").is_err());
     assert_eq!(plan.scalar::<u32>(REPLAY_ROWS)?, 0);
@@ -489,7 +512,7 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     configure(&mut plan, INDEX_MATRIX_MINIMUM, "2")?;
     configure(&mut plan, HISTORY_MATRIX_MINIMUM, "4")?;
     let matrices = history_plan(&mut model, &[0]);
-    if crate::rwkernel::KernelPlan::bind("deepseek_v41", 0)?.supports_bfloat16() {
+    if supported {
         let matrices = matrices?;
         assert_eq!(matrices.matrices(1), (false, false));
         assert_eq!(matrices.matrices(2), (true, false));
