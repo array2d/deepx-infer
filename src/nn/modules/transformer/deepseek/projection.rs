@@ -287,11 +287,13 @@ impl Projections {
             .max(input.len() / (matrix.groups * matrix.columns) * matrix.rows);
         work.reserve(extent, extent)?;
         work.input.upload(0, input)?;
-        if matrix.dtype == Dtype::F8_E4M3 {
-            quantize(work, input.len())?;
-        }
-        let length = self.project(name, &work.input, &mut work.output, input.len())?;
-        work.output.download(length)
+        let (source, destination) = if matrix.dtype == Dtype::F8_E4M3 {
+            quantize(work, input.len())?
+        } else {
+            (&work.input, &mut work.output)
+        };
+        let length = self.project(name, source, destination, input.len())?;
+        destination.download(length)
     }
 
     pub(super) fn attention_weight(&self, layer: usize, name: &str) -> *const u8 {
@@ -393,14 +395,16 @@ impl Matrix {
     }
 }
 
-pub(super) fn quantize(work: &mut Workspace, size: usize) -> Result<()> {
+pub(super) fn quantize(
+    work: &mut Workspace,
+    size: usize,
+) -> Result<(&DeviceBuffer, &mut DeviceBuffer)> {
     ensure!(
         size.is_multiple_of(32) && size <= work.input.size && size <= work.output.size,
         "quantization layout"
     );
     check(unsafe { quantize_vector(work.input.address, work.output.address, size as i32) })?;
-    std::mem::swap(&mut work.input, &mut work.output);
-    Ok(())
+    Ok((&work.output, &mut work.input))
 }
 
 #[cfg(test)]
@@ -634,7 +638,13 @@ mod tests {
         };
         let mut input = [1.0; 512];
         input[256..].fill(-2.0);
-        let output = projections.forward(&mut Workspace::new(64)?, name, &input)?;
+        let mut workspace = Workspace::new(input.len())?;
+        let addresses = [workspace.input.address, workspace.output.address];
+        let output = projections.forward(&mut workspace, name, &input)?;
+        assert_eq!(
+            addresses,
+            [workspace.input.address, workspace.output.address]
+        );
         assert_eq!(output[..32], [256.; 32]);
         assert_eq!(output[32..], [-1024.; 32]);
         let batch: Vec<_> = [1., 2., 4., 8., 16.]

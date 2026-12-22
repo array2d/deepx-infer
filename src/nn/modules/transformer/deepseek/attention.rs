@@ -308,13 +308,13 @@ impl Attention {
                 indexer.key(&inputs, &self.compressed)?;
             }
         }
-        quantize(work, elements)?;
+        let (quantized_input, hidden) = quantize(work, elements)?;
         #[cfg(feature = "inference-profile")]
         recording.section("gpu_attention_prepare")?;
         let quantized = recording.last();
         projections.project(
             &format!("{root}/wq_a"),
-            &work.input,
+            quantized_input,
             self.parallel.latent(),
             elements,
         )?;
@@ -325,7 +325,7 @@ impl Attention {
         recording.resume(quantized);
         projections.project(
             &format!("{root}/wkv"),
-            &work.input,
+            quantized_input,
             &mut self.keys,
             elements,
         )?;
@@ -340,7 +340,7 @@ impl Attention {
                 recording,
                 self.parallel.history.devices,
                 &inputs,
-                &work.output,
+                hidden,
                 latent,
             )?;
             #[cfg(feature = "inference-profile")]
