@@ -50,7 +50,7 @@ pub fn policy(store: &mut Store) -> Result<Value> {
 fn probe(family: &'static str, device: i32) -> Result<KernelPlan> {
     let plan = KernelPlan::bind(family, device)?;
     const COLUMNS: usize = 256;
-    const ROWS: usize = TILES[TILES.len() - 1] as usize;
+    const ROWS: usize = TILES[TILES.len() - 1] as usize * 3 / 2;
     let mut weight = DeviceBuffer::<u8>::new(32 * COLUMNS)?;
     let mut scale = DeviceBuffer::<u8>::new(COLUMNS / 32)?;
     let mut vector = DeviceBuffer::new(ROWS * COLUMNS)?;
@@ -78,12 +78,13 @@ fn probe(family: &'static str, device: i32) -> Result<KernelPlan> {
                 minimum,
             )
         })?;
-        let values = output.host_mut(batch as usize * 32)?;
+        let (values, unused) = output.host_mut(ROWS * 32)?.split_at(batch as usize * 32);
         ensure!(
             values
                 .iter()
                 .enumerate()
-                .all(|(index, &value)| value == (COLUMNS * (1 + index / 32)) as f32),
+                .all(|(index, &value)| value == (COLUMNS * (1 + index / 32)) as f32)
+                && unused.iter().all(|value| value.is_nan()),
             "Float8 projection failed on device {device}, batch {batch}, minimum {minimum}"
         );
         Ok(())
@@ -94,6 +95,9 @@ fn probe(family: &'static str, device: i32) -> Result<KernelPlan> {
     if plan.supports_bfloat16() {
         for batch in TILES {
             verify(batch.into(), batch.into())?;
+            if batch >= 32 {
+                verify(i32::from(batch) * 3 / 2, batch.into())?;
+            }
         }
     }
     Ok(plan)

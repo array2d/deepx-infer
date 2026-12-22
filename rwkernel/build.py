@@ -64,6 +64,7 @@ if capability >= 80:
     functions.extend([matrices.score_index_matrix, matrices.project_history_matrix])
     functions.extend(experts.expert_matrix(down) for down in (False, True))
     functions.extend(float8.tensor_core_projection(tile) for tile in (8, 16, 32, 64, 128))
+    functions.extend(float8.tensor_core_projection(tile, partial=True) for tile in (32, 64, 128))
 sources = [sampling.sampling_headers, f"#define RWKERNEL_BFLOAT16 {int(capability >= 80)}"]
 sources.append(f'extern "C" const int {indexed_layout} = 1;')
 sources.append(f'extern "C" const int direct_attention_alignment = {attention_block_rows if padded_load else 1};')

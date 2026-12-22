@@ -6,6 +6,7 @@ from pathlib import Path
 from statistics import median
 
 import torch
+from cuda_graph import paired_replay
 from deepseek_batch_throughput import batches as decode_batches, prefill_rows, prefill_tiles
 from deepseek_float8 import dimensions, measure
 
@@ -35,12 +36,13 @@ def compare(name, rows, columns, groups, calls, library, batches, calibrate, pre
         buffers = torch.full((len(minima), batch + 2, partitions, rows), torch.nan, device="cuda")
         outputs = buffers[:, 1:-1, -1]
 
-        def launch(index):
-            status = project(chain, weight.data_ptr(), scale.data_ptr(), vector.data_ptr(), outputs[index].data_ptr(),
-                             rows, columns, groups, batch, partitions, minima[index], 0)
+        def launch(index, start=0, end=batch, recording=chain):
+            status = project(recording, weight.data_ptr(), scale.data_ptr(), vector[start].data_ptr(),
+                             outputs[index, start].data_ptr(), rows, columns, groups, end - start, partitions, minima[index], 0)
             assert status == 0, (name, batch, index, status)
 
         errors = []
+        tails = {}
         for index, minimum in enumerate(minima):
             launch(index)
             difference = outputs[index] - reference
@@ -55,7 +57,28 @@ def compare(name, rows, columns, groups, calls, library, batches, calibrate, pre
             if minimum:
                 split = batch // minimum * minimum
                 torch.testing.assert_close(outputs[index][:split], outputs[1][:split], rtol=0, atol=0)
-                torch.testing.assert_close(outputs[index][split:], outputs[0][split:], rtol=0, atol=0)
+                if minimum >= 32 and batch - split >= max(16, minimum // 4):
+                    aligned = torch.empty((minimum, rows), device="cuda")
+                    assert project(chain, weight.data_ptr(), scale.data_ptr(), vector[-minimum:].data_ptr(),
+                                   aligned.data_ptr(), rows, columns, groups, minimum, 1, minimum, 0) == 0
+                    torch.testing.assert_close(outputs[index][-minimum:], aligned, rtol=0, atol=0)
+                    if prefill:
+                        def build(candidate, graph):
+                            recording = (ctypes.c_void_p * 2)(graph, None)
+                            if candidate:
+                                launch(index, recording=recording)
+                            else:
+                                launch(index, 0, split, recording)
+                                launch(index, split, batch, recording)
+
+                        with paired_replay(build) as ((original, partial), (before, after)):
+                            original()
+                            torch.testing.assert_close(outputs[index][split:], outputs[0][split:], rtol=0, atol=0)
+                            partial()
+                            torch.testing.assert_close(outputs[index][-minimum:], aligned, rtol=0, atol=0)
+                        tails[index] = dict(split_ms=before, partial_ms=after, tail_speedup=before / after)
+                else:
+                    torch.testing.assert_close(outputs[index][split:], outputs[0][split:], rtol=0, atol=0)
         if not calls:
             continue
         count = len(minima) if calibrate or prefill else 2
@@ -72,7 +95,7 @@ def compare(name, rows, columns, groups, calls, library, batches, calibrate, pre
                                   batch=batch, minimum=minima[index], partitions=partitions, calls=calls,
                                   baseline_ms=baseline, tensor_ms=tensor, speedup=baseline / tensor,
                                   different_elements=unequal, elements=batch * rows,
-                                  baseline_error=errors[0], tensor_error=errors[index])), flush=True)
+                                  baseline_error=errors[0], tensor_error=errors[index], **tails.get(index, {}))), flush=True)
 
 
 def narrow(library, rows, columns, batch, tile):
@@ -150,4 +173,5 @@ if __name__ == "__main__":
                 compare(*shape, library, batches, options.calibrate, options.prefill)
             if options.prefill:
                 for channels in (32, 64, 96, 160):
-                    compare("grouped", 3 * channels, 256, 3, 0, library, (129,), False, True)
+                    compare("grouped", 3 * channels, 256, 3, 0, library,
+                            (47, 48, 79, 80, 129, 159, 160, 255), False, True)
