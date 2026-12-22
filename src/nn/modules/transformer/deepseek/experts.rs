@@ -339,12 +339,16 @@ impl Experts {
         )
     }
 
-    fn route(&mut self, layer: usize, batch: usize) -> Result<()> {
+    fn route(&mut self, _recording: &Recording, layer: usize, batch: usize) -> Result<()> {
         let primary = &mut self.workers[0];
         let bias = self.biases.get(&layer).context("unloaded layer")?;
+        #[cfg(feature = "inference-profile")]
+        _recording.section("gpu_expert_prepare")?;
         let scores = primary
             .work
             .scores(&primary.weights[&layer], &self.input, batch)?;
+        #[cfg(feature = "inference-profile")]
+        _recording.section("gpu_expert_router_projection")?;
         cuda_memory::check(unsafe {
             route_experts(
                 scores.address,
@@ -359,7 +363,7 @@ impl Experts {
     pub(super) fn select_device(&mut self, layer: usize, batch: usize) -> Result<()> {
         let key = (layer, batch);
         if !self.schedules.contains_key(&key) {
-            let graph = Graph::define(|_| self.route(layer, batch))?;
+            let graph = Graph::define(|recording| self.route(recording, layer, batch))?;
             self.schedules.insert(key, graph);
         }
         self.schedules[&key].launch()
@@ -371,7 +375,9 @@ impl Experts {
         layer: usize,
         batch: usize,
     ) -> Result<&DeviceBuffer> {
-        self.route(layer, batch)?;
+        self.route(recording, layer, batch)?;
+        #[cfg(feature = "inference-profile")]
+        recording.section("gpu_expert_selection")?;
         self.compute(recording, layer, batch)?;
         Ok(&self.input)
     }
