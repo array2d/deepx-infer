@@ -240,7 +240,7 @@ dependencies = [
  "sha2",
  "syn 2.0.119",
  "tempfile",
- "tiny_http",
+ "tiny_http_dh",
  "tokenizers",
 ]
 
@@ -821,10 +821,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiny_http"
-version = "0.12.0"
+name = "tiny_http_dh"
+version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "389915df6413a2e74fb181895f933386023c71110878cd0825588928e64cdc82"
+checksum = "7b52d7a88c96dcb1fddd21eeb97a9393a6369b533cc88f40a859b740390022c1"
 dependencies = [
  "ascii",
  "chunked_transfer",

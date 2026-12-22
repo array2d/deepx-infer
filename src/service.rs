@@ -16,7 +16,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tiny_http::{Header, Method, Request, Response, Server};
+use tiny_http_dh::{Header, Method, Request, Response, Server};
 
 const CONNECTIONS: usize = crate::inference::configuration::BATCH_LIMIT + 2;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
@@ -684,6 +684,44 @@ pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_connections_arrive_before_any_response() -> Result<()> {
+        let server = Server::http("127.0.0.1:0").map_err(anyhow::Error::from_boxed)?;
+        let address = server.server_addr().to_ip().unwrap();
+        let barrier = std::sync::Barrier::new(CONNECTIONS);
+        let mut connections = std::thread::scope(|scope| {
+            let workers = (0..CONNECTIONS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        std::net::TcpStream::connect(address)
+                    })
+                })
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<std::io::Result<Vec<_>>>()
+        })?;
+        for connection in &mut connections {
+            connection.write_all(
+                b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+            )?;
+        }
+        let mut requests = Vec::new();
+        for _ in 0..CONNECTIONS {
+            requests.push(
+                server
+                    .recv_timeout(Duration::from_secs(2))?
+                    .expect("connection blocked behind an outstanding response"),
+            );
+        }
+        for request in requests {
+            request.respond(Response::empty(204))?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn million_token_completion_fits_the_model_service_limit() -> Result<()> {
