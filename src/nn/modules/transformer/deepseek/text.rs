@@ -71,6 +71,45 @@ pub(super) fn vector(store: &mut Store, path: &str, length: usize) -> Result<Vec
 
 use crate::rwkernel::set_reduction_order;
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum ForwardStage {
+    Prefill {
+        extent: usize,
+        capture: bool,
+    },
+    Decode {
+        extent: usize,
+        capture: bool,
+        greedy: bool,
+    },
+    Output {
+        scored: usize,
+        greedy: bool,
+    },
+}
+
+impl ForwardStage {
+    fn sequence(
+        batch: usize,
+        scored: usize,
+        extent: usize,
+        capture: bool,
+        greedy: bool,
+    ) -> impl Iterator<Item = Self> + Clone {
+        let layers = if scored == batch {
+            Self::Decode {
+                extent,
+                capture,
+                greedy,
+            }
+        } else {
+            Self::Prefill { extent, capture }
+        };
+        std::iter::once(layers)
+            .chain((0 < scored && scored < batch).then_some(Self::Output { scored, greedy }))
+    }
+}
+
 struct ForwardGraph {
     executable: Graph,
     #[cfg(feature = "inference-profile")]
@@ -79,7 +118,7 @@ struct ForwardGraph {
 
 pub struct Decoder {
     reduction: super::ReductionOrder,
-    graphs: std::collections::BTreeMap<(usize, usize, bool, usize, bool), ForwardGraph>,
+    graphs: std::collections::BTreeMap<(usize, ForwardStage), ForwardGraph>,
     draft: Option<DSpark>,
     workspace: [usize; 2],
     projections: Projections,
@@ -163,23 +202,15 @@ impl Decoder {
         })
     }
 
-    fn record(
+    fn record_layers(
         &mut self,
         recording: &Recording,
         work: &mut Workspace,
         batch: usize,
-        scored: usize,
-        greedy: bool,
         capture: bool,
         #[cfg(feature = "inference-profile")] timeline: &mut crate::inference_profile::Timeline,
     ) -> Result<()> {
-        #[cfg(feature = "inference-profile")]
-        timeline.mark(recording, "start")?;
-        unsafe {
-            set_reduction_order(matches!(self.reduction, super::ReductionOrder::Ordered).into())
-        };
         self.attention.expand_positions(batch)?;
-        self.experts.decoding = scored == batch;
         let elements = batch * 6144;
         for layer in 0..LAYERS {
             if let Ok(index) = engram::LAYERS.binary_search(&layer) {
@@ -257,37 +288,45 @@ impl Decoder {
                 )?;
             }
         }
-        if scored > 0 {
-            measure!("head");
-            self.streams
-                .prepare_input(recording, &mut work.input, 2 * LAYERS)?;
-            if let Some(vocabulary) = &self.vocabulary {
-                return vocabulary.project(
-                    recording,
-                    self.projections.vocabulary_weight(),
-                    &work.input,
-                    &mut work.output,
-                    scored,
-                    if greedy {
-                        VocabularyOutput::Greedy(&mut self.tokens)
-                    } else {
-                        VocabularyOutput::Sampling
-                    },
-                );
-            }
-            let output = &mut work.output;
-            self.projections
-                .project("head", &work.input, output, scored * WIDTH)?;
-            if greedy {
-                check(unsafe {
-                    select_greedy_tokens(
-                        output.address,
-                        self.tokens.address,
-                        scored.try_into()?,
-                        VOCABULARY as i32,
-                    )
-                })?;
-            }
+        Ok(())
+    }
+
+    fn record_output(
+        &mut self,
+        recording: &Recording,
+        work: &mut Workspace,
+        scored: usize,
+        greedy: bool,
+    ) -> Result<()> {
+        measure!("head");
+        self.streams
+            .prepare_input(recording, &mut work.input, 2 * LAYERS)?;
+        if let Some(vocabulary) = &self.vocabulary {
+            return vocabulary.project(
+                recording,
+                self.projections.vocabulary_weight(),
+                &work.input,
+                &mut work.output,
+                scored,
+                if greedy {
+                    VocabularyOutput::Greedy(&mut self.tokens)
+                } else {
+                    VocabularyOutput::Sampling
+                },
+            );
+        }
+        let output = &mut work.output;
+        self.projections
+            .project("head", &work.input, output, scored * WIDTH)?;
+        if greedy {
+            check(unsafe {
+                select_greedy_tokens(
+                    output.address,
+                    self.tokens.address,
+                    scored.try_into()?,
+                    VOCABULARY as i32,
+                )
+            })?;
         }
         Ok(())
     }
@@ -349,7 +388,8 @@ impl TransformerDecoder for Decoder {
         let greedy = scored > 0 && greedy_batch(blocks);
         let extent = batch * 5 * WIDTH;
         if scored > self.tokens.size {
-            self.graphs.clear();
+            self.graphs
+                .retain(|(_, stage), _| matches!(stage, ForwardStage::Prefill { .. }));
             self.tokens = DeviceBuffer::mapped(scored)?;
             if let Some(vocabulary) = &mut self.vocabulary {
                 vocabulary.reserve(scored)?;
@@ -407,24 +447,38 @@ impl TransformerDecoder for Decoder {
         {
             self.graphs.clear();
         }
-        let key = (batch, scored, greedy, self.attention.extent, capture);
-        if !self.graphs.contains_key(&key) {
+        let stages = ForwardStage::sequence(batch, scored, self.attention.extent, capture, greedy);
+        for stage in stages.clone() {
+            let key = (batch, stage);
+            if self.graphs.contains_key(&key) {
+                continue;
+            }
             measure!("graph_definition");
             #[cfg(feature = "inference-profile")]
             let mut timeline = crate::inference_profile::Timeline::default();
             let executable = Graph::define(|recording| {
-                self.record(
-                    recording,
-                    work,
-                    batch,
-                    scored,
-                    greedy,
-                    capture,
-                    #[cfg(feature = "inference-profile")]
-                    &mut timeline,
-                )?;
                 #[cfg(feature = "inference-profile")]
-                if scored > 0 {
+                timeline.mark(recording, "start")?;
+                unsafe {
+                    set_reduction_order(
+                        matches!(self.reduction, super::ReductionOrder::Ordered).into(),
+                    )
+                };
+                if !matches!(stage, ForwardStage::Output { .. }) {
+                    measure!("layer_definition");
+                    self.experts.decoding = scored == batch;
+                    self.record_layers(
+                        recording,
+                        work,
+                        batch,
+                        capture,
+                        #[cfg(feature = "inference-profile")]
+                        &mut timeline,
+                    )?;
+                }
+                if !matches!(stage, ForwardStage::Prefill { .. }) {
+                    self.record_output(recording, work, scored, greedy)?;
+                    #[cfg(feature = "inference-profile")]
                     timeline.mark(recording, "gpu_output_head")?;
                 }
                 Ok(())
@@ -440,12 +494,16 @@ impl TransformerDecoder for Decoder {
         }
         {
             measure!("graph_execution");
-            self.graphs[&key].executable.launch()?;
+            for stage in stages.clone() {
+                self.graphs[&(batch, stage)].executable.launch()?;
+            }
             self.experts.verify_schedule(0..LAYERS, batch)?;
             self.experts.observe(store, scored == batch)?;
         }
         #[cfg(feature = "inference-profile")]
-        self.graphs[&key].timeline.collect()?;
+        for stage in stages {
+            self.graphs[&(batch, stage)].timeline.collect()?;
+        }
         for block in blocks {
             block.session.advance_device(block.tokens);
         }
@@ -467,6 +525,29 @@ impl TransformerDecoder for Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_prefill_reuses_layers_across_score_counts() {
+        let stages = |scored, greedy| ForwardStage::sequence(256, scored, 512, false, greedy);
+        let layers = stages(0, false).next().unwrap();
+        assert!(matches!(layers, ForwardStage::Prefill { .. }));
+        assert_eq!(stages(0, false).count(), 1);
+        for greedy in [false, true] {
+            for scored in [1, 2, 3, 4, 7, 32] {
+                assert!(
+                    stages(scored, greedy).eq([layers, ForwardStage::Output { scored, greedy }])
+                );
+            }
+            assert!(stages(256, greedy).eq([ForwardStage::Decode {
+                extent: 512,
+                capture: false,
+                greedy
+            }]));
+        }
+        assert!(ForwardStage::sequence(256, 0, 1024, false, false).next() != Some(layers));
+        assert!(ForwardStage::sequence(256, 0, 512, true, false).next() != Some(layers));
+    }
+
     #[test]
     fn greedy_graph_preserves_score_order_and_rejects_nonfinite_rows() -> Result<()> {
         let batch = 32;
