@@ -9,20 +9,25 @@ use std::path::Path;
 
 const ROOT: &str = "/execution/benchmarks/decoding/enumeration/";
 const MINIMUM_SPEEDUP: f64 = 1.05;
-const LENGTHS: [usize; 5] = [100, 1_000, 10_000, 100_000, 1_000_000];
 
-pub(crate) fn window(length: usize, output: usize) -> Result<usize> {
+fn input_lengths(output: usize) -> Result<[usize; 5]> {
     use deepseek::index::{CONTEXT_TOKENS, MAXIMUM_OUTPUT_TOKENS};
     ensure!(
         (2..=MAXIMUM_OUTPUT_TOKENS).contains(&output),
         "invalid output limit"
     );
-    let remaining = CONTEXT_TOKENS - output;
+    Ok(std::array::from_fn(|stage| {
+        (256 << (3 * stage)).min(CONTEXT_TOKENS - output)
+    }))
+}
+
+#[cfg(test)]
+pub(crate) fn window(length: usize, output: usize) -> Result<usize> {
     ensure!(
-        length <= remaining && (LENGTHS.contains(&length) || length == remaining.min(LENGTHS[4])),
+        input_lengths(output)?.contains(&length),
         "invalid input length for context benchmark"
     );
-    Ok(CONTEXT_TOKENS)
+    Ok(deepseek::index::CONTEXT_TOKENS)
 }
 
 pub(crate) fn hexadecimal(digest: Sha256) -> String {
@@ -177,9 +182,10 @@ impl Evidence {
     }
 
     fn select(&self) -> Result<Calibration> {
+        let lengths = input_lengths(self.output_limit)?;
         let lengths = match self.maximum_input_tokens {
-            10_000 => &LENGTHS[..3],
-            1_000_000 => &LENGTHS[..],
+            limit if limit == lengths[2] => &lengths[..3],
+            limit if limit == lengths[4] => &lengths[..],
             _ => anyhow::bail!("invalid context benchmark limit"),
         };
         ensure!(
@@ -201,7 +207,6 @@ impl Evidence {
         let mut previous = Vec::new();
         for (index, stage) in self.stages.iter().enumerate() {
             let length = lengths[index];
-            window(length, self.output_limit)?;
             let count = self.widths.len();
             ensure!(
                 stage.prompt_tokens == length
@@ -338,13 +343,13 @@ mod tests {
                 .into(),
         };
         let mut evidence = Evidence {
-            maximum_input_tokens: 10_000,
+            maximum_input_tokens: 16_384,
             profile: "b".repeat(64),
             prefix: "shared".into(),
             output_limit: 16,
             batches: vec![1],
             widths: vec![0, 5],
-            stages: vec![stage(100, 1.0), stage(1_000, 2.0)],
+            stages: vec![stage(256, 1.0), stage(2_048, 2.0)],
         };
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("context-calibration.json");
@@ -356,14 +361,14 @@ mod tests {
         let key = format!("{ROOT}{}", evidence.profile);
         assert_eq!(store.langtype(&key)?, "[2,6]uint32");
         assert_eq!(store.array::<u32>(&key)?, plan.0.as_flattened());
-        assert_eq!(plan.measured_limit(1, 32, 100, 16, 0), Some(5));
-        assert_eq!(plan.measured_limit(1, 32, 1_000, 16, 872), Some(0));
+        assert_eq!(plan.measured_limit(1, 32, 256, 16, 128), Some(5));
+        assert_eq!(plan.measured_limit(1, 32, 2_048, 16, 1_920), Some(0));
         for (batch, budget, length, output, cached) in [
             (1, 32, 999, 16, 0),
-            (1, 32, 1_000, 16, 0),
-            (1, 32, 1_000, 64, 872),
-            (1, 64, 1_000, 16, 872),
-            (8, 32, 1_000, 16, 872),
+            (1, 32, 2_048, 16, 0),
+            (1, 32, 2_048, 64, 1_920),
+            (1, 64, 2_048, 16, 1_920),
+            (8, 32, 2_048, 16, 1_920),
         ] {
             assert_eq!(
                 plan.measured_limit(batch, budget, length, output, cached),
@@ -372,27 +377,27 @@ mod tests {
         }
         evidence.prefix = "independent".into();
         let independent = evidence.select()?;
-        assert_eq!(independent.measured_limit(1, 32, 100, 16, 0), Some(5));
-        assert_eq!(independent.measured_limit(1, 32, 1_000, 16, 0), Some(0));
-        assert_eq!(independent.measured_limit(1, 32, 1_000, 16, 872), None);
-        evidence.stages.push(stage(10_000, 1.0));
+        assert_eq!(independent.measured_limit(1, 32, 256, 16, 0), Some(5));
+        assert_eq!(independent.measured_limit(1, 32, 2_048, 16, 0), Some(0));
+        assert_eq!(independent.measured_limit(1, 32, 2_048, 16, 1_920), None);
+        evidence.stages.push(stage(16_384, 1.0));
         assert!(evidence.select().is_err());
-        evidence.stages[1] = stage(1_000, 1.0);
+        evidence.stages[1] = stage(2_048, 1.0);
         assert_eq!(evidence.select()?.0.len(), 3);
-        evidence.maximum_input_tokens = 1_000_000;
+        evidence.maximum_input_tokens = 1_048_560;
         assert!(evidence.select().is_err());
         evidence
             .stages
-            .extend([stage(100_000, 1.0), stage(1_000_000, 1.0)]);
+            .extend([stage(131_072, 1.0), stage(1_048_560, 1.0)]);
         assert_eq!(evidence.select()?.0.len(), 5);
-        evidence.maximum_input_tokens = 10_000;
+        evidence.maximum_input_tokens = 16_384;
         assert!(evidence.select().is_err());
         evidence.stages.truncate(2);
         assert!(evidence.select().is_err());
-        evidence.stages[1] = stage(1_000, 3.0);
+        evidence.stages[1] = stage(2_048, 3.0);
         for (seconds, expected) in [(1.92, 0), (1.90, 5)] {
-            evidence.stages[0] = stage(100, seconds);
-            let choice = evidence.select()?.measured_limit(1, 32, 100, 16, 0);
+            evidence.stages[0] = stage(256, seconds);
+            let choice = evidence.select()?.measured_limit(1, 32, 256, 16, 0);
             assert_eq!(choice, Some(expected));
         }
         evidence.stages[0].measurements[1].output_sha256[0] = "e".repeat(64);

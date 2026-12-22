@@ -9,11 +9,14 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from context_decode import benchmark, lengths, long_lengths, measurements, output_limit, run, scheduling_results
+from context_decode import benchmark, input_lengths, measurements, output_limit, run, scheduling_results
+
+
+lengths = input_lengths(16, False)
 
 
 class ContextDecode(TestCase):
-    def run_stages(self, speeds, input_lengths=lengths):
+    def run_stages(self, speeds, long_context=False):
         calls = []
         stream = StringIO()
 
@@ -22,42 +25,36 @@ class ContextDecode(TestCase):
             return {(1, 0): 100, (32, 5): speeds[len(calls) - 1]}
 
         with redirect_stdout(stream):
-            benchmark(measure, input_lengths=input_lengths)
-        self.assertEqual(calls, list(input_lengths[:len(speeds)]))
+            benchmark(measure, long_context=long_context)
+        self.assertEqual(calls, list(input_lengths(16, long_context)[:len(speeds)]))
         return json.loads(stream.getvalue().splitlines()[-1])
 
     def test_one_configuration_stops_all_longer_inputs_at_twenty_percent(self):
         result = self.run_stages([500, 400])
-        self.assertEqual(result["untested"], [10_000])
+        self.assertEqual(result["untested"], [16_384])
         trigger, = result["triggers"]
         self.assertEqual((trigger["batch"], trigger["speculative_tokens"]), (32, 5))
 
     def test_compare_only_adjacent_lengths(self):
-        self.assertEqual(lengths, (100, 1_000, 10_000))
+        self.assertEqual(lengths, (256, 2_048, 16_384))
         result = self.run_stages([500, 401, 322])
-        self.assertEqual(result["prompt_tokens"], 10_000)
+        self.assertEqual(result["prompt_tokens"], 16_384)
         self.assertNotIn("stop", result)
-        result = self.run_stages([500, 401, 322, 258, 207], long_lengths)
-        self.assertEqual(result["prompt_tokens"], 1_000_000)
+        result = self.run_stages([500, 401, 322, 258, 207], True)
+        self.assertEqual(result["prompt_tokens"], 1_048_560)
 
     def test_decline_after_recovery(self):
-        result = self.run_stages([500, 450, 550, 430], long_lengths)
-        self.assertEqual(result["untested"], [1_000_000])
+        result = self.run_stages([500, 450, 550, 430], True)
+        self.assertEqual(result["untested"], [1_048_560])
 
-    def test_full_output_skips_impossible_stage_and_labels_window_boundary(self):
-        measured = []
-        def measure(length):
-            measured.append(length)
-            return {(1, 0): 90}
-        stream = StringIO()
-        with redirect_stdout(stream):
-            self.assertTrue(benchmark(measure, 393_216, input_lengths=long_lengths))
-        self.assertEqual(measured, [100, 1000, 10_000, 100_000, 655_360])
-        records = [json.loads(line) for line in stream.getvalue().splitlines()]
-        self.assertEqual(records[-2]["untested"], [1_000_000])
-        self.assertEqual(records[-2]["reason"], "context_limit")
-        self.assertEqual(records[-1]["request_capacity"], 1_048_576)
-        self.assertEqual(records[-1]["prompt_tokens"], 655_360)
+    def test_full_window_reserves_the_requested_output(self):
+        for output, boundary in [(100, 1_048_476), (393_216, 655_360)]:
+            stream = StringIO()
+            with redirect_stdout(stream):
+                self.assertTrue(benchmark(lambda length: {(1, 0): 90}, output, long_context=True))
+            records = [json.loads(line) for line in stream.getvalue().splitlines()]
+            self.assertEqual([row["prompt_tokens"] for row in records], [256, 2048, 16_384, 131_072, boundary])
+            self.assertEqual(records[-1]["request_capacity"], 1_048_576)
 
     def test_short_run_ignores_stale_long_output_environment(self):
         environment = dict(DEEPX_INFER_BENCHMARK_STORE="model", DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS="393216",
@@ -129,7 +126,7 @@ class ContextDecode(TestCase):
 
     def trials(self, output=393_216, prefix="independent"):
         rows = []
-        length = min(1_000_000, 1_048_576 - output)
+        length = 1_048_576 - output
         for width in (0, 5):
             for trial, speed in enumerate((1000, 11, 9, 7)):
                 accepted = int(bool(width))

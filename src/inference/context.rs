@@ -421,7 +421,7 @@ fn scheduled_generation() -> Result<()> {
     );
     let mut engine = Engine::load(Store::benchmark()?)?;
     engine.readback = Readback::RejectInference;
-    for length in [100, 1000] {
+    for length in [256, 2_048] {
         let root = format!("schedule-{:016x}", rand::random::<u64>());
         let result = stage(&mut engine, &root, length, &[32], &[0], 16, "shared");
         engine.release(&root)?;
@@ -432,16 +432,15 @@ fn scheduled_generation() -> Result<()> {
 
 #[test]
 fn context_benchmark_window() -> Result<()> {
-    assert_eq!(window(100, 16)?, 1_048_576);
-    assert_eq!(window(1_000_000, 16)?, 1_048_576);
-    assert_eq!(window(100, 393_216)?, 1_048_576);
+    for length in [256, 2_048, 16_384, 131_072, 1_048_476] {
+        assert_eq!(window(length, 100)?, 1_048_576);
+    }
     assert_eq!(window(655_360, 393_216)?, 1_048_576);
-    assert_eq!(window(1_000_000, 48_576)?, 1_048_576);
-    assert!(window(655_361, 393_216).is_err());
-    assert!(window(1_000_000, 48_577).is_err());
-    assert!(window(1_000_000, 393_216).is_err());
-    assert!(window(100, 393_217).is_err());
-    assert!(window(1_000_000, 1).is_err());
+    for length in [100, 1_000_000, 1_048_475, 1_048_477, 1_048_576] {
+        assert!(window(length, 100).is_err());
+    }
+    assert!(window(256, 393_217).is_err());
+    assert!(window(256, 1).is_err());
     Ok(())
 }
 

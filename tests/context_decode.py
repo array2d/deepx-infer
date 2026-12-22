@@ -16,8 +16,6 @@ from kernel_library import layout
 
 page_rows = layout.page_rows
 default_prefill_rows = 2 * page_rows
-lengths = (100, 1_000, 10_000)
-long_lengths = lengths + (100_000, 1_000_000)
 
 
 flash_sampling = dict(reasoning_effort=75, temperature=1, top_p=1, top_k=2**64 - 1, min_p=0,
@@ -33,6 +31,11 @@ def output_limit(value):
     if not 2 <= output <= layout.maximum_output_tokens:
         raise ValueError(f"output tokens must be between 2 and {layout.maximum_output_tokens}")
     return output
+
+
+def input_lengths(output_tokens, long_context):
+    remaining = layout.context_tokens - output_limit(output_tokens)
+    return tuple(min(256 * 8**stage, remaining) for stage in range(5 if long_context else 3))
 
 
 def measurements(log, length, batches, widths, output_tokens=16, prefix="shared", evidence=None, prefill_rows=default_prefill_rows):
@@ -106,20 +109,16 @@ def measurements(log, length, batches, widths, output_tokens=16, prefix="shared"
     return {key: median(values) for key, values in samples.items()}
 
 
-def benchmark(measure, output_tokens=16, prefix="shared", input_lengths=lengths):
+def benchmark(measure, output_tokens=16, prefix="shared", long_context=False):
+    lengths = input_lengths(output_tokens, long_context)
     previous = {}
-    for index, length in enumerate(input_lengths):
-        if length + output_tokens > layout.context_tokens:
-            remaining = layout.context_tokens - output_tokens
-            print(json.dumps(dict(untested=[length], reason="context_limit", boundary_input=remaining,
-                                  output_tokens=output_tokens)), flush=True)
-            length = remaining
+    for index, length in enumerate(lengths):
         try:
             current = measure(length)
         except NaturalStop as error:
             result, = error.args
             print(json.dumps(dict(stop="natural_stop", valid=False, interrupted=result,
-                                  untested=input_lengths[index + 1:])), flush=True)
+                                  untested=lengths[index + 1:])), flush=True)
             return False
         assert current and (index == 0 or current.keys() == previous.keys())
         stop = []
@@ -134,7 +133,7 @@ def benchmark(measure, output_tokens=16, prefix="shared", input_lengths=lengths)
                 stop.append(row)
         if stop:
             print(json.dumps(dict(stop="decode_drop_at_least_20_percent", triggers=stop,
-                                  untested=input_lengths[index + 1:])), flush=True)
+                                  untested=lengths[index + 1:])), flush=True)
             return True
         previous = current
     return True
@@ -199,8 +198,8 @@ def scheduling_results(log, stage, scheduling, calibration):
 
 
 def run(directory, calibration, batches, widths, output_tokens=16, prefix="shared",
-        scheduling=False, draft_calibration=None, head_plan=None, prefill_rows=default_prefill_rows, input_lengths=lengths):
-    output_limit(output_tokens)
+        scheduling=False, draft_calibration=None, head_plan=None, prefill_rows=default_prefill_rows, long_context=False):
+    lengths = input_lengths(output_tokens, long_context)
     assert prefix in ("shared", "independent")
     assert not scheduling or 32 in batches
     if head_plan:
@@ -210,12 +209,12 @@ def run(directory, calibration, batches, widths, output_tokens=16, prefix="share
     if previous is not None:
         assert previous["batches"] == batches and previous["widths"] == widths
         assert previous["output_limit"] == output_tokens and previous["prefix"] == prefix
-        assert previous["maximum_input_tokens"] == input_lengths[-1]
-        assert [stage["prompt_tokens"] for stage in previous["stages"]] == list(input_lengths)
+        assert previous["maximum_input_tokens"] == lengths[-1]
+        assert [stage["prompt_tokens"] for stage in previous["stages"]] == list(lengths)
     directory.mkdir(parents=True, exist_ok=False)
     store = os.environ["DEEPX_INFER_BENCHMARK_STORE"]
     assert store and not os.environ.get("DEEPX_INFER_PROJECTION_STORE")
-    evidence = dict(maximum_input_tokens=input_lengths[-1], output_limit=output_tokens, prefix=prefix,
+    evidence = dict(maximum_input_tokens=lengths[-1], output_limit=output_tokens, prefix=prefix,
                     batches=batches, widths=widths, stages=[])
 
     def measure(length):
@@ -252,8 +251,8 @@ def run(directory, calibration, batches, widths, output_tokens=16, prefix="share
             scheduling_results(log, evidence["stages"][-1], scheduling, previous)
         return rates
 
-    valid = benchmark(measure, output_tokens, prefix, input_lengths)
-    if valid and any(widths) and output_tokens > 2 and input_lengths[-1] + output_tokens <= layout.context_tokens:
+    valid = benchmark(measure, output_tokens, prefix, long_context)
+    if valid and any(widths) and output_tokens > 2:
         (directory / "context-calibration.json").write_text(json.dumps(evidence))
     return valid
 
@@ -263,8 +262,8 @@ if __name__ == "__main__":
         raise RuntimeError("assertions required")
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--long-context", dest="input_lengths", action="store_const", const=long_lengths,
-                        default=lengths, help="Extend the 100, 1000, 10000 token sweep to 100000 and 1000000")
+    parser.add_argument("--long-context", action="store_true",
+                        help="Extend the 256, 2048, 16384 prompt sweep to 131072 and the remaining context window")
     parser.add_argument("--calibration", type=Path)
     parser.add_argument("--batches", type=int, choices=[1, 8, 32], nargs="+", default=[1, 8, 32])
     parser.add_argument("--draft-widths", type=int, choices=range(6), nargs="+", default=[0, 5])
@@ -278,5 +277,5 @@ if __name__ == "__main__":
     if not run(arguments.directory, histogram(arguments.calibration) if arguments.calibration else None,
                arguments.batches, arguments.draft_widths, arguments.output_tokens, arguments.prefix,
                arguments.scheduling, arguments.draft_calibration, arguments.head_plan, arguments.prefill_rows,
-               arguments.input_lengths):
+               arguments.long_context):
         raise SystemExit(1)

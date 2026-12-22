@@ -118,12 +118,9 @@ fn trial(
 
 fn setup() -> Result<(Connection, Engine, Configuration, usize)> {
     let length = env::var("DEEPX_INFER_BENCHMARK_LENGTH")?.parse::<usize>()?;
-    ensure!(
-        [100, 1000, 10000].contains(&length),
-        "invalid handoff benchmark length"
-    );
+    let context = window(length, 16)?;
     let link = open()?;
-    let mut engine = benchmark_engine(window(length, 16)?)?;
+    let mut engine = benchmark_engine(context)?;
     let mut configuration = engine.benchmark_configuration()?;
     configuration.maximum_new_tokens = 16;
     configuration.speculative_tokens = 0;
