@@ -37,7 +37,7 @@ def quantize_activation(precision):
 
 
 routed_blocks = 32
-down_channels = 2
+wide_projection_assignments = 256 * 6
 assignments = language.dynamic("assignments")
 batch = language.dynamic("batch")
 
@@ -99,17 +99,17 @@ def expert_matrix(down):
     return multiply.with_attr("global_symbol", "routed_matrix_down" if down else "routed_matrix_input")
 
 
-def routed_projection(down):
+def routed_projection(down, width):
     inputs, outputs = (2304, 5120) if down else (5120, 2304)
     stride = inputs * outputs * 17 // 32
     scale_offset = inputs * outputs // 2
-    channels = down_channels if down else 1
+    channels = width * (2 if down else 1)
     second_offset = 0 if down else 2 * stride
     partial_unroll_threshold = 2 if down else 3
 
     @language.macro
     def project_group(records, vector, first_output, second_output, row, lane, items, count):
-        other_row = row + channels - 1
+        other_row = row + (width if down else 0)
         root = items[0]
         language.assume(0 < root and root <= assignments)
         address = records[root, 0] + language.uint64(stride if down else 0)
@@ -119,7 +119,7 @@ def routed_projection(down):
         other_weight = language.make_tensor_from_addr(second_address, (outputs, inputs // 2), "uint8")
         other_scales = language.make_tensor_from_addr(second_address + scale_offset, (outputs, inputs // 128), "uint32")
         samples = language.alloc_local((count,), "int32")
-        total = language.alloc_local((2, count), "float32")
+        total = language.alloc_local((2 * width, count), "float32")
         language.clear(total)
         for index in language.unroll(count):
             item = items[index]
@@ -129,22 +129,24 @@ def routed_projection(down):
             for position in language.unroll(8, annotations={"pragma_unroll_factor": 4} if count >= partial_unroll_threshold else None):
                 group = packet * 8 + position
                 column = group * 32 + lane
-                first_value = decode_float4_e2m1(weight[row, column // 2], lane, scales[row, group // 4], position)
-                second_value = decode_float4_e2m1(other_weight[other_row, column // 2], lane, other_scales[other_row, group // 4], position)
-                for index in language.unroll(count):
-                    sample = samples[index]
-                    language.assume(0 <= sample and sample < (assignments if down else batch))
-                    value = language.Cast("float32", vector[sample, column])
-                    total[0, index] += first_value * value
-                    total[1, index] += second_value * value
-        for index in language.unroll(count):
-            first_total = language.warp_reduce_sum(total[0, index])
-            second_total = language.warp_reduce_sum(total[1, index])
-            if lane == 0:
-                destination = items[index] - 1
-                language.assume(0 <= destination and destination < assignments)
-                first_output[destination, row] = language.Cast("float32", language.Cast("bfloat16", first_total))
-                second_output[destination, other_row] = language.Cast("float32", language.Cast("bfloat16", second_total))
+                for channel in language.unroll(width):
+                    first_value = decode_float4_e2m1(weight[row + channel, column // 2], lane, scales[row + channel, group // 4], position)
+                    second_value = decode_float4_e2m1(other_weight[other_row + channel, column // 2], lane, other_scales[other_row + channel, group // 4], position)
+                    for index in language.unroll(count):
+                        sample = samples[index]
+                        language.assume(0 <= sample and sample < (assignments if down else batch))
+                        value = language.Cast("float32", vector[sample, column])
+                        total[channel, index] += first_value * value
+                        total[channel + width, index] += second_value * value
+        for channel in language.unroll(width):
+            for index in language.unroll(count):
+                first_total = language.warp_reduce_sum(total[channel, index])
+                second_total = language.warp_reduce_sum(total[channel + width, index])
+                if lane == 0:
+                    destination = items[index] - 1
+                    language.assume(0 <= destination and destination < assignments)
+                    first_output[destination, row + channel] = language.Cast("float32", language.Cast("bfloat16", first_total))
+                    second_output[destination, other_row + channel] = language.Cast("float32", language.Cast("bfloat16", second_total))
 
     @language.macro
     def project(records, vector, first_output, second_output, block, first):
@@ -181,7 +183,7 @@ def routed_projection(down):
         ):
             with language.Kernel(outputs // (4 * channels), language.min(assignments, routed_blocks), threads=128) as (block, first):
                 project(records, vector, result, result, block, first)
-        return routed_down
+        return routed_down.with_attr("global_symbol", f"routed_down_{width}")
 
     @language.prim_func
     def routed_gate_up(
@@ -190,9 +192,9 @@ def routed_projection(down):
         gate: language.Tensor((assignments, outputs), "float32"),
         up: language.Tensor((assignments, outputs), "float32"),
     ):
-        with language.Kernel(outputs // 4, language.min(assignments, routed_blocks), threads=128) as (block, first):
+        with language.Kernel(outputs // (4 * channels), language.min(assignments, routed_blocks), threads=128) as (block, first):
             project(records, vector, gate, up, block, first)
-    return routed_gate_up
+    return routed_gate_up.with_attr("global_symbol", f"routed_gate_up_{width}")
 
 
 @language.prim_func
@@ -538,7 +540,7 @@ def combine_balanced(
         result[sample, channel] = total[0] + partial[0]
 
 
-expert_functions = [routed_projection(False), routed_projection(True), reduce_experts, quantize_activation("float32"), quantize_activation("bfloat16"), gated_activation, routing(384, 6, "route_experts"), *(dispatch(balanced, tiled) for balanced in (False, True) for tiled in (False, True)), distribute_experts, combine_experts, combine_balanced]
+expert_functions = [*(routed_projection(down, width) for down in (False, True) for width in (1, 2)), reduce_experts, quantize_activation("float32"), quantize_activation("bfloat16"), gated_activation, routing(384, 6, "route_experts"), *(dispatch(balanced, tiled) for balanced in (False, True) for tiled in (False, True)), distribute_experts, combine_experts, combine_balanced]
 
 
 expert_launches = """
@@ -604,10 +606,12 @@ extern "C" int quantize_vector(const float* source, float* result, int columns) 
     return submit(quantize_activation_kernel, (columns + 127) / 128, 128, 0, result, source, columns);
 }
 """ + f"""extern "C" int project_grouped_gate_up(const uint64_t* records, const void* input, float* gate, float* up, int assignments) {{
-    return submit(routed_gate_up_kernel, dim3(576, min(assignments, {routed_blocks})), 128, 0, gate, records, up, static_cast<const bfloat16_t*>(input), assignments);
+    bool wide = assignments >= {wide_projection_assignments};
+    return submit(wide ? routed_gate_up_2_kernel : routed_gate_up_1_kernel, dim3(wide ? 288 : 576, min(assignments, {routed_blocks})), 128, 0, gate, records, up, static_cast<const bfloat16_t*>(input), assignments);
 }}
 extern "C" int project_grouped_down(const uint64_t* records, const float* input, float* output, int assignments) {{
-    return submit(routed_down_kernel, dim3({5120 // (4 * down_channels)}, min(assignments, {routed_blocks})), 128, 0, records, output, input, assignments);
+    bool wide = assignments >= {wide_projection_assignments};
+    return submit(wide ? routed_down_2_kernel : routed_down_1_kernel, dim3(wide ? 320 : 640, min(assignments, {routed_blocks})), 128, 0, records, output, input, assignments);
 }}
 """ + """extern "C" int gate_expert(const float* gate, const float* up, const uint64_t* records, float* result, int assignments, int shared) {
     return submit(gated_activation_kernel, dim3(9, assignments), 256, 0, gate, records, result, up, assignments, shared);

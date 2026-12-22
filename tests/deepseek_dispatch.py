@@ -218,7 +218,7 @@ if __name__ == "__main__":
         weights[:, :, elements // 2:].random_(115, 130)
         if arguments.tiled:
             assert torch.cuda.get_device_capability()[0] >= 8
-        for batch in ((64, 127, 256, 512, 1024) if arguments.tiled else (8, 32, 64, 1, 3, 7, 24, 16)):
+        for batch in ((64, 127, 256, 512, 1024) if arguments.tiled else (1, 3, 7, 8, 16, 24, 32, 64, 128, 255, 256, 257, 512, 1024)):
             for pattern in ("mixed", "clustered", "striped", "hot"):
                 compare_projection(libraries, weights, batch, pattern, arguments.tiled)
         raise SystemExit
