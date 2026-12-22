@@ -180,13 +180,18 @@ def project_history_matrix(
                 row = first_row + index
                 address = language.call_extern("uint64", "__shfl_sync", language.uint32(4294967295), pointer[0], index)
                 values = language.make_tensor_from_addr(address, (512,), "bfloat16")
-                for item in language.vectorized(8):
-                    column = thread % 64 * 8 + item
-                    keys[row, column] = language.if_then_else(row < count, values[column], language.bfloat16(0))
+                column = thread % 64 * 8
+                language.evaluate(language.call_extern(
+                    "handle", "tl::cp_async_gs_conditional<16>",
+                    language.access_ptr(keys[row, column], "w", 8), language.address_of(values[column]), row < count))
+                if index % 8 == 7:
+                    language.ptx_commit_group()
             following = (block + 1) * attention_block_rows
             if following < length:
                 pointer[0] = history[sample, language.min(following + offset, length)]
             language.clear(products)
+            language.ptx_wait_group(0)
+            language.sync_threads()
             language.gemm(keys, projected, products, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
             for row, head in language.Parallel(attention_block_rows, 8):
                 scores[head, row] = language.Select(row < count, products[row, head] * (512 ** -0.5), -language.infinity("float32"))

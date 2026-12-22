@@ -19,8 +19,9 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
     control = 8 if grouped else 1
     groups = (control, candidate_heads or control)
     draft = workload == "draft"
-    locality = workload in ("locality", "matrix_locality")
+    locality = workload in ("locality", "matrix_locality", "matrix_local")
     matrix = workload == "matrix"
+    uses_matrix = workload.startswith("matrix")
     batch = len(lengths)
     heads = 64 if draft else 8
     layers = 1 if draft else 8
@@ -94,7 +95,7 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
             with recording(library, graph):
                 attend(queries[0], history, sinks, rotations, positions, results[0][index], batch, projected)
             return
-        if matrix or workload == "matrix_locality":
+        if uses_matrix:
             assert library.set_attention_matrices(0, index if matrix else 1) == 0
         append = library.append_history_attention
         append.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4
@@ -104,7 +105,7 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
                 sink = sinks[device].data_ptr()
                 for layer in range(layers):
                     query = queries[device][layer].data_ptr()
-                    table = local_addresses[device] if locality and index else histories[index]
+                    table = local_addresses[device] if locality and (index or workload == "matrix_local") else histories[index]
                     addresses = table[layer].data_ptr()
                     result = results[device][index, layer].data_ptr()
                     assert append(chain, query, addresses, sink, rotations.data_ptr(), positions.data_ptr(),
@@ -147,8 +148,9 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
                 assert torch.equal(queries[device].view(torch.int32), original[device].view(torch.int32))
                 if changed:
                     assert not torch.equal(output[0], previous[device])
-    if matrix or workload == "matrix_locality":
-        assert libraries[1].set_attention_matrices(0, 0) == 0
+    if uses_matrix:
+        for library in libraries:
+            assert library.set_attention_matrices(0, 0) == 0
     if matrix:
         print(f"minimum_cosine={minimum_cosine:.8f} maximum_relative_error={maximum_relative_error:.8f}", flush=True)
         assert minimum_cosine >= 0.9999 and maximum_relative_error <= 0.01
@@ -426,6 +428,7 @@ if __name__ == "__main__":
     modes.add_argument("--projections", action="store_true")
     modes.add_argument("--placement", action="store_true")
     modes.add_argument("--matrix", action="store_true")
+    modes.add_argument("--matrix-baseline", action="store_true")
     modes.add_argument("--history-locality", action="store_true")
     modes.add_argument("--draft", action="store_true")
     arguments = parser.parse_args()
@@ -468,18 +471,22 @@ if __name__ == "__main__":
         raise SystemExit
     angles = torch.randn(layout.rotation_rows, 32, device="cuda")
     rotations = torch.stack((angles.sin(), angles.cos()), -1)
-    if arguments.matrix:
-        assert arguments.baseline.samefile(kernel_library())
+    if arguments.matrix or arguments.matrix_baseline:
+        assert arguments.baseline.samefile(kernel_library()) == arguments.matrix
         for device in devices:
             with torch.cuda.device(device):
-                assert libraries[1].prepare_history_matrix() == 0
-        compare(libraries, devices, rotations, [1, 2, 31, 32, 33, 63, 64, 65, 127, 129, 511, 639, 640], 1, "matrix")
+                for library in libraries[int(arguments.matrix):]:
+                    assert library.prepare_history_matrix() == 0
+        comparison = "matrix" if arguments.matrix else "matrix_primary"
+        boundary = [1, 2, 31, 32, 33, 63, 64, 65, 127, 129, 511, 639, 640]
+        compare(libraries, devices, rotations, boundary, 1, comparison)
         for count in (1, 32, 128, 256, 512, 1024):
             for length in (128, 640):
-                compare(libraries, devices, rotations, [length] * count, int(count >= 4), "matrix", candidate_heads=8)
+                compare(libraries, devices, rotations, [length] * count, int(arguments.matrix_baseline or count >= 4), comparison, candidate_heads=8)
+        comparison = "matrix_locality" if arguments.matrix else "matrix_local"
         for count in (128, 256, 512, 1024):
             for length in (128, 640):
-                compare(libraries, devices, rotations, [length] * count, 1, "matrix_locality")
+                compare(libraries, devices, rotations, [length] * count, 1, comparison)
         raise SystemExit
     if arguments.head_plan:
         assert arguments.baseline.samefile(kernel_library())
