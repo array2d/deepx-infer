@@ -33,7 +33,7 @@ def verify_tiles(before, after, assignments):
     return groups
 
 
-def compare_projection(libraries, weights, batch, pattern, tiled):
+def compare_projection(libraries, weights, batch, pattern, tiled, tiled_baseline):
     from deepseek_indexer import kernel
 
     assignments = batch * 6
@@ -63,7 +63,7 @@ def compare_projection(libraries, weights, batch, pattern, tiled):
         library = libraries[index]
         gate, up, activated, partial = (tensor[index, 1:-1] for tensor in storage)
         with recording(library, graph):
-            if tiled and index:
+            if tiled and (index or tiled_baseline):
                 kernel(library, "dispatch_experts_tiled", 3, 5)(routes, addresses, statistics, batch, 8, 0, 48, weights.stride(0))
                 kernel(library, "project_tiled_experts", 6, 1)(records[0], inputs, gate, up, activated, partial, assignments)
             else:
@@ -97,7 +97,7 @@ def compare_projection(libraries, weights, batch, pattern, tiled):
                 assert tensor.isfinite().all()
                 baseline, candidate = tensor
                 error = ((candidate - baseline).norm() / baseline.norm().clamp_min(1e-20)).item()
-                if tiled:
+                if tiled and not tiled_baseline:
                     assert error <= limit, (pattern, batch, error, limit)
                 else:
                     assert torch.equal(*tensor.view(torch.int32))
@@ -257,7 +257,10 @@ if __name__ == "__main__":
     mode.add_argument("--projection", action="store_true")
     mode.add_argument("--reduction", action="store_true")
     parser.add_argument("--tiled", action="store_true")
+    parser.add_argument("--tiled-baseline", action="store_true")
     arguments = parser.parse_args()
+    if arguments.tiled_baseline:
+        assert arguments.projection and arguments.tiled and not arguments.baseline.samefile(kernel_library())
     torch.manual_seed(613)
     runtime = ctypes.CDLL("libcudart.so.12")
     for device in range(1, arguments.devices):
@@ -287,7 +290,7 @@ if __name__ == "__main__":
             assert torch.cuda.get_device_capability()[0] >= 8
         for batch in ((64, 127, 256, 512, 1024) if arguments.tiled else (1, 3, 7, 8, 16, 24, 32, 64, 128, 255, 256, 257, 512, 1024)):
             for pattern in ("mixed", "clustered", "striped", "hot"):
-                compare_projection(libraries, weights, batch, pattern, arguments.tiled)
+                compare_projection(libraries, weights, batch, pattern, arguments.tiled, arguments.tiled_baseline)
         raise SystemExit
     for balanced in (False, True):
         for partitions in (1, 2, 4, 8):

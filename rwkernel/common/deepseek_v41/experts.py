@@ -47,7 +47,6 @@ groups = language.dynamic("groups")
 
 def expert_matrix(down):
     inputs, outputs = (2304, 5120) if down else (5120, 2304)
-    stride = inputs * outputs * 17 // 32
     scale_offset = inputs * outputs // 2
     activation_type = "float32" if down else "bfloat16"
 
@@ -59,13 +58,13 @@ def expert_matrix(down):
         output: language.Tensor((assignments, outputs), "float32"),
         offset: language.int32,
     ):
-        with language.Kernel(outputs // 32, 64, threads=64) as (row, first):
+        with language.Kernel(outputs // 64, 64, threads=128) as (row, first):
             thread = language.get_thread_binding()
-            coefficients = language.alloc_shared((32, 64), "bfloat16")
+            coefficients = language.alloc_shared((64, 64), "bfloat16")
             activation = language.alloc_shared((16, 64), "bfloat16")
-            total = language.alloc_fragment((32, 16), "float32")
+            total = language.alloc_fragment((64, 16), "float32")
             packed = language.alloc_local((16,), "uint8")
-            samples = language.alloc_shared((16,), "int32")
+            decoded = language.alloc_local((8,), "bfloat16")
             for group in language.serial(first, language.Cast("int32", records[0, 1]), 64):
                 language.assume(0 <= group and group < groups)
                 length = tiles[group, 0]
@@ -74,28 +73,34 @@ def expert_matrix(down):
                 address = records[root, 0] + language.Cast("uint64", offset)
                 weight = language.make_tensor_from_addr(address, (outputs, inputs // 2), "uint8")
                 scales = language.make_tensor_from_addr(address + scale_offset, (outputs, inputs // 128), "uint32")
-                for item in language.Parallel(16):
-                    entry = tiles[group, language.min(item + 1, length)]
-                    language.assume(0 < entry and entry <= assignments)
-                    samples[item] = entry - 1 if down else language.Cast("int32", records[entry, 1])
+                item = thread // 8
+                entry = tiles[group, language.min(item + 1, length)]
+                language.assume(0 < entry and entry <= assignments)
+                sample = entry - 1 if down else language.Cast("int32", records[entry, 1])
+                language.assume(0 <= sample and sample < batch)
                 language.clear(total)
-                for column in language.serial(inputs // 64):
-                    for index in language.vectorized(16):
-                        packed[index] = weight[row * 32 + thread // 2, column * 32 + thread % 2 * 16 + index]
-                    for item, lane in language.Parallel(16, 64):
-                        sample = samples[item]
-                        language.assume(0 <= sample and sample < batch)
-                        activation[item, lane] = language.Cast("bfloat16", vector[sample, column * 64 + lane])
-                    exponent = scales[row * 32 + thread // 2, column // 2]
-                    for index in language.unroll(32):
-                        value = decode_float4_e2m1(packed[index // 2], index, exponent, (column % 2) * 2 + thread % 2)
-                        coefficients[thread // 2, thread % 2 * 32 + index] = language.Cast("bfloat16", value)
-                    language.gemm(coefficients, activation, total, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
-                for channel, item in language.Parallel(32, 16):
-                    if item < length:
-                        destination = tiles[group, item + 1] - 1
+                for pair in language.serial(inputs // 128):
+                    exponent = scales[row * 64 + thread // 2, pair]
+                    for half in language.unroll(2):
+                        column = pair * 2 + half
+                        for index in language.vectorized(16):
+                            packed[index] = weight[row * 64 + thread // 2, column * 32 + thread % 2 * 16 + index]
+                        for lane in language.vectorized(8):
+                            position = thread % 8 * 8 + lane
+                            activation[item, position] = language.Cast("bfloat16", vector[sample, column * 64 + position])
+                        for section in language.unroll(4):
+                            for lane in language.unroll(8):
+                                index = section * 8 + lane
+                                value = decode_float4_e2m1(packed[index // 2], index, exponent, half * 2 + thread % 2)
+                                decoded[lane] = language.Cast("bfloat16", value)
+                            for lane in language.vectorized(8):
+                                coefficients[thread // 2, thread % 2 * 32 + section * 8 + lane] = decoded[lane]
+                        language.gemm(coefficients, activation, total, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
+                for channel, slot in language.Parallel(64, 16):
+                    if slot < length:
+                        destination = tiles[group, slot + 1] - 1
                         language.assume(0 <= destination and destination < assignments)
-                        output[destination, row * 32 + channel] = language.Cast("float32", language.Cast("bfloat16", total[channel, item]))
+                        output[destination, row * 64 + channel] = language.Cast("float32", language.Cast("bfloat16", total[channel, slot]))
     return multiply.with_attr("global_symbol", "routed_matrix_down" if down else "routed_matrix_input")
 
 
@@ -651,10 +656,10 @@ extern "C" int project_tiled_experts(const uint64_t* records, const void* input,
                                      float* activated, float* output, int assignments) {
 #if RWKERNEL_BFLOAT16
     constexpr int stride = 5120 * 2304 * 17 / 32;
-    constexpr int shared = (32 + 16) * 64 * sizeof(bfloat16_t) + 16 * sizeof(int);
+    constexpr int shared = (64 + 16) * 64 * sizeof(bfloat16_t);
     const int* tiles = reinterpret_cast<const int*>(records + (assignments + 1) * 3);
     auto project = [&](float* destination, int offset) {
-        return submit(routed_matrix_input_kernel, dim3(2304 / 32, 64), 64, shared,
+        return submit(routed_matrix_input_kernel, dim3(2304 / 64, 64), 128, shared,
                       destination, records, tiles, static_cast<const bfloat16_t*>(input), offset);
     };
     int status = project(gate, 0);
@@ -663,7 +668,7 @@ extern "C" int project_tiled_experts(const uint64_t* records, const void* input,
     if (status) return status;
     status = gate_expert(gate, up, records, activated, assignments, 0);
     if (status) return status;
-    return submit(routed_matrix_down_kernel, dim3(5120 / 32, 64), 64, shared, output, records, tiles, activated, stride);
+    return submit(routed_matrix_down_kernel, dim3(5120 / 64, 64), 128, shared, output, records, tiles, activated, stride);
 #else
     return cudaErrorNotSupported;
 #endif
