@@ -1,5 +1,5 @@
 use super::super::{
-    attention::{rotate, rotations},
+    attention::{rotate, rotations, search_extent},
     index::{
         self,
         reference::{Query, encode_key, strongest},
@@ -26,6 +26,23 @@ fn score_storage_tracks_the_largest_active_search() -> Result<()> {
     assert_eq!(indexer.scores.size, 32 * index::SCORE_ROWS);
     assert!(!indexer.reserve(32, index::CONTEXT_TOKENS)?);
     assert_eq!(Indexer::score_count(1, 1025), 1032);
+    Ok(())
+}
+
+#[test]
+fn prompt_score_address_survives_every_chunk() -> Result<()> {
+    for (prompt, batch) in [(10000usize, 1024), (32769, 32), (index::CONTEXT_TOKENS, 8)] {
+        let mut indexer = Indexer::new(1, 512)?;
+        let extent = search_extent(prompt, index::CONTEXT_TOKENS);
+        assert!(indexer.reserve(batch, extent)?);
+        let address = indexer.scores.address;
+        for start in (0..prompt).step_by(batch) {
+            let end = (start + batch).min(prompt);
+            let visible = search_extent(end, index::CONTEXT_TOKENS);
+            assert!(!indexer.reserve(end - start, visible)?);
+            assert_eq!(indexer.scores.address, address);
+        }
+    }
     Ok(())
 }
 

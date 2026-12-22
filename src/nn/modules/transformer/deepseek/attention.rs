@@ -26,6 +26,10 @@ pub(crate) use crate::rwkernel::cache_attention_input;
 pub(super) use crate::rwkernel::normalize_projection;
 use crate::rwkernel::{normalize_compressed_projection, project_pair};
 
+pub(super) fn search_extent(end: usize, context: usize) -> usize {
+    end.next_power_of_two().max(CONTEXT).min(context)
+}
+
 fn frequencies(compressed: bool) -> [f32; 32] {
     let base: f32 = if compressed { 160000.0 } else { 10000.0 };
     let correction =
@@ -166,7 +170,7 @@ impl Attention {
             end <= self.context,
             "attention position outside rotation table"
         );
-        self.extent = end.next_power_of_two().max(CONTEXT).min(self.context);
+        self.extent = search_extent(end, self.context);
         let capacity = self.rotations.size / 128;
         while self.prepared_positions < end + dspark::BLOCK {
             let stop = (self.prepared_positions + 4096).min(capacity);
@@ -202,8 +206,10 @@ impl Attention {
         self.parallel.profile_history(batch, blocks, layers);
         requests[0] = blocks.len() as u64;
         let mut destination = 0;
+        let mut score_extent = end;
         for (block, span) in blocks.iter_mut().zip(requests[1..].as_chunks_mut::<6>().0) {
             let positions = block.positions();
+            score_extent = score_extent.max(block.transient_prompt.unwrap_or(0));
             let table = block
                 .session
                 .attention_table(positions.end, &self.parallel.history.devices.ranks()[1..])?;
@@ -220,7 +226,7 @@ impl Attention {
             destination += positions.len() as u64;
         }
         let resized = match &mut self.indexer {
-            Some(indexer) => indexer.reserve(batch, self.extent)?,
+            Some(indexer) => indexer.reserve(batch, search_extent(score_extent, self.context))?,
             None => false,
         };
         Ok((expanded || resized, layers))
