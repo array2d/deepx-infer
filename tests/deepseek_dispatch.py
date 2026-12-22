@@ -109,6 +109,57 @@ def compare_projection(libraries, weights, batch, pattern, tiled):
           f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
 
 
+def compare_reduction(libraries, devices, batch, balanced):
+    from deepseek_indexer import kernel
+
+    partitions = len(devices)
+    values = [torch.randn(batch, 5120, device=device) for device in devices]
+    pointers = torch.tensor([value.data_ptr() for value in values], device="cuda")
+    addresses = pointers + torch.arange(batch, device="cuda")[:, None] * 20480
+    storage = torch.empty(2, batch + 2, 5120, device="cuda")
+    outputs = storage[:, 1:-1]
+    routes = torch.randint(partitions, (batch, 6), device="cuda").sort().values
+    tables = [torch.empty(batch, 7 if balanced else 2 * partitions, device=device, dtype=torch.int64)
+              for device in (devices[:1] if balanced else devices)]
+
+    def prepare():
+        if balanced:
+            order = torch.arange(6, device="cuda") % partitions
+            table = torch.cat((addresses[:, :1], addresses[:, order] | routes), 1)
+        else:
+            table = torch.zeros(batch, partitions, 2, device="cuda", dtype=torch.int64)
+            table[:, :, 1].scatter_(1, routes, addresses.gather(1, routes))
+            table[:, 0, 1] = addresses[:, 0]
+        for destination in tables:
+            destination.copy_(table.view(batch, -1))
+        for device in set(devices):
+            torch.cuda.synchronize(device)
+
+    def build(index, graph):
+        library = libraries[index]
+        launch = kernel(library, "combine_balanced" if balanced else "combine_channels", 2, 3)
+        for rank, device in enumerate(devices):
+            with torch.cuda.device(device), recording(library, graph):
+                launch(tables[0 if balanced else rank], outputs[index], batch, partitions, rank)
+
+    prepare()
+    with paired_replay(build) as (graphs, (before, after)):
+        for scenario in ("mixed", "hot", "striped"):
+            if scenario == "hot":
+                routes.zero_()
+            if scenario == "striped":
+                routes.copy_(torch.arange(6, device="cuda") * partitions // 6)
+            storage.fill_(torch.nan)
+            values[0].neg_()
+            prepare()
+            for replay in graphs:
+                replay()
+            assert storage[:, [0, -1]].isnan().all() and outputs.isfinite().all()
+            assert torch.equal(*outputs.view(torch.int32)), (partitions, batch, scenario, balanced)
+    print(f"partitions={partitions} batch={batch} balanced={int(balanced)} "
+          f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
+
+
 def compare(libraries, devices, batch, balanced, tiled):
     partitions = len(devices)
     experts = 384 // partitions
@@ -202,7 +253,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--devices", type=int, choices=(1, 8), default=1)
-    parser.add_argument("--projection", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--projection", action="store_true")
+    mode.add_argument("--reduction", action="store_true")
     parser.add_argument("--tiled", action="store_true")
     arguments = parser.parse_args()
     torch.manual_seed(613)
@@ -211,6 +264,20 @@ if __name__ == "__main__":
         assert torch.cuda.can_device_access_peer(0, device)
         assert runtime.cudaDeviceEnablePeerAccess(device, 0) == 0
     libraries = [ctypes.CDLL(str(path.resolve())) for path in (arguments.baseline, kernel_library())]
+    if arguments.reduction:
+        assert not arguments.tiled
+        for device in range(1, arguments.devices):
+            with torch.cuda.device(device):
+                for peer in range(arguments.devices):
+                    if peer != device:
+                        assert torch.cuda.can_device_access_peer(device, peer)
+                        assert runtime.cudaDeviceEnablePeerAccess(peer, 0) == 0
+        for partitions in (1, 2, 4, 8):
+            devices = [rank % arguments.devices for rank in range(partitions)]
+            for balanced in (False, True):
+                for batch in (1, 8, 32, 64, 127, 128, 129, 256, 512, 1024):
+                    compare_reduction(libraries, devices, batch, balanced)
+        raise SystemExit
     if arguments.projection:
         assert arguments.devices == 1
         elements = 5120 * 2304

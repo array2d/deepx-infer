@@ -327,25 +327,6 @@ def distribute_experts(
                     destination[channel] = language.Cast("bfloat16", value)
 
 
-@language.prim_func
-def combine_experts(
-    result: language.Tensor((batch, 5120), "float32"),
-    endpoints: language.Tensor((batch, partitions, 2), "uint64"),
-    rank: language.int32,
-):
-    with language.Kernel(160 // partitions, batch, threads=32) as (group, sample):
-        channel = (rank * (160 // partitions) + group) * 32 + language.get_thread_binding()
-        shared = language.make_tensor_from_addr(endpoints[sample, 0, 1], (5120,), "float32")
-        total = language.alloc_local((1,), "float32")
-        total[0] = shared[channel]
-        for source in language.serial(1, partitions):
-            address = endpoints[sample, source, 1]
-            if address != 0:
-                contribution = language.make_tensor_from_addr(address, (5120,), "float32")
-                total[0] += contribution[channel]
-        result[sample, channel] = total[0]
-
-
 def dispatch(balanced, tiled):
     @language.prim_func
     def dispatch_experts(
@@ -512,35 +493,76 @@ def dispatch(balanced, tiled):
     return dispatch_experts.with_attr("global_symbol", name + "_tiled" if tiled else name)
 
 
-@language.prim_func
-def combine_balanced(
-    outputs: language.Tensor((batch, 7), "uint64"),
-    result: language.Tensor((batch, 5120), "float32"),
-    rank: language.int32,
-    partitions: language.int32,
-):
-    with language.Kernel(160 // partitions, batch, threads=32) as (group, sample):
-        channel = (rank * (160 // partitions) + group) * 32 + language.get_thread_binding()
-        shared = language.make_tensor_from_addr(outputs[sample, 0], (5120,), "float32")
-        total = language.alloc_local((1,), "float32")
-        partial = language.alloc_local((1,), "float32")
-        previous = language.alloc_local((1,), "uint64")
-        previous[0] = 0
-        total[0] = 0.0
-        partial[0] = shared[channel]
-        for pick in language.unroll(6):
-            packed = outputs[sample, pick + 1]
-            logical = packed & language.uint64(7)
-            if logical != previous[0]:
-                total[0] += partial[0]
-                partial[0] = 0.0
-            previous[0] = logical
-            vector = language.make_tensor_from_addr(packed - logical, (5120,), "float32")
-            partial[0] += vector[channel]
-        result[sample, channel] = total[0] + partial[0]
+@language.macro
+def read_channels(address, channel, values, width):
+    vector = language.make_tensor_from_addr(address, (5120,), "float32")
+    for index in language.vectorized(width):
+        values[index] = vector[channel + index]
 
 
-expert_functions = [*(routed_projection(down, width) for down in (False, True) for width in (1, 2)), reduce_experts, quantize_activation("float32"), quantize_activation("bfloat16"), gated_activation, routing(384, 6, "route_experts"), *(dispatch(balanced, tiled) for balanced in (False, True) for tiled in (False, True)), distribute_experts, combine_experts, combine_balanced]
+def combine_experts(width, balanced):
+    partitions = language.dynamic("partitions")
+    stripes = 160 // width
+
+    @language.macro
+    def reduce(addresses, result, rank, partitions, group, sample):
+        channel = ((rank * (stripes // partitions) + group) * 32 + language.get_thread_binding()) * width
+        total = language.alloc_local((width,), "float32")
+        values = language.alloc_local((width,), "float32")
+        if balanced:
+            read_channels(addresses[sample, 0], channel, total, width)
+            accumulated = language.alloc_local((width,), "float32")
+            language.clear(accumulated)
+            previous = language.alloc_local((1,), "uint64")
+            previous[0] = 0
+            for pick in language.unroll(6):
+                packed = addresses[sample, pick + 1]
+                logical = packed & language.uint64(7)
+                if logical != previous[0]:
+                    for index in language.unroll(width):
+                        accumulated[index] += total[index]
+                        total[index] = 0.0
+                previous[0] = logical
+                read_channels(packed - logical, channel, values, width)
+                for index in language.unroll(width):
+                    total[index] += values[index]
+            for index in language.unroll(width):
+                total[index] = accumulated[index] + total[index]
+        else:
+            read_channels(addresses[sample, 0, 1], channel, total, width)
+            for source in language.serial(1, partitions):
+                address = addresses[sample, source, 1]
+                if address != 0:
+                    read_channels(address, channel, values, width)
+                    for index in language.unroll(width):
+                        total[index] += values[index]
+        for index in language.vectorized(width):
+            result[sample, channel + index] = total[index]
+
+    if balanced:
+        @language.prim_func
+        def combine_balanced(
+            outputs: language.Tensor((batch, 7), "uint64"),
+            result: language.Tensor((batch, 5120), "float32"),
+            rank: language.int32,
+            partitions: language.int32,
+        ):
+            with language.Kernel(stripes // partitions, batch, threads=32) as (group, sample):
+                reduce(outputs, result, rank, partitions, group, sample)
+        return combine_balanced.with_attr("global_symbol", f"combine_balanced_{width}")
+
+    @language.prim_func
+    def combine(
+        endpoints: language.Tensor((batch, partitions, 2), "uint64"),
+        result: language.Tensor((batch, 5120), "float32"),
+        rank: language.int32,
+    ):
+        with language.Kernel(stripes // partitions, batch, threads=32) as (group, sample):
+            reduce(endpoints, result, rank, partitions, group, sample)
+    return combine.with_attr("global_symbol", f"combine_experts_{width}")
+
+
+expert_functions = [*(routed_projection(down, width) for down in (False, True) for width in (1, 2)), reduce_experts, quantize_activation("float32"), quantize_activation("bfloat16"), gated_activation, routing(384, 6, "route_experts"), *(dispatch(balanced, tiled) for balanced in (False, True) for tiled in (False, True)), distribute_experts, *(combine_experts(width, balanced) for width in (1, 4) for balanced in (False, True))]
 
 
 expert_launches = """
@@ -593,8 +615,13 @@ extern "C" int dispatch_balanced_tiled(const float* routes, const uint64_t* addr
                                  int* histogram, uint64_t* outputs, int shared_rows) {
     return submit(dispatch_balanced_tiled_kernel, dim3(partitions, 2), 32, 3 * 384 * sizeof(int), addresses, histogram, outputs, placement, routes, statistics, batch, int(histogram != nullptr), experts, partitions, shared_rows);
 }
+template<typename Kernel>
+static int combine_channels_by_batch(Kernel scalar, Kernel vector, const uint64_t* addresses, float* result, int batch, int partitions, int rank) {
+    bool wide = batch >= 128;
+    return submit(wide ? vector : scalar, dim3((wide ? 40 : 160) / partitions, batch), 32, 0, addresses, result, batch, partitions, rank);
+}
 extern "C" int combine_balanced(const uint64_t* outputs, float* result, int batch, int partitions, int rank) {
-    return submit(combine_balanced_kernel, dim3(160 / partitions, batch), 32, 0, outputs, result, batch, partitions, rank);
+    return combine_channels_by_batch(combine_balanced_1_kernel, combine_balanced_4_kernel, outputs, result, batch, partitions, rank);
 }
 extern "C" int route_experts(const float* logits, const float* bias, float* result, int batch, float scale) {
     return submit(route_experts_kernel, batch, 384, (2 * 384 + 6) * sizeof(float), bias, logits, result, batch, scale);
@@ -644,6 +671,6 @@ extern "C" int distribute_channels(const float* inputs, const uint64_t* endpoint
     return submit(distribute_experts_kernel, dim3(rank == 0 ? 160 : 160 / partitions, batch), 32, 0, endpoints, inputs, batch, partitions, rank);
 }
 extern "C" int combine_channels(const uint64_t* endpoints, float* result, int batch, int partitions, int rank) {
-    return submit(combine_experts_kernel, dim3(160 / partitions, batch), 32, 0, endpoints, result, batch, partitions, rank);
+    return combine_channels_by_batch(combine_experts_1_kernel, combine_experts_4_kernel, endpoints, result, batch, partitions, rank);
 }
 """
