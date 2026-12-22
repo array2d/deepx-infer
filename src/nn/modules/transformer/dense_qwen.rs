@@ -76,6 +76,10 @@ impl Parameters {
         }
     }
 
+    pub(crate) fn flash_attention(&self) -> bool {
+        matches!(self.attention, Attention::HeadNormalization) && self.head_width() == 128
+    }
+
     fn head_width(&self) -> usize {
         self.rotation_frequencies.len() * 2
     }
@@ -570,7 +574,7 @@ impl AttentionPlan {
         let width = parameters.head_width();
         Ok(Self {
             paged: attention_kernel::<T>(width)?,
-            flash: T::HALF != 0 && width == 128,
+            flash: parameters.flash_attention(),
         })
     }
 }

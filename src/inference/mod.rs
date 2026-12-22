@@ -803,11 +803,36 @@ mod tests {
     }
 
     #[test]
+    fn full_batch_prefill_preserves_every_decode_slot() {
+        let configuration = crate::modelloader::deepseek_defaults();
+        let arrivals = [Instant::now(); 32];
+        for decoding in [0u32, 1, 16, 31, 32] {
+            let mask = ((1u64 << decoding) - 1) as u32;
+            let mut rows = [configuration.prefill_chunk; 32];
+            rows[..decoding as usize].fill(1);
+            distribute(
+                &mut rows,
+                &arrivals,
+                mask,
+                configuration.maximum_batch_tokens,
+                configuration.prefill_rows,
+            );
+            let (decode, prefill) = rows.split_at(decoding as usize);
+            assert!(decode.iter().all(|&count| count == 1));
+            assert!(prefill.iter().all(|&count| (8..=128).contains(&count)));
+            assert_eq!(
+                rows.iter().sum::<usize>(),
+                (decode.len() + prefill.len() * 128).min(256)
+            );
+        }
+    }
+
+    #[test]
     fn mixed_batches_reserve_decode_and_share_prefill_capacity() {
         let start = Instant::now();
         let arrivals = [start; 32];
         let configuration = crate::modelloader::deepseek_defaults();
-        for (batch, expected) in [(1, 128), (8, 16), (32, 4)] {
+        for (batch, expected) in [(1, 128), (2, 128), (8, 32), (32, 8)] {
             let mut rows = vec![configuration.prefill_chunk; batch];
             distribute(
                 &mut rows,

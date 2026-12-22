@@ -248,18 +248,6 @@ pub(crate) struct CacheBudget {
     bytes: CacheReservation,
 }
 
-fn combined(
-    mut request: CacheReservation,
-    active: impl Iterator<Item = CacheReservation>,
-) -> CacheReservation {
-    for reservation in active {
-        for (total, bytes) in request.iter_mut().zip(reservation) {
-            *total += bytes;
-        }
-    }
-    request
-}
-
 impl CacheBudget {
     pub(crate) fn reservation(
         &self,
@@ -280,44 +268,55 @@ impl CacheBudget {
                         .cache_bytes(capacity, self.granularity),
                 )
             })
-            .filter(|(_, bytes)| self.can_admit(std::iter::empty(), *bytes))
+            .filter(|(_, bytes)| self.fits(*bytes))
             .min_by_key(|&(rank, _)| counts[rank])
             .context("request exceeds device page budget")
     }
 
-    pub(crate) fn can_admit(
-        &self,
-        active: impl Iterator<Item = CacheReservation>,
-        request: CacheReservation,
-    ) -> bool {
-        combined(request, active)
+    pub(crate) fn fits(&self, request: CacheReservation) -> bool {
+        request
             .into_iter()
             .zip(self.bytes)
-            .all(|(required, limit)| required <= limit)
+            .all(|(bytes, limit)| bytes <= limit)
+    }
+
+    pub(crate) fn reserve(&mut self, request: CacheReservation) {
+        for (free, bytes) in self.bytes.iter_mut().zip(request) {
+            *free -= bytes;
+        }
     }
 
     fn available_bytes() -> Result<usize> {
         Ok(cuda_memory::available_bytes()? * 9 / 10)
     }
 
-    pub(crate) fn can_allocate<'a>(
+    pub(crate) fn admission<'a>(
         &self,
-        active: impl Iterator<Item = &'a Session>,
-        request: CacheReservation,
-    ) -> Result<bool> {
-        if matches!(self.layout.restoration, Restoration::CommonPrefix) {
-            return Ok(true);
-        }
-        let growth = combined(
-            request,
-            active.map(|session| session.remaining_cache_bytes(self.granularity)),
-        );
-        for (&device, bytes) in self.layout.cache_devices()?.ranks().iter().zip(growth) {
-            if bytes > 0 && bytes > cuda_memory::on_device(device, Self::available_bytes)? {
-                return Ok(false);
+        active: impl Iterator<Item = (&'a Session, CacheReservation)>,
+    ) -> Result<Self> {
+        let mut remaining = Self { ..*self };
+        let mut growth = CacheReservation::default();
+        for (session, reservation) in active {
+            remaining.reserve(reservation);
+            for (total, bytes) in growth
+                .iter_mut()
+                .zip(session.remaining_cache_bytes(self.granularity))
+            {
+                *total += bytes;
             }
         }
-        Ok(true)
+        if !matches!(self.layout.restoration, Restoration::CommonPrefix) {
+            for ((free, pending), &device) in remaining
+                .bytes
+                .iter_mut()
+                .zip(growth)
+                .zip(self.layout.cache_devices()?.ranks())
+            {
+                let available = cuda_memory::on_device(device, Self::available_bytes)?;
+                *free = (*free).min(available.saturating_sub(pending));
+            }
+        }
+        Ok(remaining)
     }
 }
 
@@ -488,6 +487,11 @@ impl Configuration {
                     .min(limits.maximum_output_tokens);
             }
             Architecture::DenseQwen(parameters) => {
+                if parameters.flash_attention() {
+                    configuration.maximum_batch_tokens = PAGE_ROWS;
+                    configuration.prefill_rows = PAGE_ROWS;
+                    configuration.prefill_chunk = PAGE_ROWS;
+                }
                 configuration.maximum_context_tokens = parameters.maximum_positions;
                 configuration
                     .system_prompt
@@ -607,9 +611,9 @@ mod tests {
         let context = configuration.maximum_context_tokens;
         assert_eq!(context, 1_048_576);
         assert_eq!(configuration.maximum_new_tokens, 65_536);
-        assert_eq!(configuration.maximum_batch_tokens, PAGE_ROWS);
+        assert_eq!(configuration.maximum_batch_tokens, 2 * PAGE_ROWS);
         assert_eq!(configuration.prefill_chunk, PAGE_ROWS);
-        assert_eq!(configuration.prefill_rows, PAGE_ROWS);
+        assert_eq!(configuration.prefill_rows, 2 * PAGE_ROWS);
         assert_eq!(configuration.decode_rows, 32);
         assert_eq!(reader.flash_benchmark(context)?.maximum_new_tokens, 65_536);
         reader.set("/inference/chat/reasoning_effort", "50")?;
@@ -726,8 +730,10 @@ mod tests {
         assert_eq!(budget.reservation(129, [])?.1[0], 2 * page + 130 * paired);
         assert_eq!(large[0], budget.bytes[0]);
         assert_eq!(budget.reservation(1024, [])?.1, large);
-        assert!(!budget.can_admit([small].into_iter(), large));
-        assert!(budget.can_admit(std::iter::empty(), large));
+        assert!(budget.fits(large));
+        let mut remaining = budget;
+        remaining.reserve(small);
+        assert!(!remaining.fits(large));
         Ok(())
     }
 
@@ -782,9 +788,13 @@ mod tests {
             granularity,
             bytes: request.map(|bytes| 2 * bytes),
         };
-        assert!(budget.can_admit([request].into_iter(), request));
+        let mut remaining = CacheBudget { ..budget };
+        remaining.reserve(request);
+        assert!(remaining.fits(request));
         budget.bytes[6] -= 1;
-        assert!(!budget.can_admit([request].into_iter(), request));
+        let mut remaining = CacheBudget { ..budget };
+        remaining.reserve(request);
+        assert!(!remaining.fits(request));
         let mut occupied = Vec::new();
         for slot in 0..32 {
             let (rank, bytes) = budget.reservation(1016, occupied.iter().copied())?;

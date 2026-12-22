@@ -166,14 +166,10 @@ fn main() -> Result<()> {
         [command, path, name] if command == "release-session" => {
             session::release(&mut Store::open(Path::new(path))?, name)
         }
-        [command, path, port @ ..] if command == "serve" && port.len() <= 1 => {
-            let mut engine = Engine::load(Store::open(Path::new(path))?)?;
-            let port = match port.first() {
-                Some(value) => value.parse()?,
-                None => engine.configuration()?.port,
-            };
-            service::serve(engine, port)
-        }
+        [command, path, port @ ..] if command == "serve" && port.len() <= 1 => service::serve(
+            Path::new(path),
+            port.first().map(|value| value.parse()).transpose()?,
+        ),
         [command, path, name, count @ .., prompt] if command == "generate" && count.len() <= 1 => {
             let mut model = Engine::load(Store::open(Path::new(path))?)?;
             let mut configuration = model.configuration()?;

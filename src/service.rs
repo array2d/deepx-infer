@@ -1,8 +1,9 @@
 use crate::inference::{
     Engine, Generation, Prompt,
     chat::Message,
-    configuration::{CacheBudget, CacheReservation, Configuration},
+    configuration::{CacheBudget, CacheReservation, Configuration, InferenceStore},
 };
+use crate::storage::Store;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -112,21 +113,12 @@ struct Submission {
     started: Instant,
 }
 
-enum Command {
-    Configuration(SyncSender<Configuration>),
-    Generate(Box<Submission>),
-}
-
 fn serve_request(
     mut request: Request,
-    commands: &Sender<Command>,
+    submissions: &Sender<Submission>,
+    configuration: impl Fn() -> Result<Configuration>,
     encode: &impl Fn(&[Message], &Configuration) -> Result<Vec<u32>>,
 ) -> Result<()> {
-    let configuration = || -> Result<Configuration> {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        commands.send(Command::Configuration(sender))?;
-        Ok(receiver.recv()?)
-    };
     let raw = match (request.method(), request.url()) {
         (&Method::Get, "/health") => return respond(request, 200, json!({"status":"ok"})),
         (&Method::Get, "/v1/models") => {
@@ -202,13 +194,13 @@ fn serve_request(
             .min(settings.maximum_context_tokens.saturating_sub(input.len()));
     }
     let (reply, events) = mpsc::channel();
-    commands.send(Command::Generate(Box::new(Submission {
+    submissions.send(Submission {
         session: body.session,
         input,
         configuration: settings,
         reply,
         started,
-    })))?;
+    })?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let identifier = format!(
         "{}-{}",
@@ -373,16 +365,16 @@ struct Pending {
 fn next_request(
     waiting: &mut VecDeque<Pending>,
     active: usize,
-    mut fits: impl FnMut(CacheReservation) -> Result<bool>,
-) -> Result<Option<Pending>> {
+    fits: impl Fn(CacheReservation) -> bool,
+) -> Option<Pending> {
     let mut index = 0;
     while let Some(pending) = waiting.get(index) {
         let limit = pending.submission.configuration.maximum_requests;
-        if active < limit && fits(pending.reservation)? {
+        if active < limit && fits(pending.reservation) {
             for skipped in waiting.iter_mut().take(index) {
                 skipped.bypasses += 1;
             }
-            return Ok(waiting.remove(index));
+            return waiting.remove(index);
         }
         if active == 0 {
             let rejected = waiting.pop_front().unwrap();
@@ -397,7 +389,7 @@ fn next_request(
         }
         index += 1;
     }
-    Ok(None)
+    None
 }
 
 struct Progress {
@@ -539,18 +531,38 @@ fn enqueue(
     }
 }
 
-pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
+pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
+    let mut engine = Engine::load(Store::open(directory)?)?;
+    let directory = directory.to_owned();
+    let (read, requests) = mpsc::channel::<SyncSender<Result<Configuration>>>();
+    std::thread::spawn(move || {
+        let mut reader = Store::open(&directory).and_then(InferenceStore::open);
+        for reply in requests {
+            let configuration = match &mut reader {
+                Ok(store) => store.load(),
+                Err(error) => Err(anyhow::anyhow!("{error:#}")),
+            };
+            let _ = reply.send(configuration);
+        }
+    });
+    let configuration = move || -> Result<Configuration> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        read.send(sender)?;
+        receiver.recv()?
+    };
+    let port = port.unwrap_or(configuration()?.port);
     let cache_budget = engine.cache_budget()?;
     let encoder = Arc::new(engine.chat_encoder());
     let server = Arc::new(Server::http(("127.0.0.1", port)).map_err(anyhow::Error::from_boxed)?);
-    let (sender, commands) = mpsc::channel();
+    let (sender, submissions) = mpsc::channel();
     for _ in 0..CONNECTIONS {
         let server = server.clone();
         let sender = sender.clone();
         let encoder = encoder.clone();
+        let configuration = configuration.clone();
         std::thread::spawn(move || {
             for request in server.incoming_requests() {
-                if let Err(error) = serve_request(request, &sender, &*encoder) {
+                if let Err(error) = serve_request(request, &sender, &configuration, &*encoder) {
                     eprintln!("{error:#}");
                 }
             }
@@ -564,41 +576,41 @@ pub fn serve(mut engine: Engine, port: u16) -> Result<()> {
     let mut admission_changed = false;
     loop {
         let first = if prompts.is_empty() && waiting.is_empty() {
-            Some(commands.recv()?)
+            Some(submissions.recv()?)
         } else {
             None
         };
-        for command in first
+        for submission in first
             .into_iter()
-            .chain(commands.try_iter())
+            .chain(submissions.try_iter())
             .take(CONNECTIONS)
         {
-            match command {
-                Command::Configuration(reply) => {
-                    let _ = reply.send(engine.configuration()?);
-                }
-                Command::Generate(submission) => {
-                    enqueue(&engine, &cache_budget, &mut waiting, &clients, *submission);
-                    admission_changed = true;
-                }
-            }
+            enqueue(&engine, &cache_budget, &mut waiting, &clients, submission);
+            admission_changed = true;
         }
-        while admission_changed
-            && prompts
+        if admission_changed && !waiting.is_empty() {
+            let mut remaining = cache_budget.admission(
+                prompts
+                    .iter()
+                    .zip(&clients)
+                    .map(|(prompt, client)| (&prompt.session, client.reservation)),
+            )?;
+            while prompts
                 .iter()
                 .all(|prompt| prompts.len() < prompt.maximum_requests())
-        {
-            let Some(pending) =
-                next_request(&mut waiting, prompts.len(), |request| {
-                    Ok(cache_budget
-                        .can_admit(clients.iter().map(|client| client.reservation), request)
-                        && cache_budget
-                            .can_allocate(prompts.iter().map(|prompt| &prompt.session), request)?)
-                })?
-            else {
-                break;
-            };
-            admit(&mut engine, nonce, pending, &mut clients, &mut prompts);
+            {
+                let active = prompts.len();
+                let Some(pending) =
+                    next_request(&mut waiting, active, |request| remaining.fits(request))
+                else {
+                    break;
+                };
+                let reservation = pending.reservation;
+                admit(&mut engine, nonce, pending, &mut clients, &mut prompts);
+                if prompts.len() > active {
+                    remaining.reserve(reservation);
+                }
+            }
         }
         admission_changed = false;
         if prompts.is_empty() {
@@ -682,18 +694,13 @@ mod tests {
     #[test]
     fn blocked_request_yields_one_batch_then_gets_priority() -> Result<()> {
         let mut queue: VecDeque<_> = [4, 1, 1, 1].map(|bytes| pending(bytes).0).into();
-        let fits = |reservation: CacheReservation| Ok(reservation[0] <= 3);
+        let fits = |reservation: CacheReservation| reservation[0] <= 3;
         for _ in 0..2 {
-            assert_eq!(
-                next_request(&mut queue, 1, fits)?.unwrap().reservation[0],
-                1
-            );
+            assert_eq!(next_request(&mut queue, 1, fits).unwrap().reservation[0], 1);
         }
-        assert!(next_request(&mut queue, 1, fits)?.is_none());
+        assert!(next_request(&mut queue, 1, fits).is_none());
         assert_eq!(
-            next_request(&mut queue, 0, |_| Ok(true))?
-                .unwrap()
-                .reservation[0],
+            next_request(&mut queue, 0, |_| true).unwrap().reservation[0],
             4
         );
         assert_eq!(queue.len(), 1);
@@ -704,7 +711,7 @@ mod tests {
     fn exhausted_idle_device_rejects_only_the_oversized_request() -> Result<()> {
         let (large, events) = pending(4);
         let mut queue = VecDeque::from([large, pending(1).0]);
-        let accepted = next_request(&mut queue, 0, |reservation| Ok(reservation[0] < 4))?;
+        let accepted = next_request(&mut queue, 0, |reservation| reservation[0] < 4);
         assert_eq!(accepted.unwrap().reservation[0], 1);
         assert!(matches!(events.try_recv()?, Reply::Error(503, _)));
         assert!(queue.is_empty());
