@@ -79,10 +79,26 @@ export function measurementGroup(run) {
 }
 
 export function workloadKey(run) {
-  const prompt = String(run.workload).replace(/ SHA256 of concatenated binary input hashes in slot order [a-f0-9]{64}\.$/, '')
-  return [run.task_type, measurementGroup(run), run.model_revision, run.input_tokens_per_request, run.output_tokens_per_request, run.weight_format, run.model_sha256,
+  return [workloadFamily(run), run.workload_sha256].join('\u241f')
+}
+
+export function workloadFamily(run) {
+  if (run.benchmark_category === 'comparison') {
+    return [run.benchmark_category, run.optimization_mode, run.model, run.model_revision, run.model_sha256,
+      run.tokenizer_sha256, run.weight_format, run.task_type, run.input_tokens_per_request, run.output_tokens_per_request,
+      run.temperature, run.prefix_reuse_enabled, run.benchmark_tool, run.measurement_method, run.measurement_scope].join('\u241f')
+  }
+  return [run.benchmark_category, run.optimization_mode, run.task_type, measurementGroup(run), run.model_revision, run.input_tokens_per_request, run.output_tokens_per_request, run.weight_format, run.model_sha256,
     run.tokenizer_sha256, run.context_limit_tokens, run.temperature, run.prefix_reuse_enabled,
-    run.speculative_tokens, run.benchmark_tool, prompt, run.measurement_method].join('\u241f')
+    run.speculative_tokens, run.benchmark_tool, run.workload, run.measurement_method].join('\u241f')
+}
+
+export function matchingRuns(runs, selected) {
+  const groups = Map.groupBy(runs, run => run.concurrency)
+  return Array.from(groups, ([load, rows]) => {
+    if (load === selected.concurrency) return rows.filter(row => workloadKey(row) === workloadKey(selected))
+    return new Set(rows.map(workloadKey)).size === 1 ? rows : []
+  }).flat()
 }
 
 export function requestTimings(run) {

@@ -1,4 +1,4 @@
-import { readRuns, compareRuns, metricsFor as measurements, measurementTime, ranking, seriesName, measurementGroup, workloadKey, requestTimings } from './benchmarks.js'
+import { readRuns, compareRuns, metricsFor as measurements, measurementTime, ranking, seriesName, measurementGroup, workloadFamily, matchingRuns, requestTimings } from './benchmarks.js'
 
 const byId = id => document.getElementById(id)
 const chinese = new URLSearchParams(location.search).get('lang') === 'zh'
@@ -176,6 +176,8 @@ function drawRanking(rows, metric) {
     const row = button('', () => showDetails(run), 'rank')
     const label = element('span', 'engine', engineLabel(run))
     label.append(element('small', '', run.attention_backend))
+    const score = run.output_validation.match(/^(\d+\/\d+) strict sequence and spacing matches/)
+    if (score) label.append(element('small', 'quality', language('Exact format ', '严格格式匹配 ') + score[1]))
     const bar = element('span', 'bar')
     bar.style.backgroundColor = color(run)
     bar.style.width = (maximum ? 100 * run[metric.key] / maximum : 0) + '%'
@@ -305,12 +307,12 @@ function historyTable(metrics) {
   }
 }
 
-function filter(id, runs, key, label) {
+function filter(id, runs, key, label, preferred) {
   const select = byId(id)
   const groups = Map.groupBy(runs, key)
   const choices = Array.from(groups, ([value, rows]) => [label(rows[0]), value, new Set(rows.map(seriesName)).size])
   choices.sort(([a], [b]) => numericOrder.compare(a.replaceAll(',', ''), b.replaceAll(',', '')))
-  const previous = groups.has(select.value) ? select.value : choices.reduce((best, next) => next[2] > best[2] ? next : best)[1]
+  const previous = groups.has(select.value) ? select.value : preferred ?? choices.reduce((best, next) => next[2] > best[2] ? next : best)[1]
   select.replaceChildren(...choices.map(([name, value]) => {
     const duplicated = choices.some(([other, id]) => name === other && id !== value)
     const tokenizer = groups.get(value)[0].tokenizer_sha256?.slice(0, 7) || '—'
@@ -323,7 +325,7 @@ function filter(id, runs, key, label) {
 
 function dashboard(runs) {
   let renderTable, selectedMetric, metrics
-  let concurrency = 4
+  let concurrency = 1
   for (const name of new Set(runs.map(seriesName))) {
     if (!colors.has(name)) colors.set(name, 'hsl(' + colors.size * 137.5 % 360 + ' 57% 48%)')
   }
@@ -337,13 +339,34 @@ function dashboard(runs) {
   }
 
   function update(changeWorkload = false) {
-    const models = filter('model', runs, run => run.model, run => run.model)
+    const categories = filter('category', runs, run => run.benchmark_category, run => run.benchmark_category === 'comparison'
+      ? language('Engine comparison', '引擎横评') : language('Regression', '内部回归'), 'comparison')
+    const modes = filter('mode', categories, run => run.optimization_mode, run => run.optimization_mode === 'baseline'
+      ? language('Baseline', '基线') : language('Optimized', '开启优化'))
+    const models = filter('model', modes, run => run.model, run => run.model)
     const devices = filter('hardware', models, hardware, hardware)
     const byTask = filter('task', devices, run => run.task_type, run => tasks[run.task_type])
     const byInput = filter('input', byTask, run => String(run.input_tokens_per_request), run => whole.format(run.input_tokens_per_request))
     const byOutput = filter('output', byInput, run => String(run.output_tokens_per_request), run => whole.format(run.output_tokens_per_request))
     const byMeasurement = filter('measurement', byOutput, measurementGroup, run => measurementsByGroup[measurementGroup(run)])
-    const selection = filter('workload', byMeasurement, workloadKey, configuration)
+    const family = filter('workload', byMeasurement, workloadFamily, configuration)
+    const loads = [...new Set(family.map(run => run.concurrency))].sort((a, b) => a - b)
+    if (!loads.includes(concurrency)) concurrency = loads[0]
+    const comparison = byId('category').value === 'comparison'
+    const current = family.filter(run => run.concurrency === concurrency)
+    byId('fingerprints').hidden = !comparison || new Set(current.map(run => run.workload_sha256)).size < 2
+    const selected = comparison ? filter('fingerprint', current, run => run.workload_sha256, run => run.workload_sha256.slice(0, 12)) : current
+    const selection = comparison ? matchingRuns(family, selected[0]) : family
+    const engines = new Set(selected.map(run => run.engine))
+    const missing = ['deepx-infer', 'SGLang', 'vLLM'].filter(engine => !engines.has(engine))
+    byId('coverage').hidden = !comparison
+    byId('coverage').textContent = comparison ? [
+      language('Engines measured ', '已测引擎 ') + engines.size + '/3',
+      missing.length ? language('No matching result for ', '缺少同条件结果 ') + missing.join(', ') : '',
+      'SHA-256 ' + selected[0].workload_sha256.slice(0, 12)
+    ].filter(Boolean).join(' · ') : ''
+    byId('ranking-title').textContent = !comparison ? language('Regression results', '回归结果') :
+      engines.size === 1 ? language('Single engine', '单引擎实测') : language('Engine ranking', '引擎排名')
     if (changeWorkload) {
       metrics = metricsFor(selection[0])
       selectedMetric = metrics.find(metric => metric.key === selectedMetric?.key) ?? metrics[0]
@@ -358,8 +381,6 @@ function dashboard(runs) {
         return option
       }))
     }
-    const loads = [...new Set(selection.map(run => run.concurrency))].sort((a, b) => a - b)
-    if (!loads.includes(concurrency)) concurrency = loads[0]
     byId('concurrency').replaceChildren(...loads.map(load => {
       const option = button(load, () => changeConcurrency(load))
       option.ariaPressed = load === concurrency
@@ -374,7 +395,7 @@ function dashboard(runs) {
     }
     const series = compareRuns(selection, selectedMetric)
     drawRanking(ranking(series, concurrency, selectedMetric), selectedMetric)
-    drawScaling(series, loads, selectedMetric, concurrency, changeConcurrency)
+    drawScaling(series, loads.filter(load => selection.some(run => run.concurrency === load)), selectedMetric, concurrency, changeConcurrency)
     Array.from(byId('metrics').children).forEach((item, index) => { item.ariaPressed = metrics[index] === selectedMetric })
   }
 

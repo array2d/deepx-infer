@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import initialize from 'sql.js'
-import { readRuns, metricsFor, measurementTime, compareRuns, ranking, workloadKey, requestTimings, seriesName } from './benchmarks.js'
+import { readRuns, metricsFor, measurementTime, compareRuns, ranking, workloadFamily, workloadKey, matchingRuns, requestTimings, seriesName } from './benchmarks.js'
 
 test('the published SQLite snapshot opens and exposes the benchmark columns', async () => {
   const sqlite = await initialize()
@@ -15,6 +15,9 @@ test('the published SQLite snapshot opens and exposes the benchmark columns', as
   for (const run of runs) {
     assert.ok(run.task_type.trim() && run.workload.trim())
     assert.ok(seriesName(run))
+    assert.ok(['comparison', 'regression'].includes(run.benchmark_category))
+    assert.ok(['baseline', 'optimized'].includes(run.optimization_mode))
+    if (run.benchmark_category === 'comparison') assert.match(run.workload_sha256, /^[a-f0-9]{64}$/)
     if (run.request_timings_microseconds) assert.equal(requestTimings(run).length, run.requests)
     assert.ok(Number.isFinite(Date.parse(measurementTime(run))))
     for (const { key } of metricsFor(run)) assert.ok(Number.isFinite(run[key]), key)
@@ -66,10 +69,19 @@ test('the two deployment modes share one comparison without merging their trials
   }
 })
 
-test('concurrency changes the input digest but preserves the streaming workload', () => {
-  const run = (count, digest) => ({ ...baseline, concurrency: count, measurement_scope: 'streaming_end_to_end',
-    workload: 'Enumeration. SHA256 of concatenated binary input hashes in slot order ' + digest.repeat(64) + '.' })
-  assert.equal(workloadKey(run(1, 'a')), workloadKey(run(4, 'b')))
+test('comparison requires identical ordered inputs at each concurrency and separates modes', () => {
+  const run = { ...baseline, benchmark_category: 'comparison', optimization_mode: 'baseline', workload_sha256: 'a'.repeat(64) }
+  const other = { ...run, engine: 'vLLM', workload: 'different description' }
+  const reordered = { ...other, workload_sha256: 'b'.repeat(64) }
+  const single = { ...other, concurrency: 1, workload_sha256: 'c'.repeat(64) }
+  assert.equal(workloadKey(run), workloadKey(other))
+  assert.notEqual(workloadKey(run), workloadKey(reordered))
+  assert.equal(workloadFamily(run), workloadFamily(single))
+  assert.deepEqual(matchingRuns([run, other, reordered, single], run), [run, other, single])
+  assert.deepEqual(matchingRuns([run, other, reordered, single], single), [single])
+  for (const key of ['optimization_mode', 'benchmark_category', 'benchmark_tool', 'measurement_method']) {
+    assert.notEqual(workloadFamily(run), workloadFamily({ ...run, [key]: 'other' }))
+  }
 })
 
 test('request timelines distinguish queueing, last content and completion', () => {
