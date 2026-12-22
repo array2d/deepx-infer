@@ -6,15 +6,20 @@ columns = language.dynamic("columns")
 
 
 @language.macro
-def quantized_lane(source: language.float32) -> language.float32:
-    value = language.Cast("float32", language.Cast("bfloat16", source))
-    maximum = language.max(language.warp_reduce_max(language.abs(value)), 0.0001)
+def quantized_value(value: language.float32, maximum: language.float32) -> language.float32:
     bits = language.reinterpret("int32", maximum * (1.0 / 448.0))
     scale = language.reinterpret("float32", (bits + 8388607) & 2139095040)
     scaled = language.min(448.0, language.max(-448.0, value / scale))
     exponent = language.reinterpret("int32", language.abs(scaled)) & 2139095040
     step = language.reinterpret("float32", language.max(exponent - 25165824, 989855744))
     return language.round(scaled / step) * step * scale
+
+
+@language.macro
+def quantized_lane(source: language.float32) -> language.float32:
+    value = language.Cast("float32", language.Cast("bfloat16", source))
+    maximum = language.max(language.warp_reduce_max(language.abs(value)), 0.0001)
+    return quantized_value(value, maximum)
 
 
 def quantize_activation(precision):

@@ -56,10 +56,10 @@ bindings! {
         sources: i32,
         heads_per_block: i32,
     ) -> i32;
-    fn append_gather(
+    fn append_attention_gather(
         chain: &mut KernelChain,
         source: *const f32,
-        destinations: *const u64,
+        destinations: *const [u64; 8],
         batch: i32,
         partitions: i32,
         rank: i32,
@@ -188,10 +188,10 @@ bindings! {
         partitions: i32,
         rank: i32,
     ) -> i32;
-    fn distribute_queries(
+    fn distribute_attention_queries(
         values: *mut f32,
         gain: *const f32,
-        destinations: *const u64,
+        destinations: *const [u64; 8],
         batch: i32,
         partitions: i32,
     ) -> i32;

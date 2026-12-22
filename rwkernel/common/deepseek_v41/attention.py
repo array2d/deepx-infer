@@ -4,7 +4,7 @@ from rwkernel.common.layout import (
     segment_rows, segments, table_size, window_pages,
 )
 from .mixing import product, rounded, squared_norm
-from .experts import quantized_lane
+from .experts import quantized_lane, quantized_value
 from rwkernel.common.quantization import decode_float4_e2m1
 
 batch = language.dynamic("batch")
@@ -249,7 +249,14 @@ partitions = language.dynamic("partitions")
 def distribute_queries(
     values: language.Tensor((batch, 1280), "float32"),
     gain: language.Tensor((1280,), "float32"),
-    destinations: language.Tensor((partitions,), "uint64"),
+    partitions: language.int32,
+    destination_1: language.uint64,
+    destination_2: language.uint64,
+    destination_3: language.uint64,
+    destination_4: language.uint64,
+    destination_5: language.uint64,
+    destination_6: language.uint64,
+    destination_7: language.uint64,
     ordered: language.int32,
 ):
     with language.Kernel(batch, threads=128) as sample:
@@ -260,10 +267,12 @@ def distribute_queries(
             column = part * 128 + lane
             quantized[part] = quantized_lane(values[sample, column] * factor * gain[column])
             values[sample, column] = quantized[part]
-        for rank in language.serial(1, partitions):
-            peer = language.make_tensor_from_addr(destinations[rank], (batch, 1280), "float32")
-            for part in language.unroll(10):
-                peer[sample, part * 128 + lane] = quantized[part]
+        for rank, address in enumerate((destination_1, destination_2, destination_3,
+                                        destination_4, destination_5, destination_6, destination_7), 1):
+            if rank < partitions:
+                peer = language.make_tensor_from_addr(address, (batch, 1280), "float32")
+                for part in language.unroll(10):
+                    peer[sample, part * 128 + lane] = quantized[part]
 
 
 @language.macro
@@ -707,16 +716,39 @@ def history_attention(group, projected=True, padded_load=False):
 
 @language.prim_func
 def gather_projection(
-    source: language.Tensor((batch, width), "float32"),
-    destinations: language.Tensor((partitions,), "uint64"),
+    source: language.Tensor((batch, width, 4), "float32"),
+    partitions: language.int32,
+    destination_0: language.uint64,
+    destination_1: language.uint64,
+    destination_2: language.uint64,
+    destination_3: language.uint64,
+    destination_4: language.uint64,
+    destination_5: language.uint64,
+    destination_6: language.uint64,
+    destination_7: language.uint64,
     rank: language.int32,
 ):
-    with language.Kernel(width // 32, batch, threads=32) as (group, sample):
-        column = group * 32 + language.get_thread_binding()
-        value = quantized_lane(source[sample, column])
-        for target in language.serial(partitions):
-            destination = language.make_tensor_from_addr(destinations[target], (batch, partitions, width), "float32")
-            destination[sample, rank, column] = value
+    with language.Kernel(width // 128, batch, threads=128) as (group, sample):
+        column = group * 128 + language.get_thread_binding()
+        language.assume(0 <= rank and rank < partitions)
+        value = language.alloc_local((4,), "float32")
+        maximum = language.alloc_local((1,), "float32")
+        maximum[0] = 0.0001
+        for index in language.vectorized(4):
+            value[index] = source[sample, column, index]
+        for index in language.unroll(4):
+            value[index] = rounded(value[index])
+            maximum[0] = language.max(maximum[0], language.abs(value[index]))
+        for step in language.unroll(3):
+            maximum[0] = language.max(maximum[0], language.shfl_xor(maximum[0], 1 << step, 32))
+        for index in language.unroll(4):
+            value[index] = quantized_value(value[index], maximum[0])
+        for target, address in enumerate((destination_0, destination_1, destination_2, destination_3,
+                                        destination_4, destination_5, destination_6, destination_7)):
+            if target < partitions:
+                destination = language.make_tensor_from_addr(address, (batch, partitions, width, 4), "float32")
+                for index in language.vectorized(4):
+                    destination[sample, rank, column, index] = value[index]
 
 
 history_launches = "\n".join(
@@ -811,8 +843,10 @@ extern "C" int normalize_compressed_projection(const uint64_t* pairs, const uint
                                                 float* result, int batch, int source) {
     return submit(normalize_compressed_projection_kernel, batch, 128, 512 * sizeof(float) + reduction_storage(512), gain, pairs, records, result, batch, ordered_reduction, source);
 }
-extern "C" int distribute_queries(float* values, const float* gain, const uint64_t* destinations, int batch, int partitions) {
-    return submit(distribute_queries_kernel, batch, 128, reduction_storage(1280), destinations, gain, values, batch, ordered_reduction, partitions);
+extern "C" int distribute_attention_queries(float* values, const float* gain, const uint64_t* destinations, int batch, int partitions) {
+    return submit(distribute_queries_kernel, batch, 128, reduction_storage(1280), gain, values,
+                  destinations[1], destinations[2], destinations[3], destinations[4],
+                  destinations[5], destinations[6], destinations[7], batch, ordered_reduction, partitions);
 }
 extern "C" int cache_attention_input(const uint64_t* records, const float* keys, const float* gain, const float* rotations,
                                      const float* compressed, uint64_t* history, const int* selected,
@@ -833,9 +867,12 @@ extern "C" int append_history_attention(KernelChain* chain, const float* query, 
         default: return cudaErrorInvalidValue;
     }
 }
-extern "C" int append_gather(KernelChain* chain, const float* source, const uint64_t* destinations,
+extern "C" int append_attention_gather(KernelChain* chain, const float* source, uint64_t* destinations,
                              int batch, int partitions, int rank, int width) {
-    void* arguments[] = {&destinations, &source, &batch, &partitions, &rank, &width};
-    return chain->append(reinterpret_cast<const void*>(gather_projection_kernel), dim3(width / 32, batch), 32, arguments);
+    int vectors = width / 4;
+    void* arguments[] = {&source, destinations, destinations + 1, destinations + 2, destinations + 3,
+                         destinations + 4, destinations + 5, destinations + 6, destinations + 7,
+                         &batch, &partitions, &rank, &vectors};
+    return chain->append(reinterpret_cast<const void*>(gather_projection_kernel), dim3(width / 512, batch), 128, arguments);
 }
 """ % (segment_rows, score_rows, score_rows, segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2, score_rows, segment_rows, 2 * index_stripes, index_stripes, history_launches)

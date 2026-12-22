@@ -215,6 +215,60 @@ def compare_normalization(libraries, batch, channels, ordered):
           f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
 
 
+def compare_destinations(libraries, devices, batch, count, ordered):
+    from deepseek_indexer import kernel
+    from deepseek_mixing import recording
+
+    width = 8192 // count
+    queries = torch.randn(batch, 1280, device="cuda")
+    gain = torch.randn(1280, device="cuda")
+    ranks = [devices[rank % len(devices)] for rank in range(count)]
+    sources = [torch.randn(batch, width, device=device) for device in ranks]
+    distributed = [torch.empty(2, batch, 1280, device=device) for device in ranks]
+    gathered = [torch.empty(2, batch, 8192, device=device) for device in ranks]
+    tables = torch.zeros(2, 2, 8, dtype=torch.int64, pin_memory=True)
+    for index in range(2):
+        for number, targets in enumerate((distributed, gathered)):
+            tables[index, number, :count] = torch.tensor([rows[index].data_ptr() for rows in targets])
+
+    def prepare():
+        distributed[0][:] = queries
+
+    def build(index, graph):
+        library = libraries[index]
+        distribute = kernel(library, ("distribute_queries", "distribute_attention_queries")[index], 3, 2)
+        gather = getattr(library, ("append_gather", "append_attention_gather")[index])
+        gather.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 4
+        with recording(library, graph):
+            library.set_reduction_order(ordered)
+            distribute(distributed[0][index], gain, tables[index, 0], batch, count)
+        for rank, source in enumerate(sources):
+            with torch.cuda.device(source.device):
+                chain = (ctypes.c_void_p * 2)(graph, None)
+                assert gather(chain, source.data_ptr(), tables[index, 1].data_ptr(), batch, count, rank, width) == 0
+
+    for device in devices:
+        torch.cuda.synchronize(device)
+    with paired_replay(build, prepare) as (graphs, (before, after)):
+        tables[1].zero_()
+        for scale in (1., -1., 0.):
+            queries.mul_(scale)
+            for source in sources:
+                source.mul_(scale)
+            for values in distributed + gathered:
+                values.fill_(torch.nan)
+            for device in devices:
+                torch.cuda.synchronize(device)
+            prepare()
+            for replay in graphs:
+                replay()
+            torch.cuda.synchronize()
+            for values in distributed + gathered:
+                assert torch.isfinite(values).all() and torch.equal(*values.view(torch.int32))
+    print(f"workload=destinations devices={len(devices)} batch={batch} partitions={count} ordered={ordered} "
+          f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
+
+
 def compare_pair_projection(libraries, batch):
     from deepseek_indexer import kernel
     from deepseek_mixing import recording
@@ -335,6 +389,7 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--head-plan", type=Path)
     modes.add_argument("--inputs", action="store_true")
+    modes.add_argument("--destinations", action="store_true")
     modes.add_argument("--projections", action="store_true")
     modes.add_argument("--placement", action="store_true")
     modes.add_argument("--draft", action="store_true")
@@ -345,11 +400,17 @@ if __name__ == "__main__":
     for device in devices:
         with torch.cuda.device(device):
             for peer in devices:
-                if peer != device and (arguments.placement or arguments.head_plan or not device or not peer):
+                if peer != device and (arguments.destinations or arguments.placement or arguments.head_plan or not device or not peer):
                     assert torch.cuda.can_device_access_peer(device, peer)
                     assert runtime.cudaDeviceEnablePeerAccess(peer, 0) == 0
     baseline = indexed_library(arguments.baseline) if arguments.inputs else ctypes.CDLL(str(arguments.baseline.resolve()))
     libraries = [baseline, indexed_library(kernel_library())]
+    if arguments.destinations:
+        for count in (1, 2, 4, 8):
+            for size in (1, 8, 32, 128, 256, 512, 1024):
+                compare_destinations(libraries, devices, size, count, 0)
+            compare_destinations(libraries, devices, 32, count, 1)
+        raise SystemExit
     if arguments.projections:
         assert arguments.devices == 1
         for count in (1, 2, 4, 8, 9, 15, 16, 17, 32, 63, 128, 255, 512, 1024):
