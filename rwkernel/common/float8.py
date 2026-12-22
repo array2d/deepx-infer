@@ -60,6 +60,11 @@ def projection_float8(tile, warps=4, unroll=8, rows_per_warp=1):
 
 
 def tensor_core_projection(tile):
+    output_channels = 64 if tile >= 64 else 32
+    channel_blocks = output_channels // 32
+    pack = 8 if tile == 128 else 16
+    lanes = 32 // pack
+    policy = language.GemmWarpPolicy.Square if tile > 32 else language.GemmWarpPolicy.FullRow
     blocks = language.dynamic("blocks")
     groups = language.dynamic("groups")
     column_blocks = language.dynamic("column_blocks")
@@ -73,25 +78,28 @@ def tensor_core_projection(tile):
         weight: language.Tensor((groups, row_blocks, 32, column_blocks, 32), "uint8"),
         scale: language.Tensor((groups, row_blocks, column_blocks), "uint8"),
     ):
-        with language.Kernel(row_blocks, blocks, groups, threads=64) as (row, block, group):
+        with language.Kernel(language.ceildiv(row_blocks, channel_blocks), blocks, groups, threads=output_channels * lanes) as (row, block, group):
             thread = language.get_thread_binding()
-            coefficients = language.alloc_shared((32, 32), "bfloat16")
+            source = row if channel_blocks == 1 else language.min(row * channel_blocks + thread // (32 * lanes), row_blocks - 1)
+            coefficients = language.alloc_shared((output_channels, 32), "bfloat16")
             activation = language.alloc_shared((tile, 32), "bfloat16")
-            total = language.alloc_fragment((32, tile), "float32")
-            packed = language.alloc_local((16,), "uint8")
+            total = language.alloc_fragment((output_channels, tile), "float32")
+            packed = language.alloc_local((pack,), "uint8")
             language.clear(total)
             for column in language.serial(column_blocks):
-                for index in language.vectorized(16):
-                    packed[index] = weight[group, row, thread // 2, column, thread % 2 * 16 + index]
+                for index in language.vectorized(pack):
+                    packed[index] = weight[group, source, thread // lanes % 32, column, thread % lanes * pack + index]
                 for index, lane in language.Parallel(tile, 32):
                     activation[index, lane] = language.Cast("bfloat16", vector[block, index, group, column, lane])
-                exponent = scale[group, row, column]
-                for index in language.unroll(16):
+                exponent = scale[group, source, column]
+                for index in language.unroll(pack):
                     value = decode(packed[index], exponent)
-                    coefficients[thread // 2, thread % 2 * 16 + index] = language.Cast("bfloat16", value)
-                language.gemm(coefficients, activation, total, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
-            for offset, index in language.Parallel(32, tile):
-                result[block, index, 0, group, row, offset] = language.Cast("float32", language.Cast("bfloat16", total[offset, index]))
+                    coefficients[thread // lanes, thread % lanes * pack + index] = language.Cast("bfloat16", value)
+                language.gemm(coefficients, activation, total, transpose_B=True, policy=policy)
+            for offset, index in language.Parallel(output_channels, tile):
+                destination = row * channel_blocks + offset // 32
+                if destination < row_blocks:
+                    result[block, index, 0, group, destination, offset % 32] = language.Cast("float32", language.Cast("bfloat16", total[offset, index]))
 
     return multiply.with_attr("global_symbol", f"project_float8_tensor_core_{tile}")
 
@@ -122,6 +130,7 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
     for (int start = 0; start < batch;) {
         int remaining = batch - start;
         int tile = remaining <= 9 ? remaining : 8;
+        int channel_blocks = 0;
         unsigned shared = 0;
         int rows_per_warp = 1;
         int blocks;
@@ -142,7 +151,8 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
                    : tile == 32 ? reinterpret_cast<const void*>(project_float8_tensor_core_32_kernel)
                    : tile == 16 ? reinterpret_cast<const void*>(project_float8_tensor_core_16_kernel)
                                 : reinterpret_cast<const void*>(project_float8_tensor_core_8_kernel);
-            shared = (32 + tile) * 32 * sizeof(bfloat16_t);
+            channel_blocks = tile >= 64 ? 2 : 1;
+            shared = (channel_blocks * 32 + tile) * 32 * sizeof(bfloat16_t);
         }
 #endif
         else {
@@ -168,7 +178,9 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
         auto* vector = input + start * columns * groups;
         void* arguments[] = {&destination, &scale, &vector, &weight, &blocks, &column_blocks, &groups, &partitions, &row_blocks};
         int warps = narrow ? 1 : 4;
-        auto status = chain->append(kernel, dim3(shared ? row_blocks : rows / groups / warps / rows_per_warp, blocks, groups), shared ? 64 : warps * 32, arguments, shared);
+        int grid = channel_blocks ? (row_blocks + channel_blocks - 1) / channel_blocks : rows / groups / warps / rows_per_warp;
+        int threads = channel_blocks ? (tile >= 64 ? 2 * tile : 64) : warps * 32;
+        auto status = chain->append(kernel, dim3(grid, blocks, groups), threads, arguments, shared);
         if (status != cudaSuccess) return status;
         start += blocks * tile;
     }

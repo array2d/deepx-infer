@@ -56,6 +56,8 @@ def compare(name, rows, columns, groups, calls, library, batches, calibrate, pre
                 split = batch // minimum * minimum
                 torch.testing.assert_close(outputs[index][:split], outputs[1][:split], rtol=0, atol=0)
                 torch.testing.assert_close(outputs[index][split:], outputs[0][split:], rtol=0, atol=0)
+        if not calls:
+            continue
         count = len(minima) if calibrate or prefill else 2
         samples = [[] for _ in range(count)]
         for rotation in range(6):
@@ -146,3 +148,6 @@ if __name__ == "__main__":
             shapes = primary + shards if identity == targets[0] else shards
             for shape in shapes:
                 compare(*shape, library, batches, options.calibrate, options.prefill)
+            if options.prefill:
+                for channels in (32, 64, 96, 160):
+                    compare("grouped", 3 * channels, 256, 3, 0, library, (129,), False, True)
