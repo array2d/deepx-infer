@@ -90,17 +90,23 @@ def compare_projection(libraries, weights, batch, pattern, tiled, tiled_baseline
     addresses[:, 0] = weights.data_ptr()
     for rank in range(8):
         addresses[rank, 40:43] = torch.tensor([tensor[rank].data_ptr() for tensor in (records, indices, endpoints)])
-    storage = [torch.empty(2, assignments + 2, width, device="cuda") for width in (2304, 2304, 2304, 5120)]
+    def buffers(precision):
+        return [torch.empty(assignments + 2, width, device="cuda", dtype=precision if width == 2304 else torch.float32)
+                for width in (2304, 2304, 2304, 5120)]
+
+    storage = [buffers(torch.bfloat16 if tiled_baseline == "bfloat16" else torch.float32),
+               buffers(torch.bfloat16 if tiled else torch.float32)]
     result = torch.empty(2, batch, 5120, device="cuda")
 
     def build(index, graph):
         library = libraries[index]
-        gate, up, activated, partial = (tensor[index, 1:-1] for tensor in storage)
+        gate, up, activated, partial = (tensor[1:-1] for tensor in storage[index])
         with recording(library, graph):
             if tiled and (index or tiled_baseline):
-                size = tiled if index else 16
+                size = tiled if index or tiled_baseline == "float32" else 16
+                precision = "bfloat16_" if gate.dtype == torch.bfloat16 else ""
                 kernel(library, f"dispatch_experts_tiled_{size}", 3, 5)(routes, addresses, statistics, batch, 8, 0, 48, weights.stride(0))
-                kernel(library, f"project_tiled_experts_{size}", 6, 1)(records[0], inputs, gate, up, activated, partial, assignments)
+                kernel(library, f"project_tiled_experts_{precision}{size}", 6, 1)(records[0], inputs, gate, up, activated, partial, assignments)
             else:
                 kernel(library, "dispatch_experts", 3, 5)(routes, addresses, statistics, batch, 8, 0, 48, weights.stride(0))
                 kernel(library, "project_grouped_gate_up", 4, 1)(records[0], inputs, gate, up, assignments)
@@ -110,8 +116,9 @@ def compare_projection(libraries, weights, batch, pattern, tiled, tiled_baseline
 
     with paired_replay(build) as (graphs, (before, after)):
         for _ in range(2):
-            for tensor in storage:
-                tensor.fill_(torch.nan)
+            for tensors in storage:
+                for tensor in tensors:
+                    tensor.fill_(torch.nan)
             result.fill_(torch.nan)
             tables = []
             for replay in graphs:
@@ -124,18 +131,19 @@ def compare_projection(libraries, weights, batch, pattern, tiled, tiled_baseline
                 _, triples, groups = compare_groups(*(table.view(-1, 3) for table in tables))
                 if pattern == "hot":
                     assert triples == 6 * (batch % 4 == 3)
-            for tensor in storage:
-                assert tensor[:, 0].isnan().all() and tensor[:, count + 1:].isnan().all()
+            for tensors in storage:
+                for tensor in tensors:
+                    assert tensor[0].isnan().all() and tensor[count + 1:].isnan().all()
             errors = []
-            for tensor, limit in zip([*(value[:, 1:count + 1] for value in storage), result],
-                                     [0.006, 0.006, 0.02, 0.02, 0.02], strict=True):
-                assert tensor.isfinite().all()
-                baseline, candidate = tensor
+            pairs = [(left[1:count + 1], right[1:count + 1]) for left, right in zip(*storage, strict=True)]
+            for (left, right), limit in zip([*pairs, result], [0.006, 0.006, 0.02, 0.02, 0.02], strict=True):
+                baseline, candidate = left.float(), right.float()
+                assert baseline.isfinite().all() and candidate.isfinite().all()
                 error = ((candidate - baseline).norm() / baseline.norm().clamp_min(1e-20)).item()
                 if tiled and not tiled_baseline:
                     assert error <= limit, (pattern, batch, error, limit)
                 else:
-                    assert torch.equal(*tensor.view(torch.int32))
+                    assert torch.equal(baseline.view(torch.int32), candidate.view(torch.int32))
                 errors.append(error)
             assert not count or result.count_nonzero()
             inputs.neg_()
@@ -297,10 +305,12 @@ if __name__ == "__main__":
     mode.add_argument("--projection", action="store_true")
     mode.add_argument("--reduction", action="store_true")
     parser.add_argument("--tiled", type=int, nargs="?", const=16, default=0, choices=(16, 32))
-    parser.add_argument("--tiled-baseline", action="store_true")
+    parser.add_argument("--tiled-baseline", choices=("float32", "bfloat16"))
     arguments = parser.parse_args()
-    if arguments.tiled_baseline:
-        assert arguments.tiled == 32 or (arguments.tiled == 16 and not arguments.baseline.samefile(kernel_library()))
+    if arguments.tiled_baseline == "float32":
+        assert arguments.projection and arguments.tiled and not arguments.baseline.samefile(kernel_library())
+    if arguments.tiled_baseline == "bfloat16":
+        assert arguments.tiled == 32
     torch.manual_seed(613)
     runtime = ctypes.CDLL("libcudart.so.12")
     for device in range(1, arguments.devices):
@@ -337,7 +347,7 @@ if __name__ == "__main__":
         batches = {
             0: (1, 3, 7, 8, 16, 24, 32, 64, 128, 255, 256, 257, 512, 1024),
             16: (64, 127, 256, 512, 1024),
-            32: (64, 127, 256, 512, 1024, 1025, 2048),
+            32: (64, 127, 256, 512, 1024, 1025, 2048, 4096),
         }
         for batch in batches[arguments.tiled]:
             for pattern in ("mixed", "clustered", "striped", "hot"):

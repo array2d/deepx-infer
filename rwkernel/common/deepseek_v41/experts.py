@@ -52,14 +52,14 @@ expert_tile_rows = (16, 32)
 def expert_matrix(down, tile_rows):
     inputs, outputs = (2304, 5120) if down else (5120, 2304)
     scale_offset = inputs * outputs // 2
-    activation_type = "float32" if down else "bfloat16"
+    output_type = "float32" if down else "bfloat16"
 
     @language.prim_func
     def multiply(
         records: language.Tensor((assignments + 1, 3), "uint64"),
         tiles: language.Tensor((groups, tile_rows + 1), "int32"),
-        vector: language.Tensor((batch, inputs), activation_type),
-        output: language.Tensor((assignments, outputs), "float32"),
+        vector: language.Tensor((batch, inputs), "bfloat16"),
+        output: language.Tensor((assignments, outputs), output_type),
         offset: language.int32,
     ):
         with language.Kernel(outputs // 64, 64, threads=128) as (row, first):
@@ -100,13 +100,14 @@ def expert_matrix(down, tile_rows):
                             language.assume(0 <= sample and sample < batch)
                             for lane in language.vectorized(8):
                                 position = thread % 8 * 8 + lane
-                                activation[part * 16 + thread // 8, position] = language.Cast("bfloat16", vector[sample, column * 64 + position])
+                                activation[part * 16 + thread // 8, position] = vector[sample, column * 64 + position]
                         language.gemm(coefficients, activation, total, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
                 for channel, slot in language.Parallel(64, tile_rows):
                     if slot < length:
                         destination = tiles[group, slot + 1] - 1
                         language.assume(0 <= destination and destination < assignments)
-                        output[destination, row * 64 + channel] = language.Cast("float32", language.Cast("bfloat16", total[channel, slot]))
+                        value = language.Cast("bfloat16", total[channel, slot])
+                        output[destination, row * 64 + channel] = language.Cast("float32", value) if down else value
     name = "routed_matrix_down" if down else "routed_matrix_input"
     return multiply.with_attr("global_symbol", f"{name}_{tile_rows}")
 
@@ -227,20 +228,24 @@ def shared_activation(
         result[item, column] = gated_activation(gate[item, column], up[item, column], 1.0)
 
 
-@language.prim_func
-def routed_activation(
-    gate: language.Tensor((assignments, 2304), "float32"),
-    up: language.Tensor((assignments, 2304), "float32"),
-    records: language.Tensor((assignments + 1, 3), "uint64"),
-    result: language.Tensor((assignments, 2304), "float32"),
-):
-    with language.Kernel(9, language.min(assignments, routed_activation_rows), threads=256) as (group, first):
-        column = group * 256 + language.get_thread_binding()
-        count = language.Cast("int32", records[0, 0])
-        for item in language.serial(first, count, routed_activation_rows):
-            language.assume(0 <= item and item < assignments)
-            coefficient = language.reinterpret("float32", language.Cast("uint32", records[item + 1, 2]))
-            result[item, column] = gated_activation(gate[item, column], up[item, column], coefficient)
+def routed_activation(precision):
+    @language.prim_func
+    def apply(
+        gate: language.Tensor((assignments, 2304), precision),
+        up: language.Tensor((assignments, 2304), precision),
+        records: language.Tensor((assignments + 1, 3), "uint64"),
+        result: language.Tensor((assignments, 2304), precision),
+    ):
+        with language.Kernel(9, language.min(assignments, routed_activation_rows), threads=256) as (group, first):
+            column = group * 256 + language.get_thread_binding()
+            count = language.Cast("int32", records[0, 0])
+            for item in language.serial(first, count, routed_activation_rows):
+                language.assume(0 <= item and item < assignments)
+                coefficient = language.reinterpret("float32", language.Cast("uint32", records[item + 1, 2]))
+                value = gated_activation(language.Cast("float32", gate[item, column]), language.Cast("float32", up[item, column]), coefficient)
+                result[item, column] = language.Cast(precision, value)
+
+    return apply.with_attr("global_symbol", f"routed_activation_{precision}")
 
 
 @language.prim_func
@@ -655,7 +660,7 @@ def combine_experts(width, balanced):
     return combine.with_attr("global_symbol", f"combine_experts_{width}")
 
 
-expert_functions = [*(routed_projection(down, width) for down in (False, True) for width in (1, 2)), reduce_experts, quantize_activation("float32"), quantize_activation("bfloat16"), shared_activation, routed_activation, routing(384, 6, "route_experts"), *(dispatch(balanced, size) for balanced in (False, True) for size in (0, *expert_tile_rows)), distribute_experts, *(combine_experts(width, balanced) for width in (1, 4) for balanced in (False, True))]
+expert_functions = [*(routed_projection(down, width) for down in (False, True) for width in (1, 2)), reduce_experts, quantize_activation("float32"), quantize_activation("bfloat16"), shared_activation, routed_activation("float32"), routing(384, 6, "route_experts"), *(dispatch(balanced, size) for balanced in (False, True) for size in (0, *expert_tile_rows)), distribute_experts, *(combine_experts(width, balanced) for width in (1, 4) for balanced in (False, True))]
 
 
 expert_launches = """
@@ -730,7 +735,7 @@ extern "C" int project_grouped_down(const uint64_t* records, const float* input,
 }}
 extern "C" int gate_expert(const float* gate, const float* up, const uint64_t* records, float* result, int assignments, int shared) {{
     if (shared) return submit(shared_activation_kernel, dim3(9, assignments), 256, 0, gate, result, up, assignments);
-    return submit(routed_activation_kernel, dim3(9, min(assignments, {routed_activation_rows})), 256, 0, gate, records, result, up, assignments);
+    return submit(routed_activation_float32_kernel, dim3(9, min(assignments, {routed_activation_rows})), 256, 0, gate, records, result, up, assignments);
 }}
 """ + """extern "C" int sum_experts(const float* partial, const int* indices, float* result, int assignments, int batch, int shared) {
     return submit(reduce_experts_kernel, dim3(20, batch), 256, 0, indices, partial, result, assignments, batch, shared);
@@ -754,21 +759,22 @@ extern "C" int dispatch_balanced_tiled_{tile_rows}(const float* routes, const ui
                                  int* histogram, uint64_t* outputs, int shared_rows) {{
     return submit(dispatch_balanced_tiled_{tile_rows}_kernel, dim3(partitions, 2), 384, (13 * 384 + 24) * sizeof(int), addresses, histogram, outputs, placement, routes, statistics, batch, int(histogram != nullptr), experts, partitions, shared_rows);
 }}
-extern "C" int project_tiled_experts_{tile_rows}(const uint64_t* records, const void* input, float* gate, float* up,
-                                     float* activated, float* output, int assignments) {{
+extern "C" int project_tiled_experts_bfloat16_{tile_rows}(const uint64_t* records, const uint16_t* input, uint16_t* gate,
+                                              uint16_t* up, uint16_t* activated, float* output, int assignments) {{
 #if RWKERNEL_BFLOAT16
     constexpr int stride = 5120 * 2304 * 17 / 32;
     constexpr int shared = (64 + {tile_rows}) * 64 * sizeof(bfloat16_t);
     const int* tiles = reinterpret_cast<const int*>(records + (assignments + 1) * 3);
-    auto project = [&](float* destination, int offset) {{
+    auto project = [&](uint16_t* destination, int offset) {{
         return submit(routed_matrix_input_{tile_rows}_kernel, dim3(2304 / 64, 64), 128, shared,
-                      destination, records, tiles, static_cast<const bfloat16_t*>(input), offset);
+                      destination, records, tiles, input, offset);
     }};
     int status = project(gate, 0);
     if (status) return status;
     status = project(up, 2 * stride);
     if (status) return status;
-    status = gate_expert(gate, up, records, activated, assignments, 0);
+    status = submit(routed_activation_bfloat16_kernel, dim3(9, min(assignments, {routed_activation_rows})), 256, 0,
+                    gate, records, activated, up, assignments);
     if (status) return status;
     return submit(routed_matrix_down_{tile_rows}_kernel, dim3(5120 / 64, 64), 128, shared, output, records, tiles, activated, stride);
 #else

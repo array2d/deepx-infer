@@ -457,21 +457,21 @@ bindings! {
         up: *mut f32,
         assignments: i32,
     ) -> i32;
-    fn project_tiled_experts_16(
+    fn project_tiled_experts_bfloat16_16(
         records: *const u64,
         input: *const u16,
-        gate: *mut f32,
-        up: *mut f32,
-        activated: *mut f32,
+        gate: *mut u16,
+        up: *mut u16,
+        activated: *mut u16,
         output: *mut f32,
         assignments: i32,
     ) -> i32;
-    fn project_tiled_experts_32(
+    fn project_tiled_experts_bfloat16_32(
         records: *const u64,
         input: *const u16,
-        gate: *mut f32,
-        up: *mut f32,
-        activated: *mut f32,
+        gate: *mut u16,
+        up: *mut u16,
+        activated: *mut u16,
         output: *mut f32,
         assignments: i32,
     ) -> i32;

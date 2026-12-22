@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 pub(super) use crate::rwkernel::quantize_vector;
 use crate::rwkernel::{
     gate_expert, project_grouped_down, project_grouped_gate_up, project_router,
-    project_tiled_experts_16, project_tiled_experts_32, sum_experts,
+    project_tiled_experts_bfloat16_16, project_tiled_experts_bfloat16_32, sum_experts,
 };
 
 fn route_words(assignments: usize) -> usize {
@@ -156,16 +156,16 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         let count = assignments.try_into()?;
         let project = match tile {
             ExpertTile::Scalar => return self.project_scalar(count),
-            ExpertTile::Rows16 => project_tiled_experts_16,
-            ExpertTile::Rows32 => project_tiled_experts_32,
+            ExpertTile::Rows16 => project_tiled_experts_bfloat16_16,
+            ExpertTile::Rows32 => project_tiled_experts_bfloat16_32,
         };
         check(unsafe {
             project(
                 self.records.address,
                 self.input.address,
-                self.gate.address,
-                self.up.address,
-                self.activated.address,
+                self.gate.address.cast(),
+                self.up.address.cast(),
+                self.activated.address.cast(),
                 self.partial.address,
                 count,
             )
