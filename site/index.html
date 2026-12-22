@@ -42,25 +42,22 @@
   <div id="dashboard" hidden>
     <div id="comparison">
       <section class="filters" aria-label="Benchmark filters">
-        <label><span data-zh="测试类别">Benchmark</span><select id="category"></select></label>
         <label><span data-zh="优化模式">Optimization</span><select id="mode"></select></label>
         <label><span data-zh="模型">Model</span><select id="model"></select></label>
         <label><span data-zh="硬件">Hardware</span><select id="hardware"></select></label>
         <label><span data-zh="任务类型">Task type</span><select id="task"></select></label>
         <label><span data-zh="每请求输入 token">Input tokens per request</span><select id="input"></select></label>
         <label><span data-zh="每请求输出 token 目标">Target output tokens</span><select id="output"></select></label>
-        <label><span data-zh="测量方式">Measurement</span><select id="measurement"></select></label>
         <label><span data-zh="测试配置">Configuration</span><select id="workload"></select></label>
         <div><span data-zh="并发数">Concurrency</span><div id="concurrency" class="segment" role="group" aria-label="Concurrent requests"></div></div>
         <label id="fingerprints" hidden><span data-zh="负载指纹">Workload fingerprint</span><select id="fingerprint"></select></label>
       </section>
       <p id="coverage"></p>
-      <p id="failure" hidden></p>
       <div id="performance">
         <div id="metrics" role="group" aria-label="Comparison metric"></div>
         <section class="charts" aria-label="Benchmark charts">
           <article class="panel">
-            <div class="title"><h2 id="ranking-title"></h2><span id="direction"></span></div>
+            <div class="title"><h2 data-zh="引擎排名">Engine ranking</h2><span id="direction"></span></div>
             <p id="ranking-caption"></p>
             <div id="ranking" aria-live="polite"></div>
           </article>

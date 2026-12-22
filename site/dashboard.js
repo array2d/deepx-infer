@@ -1,4 +1,4 @@
-import { readRuns, compareRuns, metricsFor as measurements, measurementTime, ranking, seriesName, measurementGroup, workloadFamily, matchingRuns, requestTimings } from './benchmarks.js'
+import { readRuns, compareRuns, metrics as measurements, comparableRuns, measurementTime, ranking, seriesName, workloadFamily, matchingRuns, requestTimings } from './benchmarks.js'
 
 const byId = id => document.getElementById(id)
 const chinese = new URLSearchParams(location.search).get('lang') === 'zh'
@@ -9,11 +9,9 @@ const translations = {
   median_request_decode_tokens_per_second: ['解码速度', '解码速度', '单请求解码速度中位数'],
   median_time_to_first_token_milliseconds: ['首个 token 延迟', '首字延迟', '单请求首个 token 延迟中位数'],
   median_request_latency_milliseconds: ['请求延迟', '请求延迟', '单请求端到端延迟中位数'],
-  decode_tokens_per_second: ['批量解码', '批量解码', '整个批次的解码吞吐量，排除首个 token'],
-  prefill_tokens_per_second: ['预填充', '预填充', '分段预填充吞吐量']
 }
 
-const metricsFor = run => measurements(run).map(metric => {
+const metrics = measurements.map(metric => {
   const [name, short, label] = translations[metric.key]
   return chinese ? { ...metric, name, short, label } : metric
 })
@@ -53,31 +51,8 @@ const tasks = {
   information_retrieval: language('Information retrieval', '信息检索'),
   integer_enumeration: language('Integer enumeration', '整数枚举')
 }
-const measurementsByGroup = {
-  calibrated_batch: language('Calibrated batch', '自适应候选数'),
-  coding_turn: language('Coding turn', '多轮代码任务'),
-  decode_only: language('Decode only', '仅解码'),
-  disaggregated_prefill_decode: language('Split prefill and decode', '预填充与解码分离'),
-  dual_node: language('Dual node', '双节点对照'),
-  failed_semantic_probe: language('Failed readiness check', '就绪检查失败'),
-  fixed_batch: language('Fixed batch', '固定批次'),
-  mixed_schedule: language('Mixed scheduling', '混合调度'),
-  segmented_context: language('Segmented context', '分段上下文'),
-  single_node_continuous: language('Single node · continuous', '单节点连续调度'),
-  single_node_serial: language('Single node · serial', '单节点串行'),
-  streaming_end_to_end: language('End-to-end streaming', '端到端流式')
-}
-
-function configuration(run) {
-  if (run.measurement_scope === 'streaming_end_to_end') return run.benchmark_tool.split('/').at(-1)
-  if (run.measurement_scope === 'mixed_schedule' || run.measurement_scope === 'coding_turn') return run.workload
-  if (run.workload.startsWith('Single request, prefill ')) return run.workload.slice('Single request, '.length)
-  return [
-    run.temperature ? language('Temperature ', '温度 ') + run.temperature : language('Greedy', '贪心'),
-    run.speculative_tokens ? run.speculative_tokens + language(' candidates', ' 个候选') : '',
-    run.prefix_reuse_enabled ? language('prefix reuse', '前缀复用') : ''
-  ].filter(Boolean).join(' · ')
-}
+const configuration = run => run.benchmark_tool.split('/').at(-1)
+const backend = run => [run.attention_backend, run.cuda_graph_enabled === 1 ? 'CUDA Graph' : ''].filter(Boolean).join(' · ')
 
 const engineLabel = run => run.engine === 'SGLang' ? run.engine : seriesName(run)
 
@@ -110,7 +85,6 @@ function commitLink(run) {
 }
 
 function showDetails(run) {
-  const metrics = metricsFor(run)
   byId('detail-title').replaceChildren(marker(run), engineLabel(run), commitLink(run))
   const content = byId('detail-content')
   content.replaceChildren(element('p', '', run.model + ' · ' + displayTime(run) + ' UTC'))
@@ -175,9 +149,9 @@ function drawRanking(rows, metric) {
   for (const run of rows) {
     const row = button('', () => showDetails(run), 'rank')
     const label = element('span', 'engine', engineLabel(run))
-    label.append(element('small', '', run.attention_backend))
+    label.append(element('small', '', backend(run)))
     const score = run.output_validation.match(/^(\d+\/\d+) strict sequence and spacing matches/)
-    if (score) label.append(element('small', 'quality', language('Exact format ', '严格格式匹配 ') + score[1]))
+    if (score) label.append(element('small', 'quality', language('Exact output ', '严格输出匹配 ') + score[1]))
     const bar = element('span', 'bar')
     bar.style.backgroundColor = color(run)
     bar.style.width = (maximum ? 100 * run[metric.key] / maximum : 0) + '%'
@@ -267,7 +241,7 @@ function historyTable(metrics) {
     for (const run of matches) {
       const row = element('tr')
       const engine = button('', () => showDetails(run), 'row-name')
-      engine.append(marker(run), engineLabel(run), run.trial ? language(' · trial ', ' · 轮次 ') + run.trial : '', element('small', '', run.attention_backend))
+      engine.append(marker(run), engineLabel(run), run.trial ? language(' · trial ', ' · 轮次 ') + run.trial : '', element('small', '', backend(run)))
       const first = element('td')
       first.append(engine)
       const version = element('td')
@@ -307,12 +281,13 @@ function historyTable(metrics) {
   }
 }
 
-function filter(id, runs, key, label, preferred) {
+function filter(id, runs, key, label) {
   const select = byId(id)
   const groups = Map.groupBy(runs, key)
-  const choices = Array.from(groups, ([value, rows]) => [label(rows[0]), value, new Set(rows.map(seriesName)).size])
+  const choices = Array.from(groups, ([value, rows]) => [label(rows[0]), value, new Set(rows.map(run => run.engine)).size, measurementTime(rows[0])])
   choices.sort(([a], [b]) => numericOrder.compare(a.replaceAll(',', ''), b.replaceAll(',', '')))
-  const previous = groups.has(select.value) ? select.value : preferred ?? choices.reduce((best, next) => next[2] > best[2] ? next : best)[1]
+  const previous = groups.has(select.value) ? select.value : choices.reduce((best, next) =>
+    next[2] > best[2] || (next[2] === best[2] && next[3] > best[3]) ? next : best)[1]
   select.replaceChildren(...choices.map(([name, value]) => {
     const duplicated = choices.some(([other, id]) => name === other && id !== value)
     const tokenizer = groups.get(value)[0].tokenizer_sha256?.slice(0, 7) || '—'
@@ -324,7 +299,8 @@ function filter(id, runs, key, label, preferred) {
 }
 
 function dashboard(runs) {
-  let renderTable, selectedMetric, metrics
+  const renderTable = historyTable(metrics)
+  let selectedMetric = metrics[0]
   let concurrency = 1
   for (const name of new Set(runs.map(seriesName))) {
     if (!colors.has(name)) colors.set(name, 'hsl(' + colors.size * 137.5 % 360 + ' 57% 48%)')
@@ -338,73 +314,56 @@ function dashboard(runs) {
     update()
   }
 
-  function update(changeWorkload = false) {
-    const categories = filter('category', runs, run => run.benchmark_category, run => run.benchmark_category === 'comparison'
-      ? language('Engine comparison', '引擎横评') : language('Regression', '内部回归'), 'comparison')
-    const modes = filter('mode', categories, run => run.optimization_mode, run => run.optimization_mode === 'baseline'
-      ? language('Baseline', '基线') : language('Optimized', '开启优化'))
+  byId('metrics').replaceChildren(...metrics.map(metric => {
+    const option = button('', () => {
+      selectedMetric = metric
+      update()
+    })
+    option.append(element('span', 'long', metric.name), element('span', 'short', metric.short))
+    option.ariaLabel = metric.name
+    return option
+  }))
+
+  function update() {
+    const modes = filter('mode', runs, run => run.optimization_mode, run => run.optimization_mode === 'baseline'
+      ? language('Baseline · no speculation', '基线 · 无投机解码') : language('Optimized', '开启优化'))
     const models = filter('model', modes, run => run.model, run => run.model)
     const devices = filter('hardware', models, hardware, hardware)
     const byTask = filter('task', devices, run => run.task_type, run => tasks[run.task_type])
     const byInput = filter('input', byTask, run => String(run.input_tokens_per_request), run => whole.format(run.input_tokens_per_request))
     const byOutput = filter('output', byInput, run => String(run.output_tokens_per_request), run => whole.format(run.output_tokens_per_request))
-    const byMeasurement = filter('measurement', byOutput, measurementGroup, run => measurementsByGroup[measurementGroup(run)])
-    const family = filter('workload', byMeasurement, workloadFamily, configuration)
+    const family = filter('workload', byOutput, workloadFamily, configuration)
     const loads = [...new Set(family.map(run => run.concurrency))].sort((a, b) => a - b)
     if (!loads.includes(concurrency)) concurrency = loads[0]
-    const comparison = byId('category').value === 'comparison'
     const current = family.filter(run => run.concurrency === concurrency)
-    byId('fingerprints').hidden = !comparison || new Set(current.map(run => run.workload_sha256)).size < 2
-    const selected = comparison ? filter('fingerprint', current, run => run.workload_sha256, run => run.workload_sha256.slice(0, 12)) : current
-    const selection = comparison ? matchingRuns(family, selected[0]) : family
+    byId('fingerprints').hidden = new Set(current.map(run => run.workload_sha256)).size < 2
+    const selected = filter('fingerprint', current, run => run.workload_sha256, run => run.workload_sha256.slice(0, 12))
+    const selection = matchingRuns(family, selected[0])
     const engines = new Set(selected.map(run => run.engine))
     const missing = ['deepx-infer', 'SGLang', 'vLLM'].filter(engine => !engines.has(engine))
-    byId('coverage').hidden = !comparison
-    byId('coverage').textContent = comparison ? [
+    byId('coverage').textContent = [
       language('Engines measured ', '已测引擎 ') + engines.size + '/3',
       missing.length ? language('No matching result for ', '缺少同条件结果 ') + missing.join(', ') : '',
       'SHA-256 ' + selected[0].workload_sha256.slice(0, 12)
-    ].filter(Boolean).join(' · ') : ''
-    byId('ranking-title').textContent = !comparison ? language('Regression results', '回归结果') :
-      engines.size === 1 ? language('Single engine', '单引擎实测') : language('Engine ranking', '引擎排名')
-    if (changeWorkload) {
-      metrics = metricsFor(selection[0])
-      selectedMetric = metrics.find(metric => metric.key === selectedMetric?.key) ?? metrics[0]
-      renderTable = historyTable(metrics)
-      byId('metrics').replaceChildren(...metrics.map(metric => {
-        const option = button('', () => {
-          selectedMetric = metric
-          update()
-        })
-        option.append(element('span', 'long', metric.name), element('span', 'short', metric.short))
-        option.ariaLabel = metric.name
-        return option
-      }))
-    }
+    ].filter(Boolean).join(' · ')
     byId('concurrency').replaceChildren(...loads.map(load => {
       const option = button(load, () => changeConcurrency(load))
       option.ariaPressed = load === concurrency
       return option
     }))
     renderTable(selection.filter(run => run.concurrency === concurrency))
-    byId('performance').hidden = !metrics.length
-    byId('failure').hidden = Boolean(metrics.length)
-    if (!metrics.length) {
-      byId('failure').textContent = selection[0].engine + language(' failed before generation. ', ' 在生成前失败。') + selection[0].output_validation
-      return
-    }
     const series = compareRuns(selection, selectedMetric)
     drawRanking(ranking(series, concurrency, selectedMetric), selectedMetric)
     drawScaling(series, loads.filter(load => selection.some(run => run.concurrency === load)), selectedMetric, concurrency, changeConcurrency)
     Array.from(byId('metrics').children).forEach((item, index) => { item.ariaPressed = metrics[index] === selectedMetric })
   }
 
-  for (const select of document.querySelectorAll('.filters select')) select.onchange = () => update(true)
+  for (const select of document.querySelectorAll('.filters select')) select.onchange = () => update()
   byId('close').onclick = () => byId('details').close()
   byId('details').onclick = event => {
     if (event.target === byId('details')) byId('details').close()
   }
-  update(true)
+  update()
   byId('status').hidden = true
   byId('dashboard').hidden = false
 }
@@ -416,7 +375,7 @@ async function start() {
   ])
   if (!response.ok) throw new Error('Database request failed (' + response.status + ')')
   const database = new sqlite.Database(new Uint8Array(await response.arrayBuffer()))
-  const runs = readRuns(database)
+  const runs = comparableRuns(readRuns(database))
   database.close()
   if (!runs.length) throw new Error('The benchmark table is empty')
   dashboard(runs)

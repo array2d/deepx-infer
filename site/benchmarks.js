@@ -11,41 +11,28 @@ export const metrics = [
   { name: 'Request latency', short: 'Latency', key: 'median_request_latency_milliseconds', unit: 'ms', label: 'Median end-to-end request latency' }
 ]
 
-const batchDecode = { name: 'Batch decode', short: 'Decode', key: 'decode_tokens_per_second', unit: 'tok/s', label: 'Batch decode throughput excluding the first token' }
-const prefill = { name: 'Prefill', short: 'Prefill', key: 'prefill_tokens_per_second', unit: 'tok/s', label: 'Prefill throughput across segments' }
-
-export function metricsFor(run) {
-  switch (run.measurement_scope) {
-    case 'failed_semantic_probe': return []
-    case 'decode_only': return [batchDecode]
-    case 'mixed_schedule': return [metrics[0], metrics[2], metrics[3]]
-    case 'calibrated_batch':
-    case 'fixed_batch': return [metrics[0], batchDecode, metrics[2]]
-    case 'segmented_context': return [prefill, metrics[1], metrics[2]]
-    case 'single_node_continuous':
-    case 'single_node_serial':
-    case 'disaggregated_prefill_decode':
-    case 'disaggregated_pipeline':
-    case 'dual_replicas':
-    case 'coding_turn':
-    case 'streaming_end_to_end': return metrics
-    default: throw new Error('Unknown measurement scope')
+export function comparableRuns(runs) {
+  const complete = runs.filter(run =>
+    run.benchmark_category === 'comparison' && run.measurement_scope === 'streaming_end_to_end' &&
+    run.workload_sha256 && run.requests > 0 && run.requests === run.successful_requests &&
+    run.total_input_tokens === run.requests * run.input_tokens_per_request &&
+    run.total_output_tokens === run.requests * run.output_tokens_per_request &&
+    metrics.every(metric => Number.isFinite(run[metric.key])))
+  const engines = new Map()
+  for (const run of complete) {
+    const key = workloadKey(run)
+    if (!engines.has(key)) engines.set(key, new Set())
+    engines.get(key).add(run.engine)
   }
+  return complete.filter(run => engines.get(workloadKey(run)).size >= 2)
 }
 
 export const measurementTime = run => run.started_at_utc ?? run.result_at_utc
 
 export function seriesName(run) {
-  switch (run.measurement_scope) {
-    case 'single_node_continuous':
-    case 'single_node_serial': {
-      const [, pod] = run.benchmark_settings.match(/\bstage \d+ ([AB]),/)
-      return run.engine + ' · Pod ' + pod
-    }
-    case 'dual_replicas': return run.engine + ' · Dual replicas'
-    case 'disaggregated_pipeline': return run.engine + ' · Prefill/decode pipeline'
-    default: return run.engine === 'SGLang' ? run.engine + ' · ' + run.attention_backend : run.engine
-  }
+  if (run.engine === 'SGLang') return run.engine + ' · ' + run.attention_backend
+  if (run.engine === 'vLLM' && run.cuda_graph_enabled === 0) return 'vLLM · Eager'
+  return run.engine
 }
 
 export function compareRuns(runs, metric) {
@@ -74,23 +61,16 @@ export function ranking(series, concurrency, metric) {
     .filter(Boolean).sort((left, right) => direction * (left[metric.key] - right[metric.key]))
 }
 
-export function measurementGroup(run) {
-  return ['dual_replicas', 'disaggregated_pipeline'].includes(run.measurement_scope) ? 'dual_node' : run.measurement_scope
-}
-
 export function workloadKey(run) {
-  return [workloadFamily(run), run.workload_sha256].join('\u241f')
+  return [workloadFamily(run), run.concurrency, run.requests, run.workload_sha256].join('\u241f')
 }
 
 export function workloadFamily(run) {
-  if (run.benchmark_category === 'comparison') {
-    return [run.benchmark_category, run.optimization_mode, run.model, run.model_revision, run.model_sha256,
-      run.tokenizer_sha256, run.weight_format, run.task_type, run.input_tokens_per_request, run.output_tokens_per_request,
-      run.temperature, run.prefix_reuse_enabled, run.benchmark_tool, run.measurement_method, run.measurement_scope].join('\u241f')
-  }
-  return [run.benchmark_category, run.optimization_mode, run.task_type, measurementGroup(run), run.model_revision, run.input_tokens_per_request, run.output_tokens_per_request, run.weight_format, run.model_sha256,
-    run.tokenizer_sha256, run.context_limit_tokens, run.temperature, run.prefix_reuse_enabled,
-    run.speculative_tokens, run.benchmark_tool, run.workload, run.measurement_method].join('\u241f')
+  return [run.model, run.model_revision, run.model_sha256, run.tokenizer_sha256, run.weight_format,
+    run.graphics_processor, run.graphics_processor_count, run.device_memory_mebibytes,
+    run.task_type, run.input_tokens_per_request, run.output_tokens_per_request, run.temperature,
+    run.prefix_reuse_enabled, run.benchmark_tool, run.measurement_method, run.measurement_scope,
+    run.benchmark_category, run.optimization_mode].join('\u241f')
 }
 
 export function matchingRuns(runs, selected) {

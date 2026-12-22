@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import initialize from 'sql.js'
-import { readRuns, metricsFor, measurementTime, compareRuns, ranking, workloadFamily, workloadKey, matchingRuns, requestTimings, seriesName } from './benchmarks.js'
+import { readRuns, metrics, comparableRuns, measurementTime, compareRuns, ranking, workloadFamily, workloadKey, matchingRuns, requestTimings, seriesName } from './benchmarks.js'
 
 test('the published SQLite snapshot opens and exposes the benchmark columns', async () => {
   const sqlite = await initialize()
@@ -12,6 +12,7 @@ test('the published SQLite snapshot opens and exposes the benchmark columns', as
   assert.ok(columns.includes('task_type'))
   const runs = readRuns(database)
   assert.ok(runs.length)
+  assert.equal(comparableRuns(runs).length, runs.length)
   for (const run of runs) {
     assert.ok(run.task_type.trim() && run.workload.trim())
     assert.ok(seriesName(run))
@@ -20,12 +21,11 @@ test('the published SQLite snapshot opens and exposes the benchmark columns', as
     if (run.benchmark_category === 'comparison') assert.match(run.workload_sha256, /^[a-f0-9]{64}$/)
     if (run.request_timings_microseconds) assert.equal(requestTimings(run).length, run.requests)
     assert.ok(Number.isFinite(Date.parse(measurementTime(run))))
-    for (const { key } of metricsFor(run)) assert.ok(Number.isFinite(run[key]), key)
+    for (const { key } of metrics) assert.ok(Number.isFinite(run[key]), key)
   }
   database.close()
 })
 
-const metrics = metricsFor({ measurement_scope: 'streaming_end_to_end' })
 const baseline = {
   engine: 'deepx-infer', started_at_utc: '2026-01-01', requests: 4, successful_requests: 4,
   output_tokens_per_second: 30, median_request_latency_milliseconds: 200, concurrency: 4
@@ -45,28 +45,23 @@ test('ranking uses the latest complete measurement and separates backends and co
   assert.equal(ranking(compareRuns(runs, metrics[3]), 4, metrics[3]).at(-1), runs[3])
 })
 
-test('different workloads, weights and prefix reuse settings stay separate', () => {
-  for (const key of ['task_type', 'input_tokens_per_request', 'output_tokens_per_request', 'measurement_scope', 'model_revision', 'model_sha256', 'prefix_reuse_enabled', 'workload', 'speculative_tokens']) {
-    assert.notEqual(workloadKey(baseline), workloadKey({ ...baseline, [key]: 1 }))
+test('only complete results from distinct engines under identical conditions qualify', () => {
+  const run = {
+    ...baseline, benchmark_category: 'comparison', measurement_scope: 'streaming_end_to_end',
+    median_request_decode_tokens_per_second: 21, median_time_to_first_token_milliseconds: 65,
+    input_tokens_per_request: 128, output_tokens_per_request: 64, total_input_tokens: 512, total_output_tokens: 256,
+    workload_sha256: 'a'.repeat(64)
   }
-})
-
-test('a failed readiness check has no performance metrics or ranking', () => {
-  const failure = { ...baseline, measurement_scope: 'failed_semantic_probe', successful_requests: 0 }
-  assert.deepEqual(metricsFor(failure), [])
-  assert.equal(compareRuns([failure], metrics[0]).size, 0)
-  assert.throws(() => metricsFor({ measurement_scope: 'unknown' }), /Unknown measurement scope/)
-})
-
-test('the two deployment modes share one comparison without merging their trials or pods', () => {
-  const replicas = { ...baseline, measurement_scope: 'dual_replicas' }
-  const pipeline = { ...baseline, measurement_scope: 'disaggregated_pipeline', output_tokens_per_second: 20 }
-  assert.equal(workloadKey(replicas), workloadKey(pipeline))
-  assert.deepEqual(ranking(compareRuns([pipeline, replicas], metrics[0]), 4, metrics[0]), [replicas, pipeline])
-  for (const measurement_scope of ['single_node_continuous', 'single_node_serial']) {
-    const pods = ['A', 'B'].map(pod => ({ ...baseline, measurement_scope, benchmark_settings: 't100 stage 4 ' + pod + ', run' }))
-    assert.equal(compareRuns(pods, metrics[0]).size, 2)
-  }
+  const other = { ...run, engine: 'vLLM' }
+  const variants = [run, { ...run, attention_backend: 'other' }, { ...run, trial: 2 }]
+  assert.deepEqual(comparableRuns(variants), [])
+  assert.deepEqual(comparableRuns([run, other]), [run, other])
+  for (const changes of [
+    { successful_requests: 3 }, { total_output_tokens: 255 }, { median_request_latency_milliseconds: null },
+    { workload_sha256: 'b'.repeat(64) }, { concurrency: 1 }, { model_sha256: 'different' },
+    { optimization_mode: 'optimized' }, { graphics_processor_count: 2 }, { measurement_method: 'other' },
+    { benchmark_category: 'regression' }
+  ]) assert.deepEqual(comparableRuns([run, { ...other, ...changes }]), [])
 })
 
 test('comparison requires identical ordered inputs at each concurrency and separates modes', () => {
@@ -90,11 +85,11 @@ test('request timelines distinguish queueing, last content and completion', () =
   assert.deepEqual(read('task,start,first_content,last_content,end\n1,35,40,55,60'), [{ task: 1, start: 35, first: 40, last: 55, end: 60 }])
 })
 
-test('batch decode uses the median trial from the latest report', () => {
-  const [decode] = metricsFor({ measurement_scope: 'decode_only' })
+test('throughput uses the median trial from the latest report', () => {
+  const [throughput] = metrics
   const trials = [70, 40, 60, 80].map((rate, index) => ({
     ...baseline, started_at_utc: null, result_at_utc: index ? '2026-02-01' : '2026-01-01',
-    benchmark_report_sha256: index ? 'new' : 'old', trial: index || 1, decode_tokens_per_second: rate
+    benchmark_report_sha256: index ? 'new' : 'old', trial: index || 1, output_tokens_per_second: rate
   }))
-  assert.deepEqual(ranking(compareRuns(trials, decode), 4, decode), [trials[2]])
+  assert.deepEqual(ranking(compareRuns(trials, throughput), 4, throughput), [trials[2]])
 })
