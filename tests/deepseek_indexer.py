@@ -169,7 +169,7 @@ def selection(library):
 def segments(library):
     select = kernel(library, "select_index_history", 6, 5)
     lengths = [1026, 1039, 4095, 4097, 4104, 4105, 8192, 8193, 8194, 8209, 8210, 16383, 16384,
-               16385, 16393, 32767, 32768,
+               *range(16385, 16394), 32767, 32768,
                32769, 65537, 131072, 131073, 262145, 524305, 655359, 655360, 655361, 1_000_000,
                1048561, layout.context_tokens - 1, layout.context_tokens]
     total = lengths[-1]

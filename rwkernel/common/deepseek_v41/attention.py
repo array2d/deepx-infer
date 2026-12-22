@@ -138,6 +138,44 @@ def preceding_count(value, thread, buckets):
     return total[0] - value
 
 
+@language.macro
+def select_restricted_rows(scores, candidates, selected, sample, thread, count, state, buckets):
+    stronger = language.alloc_shared((selection_threads,), "uint32")
+    equal = language.alloc_shared((selection_threads,), "uint32")
+    for part in language.unroll(32, annotations={"pragma_unroll_factor": 4}):
+        slot = part * selection_threads + thread
+        value = language.alloc_local((1,), "int32")
+        value[0] = -1
+        if slot < count:
+            value[0] = score_order(scores[sample, slot])
+        greater = language.Cast("uint32", language.ballot_sync(value[0] > state[0]))
+        tied = language.Cast("uint32", language.ballot_sync(value[0] == state[0]))
+        if thread % 32 == 0:
+            stronger[slot // 32] = greater
+            equal[slot // 32] = tied
+    language.sync_threads()
+    active = language.alloc_local((1,), "uint32")
+    matches = language.alloc_local((1,), "uint32")
+    active[0] = stronger[thread]
+    matches[0] = equal[thread]
+    higher = language.call_extern("int32", "__popc", active[0])
+    same = language.call_extern("int32", "__popc", matches[0])
+    prefix = preceding_count((higher << 18) + same, thread, buckets)
+    ties = prefix & ((1 << 18) - 1)
+    rank = language.alloc_local((1,), "int32")
+    rank[0] = (prefix >> 18) + language.min(ties, state[1])
+    allowance = language.alloc_local((1,), "int32")
+    allowance[0] = language.max(0, language.min(same, state[1] - ties))
+    for item in language.serial(allowance[0]):
+        active[0] |= matches[0] & (language.uint32(0) - matches[0])
+        matches[0] &= matches[0] - language.uint32(1)
+    while active[0] != 0:
+        position = thread * 32 + language.call_extern("int32", "__ffs", active[0]) - 1
+        selected[sample, rank[0]] = candidates[sample, position // 8] * 8 + position % 8
+        rank[0] += 1
+        active[0] &= active[0] - language.uint32(1)
+
+
 @language.prim_func
 def select_index_rows(
     records: language.Tensor((batch, 2), "uint64"),
@@ -185,29 +223,32 @@ def select_index_rows(
                     state[0] += (255 - thread) << ((1 - pass_number) * 8)
                     state[1] = required[0] - skipped
                 language.sync_threads()
-            start = language.truncdiv(count * thread, selection_threads)
-            end = language.truncdiv(count * (thread + 1), selection_threads)
-            totals = language.alloc_local((1,), "int32")
-            totals[0] = 0
-            for slot in language.unroll(start, end, annotations={"pragma_unroll_factor": 4}):
-                order = score_order(scores[sample, slot])
-                totals[0] += language.Select(order > state[0], 1 << 18, language.Cast("int32", order == state[0]))
-            prefix = preceding_count(totals[0], thread, buckets)
-            ties = prefix & ((1 << 18) - 1)
-            rank = language.alloc_local((1,), "int32")
-            allowance = language.alloc_local((1,), "int32")
-            rank[0] = (prefix >> 18) + language.min(ties, state[1])
-            allowance[0] = state[1] - ties
-            for slot in language.unroll(start, end, annotations={"pragma_unroll_factor": 4}):
-                order = score_order(scores[sample, slot])
-                if order > state[0] or (order == state[0] and allowance[0] > 0):
-                    if peaks != 0:
-                        candidates[sample, rank[0]] = slot
-                    else:
-                        selected[sample, rank[0]] = language.if_then_else(
-                            restricted, candidates[sample, slot // 8] * 8 + slot % 8, slot)
-                    rank[0] += 1
-                    allowance[0] -= language.Cast("int32", order == state[0])
+            if source == 3 and peaks == 0 and restricted:
+                select_restricted_rows(scores, candidates, selected, sample, thread, count, state, buckets)
+            else:
+                start = language.truncdiv(count * thread, selection_threads)
+                end = language.truncdiv(count * (thread + 1), selection_threads)
+                totals = language.alloc_local((1,), "int32")
+                totals[0] = 0
+                for slot in language.unroll(start, end, annotations={"pragma_unroll_factor": 4}):
+                    order = score_order(scores[sample, slot])
+                    totals[0] += language.Select(order > state[0], 1 << 18, language.Cast("int32", order == state[0]))
+                prefix = preceding_count(totals[0], thread, buckets)
+                ties = prefix & ((1 << 18) - 1)
+                rank = language.alloc_local((1,), "int32")
+                allowance = language.alloc_local((1,), "int32")
+                rank[0] = (prefix >> 18) + language.min(ties, state[1])
+                allowance[0] = state[1] - ties
+                for slot in language.unroll(start, end, annotations={"pragma_unroll_factor": 4}):
+                    order = score_order(scores[sample, slot])
+                    if order > state[0] or (order == state[0] and allowance[0] > 0):
+                        if peaks != 0:
+                            candidates[sample, rank[0]] = slot
+                        else:
+                            selected[sample, rank[0]] = language.if_then_else(
+                                restricted, candidates[sample, slot // 8] * 8 + slot % 8, slot)
+                        rank[0] += 1
+                        allowance[0] -= language.Cast("int32", order == state[0])
 
 
 @language.macro
@@ -875,4 +916,4 @@ extern "C" int append_attention_gather(KernelChain* chain, const float* source, 
                          &batch, &partitions, &rank, &vectors};
     return chain->append(reinterpret_cast<const void*>(gather_projection_kernel), dim3(width / 512, batch), 128, arguments);
 }
-""" % (segment_rows, score_rows, score_rows, segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2, score_rows, segment_rows // 8, 2 * index_stripes, index_stripes, history_launches)
+""" % (segment_rows, score_rows, score_rows, segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2 + 2 * selection_threads, score_rows, segment_rows // 8, 2 * index_stripes, index_stripes, history_launches)
