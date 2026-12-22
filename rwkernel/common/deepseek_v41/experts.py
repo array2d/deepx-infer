@@ -585,11 +585,15 @@ struct KernelChain {
 
 static thread_local KernelChain recording{};
 static thread_local int ordered_reduction;
+static thread_local bool index_matrix, history_matrix;
 extern "C" void set_reduction_order(int ordered) { ordered_reduction = ordered; }
 static unsigned reduction_storage(unsigned width = 5120) { return (ordered_reduction ? width : 4) * sizeof(float); }
 extern "C" void record_kernels(cudaGraph_t graph, cudaGraphNode_t previous) {
     recording = {graph, previous};
-    if (!graph) ordered_reduction = 0;
+    if (!graph) {
+        ordered_reduction = 0;
+        index_matrix = history_matrix = false;
+    }
 }
 extern "C" cudaGraphNode_t last_kernel() { return recording.previous; }
 template<typename Kernel, typename... Values>

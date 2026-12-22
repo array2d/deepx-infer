@@ -39,7 +39,12 @@ fn main() -> Result<()> {
                 plan[deepseek::HISTORY_HEADS_PLAN] =
                     serde_json::json!(store.read(deepseek::HISTORY_HEADS_PLAN)?);
             }
-            for key in [deepseek::SHARED_HISTORY_PLAN, deepseek::REPLAY_ROWS] {
+            for key in [
+                deepseek::SHARED_HISTORY_PLAN,
+                deepseek::REPLAY_ROWS,
+                deepseek::INDEX_MATRIX_PLAN,
+                deepseek::HISTORY_MATRIX_PLAN,
+            ] {
                 if store.contains(key)? {
                     plan[key] = store.scalar::<u32>(key)?.into();
                 }
@@ -101,6 +106,8 @@ fn main() -> Result<()> {
                 key.as_str(),
                 float8::MINIMUM
                     | deepseek::BOUNDED_REPLAY
+                    | deepseek::INDEX_MATRIX_MINIMUM
+                    | deepseek::HISTORY_MATRIX_MINIMUM
                     | deepseek::HISTORY_HEADS
                     | deepseek::PARALLEL_VOCABULARY
                     | deepseek::experts::RELOCATE

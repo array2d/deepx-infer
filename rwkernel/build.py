@@ -60,6 +60,8 @@ for dtype in formats:
         for rows in variants:
             functions.append(decoder.attention(width, dtype, rows_per_warp=rows))
 if capability >= 80:
+    matrices = resolve(architecture, deepseek, "deepseek_v41/attention_matrix")
+    functions.extend([matrices.score_index_matrix, matrices.project_history_matrix])
     functions.extend(experts.expert_matrix(down) for down in (False, True))
     functions.extend(float8.tensor_core_projection(tile) for tile in (8, 16, 32, 64, 128))
 sources = [sampling.sampling_headers, f"#define RWKERNEL_BFLOAT16 {int(capability >= 80)}"]

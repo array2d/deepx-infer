@@ -855,6 +855,30 @@ extern "C" int prepare_index_queries(float* queries, float* weights, const float
 extern "C" int index_score_stride(int extent) {
     return extent <= %d ? (extent + 7) / 8 * 8 : %d;
 }
+static constexpr unsigned history_matrix_bytes = (8 + 64) * 512 * 2 + 8 * 64 * 6 + 8 * sizeof(float);
+extern "C" int prepare_history_matrix() {
+#if RWKERNEL_BFLOAT16
+    return cudaFuncSetAttribute(project_history_matrix_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, history_matrix_bytes);
+#else
+    return cudaErrorNotSupported;
+#endif
+}
+extern "C" int set_attention_matrices(int index, int history) {
+    if (!RWKERNEL_BFLOAT16 && (index || history)) return cudaErrorNotSupported;
+    index_matrix = index;
+    history_matrix = history;
+    return cudaSuccess;
+}
+static int score_index(KernelChain* chain, int* candidates, const float* queries, const uint64_t* records, float* scores,
+                       const float* weights, int batch, int first, int groups, int peaks, int ratio, int stride, int source, int stripes) {
+    void* arguments[] = {&candidates, &queries, &records, &scores, &weights, &batch, &first, &groups, &peaks, &ratio, &stride, &source, &stripes};
+#if RWKERNEL_BFLOAT16
+    if (index_matrix)
+        return chain->append(reinterpret_cast<const void*>(score_index_matrix_kernel), dim3(stripes, batch), 128, arguments,
+                             32 * sizeof(float) + (32 + 64) * 128 * 2 + 32 * 64 * sizeof(float));
+#endif
+    return chain->append(reinterpret_cast<const void*>(score_index_history_kernel), dim3(stripes, batch), 128, arguments, 32 * (128 + 1) * sizeof(float));
+}
 extern "C" int append_index_segment(KernelChain* chain, const uint64_t* records, const float* queries, const float* weights,
                                     float* scores, int* candidates, int batch, int ratio, int source, int number) {
     int stride = %d;
@@ -862,8 +886,7 @@ extern "C" int append_index_segment(KernelChain* chain, const uint64_t* records,
     int groups = first + %d;
     int peaks = 1;
     int stripes = (%d + batch - 1) / batch;
-    void* arguments[] = {&candidates, &queries, &records, &scores, &weights, &batch, &first, &groups, &peaks, &ratio, &stride, &source, &stripes};
-    return chain->append(reinterpret_cast<const void*>(score_index_history_kernel), dim3(stripes, batch), 128, arguments, 32 * (128 + 1) * sizeof(float));
+    return score_index(chain, candidates, queries, records, scores, weights, batch, first, groups, peaks, ratio, stride, source, stripes);
 }
 static int select_groups(int stride, const uint64_t* records, float* scores, int* candidates, int* selected, int batch, int ratio, int source, int peaks) {
     return submit(select_index_rows_kernel, batch, %d, %d * sizeof(int), candidates, records, scores, selected, batch, peaks, ratio, stride, source);
@@ -879,7 +902,7 @@ extern "C" int select_index_history(const uint64_t* records, const float* querie
         int groups = peaks ? blocks : std::min(blocks, limit);
         int stripe_limit = groups <= %d && batch > 32 ? (%d + batch - 1) / batch : %d;
         int stripes = std::min((groups + 7) / 8, stripe_limit);
-        int status = submit(score_index_history_kernel, dim3(stripes, batch), 128, 32 * (128 + 1) * sizeof(float), candidates, queries, records, scores, weights, batch, 0, groups, peaks, ratio, stride, source, stripes);
+        int status = score_index(&recording, candidates, queries, records, scores, weights, batch, 0, groups, peaks, ratio, stride, source, stripes);
         if (status) return status;
         status = select_groups(stride, records, scores, candidates, selected, batch, ratio, source, peaks);
         if (status) return status;
@@ -918,6 +941,10 @@ extern "C" int append_history_attention(KernelChain* chain, const float* query, 
                                            const float* sink, const float* rotations, const uint64_t* positions,
                                            float* result, int batch, int heads, int sources, int heads_per_block) {
     void* arguments[] = {&history, &positions, &query, &result, &rotations, &sink, &batch, &heads, &sources};
+#if RWKERNEL_BFLOAT16
+    if (history_matrix)
+        return chain->append(reinterpret_cast<const void*>(project_history_matrix_kernel), dim3(heads / 8, batch), 128, arguments, history_matrix_bytes);
+#endif
     switch (heads_per_block) {
 %s
         default: return cudaErrorInvalidValue;

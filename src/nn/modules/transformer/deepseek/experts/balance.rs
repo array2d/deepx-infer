@@ -44,7 +44,14 @@ fn read(store: &mut Store, path: &str) -> Result<usize> {
 
 pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
     let mut settings = serde_json::Map::new();
-    for key in [REPLICAS, INTERVAL, SHARED_MINIMUM, ROUTED_MINIMUM] {
+    for key in [
+        REPLICAS,
+        INTERVAL,
+        SHARED_MINIMUM,
+        ROUTED_MINIMUM,
+        super::super::INDEX_MATRIX_MINIMUM,
+        super::super::HISTORY_MATRIX_MINIMUM,
+    ] {
         if store.contains(key)? {
             settings.insert(key.into(), read(store, key)?.into());
         }

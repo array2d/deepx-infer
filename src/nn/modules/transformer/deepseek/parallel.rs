@@ -258,7 +258,7 @@ pub(super) struct ParallelAttention {
 impl ParallelAttention {
     pub fn load(store: &mut Store, devices: Vec<i32>, layers: usize) -> Result<Self> {
         let count = devices.len();
-        let history = super::history_plan(store)?;
+        let history = super::history_plan(store, &devices)?;
         let _guard = store.lock("device-weights")?;
         let mut workers = Vec::new();
         for (rank, &device) in devices.iter().enumerate() {

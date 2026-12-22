@@ -69,7 +69,7 @@ pub(super) fn vector(store: &mut Store, path: &str, length: usize) -> Result<Vec
     Ok(decode(data))
 }
 
-use crate::rwkernel::set_reduction_order;
+use crate::rwkernel::{set_attention_matrices, set_reduction_order};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum ForwardStage {
@@ -481,6 +481,8 @@ impl TransformerDecoder for Decoder {
                 };
                 if !matches!(stage, ForwardStage::Output { .. }) {
                     measure!("layer_definition");
+                    let (index, history) = self.attention.parallel.history.matrices(batch);
+                    check(unsafe { set_attention_matrices(index.into(), history.into()) })?;
                     self.experts.decoding = scored == batch;
                     self.record_layers(
                         recording,

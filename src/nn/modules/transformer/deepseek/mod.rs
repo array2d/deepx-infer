@@ -39,6 +39,14 @@ pub const REPLAY_ROWS: &str = "/execution/graphs/attention/history/replay_rows";
 const SOURCE_LAYERS: usize = SOURCES[SOURCES.len() - 1] + 1;
 const DECODER_LAYERS: usize = experts::LAYERS - SOURCE_LAYERS;
 const REPLAY_TAIL: usize = DECODER_LAYERS * (index::PAGE_ROWS - 1) + index::PAGE_ROWS + 1;
+pub const INDEX_MATRIX_MINIMUM: &str =
+    "/inference/device/attention/indexer/float16/e8m7/tensor_core/minimum_batch";
+pub const HISTORY_MATRIX_MINIMUM: &str =
+    "/inference/device/attention/history/float16/e8m7/tensor_core/minimum_batch";
+pub const INDEX_MATRIX_PLAN: &str =
+    "/execution/graphs/attention/indexer/float16/e8m7/tensor_core/minimum_batch";
+pub const HISTORY_MATRIX_PLAN: &str =
+    "/execution/graphs/attention/history/float16/e8m7/tensor_core/minimum_batch";
 pub const HISTORY_HEADS: &str = "/inference/device/attention/history/heads_per_block_by_batch";
 pub const HISTORY_HEADS_PLAN: &str = "/execution/graphs/attention/history/heads_per_block_by_batch";
 pub const SHARED_HISTORY_PLAN: &str = "/execution/graphs/attention/history/shared/minimum_batch";
@@ -103,6 +111,8 @@ fn graph_setting<Setting, Plan>(
 struct HistoryPlan {
     heads: [u8; 8],
     bounded_replay: bool,
+    index_matrix: usize,
+    history_matrix: usize,
     minimum: usize,
 }
 
@@ -127,7 +137,17 @@ impl HistoryPlan {
         }
     }
 
+    fn matrices(&self, batch: usize) -> (bool, bool) {
+        (
+            self.index_matrix > 0 && batch >= self.index_matrix,
+            self.history_matrix > 0 && batch >= self.history_matrix,
+        )
+    }
+
     fn group(&self, batch: usize) -> usize {
+        if self.matrices(batch).1 {
+            return 8;
+        }
         match self.heads.get(batch - 1) {
             Some(&heads) => heads as usize,
             None if batch >= self.minimum => 8,
@@ -144,7 +164,7 @@ fn history_heads(values: &[u8]) -> Result<[u8; 8]> {
     Ok(values.try_into()?)
 }
 
-fn history_plan(store: &mut Store) -> Result<HistoryPlan> {
+fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
     graph_setting(store, shared_history_minimum, |plan, minimum| {
         let minimum = minimum.get();
         let heads = if plan.contains(HISTORY_HEADS)? {
@@ -156,6 +176,20 @@ fn history_plan(store: &mut Store) -> Result<HistoryPlan> {
         } else {
             std::array::from_fn(|i| if i + 1 >= minimum as usize { 8 } else { 1 })
         };
+        let mut threshold = |key| -> Result<u32> {
+            Ok(if plan.contains(key)? {
+                plan.scalar::<u32>(key)?
+            } else {
+                0
+            })
+        };
+        let index_matrix = threshold(INDEX_MATRIX_MINIMUM)?;
+        let history_matrix = threshold(HISTORY_MATRIX_MINIMUM)?;
+        if index_matrix > 0 || history_matrix > 0 {
+            crate::rwkernel::prepare_attention_matrices(devices, history_matrix > 0)?;
+        }
+        plan.put(INDEX_MATRIX_PLAN, index_matrix)?;
+        plan.put(HISTORY_MATRIX_PLAN, history_matrix)?;
         plan.put(SHARED_HISTORY_PLAN, minimum)?;
         plan.put_slice(HISTORY_HEADS_PLAN, &heads)?;
         let bounded_replay =
@@ -170,6 +204,8 @@ fn history_plan(store: &mut Store) -> Result<HistoryPlan> {
         )?;
         Ok(HistoryPlan {
             bounded_replay,
+            index_matrix: index_matrix as usize,
+            history_matrix: history_matrix as usize,
             heads,
             minimum: minimum as usize,
         })
@@ -200,6 +236,7 @@ pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
                 .collect::<Result<Vec<u8>, _>>()?;
             store.put_slice(path, &history_heads(&groups)?)
         }
+        INDEX_MATRIX_MINIMUM | HISTORY_MATRIX_MINIMUM => store.put(path, value.parse::<u32>()?),
         SHARED_HISTORY_MINIMUM => store.put(path, value.parse::<std::num::NonZeroU32>()?.get()),
         REDUCTION_ORDER => store.put_text(path, ReductionOrder::parse(value)?.name()),
         PLACEMENT => store.put_slice(path, &experts::placement(value.as_bytes())?),
@@ -318,6 +355,8 @@ fn replay_covers_every_decoder_dependency() {
         heads: [8; 8],
         minimum: 4,
         bounded_replay: true,
+        index_matrix: 0,
+        history_matrix: 0,
     };
     for prompt in [
         REPLAY_TAIL - 1,
@@ -371,7 +410,8 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     model.put(SHARED_HISTORY_PLAN, 4u32)?;
     model.put_text("/execution/devices", "resident")?;
     float8::bind(&mut model, &[0])?;
-    let default = history_plan(&mut model)?;
+    let default = history_plan(&mut model, &[0])?;
+    assert_eq!(default.matrices(1024), (false, false));
     assert_eq!(default.group(8), 1);
     assert_eq!(default.group(9), 8);
     let mut plan = model.private_plan()?.unwrap();
@@ -380,7 +420,7 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     assert_eq!(plan.scalar::<u32>(REPLAY_ROWS)?, 0);
     configure(&mut plan, BOUNDED_REPLAY, "true")?;
     configure(&mut plan, HISTORY_HEADS, "2,4,4,4,8,8,8,8")?;
-    let selected = history_plan(&mut model)?;
+    let selected = history_plan(&mut model, &[0])?;
     assert!(selected.bounded_replay);
     assert_eq!(plan.scalar::<u32>(REPLAY_ROWS)? as usize, REPLAY_TAIL);
     assert!(!model.contains(BOUNDED_REPLAY)?);
@@ -396,5 +436,21 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     assert_eq!(model.scalar::<u32>(SHARED_HISTORY_PLAN)?, 4);
     assert_eq!(model.read("/execution/devices")?, b"resident");
     assert!(!model.contains(float8::MINIMUM)?);
+    configure(&mut plan, INDEX_MATRIX_MINIMUM, "2")?;
+    configure(&mut plan, HISTORY_MATRIX_MINIMUM, "4")?;
+    let matrices = history_plan(&mut model, &[0]);
+    if crate::rwkernel::KernelPlan::bind("deepseek_v41", 0)?.supports_bfloat16() {
+        let matrices = matrices?;
+        assert_eq!(matrices.matrices(1), (false, false));
+        assert_eq!(matrices.matrices(2), (true, false));
+        assert_eq!(matrices.matrices(4), (true, true));
+        assert_eq!(matrices.group(4), 8);
+        assert_eq!(plan.scalar::<u32>(HISTORY_MATRIX_PLAN)?, 4);
+        assert_eq!(plan.scalar::<u32>(INDEX_MATRIX_PLAN)?, 2);
+    } else {
+        assert!(matrices.is_err());
+        assert_eq!(plan.scalar::<u32>(HISTORY_MATRIX_PLAN)?, 0);
+    }
+    assert!(!model.contains(INDEX_MATRIX_PLAN)?);
     Ok(())
 }

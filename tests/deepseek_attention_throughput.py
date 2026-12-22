@@ -20,6 +20,7 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
     groups = (control, candidate_heads or control)
     draft = workload == "draft"
     locality = workload == "locality"
+    matrix = workload == "matrix"
     batch = len(lengths)
     heads = 64 if draft else 8
     layers = 1 if draft else 8
@@ -47,7 +48,7 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
     if locality:
         replicas = [cache_rows(device) for device in devices]
         local_addresses = torch.empty((len(devices), *history.shape), device="cuda", dtype=torch.int64)
-    if workload == "prefill" or locality:
+    if workload == "prefill" or locality or matrix:
         offsets[:, :128] = torch.arange(batch, device="cuda")[:, None] + torch.arange(128, device="cuda")
 
     def set_history(indices):
@@ -93,6 +94,8 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
             with recording(library, graph):
                 attend(queries[0], history, sinks, rotations, positions, results[0][index], batch, projected)
             return
+        if matrix:
+            assert library.set_attention_matrices(0, index) == 0
         append = library.append_history_attention
         append.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4
         for device in devices:
@@ -107,6 +110,8 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
                     assert append(chain, query, addresses, sink, rotations.data_ptr(), positions.data_ptr(),
                                   result, batch, heads, batch, groups[index]) == 0
 
+    minimum_cosine = 1.0
+    maximum_relative_error = 0.0
     with paired_replay(build, prepare) as (graphs, (baseline, candidate)):
         for changed in (False, True):
             if changed:
@@ -130,10 +135,22 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
                 replay()
                 torch.cuda.synchronize()
             for device, output in enumerate(results):
-                assert torch.isfinite(output).all() and torch.equal(*output.view(torch.int32)), (workload, batch, grouped, device)
+                assert torch.isfinite(output).all()
+                if matrix:
+                    for reference, actual in zip(*output):
+                        difference = (reference - actual).norm() / reference.norm()
+                        cosine = torch.nn.functional.cosine_similarity(reference.flatten(1), actual.flatten(1))
+                        minimum_cosine = min(minimum_cosine, cosine.min().item())
+                        maximum_relative_error = max(maximum_relative_error, difference.item())
+                else:
+                    assert torch.equal(*output.view(torch.int32)), (workload, batch, grouped, device)
                 assert torch.equal(queries[device].view(torch.int32), original[device].view(torch.int32))
                 if changed:
                     assert not torch.equal(output[0], previous[device])
+    if matrix:
+        assert libraries[1].set_attention_matrices(0, 0) == 0
+        print(f"minimum_cosine={minimum_cosine:.8f} maximum_relative_error={maximum_relative_error:.8f}", flush=True)
+        assert minimum_cosine >= 0.9999 and maximum_relative_error <= 0.01
     print(f"workload={workload} devices={len(devices)} batch={batch} rows={max(lengths)} grouped={grouped} "
           f"sources={projected} heads={heads} layers={layers} heads_per_block={groups[1]} baseline_ms={baseline:.6f} candidate_ms={candidate:.6f} "
           f"speedup={baseline / candidate:.4f}", flush=True)
@@ -407,6 +424,7 @@ if __name__ == "__main__":
     modes.add_argument("--destinations", action="store_true")
     modes.add_argument("--projections", action="store_true")
     modes.add_argument("--placement", action="store_true")
+    modes.add_argument("--matrix", action="store_true")
     modes.add_argument("--history-locality", action="store_true")
     modes.add_argument("--draft", action="store_true")
     arguments = parser.parse_args()
@@ -449,6 +467,16 @@ if __name__ == "__main__":
         raise SystemExit
     angles = torch.randn(layout.rotation_rows, 32, device="cuda")
     rotations = torch.stack((angles.sin(), angles.cos()), -1)
+    if arguments.matrix:
+        assert arguments.baseline.samefile(kernel_library())
+        for device in devices:
+            with torch.cuda.device(device):
+                assert libraries[1].prepare_history_matrix() == 0
+        compare(libraries, devices, rotations, [1, 2, 31, 32, 33, 63, 64, 65, 127, 129, 511, 639, 640], 1, "matrix")
+        for count in (1, 32, 128, 256, 512, 1024):
+            for length in (128, 640):
+                compare(libraries, devices, rotations, [length] * count, int(count >= 4), "matrix", candidate_heads=8)
+        raise SystemExit
     if arguments.head_plan:
         assert arguments.baseline.samefile(kernel_library())
         select_groups(libraries, devices, rotations, arguments.head_plan)

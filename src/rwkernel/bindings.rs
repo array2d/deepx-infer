@@ -556,6 +556,8 @@ bindings! {
         write_candidates: i32,
         extent: i32,
     ) -> i32;
+    fn prepare_history_matrix() -> i32;
+    fn set_attention_matrices(index: i32, history: i32) -> i32;
     fn set_reduction_order(ordered: i32);
     fn share_device_mapping(
         address: *const f32,

@@ -80,7 +80,21 @@ def scan_segments(library, graph, devices, previous, records, queries, weights, 
     return dependencies
 
 
-def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0):
+def compare_scores(reference, candidate, matrix):
+    if not matrix:
+        assert torch.equal(reference.view(torch.int32), candidate.view(torch.int32))
+        return
+    valid = reference.isfinite()
+    assert torch.equal(reference[~valid].view(torch.int32), candidate[~valid].view(torch.int32))
+    difference = (candidate[valid] - reference[valid])
+    changed = difference.count_nonzero().item()
+    if changed:
+        error = (difference.norm() / reference[valid].norm()).item()
+        print(f"changed_scores={changed} relative_error={error:.8f}", flush=True)
+        assert error <= 0.001
+
+
+def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0, matrix=False):
     batch = len(lengths)
     length = max(lengths)
     records = torch.tensor([[table.data_ptr(), size - 1] for size in lengths], dtype=torch.int64, pin_memory=True)
@@ -90,8 +104,8 @@ def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0
     reference = baseline_stride or libraries[0].index_score_stride(length)
     scores = [torch.zeros(batch, width, device="cuda") for width in (reference, stride)]
 
-    def compare_scores():
-        assert torch.equal(scores[0][:, :stride].view(torch.int32), scores[1].view(torch.int32))
+    def verify_scores():
+        compare_scores(scores[0][:, :stride], scores[1], matrix)
         assert not scores[0][:, stride:].count_nonzero()
 
     candidates = torch.full((2, 4, batch, 2048), -1, device="cuda", dtype=torch.int32)
@@ -102,11 +116,13 @@ def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0
             select = kernel(library, "select_index_history", 6, 5)
             arguments = (records, queries[layer], weights[layer], scores[index], candidates[index, source],
                          selected[index, layer], batch, 1 if source == 3 else 2, source, int(layer < 4), length)
+            if matrix:
+                assert library.set_attention_matrices(index, 0) == 0
             select(*arguments)
             if rescore:
                 arguments = (*arguments[:-2], 0, length)
             calls[index].append(arguments)
-        compare_scores()
+        verify_scores()
         for data in (candidates, selected[:, layer]):
             assert torch.equal(*data.view(torch.int32)), (length, batch, layer, data.shape, (data[0] != data[1]).sum().item())
 
@@ -125,6 +141,8 @@ def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0
         select = kernel(library, "select_index_history", 6, 5)
         choose = kernel(library, "select_index_groups", 4, 4)
         with recording(library, graph):
+            if matrix:
+                assert library.set_attention_matrices(index, 0) == 0
             for arguments in calls[index]:
                 ratio, source, write_candidates, extent = arguments[-4:]
                 if devices and write_candidates and extent // ratio > layout.segment_rows:
@@ -148,16 +166,21 @@ def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0
         selected.fill_(-1)
         for replay in graphs:
             replay()
-        compare_scores()
-        for data in (candidates, selected):
-            assert torch.equal(*data.view(torch.int32)), (length, batch, "new inputs")
+        verify_scores()
+        for name, data in (("candidates", candidates), ("selected", selected)):
+            if not torch.equal(*data.view(torch.int32)):
+                difference = data[0] != data[1]
+                changed = difference.any(dim=-1)
+                missing = sum((~torch.isin(actual, expected)).sum().item()
+                              for expected, actual in zip(data[0][changed], data[1][changed]))
+                raise AssertionError((length, batch, "new inputs", name, changed.sum().item(), missing))
         assert not torch.equal(selected[0], expected)
     prefix = f"segmented_layers devices={devices} " if devices else ""
     print(f"{prefix}context={length} minimum={min(lengths)} batch={batch} baseline_ms={before:.4f} candidate_ms={after:.4f} "
           f"speedup={before / after:.3f} selected_rows={selected[0].numel()}", flush=True)
 
 
-def compare_segments(libraries, devices):
+def compare_segments(libraries, devices, matrix=False):
     runtime = ctypes.CDLL("libcudart.so.12")
     for device in range(1, devices):
         for reader, owner in ((device, 0), (0, device)):
@@ -185,6 +208,8 @@ def compare_segments(libraries, devices):
         candidates = torch.full((batch, 2048), -1, device="cuda", dtype=torch.int32)
 
         def build(index, graph):
+            if matrix:
+                assert libraries[index].set_attention_matrices(index, 0) == 0
             scan_segments(libraries[index], graph, devices, None, records, queries, weights, scores[index],
                           candidates, batch, 1, 3, length)
 
@@ -196,7 +221,7 @@ def compare_segments(libraries, devices):
                 scores.fill_(torch.nan)
                 for replay in graphs:
                     replay()
-                assert torch.equal(*scores.view(torch.int32)), (length, batch, change)
+                compare_scores(*scores, matrix)
                 written = torch.arange(layout.score_rows, device="cuda") * 8 <= records[:, 1:].cuda()
                 assert torch.equal(~scores[0].isnan(), written), (length, batch, change)
         print(f"segments devices={devices} context={length} batch={batch} baseline_ms={before:.6f} "
@@ -207,7 +232,10 @@ def compare_segments(libraries, devices):
             measure(length, count)
     for count in (1, 32, 64):
         for length in (100_000, 1_000_000):
-            compare(libraries, table, range(length - count + 1, length + 1), None, devices=devices)
+            compare(libraries, table, range(length - count + 1, length + 1), None, devices=devices, matrix=matrix)
+    if matrix:
+        for count in (1, 32, 128, 256, 512, 1024):
+            compare(libraries, table, range(10_001 - count, 10_001), None, matrix=True)
 
 
 if __name__ == "__main__":
@@ -216,6 +244,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--baseline-full-scores", dest="baseline_score_stride", action="store_const", const=layout.score_rows)
+    parser.add_argument("--matrix", action="store_true")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--rescore", action="store_true")
     modes.add_argument("--inputs", action="store_true")
@@ -223,8 +252,18 @@ if __name__ == "__main__":
     arguments = parser.parse_args()
     torch.manual_seed(33451)
     libraries = [indexed_library(path) for path in (arguments.baseline, kernel_library())]
+    if arguments.matrix:
+        from deepseek_attention import verify_index
+        from deepseek_indexer import segments
+
+        assert arguments.segments and arguments.baseline.samefile(kernel_library())
+        assert libraries[1].set_attention_matrices(1, 0) == 0
+        verify_index(libraries[1])
+        segments(libraries[1])
+        assert libraries[1].set_attention_matrices(0, 0) == 0
+        torch.manual_seed(33451)
     if arguments.segments:
-        compare_segments(libraries, arguments.segments)
+        compare_segments(libraries, arguments.segments, arguments.matrix)
         raise SystemExit
     if arguments.inputs:
         rotations = torch.randn(layout.context_tokens, 32, 2, device="cuda")
