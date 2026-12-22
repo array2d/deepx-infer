@@ -2,7 +2,12 @@ use super::*;
 
 mod batch;
 
-fn prepare(engine: &mut Engine, name: &str, length: usize, chunk: usize) -> Result<Prompt> {
+pub(super) fn prepare(
+    engine: &mut Engine,
+    name: &str,
+    length: usize,
+    chunk: usize,
+) -> Result<Prompt> {
     let mut configuration = engine.benchmark_configuration()?;
     configuration.maximum_requests = 3;
     configuration.maximum_batch_tokens = chunk.max(32);

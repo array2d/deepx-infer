@@ -571,7 +571,7 @@ mod tests {
         let mut engine = Engine::load(Store::benchmark()?)?;
         engine.readback = Readback::RejectInference;
         let run = rand::random::<u64>();
-        let supported = crate::nn::linear::float8::BATCHES;
+        use crate::nn::linear::float8::{BATCHES, PREFILL_ROWS};
         let batches = match std::env::var_os("DEEPX_INFER_BENCHMARK_BATCHES") {
             Some(value) => value
                 .to_str()
@@ -579,19 +579,26 @@ mod tests {
                 .split(',')
                 .map(str::parse::<usize>)
                 .collect::<Result<Vec<_>, _>>()?,
-            None => supported.to_vec(),
+            None => BATCHES.to_vec(),
         };
         ensure!(
             batches.windows(2).all(|pair| pair[0] < pair[1])
-                && batches.iter().all(|batch| supported.contains(batch)),
+                && batches
+                    .iter()
+                    .all(|batch| BATCHES.contains(batch) || PREFILL_ROWS.contains(batch)),
             "invalid benchmark batches"
         );
         for batch in batches {
+            let requests = if PREFILL_ROWS.contains(&batch) {
+                1
+            } else {
+                batch
+            };
             for trial in 0..4 {
-                let names: Vec<_> = (0..batch)
+                let names: Vec<_> = (0..requests)
                     .map(|index| format!("throughput-{run}-{batch}-{trial}-{index}"))
                     .collect();
-                let result = fixed_batch(&mut engine, &names, trial);
+                let result = fixed_batch(&mut engine, &names, trial, batch / requests);
                 for name in &names {
                     engine.release(name)?;
                 }
@@ -602,8 +609,18 @@ mod tests {
         Ok(())
     }
 
-    fn fixed_batch(engine: &mut Engine, names: &[String], trial: usize) -> Result<()> {
+    fn fixed_batch(
+        engine: &mut Engine,
+        names: &[String],
+        trial: usize,
+        chunk: usize,
+    ) -> Result<()> {
         let batch = names.len();
+        if chunk > 1 {
+            let prompt = chunked_prefill::prepare(engine, &names[0], chunk, chunk)?;
+            let decoding = prompt.configuration.decoding_name();
+            return report_batch(engine, vec![prompt], trial, 1, "numbers", decoding);
+        }
         let workload =
             std::env::var("DEEPX_INFER_BENCHMARK_WORKLOAD").unwrap_or_else(|_| "numbers".into());
         let mut configuration = engine.benchmark_configuration()?;
@@ -671,8 +688,20 @@ mod tests {
             .zip(names)
             .map(|(message, name)| engine.chat(name, &[message], configuration.clone()))
             .collect::<Result<Vec<_>>>()?;
-        let mut measured = measure_batch(engine, prompts, trial, budget, &workload, &decoding, 0)?;
-        measured.report["sampling"] = configuration.sampling_report();
+        report_batch(engine, prompts, trial, budget, &workload, &decoding)
+    }
+
+    fn report_batch(
+        engine: &mut Engine,
+        prompts: Vec<Prompt>,
+        trial: usize,
+        budget: usize,
+        workload: &str,
+        decoding: &str,
+    ) -> Result<()> {
+        let sampling = prompts[0].configuration.sampling_report();
+        let mut measured = measure_batch(engine, prompts, trial, budget, workload, decoding, 0)?;
+        measured.report["sampling"] = sampling;
         ensure!(!measured.stopped.contains(&true), "incomplete batch");
         println!("batch-throughput {}", measured.report);
         Ok(())

@@ -6,6 +6,7 @@ from pathlib import Path
 from statistics import median
 
 import torch
+from deepseek_batch_throughput import batches as decode_batches, prefill_rows
 from deepseek_float8 import dimensions, measure
 
 
@@ -24,7 +25,8 @@ def compare(name, rows, columns, groups, calls, library, batches, calibrate, pre
         vector = torch.randn(batch, groups, columns, device="cuda").bfloat16().float()
         reference = torch.bmm(vector.transpose(0, 1), matrix.transpose(1, 2))
         reference = reference.transpose(0, 1).reshape(batch, rows).bfloat16().float()
-        minima = [0, 32, 64] if prefill else [0, 8]
+        minimum = 32 if batch in prefill_rows else 8
+        minima = [0, 32, 64] if prefill else [0, minimum]
         if calibrate and batch in (24, 31):
             minima.append(16)
         if not (calibrate or prefill) and name == "wo_b_rank":
@@ -123,11 +125,12 @@ if __name__ == "__main__":
     targets = options.calibrate or [next(iter(devices))]
     shards = [("wq_b_rank", 4096, 1280, 1, 40), ("wo_a_rank", 1024, 4096, 1, 40),
               ("wo_b_rank", 640, 8192, 1, 40)]
-    batches = (1, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32)
+    batches = decode_batches
     primary = dimensions
     if options.prefill:
         batches = (32, 63, 64, 95, 100, 128, 256, 512, 1024)
     if options.calibrate:
+        batches += prefill_rows
         assert len(set(targets)) == len(targets) == 8
     if options.calibrate or options.prefill:
         primary = [shape for shape in dimensions if shape[0] not in {"wq_b", "wo_a", "wo_b"}]

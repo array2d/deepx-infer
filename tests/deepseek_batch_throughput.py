@@ -9,17 +9,25 @@ import sys
 
 threshold = "/inference/device/projections/float8/e4m3/tensor_core/minimum_batch"
 batches = (1, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32)
+prefill_rows = (64, 100, 128, 256, 512, 1000, 1024)
 binary = Path("target/release/deepx-infer")
 
 
 def read_trials(path, requested=batches):
     trials = [json.loads(line.removeprefix("batch-throughput ")) for line in path.read_text().splitlines()
               if line.startswith("batch-throughput ")]
-    assert [(row["batch"], row["trial"]) for row in trials] == [(batch, trial) for batch in requested for trial in range(4)]
-    for row in trials:
-        assert len(row["tokens"]) == row["batch"] and all(len(tokens) == 16 for tokens in row["tokens"])
-        assert row["tokens"] == trials[4 * requested.index(row["batch"])]["tokens"]
-    return {batch: [row for row in trials if row["batch"] == batch and row["trial"]] for batch in requested}
+    assert len(trials) == 4 * len(requested)
+    measured = {}
+    for index, rows in enumerate(requested):
+        group = trials[4 * index:4 * index + 4]
+        requests, chunk = (1, rows) if rows in prefill_rows else (rows, 1)
+        for trial, row in enumerate(group):
+            assert (row["batch"], row["prefill_chunk"], row["trial"]) == (requests, chunk, trial)
+            assert chunk == 1 or row["prompt_tokens"] == chunk
+            assert len(row["tokens"]) == requests and all(len(tokens) == 16 for tokens in row["tokens"])
+            assert row["tokens"] == group[0]["tokens"]
+        measured[rows] = group[1:]
+    return measured
 
 
 def compare(baseline, tensor):
@@ -38,6 +46,7 @@ def compare(baseline, tensor):
         reference, candidate = speed(before), speed(after)
         results.append(dict(batch=batch, baseline=reference, tensor=candidate, token_differences=len(differences),
                             first_difference=next(iter(differences), None),
+                            first_token_speedup=reference["first_seconds"] / candidate["first_seconds"],
                             decode_speedup=candidate["decode_tokens_per_second"] / reference["decode_tokens_per_second"],
                             speedup=candidate["tokens_per_second"] / reference["tokens_per_second"]))
     return results
@@ -62,6 +71,7 @@ def measurements(path, devices):
     assert measured == devices
     choices = {(batch, minimum) for batch in batches if batch >= 8
                for minimum in ((8, 16) if batch in (24, 31) else (8,))}
+    choices.update((rows, 32) for rows in prefill_rows)
     shapes = {key[:3] for key in samples}
     assert len(shapes) == 8 and set(samples) == {(*shape, *choice, 0) for shape in shapes for choice in choices}
     results = []
@@ -77,8 +87,13 @@ def measurements(path, devices):
     return results
 
 
+def speedup(row):
+    metric = "first_token_speedup" if row["batch"] in prefill_rows else "decode_speedup"
+    return min(row["speedup"], row[metric])
+
+
 def improves(row):
-    return row["token_differences"] == 0 and min(row["speedup"], row["decode_speedup"]) > 1
+    return row["token_differences"] == 0 and speedup(row) > 1
 
 
 def isolate(selection, summary, evaluate):
@@ -104,7 +119,7 @@ def isolate(selection, summary, evaluate):
                 exact[row["batch"]].append((choice, row))
     for batch, matches in exact.items():
         if len(matches) == len(by_batch[batch]) and matches:
-            choice, row = max(matches, key=lambda item: min(item[1]["speedup"], item[1]["decode_speedup"]))
+            choice, row = max(matches, key=lambda item: speedup(item[1]))
             if improves(row):
                 keep.append(choice)
         else:
@@ -132,7 +147,10 @@ def run(store, directory, calibrate, trial):
     def configure(policy):
         subprocess.run([binary, "configure", private, threshold, str(policy)], check=True)
 
-    def sweep(minimum, label, requested=batches):
+    evaluate = trial or calibrate
+    sweep_rows = batches + prefill_rows if evaluate else batches
+
+    def sweep(minimum, label, requested=sweep_rows):
         configure(minimum)
         environment["DEEPX_INFER_BENCHMARK_BATCHES"] = ",".join(map(str, requested))
         output = directory / f"{label}.log"
@@ -165,7 +183,6 @@ def run(store, directory, calibrate, trial):
     original = configuration()
     assert original[threshold] == "auto"
     baseline, devices, _ = sweep(0, "minimum-0")
-    evaluate = trial or calibrate
     if evaluate:
         evidence = directory / "projections.jsonl"
         with evidence.open("xb") as stream:
@@ -200,7 +217,7 @@ def run(store, directory, calibrate, trial):
     combined = isolate(selection, summary, probe)
     if not combined:
         raise RuntimeError("no candidate survived projection isolation")
-    checked = probe("combined", combined, batches)
+    checked = probe("combined", combined, sweep_rows)
     record("validation.json", dict(devices=devices, selection=combined, trials=checked))
     verified, placement, active = sweep("auto", "minimum-auto")
     assert placement == devices

@@ -107,10 +107,12 @@ struct Trial {
     batch: usize,
     token_differences: usize,
     decode_speedup: f64,
+    first_token_speedup: f64,
     speedup: f64,
 }
 
 pub(crate) const BATCHES: [usize; 11] = [1, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32];
+pub(crate) const PREFILL_ROWS: [usize; 7] = [64, 100, 128, 256, 512, 1000, 1024];
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -135,6 +137,15 @@ pub(crate) fn report_selection() {
 }
 
 impl Selection {
+    fn uses_tile(&self, tile: u32) -> bool {
+        self.minimum > 0
+            && tile >= self.minimum
+            && match tile {
+                32 => self.batch >= 32,
+                _ => self.batch & tile != 0,
+            }
+    }
+
     fn shape(&self) -> (usize, usize, usize, usize) {
         (
             self.rows as usize,
@@ -165,7 +176,8 @@ impl Measurement {
                 && rows.is_multiple_of(32 * groups)
                 && columns > 0
                 && columns.is_multiple_of(256)
-                && BATCHES.contains(&batch)
+                && (BATCHES.contains(&batch)
+                    || (PREFILL_ROWS.contains(&batch) && choice.minimum == 32))
                 && self.different_elements <= rows * batch
                 && self.speedup > 0.0,
             "invalid projection measurement"
@@ -255,7 +267,11 @@ impl Plan {
             "validation plan mismatch"
         );
         ensure!(
-            report.trials.iter().map(|trial| trial.batch).eq(BATCHES),
+            report
+                .trials
+                .iter()
+                .map(|trial| trial.batch)
+                .eq(BATCHES.into_iter().chain(PREFILL_ROWS)),
             "incomplete batch sweep"
         );
         self.selected.retain(|choice| {
@@ -263,7 +279,11 @@ impl Plan {
                 trial.batch == choice.batch as usize
                     && trial.token_differences == 0
                     && trial.speedup > 1.0
-                    && trial.decode_speedup > 1.0
+                    && if PREFILL_ROWS.contains(&trial.batch) {
+                        trial.first_token_speedup > 1.0
+                    } else {
+                        trial.decode_speedup > 1.0
+                    }
             })
         });
         Ok(())
@@ -468,11 +488,10 @@ pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<Plan> {
         .into_iter()
         .filter(|&tile| {
             (plan.minimum > 0 && i32::from(tile) >= plan.minimum.min(32))
-                || plan.selected.iter().any(|sample| {
-                    sample.minimum > 0
-                        && u32::from(tile) >= sample.minimum
-                        && sample.batch & u32::from(tile) != 0
-                })
+                || plan
+                    .selected
+                    .iter()
+                    .any(|sample| sample.uses_tile(u32::from(tile)))
         })
         .collect();
     for (name, value) in [
@@ -553,11 +572,13 @@ mod tests {
             selection: plan.selected.clone(),
             trials: BATCHES
                 .into_iter()
+                .chain(PREFILL_ROWS)
                 .map(|batch| Trial {
                     batch,
                     token_differences: 0,
                     speedup: 1.1,
                     decode_speedup: 1.1,
+                    first_token_speedup: 1.1,
                 })
                 .collect(),
         }
@@ -608,6 +629,35 @@ mod tests {
         for batch in [16, 32] {
             assert_eq!(plan.kernel(4096, 1280, 1, batch), (8, 0));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_requires_first_token_and_total_speedup() -> Result<()> {
+        let samples = PREFILL_ROWS.map(|rows| {
+            let mut measurement = sample(4096, rows as u32, 1.5);
+            measurement.selection.minimum = 32;
+            measurement
+        });
+        let mut plan = Plan::candidates(&samples)?;
+        assert!(
+            plan.selected
+                .iter()
+                .all(|choice| choice.uses_tile(32) && !choice.uses_tile(8))
+        );
+        let mut report = validation(&plan);
+        for trial in &mut report.trials {
+            match trial.batch {
+                64 => trial.first_token_speedup = 1.0,
+                100 => trial.speedup = 0.97,
+                128 => trial.token_differences = 1,
+                _ => trial.decode_speedup = 0.99,
+            }
+        }
+        plan.validate(report)?;
+        assert_eq!(plan.selected.len(), 4);
+        assert_eq!(plan.kernel(4096, 1280, 1, 1024), (32, 0));
+        assert_eq!(plan.kernel(4096, 1280, 1, 1023), (0, 0));
         Ok(())
     }
 
