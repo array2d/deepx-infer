@@ -66,6 +66,10 @@ impl Verification {
 }
 
 impl Prompt {
+    fn transient_prompt(&self) -> Option<usize> {
+        (self.temporary && !self.configuration.reuse_prompt).then_some(self.prompt_tokens)
+    }
+
     fn prepare<'a>(
         &'a mut self,
         batch: usize,
@@ -119,6 +123,7 @@ impl Prompt {
 
     fn block(&mut self, rows: usize, calibrated: Option<usize>) -> TokenBlock<'_> {
         let position = self.session.position();
+        let transient_prompt = self.transient_prompt();
         let verification = &mut self.verification;
         verification.scores = verification.scores.min(rows);
         let tokens = if verification.scores > 1 {
@@ -132,8 +137,7 @@ impl Prompt {
             configuration: &self.configuration,
             tokens,
             score_from: tokens.len() - verification.scores,
-            transient_prompt: (self.temporary && !self.configuration.reuse_prompt)
-                .then_some(self.prompt_tokens),
+            transient_prompt,
             draft_prompt_remaining: (self.configuration.speculative_tokens > 0
                 && (calibrated != Some(0) || self.draft_history.is_some()))
             .then_some(self.prompt_tokens.saturating_sub(position + rows)),
@@ -189,6 +193,27 @@ fn model_draft_depth(available: usize, limits: impl Iterator<Item = usize> + Clo
     PROPOSAL_LIMIT
 }
 
+fn align_prefill(
+    rows: &mut [usize],
+    budget: usize,
+    remaining: impl Iterator<Item = Option<usize>>,
+) {
+    let mut prefix = [0; super::configuration::BATCH_LIMIT];
+    let share = budget / rows.len();
+    let mut total = 0;
+    for (index, distance) in remaining.enumerate() {
+        let Some(distance) = distance else { return };
+        if distance > rows[index] + share {
+            return;
+        }
+        prefix[index] = distance.min(rows[index]);
+        total += prefix[index];
+    }
+    if total >= budget {
+        rows.copy_from_slice(&prefix[..rows.len()]);
+    }
+}
+
 pub(super) fn schedule<'a>(
     prompts: &'a mut [Prompt],
     draft_limits: &[u8; super::configuration::BATCH_LIMIT],
@@ -215,6 +240,20 @@ pub(super) fn schedule<'a>(
             &prompt.configuration,
         );
         budget = budget.min(prompt.configuration.maximum_batch_tokens);
+    }
+    if decoding == 0 && batch > 1 {
+        align_prefill(
+            rows,
+            budget.min(prefill_rows),
+            prompts.iter().map(|prompt| {
+                prompt
+                    .transient_prompt()
+                    .filter(|_| prompt.prefill_boundary > 0)?;
+                prompt
+                    .prefill_boundary
+                    .checked_sub(prompt.session.position())
+            }),
+        );
     }
     super::distribute(rows, &arrivals, decoding, budget, prefill_rows);
     let batch = rows.iter().filter(|&&count| count != 0).count();
@@ -388,6 +427,23 @@ fn propose<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_aligns_only_full_batches_near_a_shared_transition() {
+        for (distances, expected) in [
+            ([Some(0), Some(1024)], [0, 1024]),
+            ([Some(1), Some(1023)], [1, 1023]),
+            ([Some(1), Some(1022)], [512, 512]),
+            ([Some(1), Some(1537)], [512, 512]),
+            ([None, Some(1024)], [512, 512]),
+            ([Some(0), None], [512, 512]),
+        ] {
+            let mut rows = [1024; 2];
+            align_prefill(&mut rows, 1024, distances.into_iter());
+            super::super::distribute(&mut rows, &[std::time::Instant::now(); 2], 0, 1024, 1024);
+            assert_eq!(rows, expected);
+        }
+    }
     #[test]
     fn shared_budget_ranks_prefix_survival_and_preserves_mandatory_rows() -> Result<()> {
         let mut budget = Budget::default();

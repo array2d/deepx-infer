@@ -92,6 +92,10 @@ pub enum Logits<'a> {
 pub trait TransformerDecoder {
     fn plan(&self) -> Plan;
 
+    fn prefill_boundary(&self, _tokens: usize) -> usize {
+        0
+    }
+
     fn propose(&mut self, _: &mut Store, _: &Weights, _: &mut [DraftRequest<'_>]) -> Result<()> {
         anyhow::bail!("draft history requires a proposal model")
     }

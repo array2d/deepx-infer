@@ -365,6 +365,10 @@ impl Decoder {
 }
 
 impl TransformerDecoder for Decoder {
+    fn prefill_boundary(&self, tokens: usize) -> usize {
+        self.attention.parallel.history.replay_start(Some(tokens))
+    }
+
     fn plan(&self) -> Plan {
         Plan {
             context: self.attention.context,
