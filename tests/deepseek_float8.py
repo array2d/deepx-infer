@@ -48,7 +48,7 @@ def verify_partitions(paths):
         weight = torch.randint(0, 256, (rows, columns), device="cuda", dtype=torch.uint8)
         weight[(weight & 127) == 127] = 126
         scale = torch.randint(115, 130, (rows // 32, columns // 32), device="cuda", dtype=torch.uint8)
-        for batch in [*range(1, 11), 15, 16, 17, 23, 24, 25, 31, 32, 33, 64, 160]:
+        for batch in [*range(1, 11), 15, 16, 17, 23, 24, 25, 31, 32, 33, 64, 127, 128, 129, 135, 136, 137, 143, 144, 145, 160, 255, 256, 512, 1024]:
             inputs = torch.randn(batch, columns * groups, device="cuda").bfloat16().float()
             storage = torch.full((2, batch, 8, rows), torch.nan, device="cuda")
             output = storage[:, :, 7]

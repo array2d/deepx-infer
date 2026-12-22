@@ -15,6 +15,8 @@ def decode(encoded: language.uint8, scale: language.uint8) -> language.float32:
 
 def projection_float8(tile, warps=4, unroll=8, rows_per_warp=1):
     stripes = 32 // warps // rows_per_warp
+    packs = max(1, unroll // 8)
+    positions = min(8, unroll)
     blocks = language.dynamic("blocks")
     groups = language.dynamic("groups")
     column_blocks = language.dynamic("column_blocks")
@@ -36,9 +38,9 @@ def projection_float8(tile, warps=4, unroll=8, rows_per_warp=1):
             total = language.alloc_local((rows_per_warp, tile), "float32")
             decoded = language.alloc_local((rows_per_warp,), "float32")
             language.clear(total)
-            for pack in language.unroll(column_blocks // 8, annotations={"pragma_unroll_factor": unroll // 8}):
+            for pack in language.unroll(column_blocks // 8, annotations={"pragma_unroll_factor": packs}):
                 exponents = scales[group, row, pack]
-                for position in language.unroll(8):
+                for position in language.unroll(8, annotations={"pragma_unroll_factor": positions}):
                     column = pack * 8 + position
                     exponent = language.Cast("uint8", exponents >> (position * 8))
                     for output in language.unroll(rows_per_warp):
@@ -99,12 +101,13 @@ def grouped_projections(minimum_blocks=64, single_tile_minimum_blocks=(64,) * 7)
     paired = [projection_float8(tile, rows_per_warp=2) for tile in range(3, 10)]
     thresholds = ", ".join(str(count) for _, count in zip(paired, single_tile_minimum_blocks, strict=True))
     wide = projection_float8(8, rows_per_warp=4)
+    prefill = projection_float8(16, unroll=2, rows_per_warp=4)
 
     def addresses(functions):
         return ", ".join(f"reinterpret_cast<const void*>({function.attrs['global_symbol']}_kernel)"
                          for function in functions)
 
-    return [*single, *paired, wide], """
+    return [*single, *paired, wide, prefill], """
 static int eight_row_blocks(int batch) {
     return batch / 8 - (batch > 8 && batch % 8 == 1);
 }
@@ -144,7 +147,12 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
             blocks = tile == 8 ? eight_row_blocks(remaining) : remaining / tile;
             constexpr int minimum_blocks = """ + str(minimum_blocks) + """;
             int work = rows * blocks;
-            if (tile == 8 && blocks >= 2 && work >= 16 * minimum_blocks) {
+            if (remaining >= 128 && rows >= 16 * minimum_blocks) {
+                tile = 16;
+                blocks /= 2;
+                kernel = """ + addresses([prefill]) + """;
+                rows_per_warp = 4;
+            } else if (tile == 8 && blocks >= 2 && work >= 16 * minimum_blocks) {
                 kernel = """ + addresses([wide]) + """;
                 rows_per_warp = 4;
             } else if (tile >= 3 && work >= 8 * (blocks == 1 ? single_tile_minimum_blocks[tile - 3] : minimum_blocks)) {
