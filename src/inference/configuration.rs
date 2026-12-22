@@ -482,6 +482,7 @@ impl Configuration {
                     .ok_or_else(|| anyhow::anyhow!("missing DeepSeek limits"))?;
                 configuration = crate::modelloader::deepseek_defaults();
                 configuration.maximum_context_tokens = limits.maximum_context_tokens;
+                configuration.maximum_request_bytes += 8 * limits.maximum_context_tokens as u64;
                 configuration.maximum_new_tokens = configuration
                     .maximum_new_tokens
                     .min(limits.maximum_output_tokens);

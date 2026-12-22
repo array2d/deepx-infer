@@ -667,6 +667,21 @@ pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn million_token_completion_fits_the_model_service_limit() -> Result<()> {
+        let configuration = crate::modelloader::benchmark_defaults(1_048_576)?;
+        let body = format!(
+            r#"{{"model":"{}","prompt":[{}129279],"max_tokens":100}}"#,
+            configuration.model_name,
+            "129279, ".repeat(999_999)
+        );
+        assert!(body.len() as u64 <= configuration.maximum_request_bytes);
+        let request: Completion = serde_json::from_str(&body)?;
+        assert_eq!(request.prompt.unwrap().len(), 1_000_000);
+        assert_eq!(request.max_tokens, Some(100));
+        Ok(())
+    }
+
     fn pending(bytes: usize) -> (Pending, Receiver<Reply>) {
         let (reply, events) = mpsc::channel();
         let mut reservation = CacheReservation::default();
