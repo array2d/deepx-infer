@@ -101,6 +101,7 @@ impl DeviceKernels {
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/rwkernel"));
         resolve(&directory, capability, |target, path| {
             let library = Library::open(path)?;
+            cuda_memory::initialize()?;
             Ok(Self {
                 bindings: Bindings::load(&library)?,
                 #[cfg(feature = "inference-profile")]

@@ -123,7 +123,6 @@ struct HistoryPlan {
     index_matrix: usize,
     history_matrix: usize,
     primary_minimum: usize,
-    owner_minimum: usize,
     minimum: usize,
 }
 
@@ -153,10 +152,6 @@ impl HistoryPlan {
             self.index_matrix > 0 && batch >= self.index_matrix,
             self.history_matrix > 0 && batch >= self.history_matrix,
         )
-    }
-
-    fn owner_routing(&self, batch: usize) -> bool {
-        self.owner_minimum > 0 && batch >= self.owner_minimum && self.devices.ranks().len() > 1
     }
 
     fn group(&self, batch: usize) -> usize {
@@ -217,6 +212,7 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
         }
         let mut placement = CacheDevices::new(devices);
         placement.index_parallel_minimum = index_parallel as usize;
+        placement.history_owner_minimum = owner_minimum as usize;
         plan.put(INDEX_PARALLEL_PLAN, index_parallel)?;
         plan.put(INDEX_MATRIX_PLAN, index_matrix)?;
         plan.put(OWNER_HISTORY_PLAN, owner_minimum)?;
@@ -240,7 +236,6 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
             index_matrix: index_matrix as usize,
             history_matrix: history_matrix as usize,
             primary_minimum: primary_minimum as usize,
-            owner_minimum: owner_minimum as usize,
             heads,
             minimum: minimum as usize,
         })
@@ -398,7 +393,6 @@ fn replay_covers_every_decoder_dependency() {
         index_matrix: 0,
         history_matrix: 0,
         primary_minimum: 0,
-        owner_minimum: 0,
     };
     for prompt in [
         REPLAY_TAIL - 1,

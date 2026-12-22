@@ -502,9 +502,21 @@ fn verify_segment_writes(session: &Session, table: u64, tested: &mut [bool]) -> 
     Ok(())
 }
 
-fn verify_private_history(store: &mut Store, devices: &[i32]) -> Result<()> {
+#[test]
+#[ignore = "requires one or eight CUDA devices and isolated storage"]
+fn private_window_follows_history_across_requests() -> Result<()> {
+    let devices = history_devices()?;
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let mut placement = CacheDevices::new(&devices);
+    placement.history_owner_minimum = 128;
+    verify_private_history(&mut store, placement)
+}
+
+fn verify_private_history(store: &mut Store, placement: CacheDevices) -> Result<()> {
     let capacity = 1016;
-    let layout = Layout::indexed_on(CacheDevices::new(devices));
+    let devices = placement.ranks();
+    let layout = Layout::indexed_on(placement);
     let tokens = vec![3; capacity];
     let mut tested = vec![false; devices.len()];
     for slot in 0..devices.len() {
@@ -518,7 +530,17 @@ fn verify_private_history(store: &mut Store, devices: &[i32]) -> Result<()> {
             false,
         )?;
         let table = session.attention_table(2, &devices[1..])?;
-        session.history.pages[0].upload_bytes(0, &vec![0; layout.page_bytes(1)])?;
+        let owner = devices[layout.for_request(slot).window_rank(capacity)];
+        assert!(
+            session
+                .history
+                .pages
+                .iter()
+                .all(|page| page.device() == owner)
+        );
+        cuda_memory::on_device(owner, || {
+            session.history.pages[0].upload_bytes(0, &vec![0; layout.page_bytes(1)])
+        })?;
         fill(&mut session, 0, 2)?;
         verify_segment_writes(&session, table, &mut tested)?;
         assert!(tested[slot]);
@@ -537,6 +559,25 @@ fn verify_private_history(store: &mut Store, devices: &[i32]) -> Result<()> {
         let indexed = reader.indexed.as_ref().unwrap();
         let rank = (slot + 1) % devices.len();
         assert_eq!(indexed.devices.owner(capacity, 0, 0), rank);
+        let owner = devices[layout.for_request(slot + 1).window_rank(capacity)];
+        assert!(
+            reader
+                .history
+                .pages
+                .iter()
+                .all(|page| page.device() == owner)
+        );
+        cuda_memory::on_device(owner, || {
+            let rows = download_layers(&reader.history.pages[0], WIDTH, 0, 2, LAYERS)?;
+            for (source, layer) in SOURCES.into_iter().enumerate() {
+                let start = (layer * 2 + ratio(source) - 1) * WIDTH;
+                assert_eq!(
+                    &rows[start..start + WIDTH],
+                    &[Float16E8M7::from_f32(1.).to_bits(); WIDTH]
+                );
+            }
+            Ok(())
+        })?;
         cuda_memory::on_device(devices[rank], || {
             let mut row = [0u16; WIDTH];
             download_bytes(
@@ -628,7 +669,7 @@ fn verify_processes(devices: &[i32]) -> Result<()> {
     }
     let directory = tempfile::tempdir()?;
     let mut store = Store::open(directory.path())?;
-    verify_private_history(&mut store, devices)?;
+    verify_private_history(&mut store, CacheDevices::new(devices))?;
     let mut writer = Session::start(&mut store, "million", &tokens, CONTEXT, layout, false)?;
     writer.advance_device(&tokens[..CONTEXT - 2]);
     let table = writer.attention_table(CONTEXT - 1, &devices[1..])?;

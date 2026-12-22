@@ -171,10 +171,9 @@ def compare_history_owners(library, devices, rotations, batch, owners):
     positions = torch.zeros(batch, 2, dtype=torch.int64, device="cuda")
     positions[:, 1] = torch.arange(batch, device="cuda") + 640
     history = torch.zeros(batch, 641, dtype=torch.int64, device="cuda")
-    window = torch.randn(batch + 127, 512, device="cuda", dtype=torch.bfloat16)
-    history[:, 1:129] = window.data_ptr() + (torch.arange(batch, device="cuda")[:, None] + torch.arange(128, device="cuda")) * 1024
-    keys = [torch.randn((batch + owners - 1) // owners, 512, 512, device=device, dtype=torch.bfloat16)
-            for device in ranks[:owners]]
+    rows = (batch + owners - 1) // owners
+    windows = [torch.randn(rows + 127, 512, device=device, dtype=torch.bfloat16) for device in ranks[:owners]]
+    keys = [torch.randn(rows, 512, 512, device=device, dtype=torch.bfloat16) for device in ranks[:owners]]
     samples = torch.zeros(8, batch + 1, dtype=torch.int32, pin_memory=True)
 
     def assign(shift):
@@ -187,6 +186,7 @@ def compare_history_owners(library, devices, rotations, batch, owners):
             samples[owner, samples[owner, 0].item()] = row
             count = 512 if not shift else (row * 79 + 1) % 513
             history[row, 0] = 128 + count
+            history[row, 1:129] = windows[owner].data_ptr() + (slot + columns[:128]) * 1024
             history[row, 129:] = keys[owner][slot].data_ptr() + ((columns * 71 + shift) % 512) * 1024
         for device in devices:
             torch.cuda.synchronize(device)

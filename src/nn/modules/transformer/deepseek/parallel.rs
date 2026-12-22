@@ -363,7 +363,7 @@ impl ParallelAttention {
     }
 
     pub(super) fn routing_words(&self, batch: usize) -> usize {
-        if self.history.owner_routing(batch) {
+        if self.history.devices.owner_routing(batch) {
             GROUPS * 2 + SOURCES.len() * self.workers.len() * (batch + 1) / 2
         } else {
             0
@@ -376,7 +376,7 @@ impl ParallelAttention {
         routing: &mut [u64],
         requests: impl Fn(usize) -> Requests,
     ) {
-        self.execution = if self.history.owner_routing(batch) {
+        self.execution = if self.history.devices.owner_routing(batch) {
             let (buffers, orders) = routing.split_at_mut(GROUPS * 2);
             for (pair, worker) in buffers.chunks_exact_mut(2).zip(&self.workers) {
                 pair[0] = worker.second.address as u64;
@@ -421,6 +421,7 @@ impl ParallelAttention {
         let mut sinks = 0;
         for block in blocks {
             let floor = self.history.window_floor(block);
+            let window_rank = block.session.window_rank();
             for layer in 0..layers {
                 let source = SOURCES
                     .partition_point(|&start| start <= layer)
@@ -448,12 +449,19 @@ impl ParallelAttention {
                             floor
                         })
                     .min(super::index::PAGE_ROWS);
+                    let window = if owner == Some(window_rank) {
+                        0
+                    } else {
+                        window
+                    };
                     let compressed = match source {
                         Some(index) if owner.is_none() => (length / if index == 3 { 1 } else { 2 })
                             .min(super::index::SELECTED_ROWS),
                         _ => 0,
                     };
-                    rows += (window + compressed).next_multiple_of(alignment) * (readers / heads);
+                    let window_readers = if owner.is_some() { HEADS } else { remote };
+                    rows += (window + compressed).next_multiple_of(alignment)
+                        * (window_readers / heads);
                 }
             }
         }

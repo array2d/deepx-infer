@@ -23,7 +23,7 @@ impl Session {
         store: &mut Store,
         prefix: &str,
         layout: Layout,
-        resident: usize,
+        limit: usize,
         position: usize,
         shared: &[PageHash],
     ) -> Result<(DeviceHistory, CacheActivity)> {
@@ -32,8 +32,9 @@ impl Session {
             ..Default::default()
         };
         let page_bytes = layout.page_bytes(1);
+        let resident = layout.resident_rows(limit);
         let capacity = resident.div_ceil(PAGE_ROWS);
-        let (initial, pool) = match layout.restoration {
+        let (initial, pool, mut pages) = match layout.restoration {
             Restoration::CommonPrefix => {
                 let device = crate::storage::cuda_memory::current_device()?;
                 let pool = store
@@ -41,11 +42,15 @@ impl Session {
                     .entry((device, page_bytes))
                     .or_default()
                     .clone();
-                (position, Some(pool))
+                (
+                    position,
+                    Some(pool),
+                    Vec::with_capacity(position.div_ceil(PAGE_ROWS)),
+                )
             }
-            _ => (resident, None),
+            Restoration::Checkpoint { .. } => (resident, None, Vec::with_capacity(capacity)),
+            Restoration::Indexed { .. } => (0, None, layout.allocate_window(limit, capacity)?),
         };
-        let mut pages = Vec::with_capacity(initial.div_ceil(PAGE_ROWS));
         for start in (0..initial).step_by(PAGE_ROWS) {
             let page = start / PAGE_ROWS;
             let rows = position.min(resident).saturating_sub(start).min(PAGE_ROWS);

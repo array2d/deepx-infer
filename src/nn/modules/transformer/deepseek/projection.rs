@@ -535,7 +535,7 @@ mod tests {
                 result == evaluate(&mut parallel)?,
                 "history placement mismatch for {batch} rows"
             );
-            if parallel.history.owner_routing(batch) {
+            if parallel.history.devices.owner_routing(batch) {
                 parallel.execution = HistoryExecution::Owners(15);
                 assert!(
                     result == evaluate(&mut parallel)?,

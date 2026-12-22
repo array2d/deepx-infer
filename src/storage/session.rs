@@ -20,6 +20,7 @@ pub struct CacheDevices {
     count: usize,
     private_rank: usize,
     pub(crate) index_parallel_minimum: usize,
+    pub(crate) history_owner_minimum: usize,
 }
 
 impl CacheDevices {
@@ -30,6 +31,7 @@ impl CacheDevices {
             count: devices.len(),
             private_rank: 0,
             index_parallel_minimum: 0,
+            history_owner_minimum: 0,
         };
         placement.devices[..devices.len()].copy_from_slice(devices);
         placement
@@ -132,8 +134,8 @@ impl Layout {
         }
         let rows = self.resident_rows(capacity);
         let pages = rows.div_ceil(PAGE_ROWS);
-        bytes[0] += pages * page
-            + self.address_table(pages).slots() * size_of::<u64>()
+        bytes[self.window_rank(capacity)] += pages * page;
+        bytes[0] += self.address_table(pages).slots() * size_of::<u64>()
             + self.paired_slots(rows) * self.paired_width() * size_of::<f32>();
         bytes
     }
@@ -333,8 +335,8 @@ impl Session {
             store,
             &lock.cache,
             layout,
-            resident,
-            if indexed { 0 } else { position },
+            capacity,
+            position,
             shared.as_deref().unwrap_or_default(),
         )?;
         let paired = match layout.paired_width() {

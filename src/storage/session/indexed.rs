@@ -42,9 +42,41 @@ impl Layout {
                 count: 1,
                 private_rank: 0,
                 index_parallel_minimum: 0,
+                history_owner_minimum: 0,
             },
         },
     };
+
+    pub(super) fn window_rank(self, capacity: usize) -> usize {
+        match self.restoration {
+            Restoration::Indexed { devices, .. }
+                if capacity < SEGMENT_ROWS && devices.owner_routing(capacity) =>
+            {
+                devices.private_rank
+            }
+            _ => 0,
+        }
+    }
+
+    pub(super) fn allocate_window(
+        self,
+        capacity: usize,
+        count: usize,
+    ) -> Result<Vec<DeviceMapping>> {
+        let rank = self.window_rank(capacity);
+        let mut devices = self.cache_devices()?;
+        let writer = if rank == 0 { -1 } else { devices.devices[0] };
+        devices.devices.swap(0, rank);
+        cuda_memory::on_device(devices.devices[0], || {
+            (0..count)
+                .map(|_| {
+                    let page = DeviceMapping::allocate_bytes(self.page_bytes(1))?;
+                    page.grant_access(&devices.ranks()[1..], writer)?;
+                    Ok(page)
+                })
+                .collect()
+        })
+    }
 
     pub(crate) fn with_prefill(mut self, rows: usize) -> Result<Self> {
         if let Restoration::Indexed { prefill_pages, .. } = &mut self.restoration {
@@ -79,6 +111,10 @@ fn ratio(source: usize) -> usize {
 }
 
 impl CacheDevices {
+    pub(crate) fn owner_routing(self, batch: usize) -> bool {
+        self.history_owner_minimum > 0 && batch >= self.history_owner_minimum && self.count > 1
+    }
+
     fn shared_rank(self, source: usize, number: usize) -> usize {
         let group = number * ratio(source);
         (group / 2 * 5 + source + group % 2) % self.count
@@ -252,6 +288,13 @@ pub(super) fn window(position: usize, pages: usize) -> impl Iterator<Item = (usi
 }
 
 impl super::Session {
+    #[cfg(feature = "inference-profile")]
+    pub(crate) fn window_rank(&self) -> usize {
+        self.indexed
+            .as_ref()
+            .map_or(0, |indexed| self.layout.window_rank(indexed.capacity))
+    }
+
     pub(crate) fn history_owner(&self, source: usize, end: usize) -> Option<usize> {
         match &self.indexed {
             Some(indexed) => indexed.devices.history_owner(indexed.capacity, source, end),
@@ -309,13 +352,10 @@ impl IndexedHistory {
                 data.len() == count * LAYERS * COMPRESSED_ROW_BYTES,
                 "invalid window checkpoint"
             );
-            history.pages[start / PAGE_ROWS].upload_page_rows(
-                data,
-                COMPRESSED_ROW_BYTES,
-                start % PAGE_ROWS,
-                count,
-                LAYERS,
-            )?;
+            let page = &mut history.pages[start / PAGE_ROWS];
+            cuda_memory::on_device(page.device(), || {
+                page.upload_page_rows(data, COMPRESSED_ROW_BYTES, start % PAGE_ROWS, count, LAYERS)
+            })?;
             activity.restored_bytes += data.len();
         }
         for (source, layer) in SOURCES.into_iter().enumerate() {
@@ -353,7 +393,6 @@ impl IndexedHistory {
         if end <= self.mapped_end {
             return Ok(());
         }
-        history.share(peers)?;
         let mut slots = [0; TABLE_SIZE];
         for (slot, page) in slots[..WINDOW_PAGES]
             .iter_mut()
@@ -472,13 +511,10 @@ impl IndexedHistory {
                 LAYERS * count * COMPRESSED_ROW_BYTES,
                 &Layout::DEEPSEEK_INDEXED.rows_type(count),
             )?;
-            download_layers_into(
-                &history.pages[start / PAGE_ROWS],
-                COMPRESSED_ROW_BYTES,
-                start % PAGE_ROWS,
-                LAYERS,
-                bytes,
-            )?;
+            let page = &history.pages[start / PAGE_ROWS];
+            cuda_memory::on_device(page.device(), || {
+                download_layers_into(page, COMPRESSED_ROW_BYTES, start % PAGE_ROWS, LAYERS, bytes)
+            })?;
         }
         for (source, layer) in SOURCES.into_iter().enumerate() {
             let length = position / ratio(source);
@@ -504,6 +540,34 @@ mod tests {
     use super::*;
     use crate::storage::session::{Session, fork, release};
     const LAYOUT: Layout = Layout::DEEPSEEK_INDEXED;
+
+    #[test]
+    fn window_follows_private_history_in_the_device_budget() -> Result<()> {
+        let mut devices = CacheDevices::new(&[7, 1, 3, 4, 0, 5, 6, 2]);
+        let granularity = 2 << 20;
+        let original = Layout::indexed_on(devices).with_prefill(1024)?;
+        devices.history_owner_minimum = 128;
+        let placed = Layout::indexed_on(devices).with_prefill(1024)?;
+        for slot in 0..32 {
+            let layout = placed.for_request(slot);
+            for capacity in [127, 128, 10100, SEGMENT_ROWS - 1, SEGMENT_ROWS, 1000100] {
+                let rank = if (128..SEGMENT_ROWS).contains(&capacity) {
+                    slot % 8
+                } else {
+                    0
+                };
+                assert_eq!(layout.window_rank(capacity), rank);
+                let mut expected = original
+                    .for_request(slot)
+                    .cache_bytes(capacity, granularity);
+                let window = capacity.div_ceil(PAGE_ROWS).min(16) * layout.page_bytes(granularity);
+                expected[0] -= window;
+                expected[rank] += window;
+                assert_eq!(layout.cache_bytes(capacity, granularity), expected);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn attention_execution_follows_the_actual_segment_owners() {
