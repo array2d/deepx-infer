@@ -105,11 +105,19 @@ pub(crate) fn device_count() -> Result<usize> {
 pub(crate) fn compute_capability(device: i32) -> Result<i32> {
     const MAJOR: i32 = 75;
     const MINOR: i32 = 76;
-    let mut major = 0;
-    let mut minor = 0;
-    check(unsafe { cudaDeviceGetAttribute(&mut major, MAJOR, device) })?;
-    check(unsafe { cudaDeviceGetAttribute(&mut minor, MINOR, device) })?;
-    Ok(major * 10 + minor)
+    Ok(attribute(device, MAJOR)? * 10 + attribute(device, MINOR)?)
+}
+
+pub(super) fn attribute(device: i32, attribute: i32) -> Result<i32> {
+    let mut value = 0;
+    check(unsafe { cudaDeviceGetAttribute(&mut value, attribute, device) })?;
+    Ok(value)
+}
+
+pub(super) fn direct_access(device: i32, peer: i32) -> Result<bool> {
+    let mut available = 0;
+    check(unsafe { cudaDeviceCanAccessPeer(&mut available, device, peer) })?;
+    Ok(available == 1)
 }
 
 pub fn identity(device: i32) -> Result<String> {
@@ -130,10 +138,8 @@ pub(crate) fn eight_peer_devices() -> Result<[i32; 8]> {
 pub fn connect(devices: &[i32]) -> Result<()> {
     for &device in devices {
         for &peer in devices.iter().filter(|&&peer| peer != device) {
-            let mut available = 0;
-            check(unsafe { cudaDeviceCanAccessPeer(&mut available, device, peer) })?;
             ensure!(
-                available == 1,
+                direct_access(device, peer)?,
                 "direct access required from GPU {device} to GPU {peer}"
             );
         }

@@ -165,14 +165,18 @@ impl Decoder {
         }
     }
 
-    pub(crate) fn with_context(store: &mut Store, context: usize) -> Result<Self> {
+    pub(in crate::nn::modules::transformer) fn with_context(
+        store: &mut Store,
+        context: usize,
+        strategy: &super::super::strategy::Strategy,
+    ) -> Result<Self> {
         ensure!(
             context <= super::index::CONTEXT_TOKENS,
             "DeepSeek context exceeds the indexed attention limit"
         );
         let indexed = context > CONTEXT;
         let memory = Engram::load(store)?;
-        let experts = Experts::load(store, None)?;
+        let experts = Experts::load(store, None, &strategy.devices, strategy.projection_minimum)?;
         let mut projections = Projections::load(store, experts.primary(), experts.plan.clone())?;
         if indexed {
             projections.open_indexer(store, experts.primary())?;

@@ -13,6 +13,21 @@ use std::{env, path::Path};
 fn main() -> Result<()> {
     let arguments: Vec<_> = env::args().skip(1).collect();
     match arguments.as_slice() {
+        [command, path, source] if command == "merge-cluster" => {
+            anyhow::ensure!(
+                Path::new(source).join("storage").is_file(),
+                "missing cluster inventory"
+            );
+            deepx_infer::storage::cluster::merge(
+                &mut Store::open(Path::new(path))?,
+                &mut Store::open(Path::new(source))?,
+            )
+        }
+        [command, path] if command == "record-cluster" => {
+            let mut store = Store::open(Path::new(path))?;
+            println!("{}", deepx_infer::storage::cluster::record(&mut store)?);
+            Ok(())
+        }
         [command, path, directory] if command == "record-context-benchmark" => {
             deepx_infer::inference::record_context_benchmark(
                 &mut Store::open(Path::new(path))?,

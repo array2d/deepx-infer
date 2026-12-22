@@ -407,7 +407,13 @@ pub fn record_benchmark(store: &mut Store, data: &[u8]) -> Result<()> {
     }
 }
 
-fn select(store: &mut Store, policy: Policy, available: bool, devices: &[String]) -> Result<Plan> {
+fn select(
+    store: &mut Store,
+    policy: Policy,
+    available: bool,
+    devices: &[String],
+    automatic_minimum: i32,
+) -> Result<Plan> {
     match policy {
         Policy::Minimum(minimum) => {
             ensure!(
@@ -426,7 +432,7 @@ fn select(store: &mut Store, policy: Policy, available: bool, devices: &[String]
             if available && store.contains(&key)? {
                 return Plan::read(store, &key);
             }
-            Ok(Plan::default())
+            Ok(Plan::forced(if available { automatic_minimum } else { 0 }))
         }
     }
 }
@@ -471,7 +477,11 @@ pub(crate) fn detect_current(store: &mut Store, family: &'static str) -> Result<
     Ok(())
 }
 
-pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<(Plan, bool)> {
+pub(crate) fn bind(
+    store: &mut Store,
+    devices: &[i32],
+    automatic_minimum: i32,
+) -> Result<(Plan, bool)> {
     let mut private = store.private_plan()?;
     let store = private.as_mut().unwrap_or(store);
     let measured = devices
@@ -484,7 +494,7 @@ pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<(Plan, bool)> {
     let available = measured.iter().all(KernelPlan::supports_bfloat16);
     let identities = publish(store, measured)?;
     let policy = requested(store)?;
-    let plan = select(store, policy, available, &identities)?;
+    let plan = select(store, policy, available, &identities, automatic_minimum)?;
     let qualified = policy == Policy::Auto && !plan.selected.is_empty();
     let selected: Vec<u8> = TILES
         .into_iter()
@@ -692,12 +702,12 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
         configure(&mut store, "0")?;
-        assert_eq!(bind(&mut store, &[0])?.0.minimum, 0);
+        assert_eq!(bind(&mut store, &[0], 0)?.0.minimum, 0);
         assert!(configure(&mut store, "7").is_err());
         configure(&mut store, "64")?;
         let prefill = requested(&mut store)?;
-        assert!(select(&mut store, prefill, false, &[]).is_err());
-        assert_eq!(select(&mut store, prefill, true, &[])?.minimum, 64);
+        assert!(select(&mut store, prefill, false, &[], 0).is_err());
+        assert_eq!(select(&mut store, prefill, true, &[], 0)?.minimum, 64);
         configure(&mut store, "0")?;
         let devices = identities(&mut store)?;
         let capability = cuda_memory::compute_capability(0)?;
@@ -707,34 +717,54 @@ mod tests {
             {"rows":4096,"columns":1280,"groups":1,"batch":16,"minimum":8,"narrow_tile":0,"different_elements":89,"relative_error":0.0003,"maximum_error_ratio":0.008,"speedup":1.88}
         ]});
         record_benchmark(&mut store, &serde_json::to_vec(&data)?)?;
-        let trial = select(&mut store, Policy::Trial, true, &devices)?;
+        let trial = select(&mut store, Policy::Trial, true, &devices, 0)?;
         assert_eq!(trial.kernel(640, 8192, 1, 8), (0, 4));
-        assert!(select(&mut store, Policy::Trial, false, &devices).is_err());
-        assert!(
-            select(&mut store, Policy::Auto, true, &devices)?
-                .selected
-                .is_empty()
-        );
+        assert!(select(&mut store, Policy::Trial, false, &devices, 0).is_err());
+        for (policy, supported, expected) in [
+            (Policy::Auto, true, 64),
+            (Policy::Auto, false, 0),
+            (Policy::Minimum(0), true, 0),
+        ] {
+            assert_eq!(
+                select(&mut store, policy, supported, &devices, 64)?.minimum,
+                expected
+            );
+        }
         configure(&mut store, "trial")?;
         let report = json!({"devices":devices,"selection":trial.selected,"trials":validation(&trial).trials});
         record_benchmark(&mut store, &serde_json::to_vec(&report)?)?;
         assert!(
-            select(&mut store, Policy::Auto, true, &vec![devices[0].clone(); 8])?
-                .selected
-                .is_empty()
+            select(
+                &mut store,
+                Policy::Auto,
+                true,
+                &vec![devices[0].clone(); 8],
+                64
+            )?
+            .selected
+            .is_empty()
         );
         for tile in TILES {
-            assert!(select(&mut store, Policy::Minimum(tile.into()), false, &devices).is_err());
+            assert!(
+                select(
+                    &mut store,
+                    Policy::Minimum(tile.into()),
+                    false,
+                    &devices,
+                    64
+                )
+                .is_err()
+            );
         }
         configure(&mut store, "auto")?;
         drop(store);
         let mut reopened = Store::open(directory.path())?;
         assert_eq!(policy(&mut reopened)?, "auto");
         assert_eq!(
-            select(&mut reopened, Policy::Auto, true, &devices)?.selected,
+            select(&mut reopened, Policy::Auto, true, &devices, 64)?.selected,
             trial.selected
         );
-        let (plan, supports_bfloat16) = bind(&mut reopened, &[0])?;
+        let (plan, supports_bfloat16) = bind(&mut reopened, &[0], 0)?;
         assert_eq!(supports_bfloat16, capability >= 80);
         assert_eq!(plan.selected.len(), if capability >= 80 { 2 } else { 0 });
         let snapshot = snapshot(&mut reopened)?;

@@ -8,6 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use balance::Balance;
+pub(crate) use balance::ROUTED_PLAN;
 pub use balance::{
     INTERVAL, RELOCATE, REPLICAS, ROUTED_MINIMUM, SHARED_MINIMUM, configure, record, settings,
     snapshot,
@@ -74,6 +75,14 @@ pub(super) fn partitions(
     ensure!(store.contains(READY)?, "no published DeepSeek model");
     let _guard = store.lock("inference")?;
     let devices = devices(store)?;
+    partition_layers(store, only, &devices)
+}
+
+fn partition_layers(
+    store: &mut Store,
+    only: Option<usize>,
+    devices: &[i32],
+) -> Result<(Vec<Partition>, std::ops::Range<usize>)> {
     let layers: usize = store.scalar("/model/deepseek/parameters/num_hidden_layers")?;
     let range = match only {
         Some(layer) => {
@@ -84,7 +93,8 @@ pub(super) fn partitions(
     };
     let count = COUNT / devices.len();
     let partitions = devices
-        .into_iter()
+        .iter()
+        .copied()
         .enumerate()
         .map(|(rank, device)| {
             let shared = if rank == 0 {
@@ -175,15 +185,21 @@ impl Experts {
         self.workers[0].partition.device
     }
 
-    pub fn load(store: &mut Store, only: Option<usize>) -> Result<Self> {
-        let (devices, layers) = partitions(store, only)?;
-        let placement: Vec<_> = devices.iter().map(|part| part.device).collect();
-        let (plan, supports_bfloat16) = crate::nn::linear::float8::bind(store, &placement)?;
+    pub(super) fn load(
+        store: &mut Store,
+        only: Option<usize>,
+        placement: &[i32],
+        projection_minimum: i32,
+    ) -> Result<Self> {
+        ensure!(store.contains(READY)?, "no published DeepSeek model");
+        let (devices, layers) = partition_layers(store, only, placement)?;
+        let (plan, supports_bfloat16) =
+            crate::nn::linear::float8::bind(store, placement, projection_minimum)?;
         let primary = devices[0].device;
         let scale = store.scalar::<f64>("/model/deepseek/parameters/routed_scaling_factor")? as f32;
         let _guard = store.lock("device-weights")?;
         let mut workers = Vec::new();
-        cuda_memory::connect(&placement)?;
+        cuda_memory::connect(placement)?;
         for partition in devices {
             let work = ExpertWorkspace::new(partition.device, 1)?;
             let mut weights = BTreeMap::new();

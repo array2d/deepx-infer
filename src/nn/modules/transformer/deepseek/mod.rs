@@ -20,8 +20,6 @@ mod projection;
 pub mod structure;
 pub(super) mod text;
 mod vocabulary;
-#[cfg(test)]
-pub(crate) use text::Decoder;
 
 use crate::{
     storage::{Store, session::CacheDevices},
@@ -450,7 +448,7 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     configure(&mut model, SHARED_HISTORY_MINIMUM, "9")?;
     model.put(SHARED_HISTORY_PLAN, 4u32)?;
     model.put_text("/execution/devices", "resident")?;
-    float8::bind(&mut model, &[0])?;
+    float8::bind(&mut model, &[0], 0)?;
     let default = history_plan(&mut model, &[0])?;
     let supported = crate::rwkernel::KernelPlan::bind("deepseek_v41", 0)?.supports_bfloat16();
     assert_eq!(default.matrices(127), (false, false));

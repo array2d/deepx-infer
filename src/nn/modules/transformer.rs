@@ -1,6 +1,7 @@
 pub mod deepseek;
 pub mod dense_qwen;
 pub mod qwen4;
+mod strategy;
 
 use crate::{
     inference::chat,
@@ -111,16 +112,32 @@ impl Architecture {
         weights: &Weights,
         context: usize,
     ) -> Result<Box<dyn TransformerDecoder>> {
-        Ok(match self {
-            Self::DeepSeekV41 => Box::new(deepseek::text::Decoder::with_context(store, context)?),
+        let (family, devices) = match &self {
+            Self::DeepSeekV41 => ("deepseek_v41", deepseek::experts::devices(store)?),
+            Self::DenseQwen(_) => (
+                "dense_qwen",
+                vec![crate::storage::cuda_memory::current_device()?],
+            ),
+            Self::Qwen4(_) => (
+                "qwen4",
+                vec![crate::storage::cuda_memory::current_device()?],
+            ),
+        };
+        let strategy = strategy::Strategy::select(store, family, devices, context)?;
+        let decoder: Box<dyn TransformerDecoder> = match self {
+            Self::DeepSeekV41 => Box::new(deepseek::text::Decoder::with_context(
+                store, context, &strategy,
+            )?),
             Self::DenseQwen(parameters) => {
-                super::linear::float8::detect_current(store, "dense_qwen")?;
+                super::linear::float8::detect_current(store, family)?;
                 parameters.load(store, weights)?
             }
             Self::Qwen4(parameters) => {
-                super::linear::float8::detect_current(store, "qwen4")?;
+                super::linear::float8::detect_current(store, family)?;
                 parameters
             }
-        })
+        };
+        strategy.publish(store)?;
+        Ok(decoder)
     }
 }

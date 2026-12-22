@@ -203,15 +203,16 @@ fn indexed_generation(
 }
 
 fn indexed_engine(context: usize) -> Result<Engine> {
-    use crate::nn::modules::transformer::deepseek;
     let mut store = Store::benchmark()?;
     let (catalog, tokenizer) = Catalog::load(&mut store)?;
-    let decoder = deepseek::Decoder::with_context(&mut store, context)?;
+    let decoder = catalog
+        .architecture
+        .load(&mut store, &catalog.weights, context)?;
     Engine::from_decoder(
         InferenceStore::open(store)?,
         catalog.weights,
         tokenizer,
-        Box::new(decoder),
+        decoder,
     )
 }
 

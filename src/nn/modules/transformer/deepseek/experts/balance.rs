@@ -12,7 +12,8 @@ pub const INTERVAL: &str = "/inference/device/experts/rebalance_steps";
 pub const SHARED_MINIMUM: &str = "/inference/device/experts/shared_minimum_batch";
 pub const ROUTED_MINIMUM: &str =
     "/inference/device/experts/routed/float4/e2m1/tensor_core/minimum_batch";
-const ROUTED_PLAN: &str = "/execution/graphs/experts/routed/float4/e2m1/tensor_core/minimum_batch";
+pub(crate) const ROUTED_PLAN: &str =
+    "/execution/graphs/experts/routed/float4/e2m1/tensor_core/minimum_batch";
 const LOAD: &str = "/execution/experts/statistics/expert_tokens";
 const OWNERS: &str = "/execution/experts/placement/stripe_devices";
 const PLACEMENT: &str = "/execution/experts/placement/replica_experts";

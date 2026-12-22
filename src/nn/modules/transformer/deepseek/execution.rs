@@ -107,7 +107,8 @@ pub fn snapshot(store: &mut Store, frame: &str) -> Result<serde_json::Value> {
 }
 
 pub fn run(store: &mut Store, layer: Option<usize>) -> Result<()> {
-    let mut experts = Experts::load(store, layer)?;
+    let devices = super::experts::devices(store)?;
+    let mut experts = Experts::load(store, layer, &devices, 0)?;
     let frame = format!("/execution/{:016x}/frames/0", rand::random::<u64>());
     store.put_text(&format!("{frame}/instruction"), "waiting")?;
     let mut ready = experts.report();
