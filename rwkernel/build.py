@@ -59,6 +59,7 @@ for dtype in formats:
         for rows in variants:
             functions.append(decoder.attention(width, dtype, rows_per_warp=rows))
 if capability >= 80:
+    functions.extend(experts.expert_matrix(down) for down in (False, True))
     functions.extend(float8.tensor_core_projection(tile) for tile in (8, 16, 32))
 sources = [sampling.sampling_headers, f"#define RWKERNEL_BFLOAT16 {int(capability >= 80)}"]
 sources.append(f'extern "C" const int {indexed_layout} = 1;')

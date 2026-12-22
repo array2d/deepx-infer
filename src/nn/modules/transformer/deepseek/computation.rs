@@ -11,7 +11,8 @@ use anyhow::{Context, Result, ensure};
 
 pub(super) use crate::rwkernel::quantize_vector;
 use crate::rwkernel::{
-    gate_expert, project_grouped_down, project_grouped_gate_up, project_router, sum_experts,
+    gate_expert, project_grouped_down, project_grouped_gate_up, project_router,
+    project_tiled_experts, sum_experts,
 };
 
 pub(super) struct ExpertWorkspace<const ROUTES: usize = ACTIVE> {
@@ -33,7 +34,9 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         let assignments = batch * ROUTES;
         Ok(Self {
             device,
-            records: DeviceBuffer::new((assignments + 1) * 3)?,
+            records: DeviceBuffer::new(
+                (assignments + 1) * 3 + ((COUNT + assignments.div_ceil(16)) * 17).div_ceil(2),
+            )?,
             indices: DeviceBuffer::new(batch * ACTIVE)?,
             endpoints: DeviceBuffer::new(batch * 8 * 2)?,
             input: DeviceBuffer::new(batch * WIDTH)?,
@@ -143,11 +146,24 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         ]
     }
 
-    pub(super) fn project_routes(&mut self, batch: usize) -> Result<()> {
+    pub(super) fn project_routes(&mut self, batch: usize, tiled: bool) -> Result<()> {
         measure!("routed_experts");
         const { assert!(ROUTES == dspark::ROUTES || ROUTES == ACTIVE) }
         let assignments = batch * ROUTES;
         let count = assignments.try_into()?;
+        if tiled {
+            return check(unsafe {
+                project_tiled_experts(
+                    self.records.address,
+                    self.input.address,
+                    self.gate.address,
+                    self.up.address,
+                    self.activated.address,
+                    self.partial.address,
+                    count,
+                )
+            });
+        }
         check(unsafe {
             project_grouped_gate_up(
                 self.records.address,
@@ -168,8 +184,8 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         })
     }
 
-    pub(super) fn reduce(&mut self, batch: usize, shared: bool) -> Result<()> {
-        self.project_routes(batch)?;
+    pub(super) fn reduce(&mut self, batch: usize, shared: bool, tiled: bool) -> Result<()> {
+        self.project_routes(batch, tiled)?;
         check(unsafe {
             sum_experts(
                 self.partial.address,

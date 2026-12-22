@@ -290,7 +290,7 @@ impl Batch {
             rows,
             &parameters.plan,
         )?;
-        experts.reduce(rows, true)?;
+        experts.reduce(rows, true, false)?;
         Ok(())
     }
 

@@ -104,6 +104,7 @@ fn main() -> Result<()> {
                     | deepseek::experts::RELOCATE
                     | deepseek::experts::REPLICAS
                     | deepseek::experts::INTERVAL
+                    | deepseek::experts::ROUTED_MINIMUM
                     | deepseek::experts::SHARED_MINIMUM
             ) || (matches!(
                 key.as_str(),

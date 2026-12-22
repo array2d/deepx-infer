@@ -10,6 +10,8 @@ pub const REPLICAS: &str = "/inference/device/experts/replicas_per_device";
 pub const RELOCATE: &str = "/inference/device/experts/relocate";
 pub const INTERVAL: &str = "/inference/device/experts/rebalance_steps";
 pub const SHARED_MINIMUM: &str = "/inference/device/experts/shared_minimum_batch";
+pub const ROUTED_MINIMUM: &str =
+    "/inference/device/experts/routed/float4/e2m1/tensor_core/minimum_batch";
 const LOAD: &str = "/execution/experts/statistics/expert_tokens";
 const OWNERS: &str = "/execution/experts/placement/stripe_devices";
 const PLACEMENT: &str = "/execution/experts/placement/replica_experts";
@@ -26,6 +28,10 @@ pub fn configure(store: &mut Store, key: &str, text: &str) -> Result<()> {
         key != INTERVAL || value <= 1_000_000,
         "invalid observation interval"
     );
+    ensure!(
+        key != ROUTED_MINIMUM || value == 0 || value >= 64,
+        "routed tensor cores require at least 64 rows"
+    );
     store.put(key, value)
 }
 
@@ -38,7 +44,7 @@ fn read(store: &mut Store, path: &str) -> Result<usize> {
 
 pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
     let mut settings = serde_json::Map::new();
-    for key in [REPLICAS, INTERVAL, SHARED_MINIMUM] {
+    for key in [REPLICAS, INTERVAL, SHARED_MINIMUM, ROUTED_MINIMUM] {
         if store.contains(key)? {
             settings.insert(key.into(), read(store, key)?.into());
         }
@@ -166,10 +172,22 @@ pub(super) struct Balance {
 }
 
 impl Balance {
-    pub(super) fn load(store: &mut Store, workers: &[Worker]) -> Result<Option<Self>> {
+    pub(super) fn load(store: &mut Store, workers: &[Worker]) -> Result<(Option<Self>, usize)> {
         let mut private = store.private_plan()?;
         let settings = private.as_mut().unwrap_or(store);
         let _guard = settings.lock("inference")?;
+        let minimum = read(settings, ROUTED_MINIMUM)?;
+        if minimum > 0 {
+            for worker in workers {
+                let plan =
+                    crate::rwkernel::KernelPlan::bind("deepseek_v41", worker.partition.device)?;
+                ensure!(
+                    plan.supports_bfloat16(),
+                    "routed tensor cores require float16/e8m7"
+                );
+            }
+            cuda_memory::select(workers[0].partition.device)?;
+        }
         let slots = read(settings, REPLICAS)?;
         let interval = read(settings, INTERVAL)?;
         let relocate = settings.contains(RELOCATE)? && settings.scalar::<bool>(RELOCATE)?;
@@ -179,7 +197,7 @@ impl Balance {
         );
         let shared_minimum = read(settings, SHARED_MINIMUM)?;
         if slots == 0 && shared_minimum == 0 {
-            return Ok(None);
+            return Ok((None, minimum));
         }
         let devices = workers.len();
         ensure!(
@@ -200,7 +218,7 @@ impl Balance {
         drop(_guard);
         let mut plan = Self::allocate(workers, slots, relocate, shared_minimum, interval, private)?;
         plan.install(store, workers, &load)?;
-        Ok(Some(plan))
+        Ok((Some(plan), minimum))
     }
 
     pub(super) fn allocate(
@@ -405,6 +423,22 @@ impl Balance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn routed_minimum_is_an_explicit_device_setting() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        assert_eq!(read(&mut store, ROUTED_MINIMUM)?, 0);
+        assert!(configure(&mut store, ROUTED_MINIMUM, "32").is_err());
+        configure(&mut store, ROUTED_MINIMUM, "512")?;
+        drop(store);
+        let mut store = Store::open(directory.path())?;
+        assert_eq!(store.langtype(ROUTED_MINIMUM)?, "uint32");
+        assert_eq!(settings(&mut store)?[ROUTED_MINIMUM], 512);
+        configure(&mut store, ROUTED_MINIMUM, "0")?;
+        assert_eq!(read(&mut store, ROUTED_MINIMUM)?, 0);
+        Ok(())
+    }
+
     #[test]
     fn replicas_retain_local_weights_and_only_copy_hot_experts() {
         let mut load = vec![0; COUNT];

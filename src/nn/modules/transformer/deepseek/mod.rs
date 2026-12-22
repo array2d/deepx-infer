@@ -150,9 +150,10 @@ pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
     let _guard = store.lock("inference")?;
     match path {
         PARALLEL_VOCABULARY | experts::RELOCATE => store.put(path, value.parse::<bool>()?),
-        experts::REPLICAS | experts::INTERVAL | experts::SHARED_MINIMUM => {
-            experts::configure(store, path, value)
-        }
+        experts::REPLICAS
+        | experts::INTERVAL
+        | experts::ROUTED_MINIMUM
+        | experts::SHARED_MINIMUM => experts::configure(store, path, value),
         HISTORY_HEADS => {
             let groups = value
                 .split(',')

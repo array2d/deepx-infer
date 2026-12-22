@@ -139,6 +139,10 @@ bindings! {
         routes: *const f32, addresses: *const u64, statistics: *mut i32, batch: i32, partitions: i32, experts: i32,
         placement: *const u64, histogram: *mut i32, outputs: *mut u64, shared_rows: i32,
     ) -> i32;
+    fn dispatch_balanced_tiled(
+        routes: *const f32, addresses: *const u64, statistics: *mut i32, batch: i32, partitions: i32, experts: i32,
+        placement: *const u64, histogram: *mut i32, outputs: *mut u64, shared_rows: i32,
+    ) -> i32;
     fn dispatch_draft_groups(
         inputs: *const f32,
         logits: *const f32,
@@ -152,6 +156,16 @@ bindings! {
         batch: i32,
     ) -> i32;
     fn dispatch_experts(
+        routes: *const f32,
+        addresses: *const u64,
+        statistics: *mut i32,
+        batch: i32,
+        partitions: i32,
+        layer: i32,
+        experts: i32,
+        stride: i32,
+    ) -> i32;
+    fn dispatch_experts_tiled(
         routes: *const f32,
         addresses: *const u64,
         statistics: *mut i32,
@@ -376,6 +390,15 @@ bindings! {
         input: *const u16,
         gate: *mut f32,
         up: *mut f32,
+        assignments: i32,
+    ) -> i32;
+    fn project_tiled_experts(
+        records: *const u64,
+        input: *const u16,
+        gate: *mut f32,
+        up: *mut f32,
+        activated: *mut f32,
+        output: *mut f32,
         assignments: i32,
     ) -> i32;
     fn project_router(

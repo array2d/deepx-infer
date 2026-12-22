@@ -10,7 +10,30 @@ from deepseek_routed import compare_groups
 from kernel_library import kernel_library
 
 
-def compare_projection(libraries, weights, batch, pattern):
+def route_storage(assignments, device, tiled):
+    extra = ((384 + (assignments + 15) // 16) * 17 + 1) // 2 if tiled else 0
+    return torch.empty((assignments + 1) * 3 + extra, dtype=torch.int64, device=device)
+
+
+def verify_tiles(before, after, assignments):
+    end = (assignments + 1) * 3
+    count, groups = after[:2].tolist()
+    assert count == before[0] and 0 <= count <= assignments
+    assert 0 <= groups <= 384 + (assignments + 15) // 16
+    previous, current = (buffer[:end].view(-1, 3)[1:count + 1] for buffer in (before, after))
+    assert torch.equal(previous[:, 0], current[:, 0])
+    assert torch.equal(previous[:, 1:].int(), current[:, 1:].int())
+    expected = {}
+    for item, address in enumerate(current[:, 0].tolist(), 1):
+        expected.setdefault(address, []).append(item)
+    chunks = [items[i:i + 16] for items in expected.values() for i in range(0, len(items), 16)]
+    tiles = after[end:].view(torch.int32)[:groups * 17].view(-1, 17).tolist()
+    assert all(1 <= tile[0] <= 16 for tile in tiles)
+    assert sorted(tile[1:1 + tile[0]] for tile in tiles) == sorted(chunks)
+    return groups
+
+
+def compare_projection(libraries, weights, batch, pattern, tiled):
     from deepseek_indexer import kernel
 
     assignments = batch * 6
@@ -25,7 +48,7 @@ def compare_projection(libraries, weights, batch, pattern):
             routes[:, :, 0] = torch.arange(assignments, device="cuda").view(batch, 6) % 48
         case "hot":
             routes[:, :, 0] = torch.arange(6, device="cuda")
-    records = torch.empty(8, assignments + 1, 3, dtype=torch.int64, device="cuda")
+    records = [route_storage(assignments, "cuda", tiled) for _ in range(8)]
     indices = torch.empty(8, assignments, dtype=torch.int32, device="cuda")
     endpoints = torch.empty(8, batch, 8, 2, dtype=torch.int64, device="cuda")
     addresses = torch.zeros(8, 46, dtype=torch.int64, pin_memory=True)
@@ -40,10 +63,14 @@ def compare_projection(libraries, weights, batch, pattern):
         library = libraries[index]
         gate, up, activated, partial = (tensor[index, 1:-1] for tensor in storage)
         with recording(library, graph):
-            kernel(library, "dispatch_experts", 3, 5)(routes, addresses, statistics, batch, 8, 0, 48, weights.stride(0))
-            kernel(library, "project_grouped_gate_up", 4, 1)(records[0], inputs, gate, up, assignments)
-            kernel(library, "gate_expert", 4, 2)(gate, up, records[0], activated, assignments, 0)
-            kernel(library, "project_grouped_down", 3, 1)(records[0], activated, partial, assignments)
+            if tiled and index:
+                kernel(library, "dispatch_experts_tiled", 3, 5)(routes, addresses, statistics, batch, 8, 0, 48, weights.stride(0))
+                kernel(library, "project_tiled_experts", 6, 1)(records[0], inputs, gate, up, activated, partial, assignments)
+            else:
+                kernel(library, "dispatch_experts", 3, 5)(routes, addresses, statistics, batch, 8, 0, 48, weights.stride(0))
+                kernel(library, "project_grouped_gate_up", 4, 1)(records[0], inputs, gate, up, assignments)
+                kernel(library, "gate_expert", 4, 2)(gate, up, records[0], activated, assignments, 0)
+                kernel(library, "project_grouped_down", 3, 1)(records[0], activated, partial, assignments)
             kernel(library, "sum_experts", 3, 3)(partial, indices[0], result[index], assignments, batch, 0)
 
     with paired_replay(build) as (graphs, (before, after)):
@@ -55,28 +82,38 @@ def compare_projection(libraries, weights, batch, pattern):
             for replay in graphs:
                 replay()
                 tables.append(records[0].cpu())
-            count = tables[0][0, 0].item()
-            pairs, triples, groups = compare_groups(*tables)
-            if pattern == "hot":
-                assert triples == 6 * (batch % 4 == 3)
+            count = tables[0][0].item()
+            if tiled:
+                groups = verify_tiles(*tables, assignments)
+            else:
+                _, triples, groups = compare_groups(*(table.view(-1, 3) for table in tables))
+                if pattern == "hot":
+                    assert triples == 6 * (batch % 4 == 3)
             for tensor in storage:
                 assert tensor[:, 0].isnan().all() and tensor[:, count + 1:].isnan().all()
-                active = tensor[:, 1:count + 1]
-                assert active.isfinite().all() and torch.equal(*active.view(torch.int32))
-            assert result.isfinite().all() and torch.equal(*result.view(torch.int32))
+            errors = []
+            for tensor, limit in zip([*(value[:, 1:count + 1] for value in storage), result],
+                                     [0.006, 0.006, 0.02, 0.02, 0.02], strict=True):
+                assert tensor.isfinite().all()
+                baseline, candidate = tensor
+                error = ((candidate - baseline).norm() / baseline.norm().clamp_min(1e-20)).item()
+                if tiled:
+                    assert error <= limit, (pattern, batch, error, limit)
+                else:
+                    assert torch.equal(*tensor.view(torch.int32))
+                errors.append(error)
             assert not count or result.count_nonzero()
             inputs.neg_()
             routes[:, :, 1].neg_()
-    print(f"batch={batch} pattern={pattern} rank=0 assigned={count} pairs={pairs} "
-          f"triples={triples} groups_of_four={groups} "
+    print(f"batch={batch} pattern={pattern} rank=0 assigned={count} tiled={tiled} groups={groups} errors={errors} "
           f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
 
 
-def compare(libraries, devices, batch, balanced):
+def compare(libraries, devices, batch, balanced, tiled):
     partitions = len(devices)
     experts = 384 // partitions
     shared_rows = batch // partitions if batch % partitions == 0 else batch
-    records = [torch.empty(batch * 6 + 1, 3, dtype=torch.int64, device=device) for device in devices]
+    records = [route_storage(batch * 6, device, tiled) for device in devices]
     indices = [torch.empty(batch * 6, dtype=torch.int32, device=device) for device in devices]
     endpoints = [torch.empty(batch, partitions, 2, dtype=torch.int64, device=device) for device in devices]
     addresses = torch.zeros(partitions, 46, dtype=torch.int64, pin_memory=True)
@@ -103,17 +140,20 @@ def compare(libraries, devices, batch, balanced):
         library = libraries[index]
         pointer = ctypes.c_void_p
         integer = ctypes.c_int
-        library.dispatch_balanced.argtypes = [pointer] * 3 + [integer] * 3 + [pointer] * 3 + [integer]
-        library.dispatch_experts.argtypes = [pointer] * 3 + [integer] * 5
+        suffix = "_tiled" if tiled and index else ""
+        dispatch_balanced = getattr(library, "dispatch_balanced" + suffix)
+        dispatch_experts = getattr(library, "dispatch_experts" + suffix)
+        dispatch_balanced.argtypes = [pointer] * 3 + [integer] * 3 + [pointer] * 3 + [integer]
+        dispatch_experts.argtypes = [pointer] * 3 + [integer] * 5
         with recording(library, graph):
             for layer in range(40):
                 arguments = routes.data_ptr(), addresses.data_ptr(), statistics[layer].data_ptr(), batch, partitions
                 if balanced:
                     counter = histogram.data_ptr() if layer % 2 else None
-                    assert library.dispatch_balanced(*arguments, experts, placement.data_ptr(), counter,
+                    assert dispatch_balanced(*arguments, experts, placement.data_ptr(), counter,
                                                      outputs.data_ptr(), shared_rows) == 0
                 else:
-                    assert library.dispatch_experts(*arguments, layer, experts, 3 * 5120 * 2304 * 17 // 32) == 0
+                    assert dispatch_experts(*arguments, layer, experts, 3 * 5120 * 2304 * 17 // 32) == 0
 
     def evaluate(replay):
         for buffer in buffers:
@@ -136,7 +176,10 @@ def compare(libraries, devices, batch, balanced):
             expected, actual = map(evaluate, graphs)
             for slot, (old, new) in enumerate(zip(expected, actual, strict=True)):
                 if 3 <= slot < 3 + partitions:
-                    compare_groups(old, new)
+                    if tiled:
+                        verify_tiles(old, new, batch * 6)
+                    else:
+                        compare_groups(old.view(-1, 3), new.view(-1, 3))
                 else:
                     assert torch.equal(old, new), (partitions, batch, balanced, scenario, slot)
             if scenario == "invalid":
@@ -160,6 +203,7 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--devices", type=int, choices=(1, 8), default=1)
     parser.add_argument("--projection", action="store_true")
+    parser.add_argument("--tiled", action="store_true")
     arguments = parser.parse_args()
     torch.manual_seed(613)
     runtime = ctypes.CDLL("libcudart.so.12")
@@ -172,12 +216,15 @@ if __name__ == "__main__":
         elements = 5120 * 2304
         weights = torch.randint(0, 256, (48, 3, elements * 17 // 32), device="cuda", dtype=torch.uint8)
         weights[:, :, elements // 2:].random_(115, 130)
-        for batch in (8, 32, 64, 1, 3, 7, 24, 16):
+        if arguments.tiled:
+            assert torch.cuda.get_device_capability()[0] >= 8
+        for batch in ((64, 127, 256, 512, 1024) if arguments.tiled else (8, 32, 64, 1, 3, 7, 24, 16)):
             for pattern in ("mixed", "clustered", "striped", "hot"):
-                compare_projection(libraries, weights, batch, pattern)
+                compare_projection(libraries, weights, batch, pattern, arguments.tiled)
         raise SystemExit
     for balanced in (False, True):
         for partitions in (1, 2, 4, 8):
             devices = [rank % arguments.devices for rank in range(partitions)]
-            for batch in ((1, 4, 5, 6, 8, 16, 31, 32, 33, 64, 160) if partitions == 8 else (1, 33)):
-                compare(libraries, devices, batch, balanced)
+            batches = (1, 4, 5, 6, 8, 16, 31, 32, 33, 64, 160) if partitions == 8 else (1, 33)
+            for batch in ((1, 63, 128, 511, 1024, 4096) if arguments.tiled else batches):
+                compare(libraries, devices, batch, balanced, arguments.tiled)
