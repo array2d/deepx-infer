@@ -3,7 +3,7 @@ use crate::{
     nn::modules::transformer::Architecture,
     storage::{
         Store, cuda_memory,
-        session::{Layout, PAGE_ROWS, Restoration, Session},
+        session::{Layout, MAXIMUM_PREFILL, PAGE_ROWS, Restoration, Session},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -249,6 +249,13 @@ pub(crate) struct CacheBudget {
 }
 
 impl CacheBudget {
+    pub(crate) fn with_prefill(&self, rows: usize) -> Result<Self> {
+        Ok(Self {
+            layout: self.layout.with_prefill(rows)?,
+            ..*self
+        })
+    }
+
     pub(crate) fn reservation(
         &self,
         capacity: usize,
@@ -340,6 +347,10 @@ impl InferenceStore {
 
     fn validate_limits(&self, configuration: &Configuration) -> Result<()> {
         configuration.validate()?;
+        ensure!(
+            self.limits.is_some() || configuration.prefill_chunk <= PAGE_ROWS,
+            "prefill exceeds page"
+        );
         if let Some(limits) = self.limits {
             ensure!(
                 configuration.maximum_context_tokens <= limits.maximum_context_tokens
@@ -537,7 +548,7 @@ impl Configuration {
                 && self.maximum_batch_tokens >= self.maximum_requests
                 && self.prefill_rows > 0
                 && self.decode_rows >= self.maximum_requests
-                && (1..=PAGE_ROWS).contains(&self.prefill_chunk)
+                && (1..=MAXIMUM_PREFILL).contains(&self.prefill_chunk)
                 && self.speculative_tokens <= PROPOSAL_LIMIT
                 && self.matching_tokens > 0,
             "invalid batch or speculation limits"
@@ -615,6 +626,20 @@ mod tests {
         assert_eq!(configuration.maximum_batch_tokens, 2 * PAGE_ROWS);
         assert_eq!(configuration.prefill_chunk, PAGE_ROWS);
         assert_eq!(configuration.prefill_rows, 2 * PAGE_ROWS);
+        reader.set(
+            "/inference/batch/prefill_tokens",
+            &MAXIMUM_PREFILL.to_string(),
+        )?;
+        assert_eq!(reader.load()?.prefill_chunk, MAXIMUM_PREFILL);
+        assert!(
+            reader
+                .set(
+                    "/inference/batch/prefill_tokens",
+                    &(MAXIMUM_PREFILL + 1).to_string()
+                )
+                .is_err()
+        );
+        reader.set("/inference/batch/prefill_tokens", "128")?;
         assert_eq!(configuration.decode_rows, 32);
         assert_eq!(reader.flash_benchmark(context)?.maximum_new_tokens, 65_536);
         reader.set("/inference/chat/reasoning_effort", "50")?;
@@ -763,6 +788,15 @@ mod tests {
             50 * 18 * granularity + window + metadata
         );
         assert_eq!(budget.reservation(CONTEXT_TOKENS, [])?.1[0], limit);
+        let larger = CacheBudget {
+            bytes: [usize::MAX; 8],
+            ..budget
+        }
+        .with_prefill(512)?;
+        assert_eq!(
+            larger.reservation(CONTEXT_TOKENS, [])?.1[0] - limit,
+            6 * 3 * granularity + 384 * 3072 * size_of::<f32>()
+        );
         let tighter = CacheBudget {
             bytes: [limit - 1; 8],
             ..budget

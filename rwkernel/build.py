@@ -3,7 +3,7 @@ import re
 import sys
 import tilelang
 from rwkernel.resolve import resolve
-from rwkernel.common.layout import attention_block_rows, context_tokens, page_rows
+from rwkernel.common.layout import attention_block_rows, indexed_layout, page_rows
 
 
 architecture, destination = sys.argv[1:]
@@ -61,7 +61,7 @@ for dtype in formats:
 if capability >= 80:
     functions.extend(float8.tensor_core_projection(tile) for tile in (8, 16, 32))
 sources = [sampling.sampling_headers, f"#define RWKERNEL_BFLOAT16 {int(capability >= 80)}"]
-sources.append(f'extern "C" const int indexed_context_tokens = {context_tokens};')
+sources.append(f'extern "C" const int {indexed_layout} = 1;')
 sources.append(f'extern "C" const int direct_attention_alignment = {attention_block_rows if padded_load else 1};')
 with target:
     sources.extend(tilelang.lower(function, target=target).kernel_source for function in functions)

@@ -11,7 +11,7 @@ impl Session {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("indexed history required"))?;
         ensure!(position <= indexed.mapped_end, "history is not mapped");
-        for (_, start, count) in window(position) {
+        for (_, start, count) in window(position, self.history.pages.len()) {
             let page = &self.history.pages[start / PAGE_ROWS];
             for layer in 0..LAYERS {
                 let offset = (layer * PAGE_ROWS + start % PAGE_ROWS) * COMPRESSED_ROW_BYTES;
@@ -83,20 +83,20 @@ mod tests {
     fn indexed_transfer_covers_live_rows_and_rolls_back_on_error() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
-        for position in [1, PAGE_ROWS, WINDOW + 1, SEGMENT_ROWS + 1] {
+        for position in [1, PAGE_ROWS, 2 * PAGE_ROWS + 1, SEGMENT_ROWS + 1] {
             let tokens: Vec<u32> = (0..position as u32).collect();
-            let start = |store: &mut Store, name| {
+            let start = |store: &mut Store, name, rows| {
                 Session::start(
                     store,
                     name,
                     &tokens,
                     position + 16,
-                    Layout::DEEPSEEK_INDEXED,
+                    Layout::DEEPSEEK_INDEXED.with_prefill(rows)?,
                     false,
                 )
             };
-            let mut source = start(&mut store, "prefill")?;
-            for chunk in tokens.chunks(PAGE_ROWS) {
+            let mut source = start(&mut store, "prefill", 512)?;
+            for chunk in tokens.chunks(512) {
                 source.attention_table(source.position() + chunk.len(), &[])?;
                 source.advance_device(chunk);
             }
@@ -120,16 +120,18 @@ mod tests {
                 })?;
                 assert_eq!(emitted, regions);
                 let mut partial = emitted.iter();
-                let failed =
-                    start(&mut store, "decode")?.receive_indexed(&tokens, |_, address, bytes| {
+                let failed = start(&mut store, "decode", PAGE_ROWS)?.receive_indexed(
+                    &tokens,
+                    |_, address, bytes| {
                         ensure!(partial.len() > 1, "cancelled");
                         let original = partial.next().unwrap().1;
                         unsafe { copy_device(address, original, bytes) }
-                    });
+                    },
+                );
                 assert_eq!(partial.len(), 1);
                 assert!(failed.is_err());
                 let mut incoming = emitted.into_iter();
-                let destination = start(&mut store, "decode")?.receive_indexed(
+                let destination = start(&mut store, "decode", PAGE_ROWS)?.receive_indexed(
                     &tokens,
                     |device, address, bytes| {
                         let (owner, original, count) = incoming.next().unwrap();

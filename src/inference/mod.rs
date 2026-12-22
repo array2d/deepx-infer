@@ -346,7 +346,10 @@ impl Engine {
             name,
             input,
             capacity,
-            self.plan.layout.for_request(slot),
+            self.plan
+                .layout
+                .with_prefill(configuration.prefill_chunk)?
+                .for_request(slot),
             configuration.reuse_prompt,
         )?;
         Ok(Prompt {

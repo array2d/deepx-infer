@@ -9,8 +9,7 @@ from rwkernel.common import layout
 
 def indexed_library(path):
     library = ctypes.CDLL(str(path.resolve()))
-    if ctypes.c_int.in_dll(library, "indexed_context_tokens").value != layout.context_tokens:
-        raise ValueError(f"invalid indexed context capacity in {path}")
+    ctypes.c_int.in_dll(library, layout.indexed_layout)
     return library
 
 

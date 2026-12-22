@@ -85,7 +85,7 @@ fn fill(session: &mut Session, start: usize, end: usize) -> Result<()> {
 }
 
 fn window_value(request: usize, position: usize) -> f32 {
-    let page = position % WINDOW / PAGE_ROWS;
+    let page = position / PAGE_ROWS % 2;
     let boundary = request * (PAGE_ROWS / REQUESTS) + 4 * page;
     1. - 2. * u8::from(position % PAGE_ROWS < boundary) as f32
 }
@@ -583,7 +583,7 @@ fn verify_processes(devices: &[i32]) -> Result<()> {
             .rows
             .download_into(pairs.offset(CONTEXT - 2), &mut paired)?;
         assert_eq!(paired, [1.; PAIRED_WIDTH]);
-        for (_, start, count) in window(reader.position()) {
+        for (_, start, count) in window(reader.position(), reader.history.pages.len()) {
             let restored = download_layers(
                 &reader.history.pages[start / PAGE_ROWS],
                 WIDTH,

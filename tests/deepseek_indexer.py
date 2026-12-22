@@ -82,6 +82,31 @@ def projections(library):
     print("index projections passed", batch)
 
 
+def prefill_windows(library):
+    cache = kernel(library, "cache_attention_input", 7, 5)
+    table = torch.zeros(layout.table_size, dtype=torch.int64, device="cuda")
+    gain = torch.ones(512, device="cuda")
+    rotations = torch.zeros(4096, 32, 2, device="cuda")
+    rotations[:, :, 1] = 1
+    for pages in (2, 4, 8, layout.window_pages):
+        batch = (pages - 1) * layout.page_rows
+        positions = torch.arange(2047, 2047 + batch, device="cuda")
+        records = torch.stack((torch.full_like(positions, table.data_ptr()), positions), 1)
+        window = torch.full((pages, 128, 512), torch.nan, dtype=torch.bfloat16, device="cuda")
+        for slot in range(layout.window_pages):
+            table[slot] = window[slot % pages].data_ptr()
+        keys = torch.randint(2, (batch, 512), device="cuda").float() * 2 - 1
+        history = torch.empty(batch, 641, dtype=torch.int64, device="cuda")
+        selected = torch.empty(batch, 512, dtype=torch.int32, device="cuda")
+        cache(records, keys, gain, rotations, keys, history, selected, batch, 0, 2, 0, 0)
+        rows = positions[:, None] - torch.arange(127, -1, -1, device="cuda")
+        expected = window.data_ptr() + (rows % (pages * 128)) * 1024
+        assert torch.equal(history[:, 1:129], expected)
+        assert torch.equal(window[positions // 128 % pages, positions % 128].float(), keys)
+        assert window.isnan().sum() == 128 * 512
+        print("indexed prefill rows passed", batch)
+
+
 def selection(library):
     select = kernel(library, "select_index_history", 6, 5)
     cache = kernel(library, "cache_attention_input", 7, 5)
@@ -94,8 +119,8 @@ def selection(library):
     memory = torch.empty(4, 4096, 512, device="cuda", dtype=torch.bfloat16)
     tables = torch.zeros(batch, layout.table_size, device="cuda", dtype=torch.int64)
     for sample in range(batch):
-        for page in range(2):
-            tables[sample, page] = pages[sample, page].data_ptr()
+        for page in range(layout.window_pages):
+            tables[sample, page] = pages[sample, page % 2].data_ptr()
         for source in range(4):
             tables[sample, layout.index_offset + source * layout.segments] = packed[sample % 2, source].data_ptr()
             tables[sample, layout.window_pages + source * layout.segments] = memory[source].data_ptr()
@@ -172,7 +197,8 @@ def segments(library):
     bases = torch.tensor([memory[i].data_ptr() for i in range(layout.segments)], device="cuda", dtype=torch.int64)
     pages = torch.empty(2, 40, 128, 512, device="cuda", dtype=torch.bfloat16)
     table[layout.window_pages:layout.index_offset] = bases.repeat(4)
-    table[0], table[1] = pages[0].data_ptr(), pages[1].data_ptr()
+    for page in range(layout.window_pages):
+        table[page] = pages[page % 2].data_ptr()
     keys, compressed = torch.randn(2, 1, 512, device="cuda")
     history = torch.empty(1, 641, device="cuda", dtype=torch.int64)
     shortlist = {}
@@ -235,5 +261,6 @@ if __name__ == "__main__":
     torch.backends.cuda.matmul.allow_tf32 = False
     library = indexed_library(kernel_library())
     projections(library)
+    prefill_windows(library)
     selection(library)
     segments(library)

@@ -59,8 +59,10 @@ impl History {
                 }
                 address = block.draft_history.as_ref().unwrap().pages.pages[0].address() as u64;
             }
-            for position in block.positions() {
-                *rows.next().unwrap() = [address, position as u64];
+            let positions = block.positions();
+            let first = positions.end.saturating_sub(WINDOW);
+            for position in positions {
+                *rows.next().unwrap() = [address * u64::from(position >= first), position as u64];
             }
         }
         Ok(resized)

@@ -183,7 +183,7 @@ fn indexed_generation(
             name,
             &prompt.history,
             length + 16,
-            engine.plan.layout,
+            engine.plan.layout.with_prefill(chunk)?,
             true,
         )?;
         ensure!(prompt.session.position() == 1025, "index checkpoint lost");
@@ -231,14 +231,14 @@ fn indexed_context() -> Result<()> {
         "checkpoint differs from continuous execution"
     );
     let full = generate(4080, 32, false)?;
-    for chunk in [16, 64, 128] {
+    for chunk in [16, 64, 128, 256, 512, 1024] {
         ensure!(
             generate(4080, chunk, false)? == full,
             "4K chunk {chunk} mismatch"
         );
     }
     ensure!(
-        generate(4080, 128, true)? == full,
+        generate(4080, 512, true)? == full,
         "4K odd checkpoint mismatch"
     );
     Ok(())

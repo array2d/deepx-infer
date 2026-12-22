@@ -19,7 +19,8 @@ use crate::{
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 
-pub(super) const WINDOW: usize = PAGE_ROWS * WINDOW_PAGES;
+const _: () = assert!(WINDOW_PAGES.is_power_of_two());
+pub(crate) const MAXIMUM_PREFILL: usize = PAGE_ROWS * (WINDOW_PAGES - 1);
 const COMPRESSED_ROW_BYTES: usize = Layout::DEEPSEEK_INDEXED.row_bytes();
 
 impl Layout {
@@ -35,7 +36,7 @@ impl Layout {
         stride: WIDTH,
         element: crate::storage::session::CacheElement::Float16E8M7,
         restoration: Restoration::Indexed {
-            paired_width: PAIRED_WIDTH,
+            prefill_pages: 1,
             devices: CacheDevices {
                 devices: [0; 8],
                 count: 1,
@@ -43,6 +44,16 @@ impl Layout {
             },
         },
     };
+
+    pub(crate) fn with_prefill(mut self, rows: usize) -> Result<Self> {
+        if let Restoration::Indexed { prefill_pages, .. } = &mut self.restoration {
+            ensure!(rows <= MAXIMUM_PREFILL, "indexed prefill exceeds window");
+            *prefill_pages = rows.div_ceil(PAGE_ROWS);
+        } else {
+            ensure!(rows <= PAGE_ROWS, "prefill exceeds page");
+        }
+        Ok(self)
+    }
 
     pub(crate) fn for_request(mut self, slot: usize) -> Self {
         if let Restoration::Indexed { devices, .. } = &mut self.restoration {
@@ -54,7 +65,7 @@ impl Layout {
     pub(crate) fn indexed_on(devices: &[i32]) -> Self {
         Self {
             restoration: Restoration::Indexed {
-                paired_width: PAIRED_WIDTH,
+                prefill_pages: 1,
                 devices: CacheDevices::new(devices),
             },
             ..Self::DEEPSEEK_INDEXED
@@ -217,7 +228,7 @@ pub(super) struct IndexedHistory {
     pub(super) shared: Vec<PageHash>,
 }
 
-pub(super) fn window(position: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+pub(super) fn window(position: usize, pages: usize) -> impl Iterator<Item = (usize, usize, usize)> {
     let start = position.saturating_sub(PAGE_ROWS);
     (start / PAGE_ROWS..position.div_ceil(PAGE_ROWS))
         .enumerate()
@@ -225,7 +236,7 @@ pub(super) fn window(position: usize) -> impl Iterator<Item = (usize, usize, usi
             let first = start.max(page * PAGE_ROWS);
             (
                 piece,
-                first % WINDOW,
+                first % (pages * PAGE_ROWS),
                 position.min((page + 1) * PAGE_ROWS) - first,
             )
         })
@@ -269,7 +280,7 @@ impl IndexedHistory {
             mapped_end: 0,
             shared,
         };
-        for (piece, start, count) in window(position) {
+        for (piece, start, count) in window(position, history.pages.len()) {
             let path = format!("{}/window/{piece}", lock.cache);
             ensure!(
                 store.langtype(&path)? == Layout::DEEPSEEK_INDEXED.rows_type(count),
@@ -326,7 +337,10 @@ impl IndexedHistory {
         }
         history.share(peers)?;
         let mut slots = [0; TABLE_SIZE];
-        for (slot, page) in slots.iter_mut().zip(&history.pages) {
+        for (slot, page) in slots[..WINDOW_PAGES]
+            .iter_mut()
+            .zip(history.pages.iter().cycle())
+        {
             *slot = page.address() as u64;
         }
         let mut covered = self.capacity;
@@ -429,7 +443,7 @@ impl IndexedHistory {
         for branch in ["window", "compressed", "index"] {
             store.delete_tree(&format!("{root}/{branch}/"))?;
         }
-        for (piece, start, count) in window(position) {
+        for (piece, start, count) in window(position, history.pages.len()) {
             let bytes = store.allocate_typed(
                 &format!("{root}/window/{piece}"),
                 LAYERS * count * COMPRESSED_ROW_BYTES,
@@ -544,7 +558,7 @@ mod tests {
         let limit = SEGMENT_ROWS * SEGMENTS;
         let mut request = Session::start(&mut store, "capacity", &[3], limit, LAYOUT, false)?;
         let table = request.attention_table(1, &[])?;
-        assert_eq!(request.history.capacity(), WINDOW_PAGES);
+        assert_eq!(request.history.capacity(), 2);
         for end in 1..=limit {
             assert_eq!(request.attention_table(end, &[])?, table);
             let history = request.indexed.as_ref().unwrap();
@@ -597,18 +611,33 @@ mod tests {
     fn prefill_preserves_the_pair_before_an_odd_start() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
-        let mut request = Session::start(&mut store, "prefill", &[3], 4096, LAYOUT, false)?;
-        for start in 0..2 * (PAGE_ROWS + 2) {
-            let end = start + PAGE_ROWS;
-            request.attention_table(end, &[])?;
-            assert!(request.attention_table(end + 1, &[]).is_err());
-            let mut addresses = std::collections::BTreeSet::new();
-            for even in (start & !1..end).step_by(2) {
-                let pair = request.pair_address(even);
-                assert_eq!(pair, request.pair_address(even + 1));
-                assert!(addresses.insert(pair));
+        for rows in [PAGE_ROWS, 256, 512, 1024, MAXIMUM_PREFILL] {
+            let layout = LAYOUT.with_prefill(rows)?;
+            let mut request = Session::start(&mut store, "prefill", &[3], 8192, layout, false)?;
+            let pages = &request.history.pages;
+            assert_eq!(pages.len(), (1 + rows / PAGE_ROWS).next_power_of_two());
+            request.attention_table(rows, &[])?;
+            let slots = request.history.addresses.download(TABLE_SIZE)?;
+            for start in [0, 1, 127, 129, 2047, 2048, 4095] {
+                request.advance_device(&vec![3; start - request.position()]);
+                let end = start + rows;
+                request.attention_table(end, &[])?;
+                assert!(request.attention_table(end + 1, &[]).is_err());
+                let mut addresses = std::collections::BTreeSet::new();
+                for even in (start & !1..end).step_by(2) {
+                    let pair = request.pair_address(even);
+                    assert_eq!(pair, request.pair_address(even + 1));
+                    assert!(addresses.insert(pair));
+                }
+                for position in start.saturating_sub(PAGE_ROWS)..end {
+                    let address = slots[position / PAGE_ROWS % WINDOW_PAGES];
+                    assert_ne!(address, 0);
+                    assert!(
+                        addresses
+                            .insert(address + (position % PAGE_ROWS * COMPRESSED_ROW_BYTES) as u64)
+                    );
+                }
             }
-            request.advance_device(&[3]);
         }
         Ok(())
     }
@@ -673,7 +702,14 @@ mod tests {
         }
         fork(&mut store, "original", "copy")?;
         release(&mut store, "original")?;
-        let mut copy = Session::start(&mut store, "copy", &[7; 1026], 2050, LAYOUT, true)?;
+        let mut copy = Session::start(
+            &mut store,
+            "copy",
+            &[7; 1026],
+            2050,
+            LAYOUT.with_prefill(512)?,
+            true,
+        )?;
         assert_eq!(copy.position(), 1025);
         let pairs = copy.paired.as_ref().unwrap();
         let mut restored = [0.; PAIRED_WIDTH];
@@ -683,7 +719,7 @@ mod tests {
         assert_eq!(restored, [8.; PAIRED_WIDTH]);
         let table = copy.attention_table(1026, &[])?;
         assert_ne!(table, 0);
-        for (piece, start, count) in window(1025) {
+        for (piece, start, count) in window(1025, copy.history.pages.len()) {
             let data = download_layers(
                 &copy.history.pages[start / PAGE_ROWS],
                 WIDTH,
@@ -692,8 +728,9 @@ mod tests {
                 LAYERS,
             )?;
             for (layer, values) in data.chunks_exact(count * WIDTH).enumerate() {
-                let offset =
-                    ((start / PAGE_ROWS * LAYERS + layer) * PAGE_ROWS + start % PAGE_ROWS) * WIDTH;
+                let offset = ((start / PAGE_ROWS % 2 * LAYERS + layer) * PAGE_ROWS
+                    + start % PAGE_ROWS)
+                    * WIDTH;
                 assert!(
                     values
                         .iter()

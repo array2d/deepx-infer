@@ -22,7 +22,7 @@ struct Library(usize);
 
 impl Library {
     fn open(path: &Path) -> Result<Self> {
-        use crate::nn::modules::transformer::deepseek::index::CONTEXT_TOKENS;
+        use crate::nn::modules::transformer::deepseek::index::INDEXED_LAYOUT;
         const RESOLVE_NOW: i32 = 2;
         let name = CString::new(path.as_os_str().as_encoded_bytes())?;
         let handle = unsafe { dlopen(name.as_ptr(), RESOLVE_NOW) };
@@ -32,11 +32,7 @@ impl Library {
             unsafe { CStr::from_ptr(dlerror()) }.to_string_lossy()
         );
         let library = Self(handle as usize);
-        let capacity = unsafe { *library.symbol("indexed_context_tokens\0")?.cast::<i32>() };
-        ensure!(
-            capacity == CONTEXT_TOKENS as i32,
-            "kernel indexed context capacity {capacity} differs from {CONTEXT_TOKENS}"
-        );
+        library.symbol(INDEXED_LAYOUT)?;
         Ok(library)
     }
 

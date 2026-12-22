@@ -3,9 +3,12 @@ use crate::nn::modules::activation::{DeviceHistory, HistoryTable};
 use anyhow::{Result, ensure};
 use std::fs::File;
 
+use crate::nn::modules::transformer::deepseek::PAIRED_WIDTH;
+
 mod indexed;
 mod key_value_cache;
 mod shared_prefix;
+pub(crate) use indexed::MAXIMUM_PREFILL;
 pub use key_value_cache::{CacheActivity, PAGE_ROWS};
 use shared_prefix::PageHash;
 
@@ -43,7 +46,7 @@ pub enum Restoration {
         paired_width: usize,
     },
     Indexed {
-        paired_width: usize,
+        prefill_pages: usize,
         devices: CacheDevices,
     },
 }
@@ -82,7 +85,9 @@ impl Layout {
         match self.restoration {
             Restoration::CommonPrefix => capacity,
             Restoration::Checkpoint { resident_rows, .. } => capacity.min(resident_rows),
-            Restoration::Indexed { .. } => capacity.min(indexed::WINDOW),
+            Restoration::Indexed { prefill_pages, .. } => {
+                capacity.min((prefill_pages + 1).next_power_of_two() * PAGE_ROWS)
+            }
         }
     }
 
@@ -113,31 +118,42 @@ impl Layout {
     pub(crate) fn cache_bytes(self, capacity: usize, granularity: usize) -> CacheReservation {
         let page = self.page_bytes(granularity);
         let mut bytes = CacheReservation::default();
-        let paired_width = match self.restoration {
+        match self.restoration {
             Restoration::CommonPrefix => {
                 bytes[0] = (capacity - 1).div_ceil(PAGE_ROWS) * page;
                 return bytes;
             }
-            Restoration::Checkpoint { paired_width, .. } => paired_width,
-            Restoration::Indexed {
-                paired_width,
-                devices,
-            } => {
+            Restoration::Checkpoint { .. } => {}
+            Restoration::Indexed { devices, .. } => {
                 bytes = devices.unallocated(capacity, granularity, [0; 4]);
-                paired_width
             }
-        };
+        }
         let rows = self.resident_rows(capacity);
         let pages = rows.div_ceil(PAGE_ROWS);
         bytes[0] += pages * page
             + self.address_table(pages).slots() * size_of::<u64>()
-            + paired_slots(rows) * paired_width * size_of::<f32>();
+            + self.paired_slots(rows) * self.paired_width() * size_of::<f32>();
         bytes
     }
-}
 
-fn paired_slots(rows: usize) -> usize {
-    rows.next_multiple_of(2).min(PAGE_ROWS + 2)
+    fn prefill_rows(self) -> usize {
+        match self.restoration {
+            Restoration::Indexed { prefill_pages, .. } => prefill_pages * PAGE_ROWS,
+            _ => PAGE_ROWS,
+        }
+    }
+
+    fn paired_width(self) -> usize {
+        match self.restoration {
+            Restoration::Indexed { .. } => PAIRED_WIDTH,
+            Restoration::Checkpoint { paired_width, .. } => paired_width,
+            Restoration::CommonPrefix => 0,
+        }
+    }
+
+    fn paired_slots(self, rows: usize) -> usize {
+        rows.next_multiple_of(2).min(self.prefill_rows() + 2)
+    }
 }
 
 struct PairedRows {
@@ -273,7 +289,7 @@ impl Session {
             };
             if length > 0 && !matches!(layout.restoration, Restoration::CommonPrefix) {
                 let (path, expected) = if indexed {
-                    let (_, _, rows) = indexed::window(length).next().unwrap();
+                    let (_, _, rows) = indexed::window(length, 1).next().unwrap();
                     ("window/0", layout.rows_type(rows))
                 } else {
                     ("pages/0/values", layout.page_type())
@@ -319,17 +335,11 @@ impl Session {
             if indexed { 0 } else { position },
             shared.as_deref().unwrap_or_default(),
         )?;
-        let paired = match layout.restoration {
-            Restoration::Checkpoint {
-                paired_width: width,
-                ..
-            }
-            | Restoration::Indexed {
-                paired_width: width,
-                ..
-            } if width > 0 => {
+        let paired = match layout.paired_width() {
+            0 => None,
+            width => {
                 let mut pairs = PairedRows {
-                    rows: DeviceBuffer::new(paired_slots(resident) * width)?,
+                    rows: DeviceBuffer::new(layout.paired_slots(resident) * width)?,
                     width,
                 };
                 if position % 2 == 1 {
@@ -339,7 +349,6 @@ impl Session {
                 }
                 Some(pairs)
             }
-            _ => None,
         };
         let indexed = indexed
             .then(|| {
@@ -381,8 +390,8 @@ impl Session {
 
     pub(crate) fn attention_table(&mut self, end: usize, peers: &[i32]) -> Result<u64> {
         ensure!(
-            end - self.position() <= PAGE_ROWS,
-            "attention block exceeds {PAGE_ROWS} tokens"
+            end - self.position() <= self.layout.prefill_rows(),
+            "attention block exceeds reserved prefill rows"
         );
         match &mut self.indexed {
             Some(indexed) => indexed.prepare(&mut self.history, end, peers)?,

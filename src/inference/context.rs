@@ -193,7 +193,7 @@ fn stage(
         "invalid prefill rows"
     );
     configuration.maximum_batch_tokens = prefill_rows;
-    let request_limit = prefill_rows.min(PAGE_ROWS);
+    let request_limit = prefill_rows.min(configuration.prefill_chunk);
     configuration.prefill_chunk = request_limit;
     configuration.prefill_rows = prefill_rows;
     configuration.speculative_tokens = 0;

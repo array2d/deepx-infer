@@ -517,8 +517,11 @@ fn enqueue(
         .chain(waiting.iter().map(|request| request.slot));
     match engine
         .request_capacity(&submission.input, &submission.configuration)
-        .and_then(|capacity| budget.reservation(capacity, occupied))
-    {
+        .and_then(|capacity| {
+            budget
+                .with_prefill(submission.configuration.prefill_chunk)?
+                .reservation(capacity, occupied)
+        }) {
         Ok((slot, reservation)) => waiting.push_back(Pending {
             slot,
             submission,
