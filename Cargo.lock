@@ -231,6 +231,7 @@ dependencies = [
  "memmap2",
  "proc-macro2",
  "rand",
+ "rayon",
  "regex-automata",
  "regex-syntax",
  "safetensors",

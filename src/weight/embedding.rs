@@ -5,6 +5,7 @@ use super::{
 use crate::storage::Store;
 use anyhow::{Result, ensure};
 use half::bf16 as Float16E8M7;
+use rayon::prelude::*;
 use std::sync::LazyLock;
 
 static SCALED_VALUES: LazyLock<[[Float16E8M7; 256]; 256]> = LazyLock::new(|| {
@@ -15,11 +16,36 @@ static SCALED_VALUES: LazyLock<[[Float16E8M7; 256]; 256]> = LazyLock::new(|| {
 });
 
 impl Tensor {
-    fn row_bytes<'a>(&self, store: &'a Store, name: &str, row: usize) -> Result<&'a [u8]> {
+    fn row_range(&self, name: &str, row: usize) -> Result<(usize, std::ops::Range<usize>)> {
         ensure!(row < self.rows, "embedding row outside {name}");
-        let page = store.weight_page(name, row / self.page_rows())?;
-        let start = row % self.page_rows() * self.stride;
-        Ok(&page[start..start + self.stride])
+        let capacity = self.page_rows();
+        let start = row % capacity * self.stride;
+        Ok((row / capacity, start..start + self.stride))
+    }
+
+    fn row_bytes<'a>(&self, store: &'a Store, name: &str, row: usize) -> Result<&'a [u8]> {
+        let (page, range) = self.row_range(name, row)?;
+        Ok(&store.weight_page(name, page)?[range])
+    }
+
+    fn bind_rows<'a>(
+        &'a self,
+        store: &'a Store,
+        name: &'a str,
+    ) -> impl FnMut(usize) -> Result<&'a [u8]> {
+        let mut pages = vec![None; self.rows.div_ceil(self.page_rows())];
+        move |row| {
+            let (page, range) = self.row_range(name, row)?;
+            let data = match pages[page] {
+                Some(data) => data,
+                None => {
+                    let data = store.weight_page(name, page)?;
+                    pages[page] = Some(data);
+                    data
+                }
+            };
+            Ok(&data[range])
+        }
     }
 }
 
@@ -72,28 +98,45 @@ impl Weights {
 
 impl ScaledEmbedding {
     pub(crate) fn gather(&self, store: &Store, rows: &[usize]) -> Result<Vec<Float16E8M7>> {
-        let mut values = Vec::with_capacity(rows.len() * self.codes.columns);
-        self.visit(store, rows, |value| values.push(value))?;
+        let mut values = vec![Float16E8M7::ZERO; rows.len() * self.codes.columns];
+        self.gather_into(store, rows.iter().copied(), &mut values)?;
         Ok(values)
     }
 
-    pub(crate) fn visit(
+    pub(crate) fn gather_into(
         &self,
         store: &Store,
-        rows: &[usize],
-        mut emit: impl FnMut(Float16E8M7),
+        rows: impl Iterator<Item = usize>,
+        output: &mut [Float16E8M7],
     ) -> Result<()> {
+        let mut weight = self.codes.bind_rows(store, &self.weight);
+        let mut scale = self.exponents.bind_rows(store, &self.scale);
+        let selected = rows
+            .map(|row| {
+                let codes = weight(row)?;
+                let scales = scale(row)?;
+                Ok((codes.as_chunks::<32>().0, scales))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            output.len() == selected.len() * self.codes.columns,
+            "embedding output size"
+        );
         let scaled = &*SCALED_VALUES;
-        for &row in rows {
-            let factors = self.exponents.row_bytes(store, &self.scale, row)?;
-            let data = self.codes.row_bytes(store, &self.weight, row)?;
-            for (block, &exponent) in data.as_chunks::<32>().0.iter().zip(factors) {
-                let values = &scaled[usize::from(exponent)];
-                for &code in block {
-                    emit(values[usize::from(code)]);
+        output
+            .par_chunks_exact_mut(self.codes.columns)
+            .zip(selected.par_iter())
+            .with_min_len(96)
+            .for_each(|(row, &(codes, scales))| {
+                for ((block, &exponent), destination) in
+                    codes.iter().zip(scales).zip(row.as_chunks_mut::<32>().0)
+                {
+                    let values = &scaled[usize::from(exponent)];
+                    for index in 0..32 {
+                        destination[index] = values[usize::from(block[index])];
+                    }
                 }
-            }
-        }
+            });
         Ok(())
     }
 }
@@ -154,6 +197,12 @@ mod tests {
         assert_eq!(values[224..256], [Float16E8M7::from_f32(-1.0); 32]);
         assert_eq!(values[256..512], [Float16E8M7::ONE; 256]);
         assert_eq!(values[512..], values[..256]);
+        let mut output = vec![Float16E8M7::NAN; 1024 * 256];
+        let rows = [boundary, boundary - 1].into_iter().cycle().take(1024);
+        embedding.gather_into(&reader, rows, &mut output)?;
+        for pair in output.chunks_exact(512) {
+            assert_eq!(pair, &values[..512]);
+        }
         assert!(embedding.gather(&reader, &[count]).is_err());
         Ok(())
     }

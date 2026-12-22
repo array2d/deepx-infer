@@ -22,6 +22,7 @@ use crate::storage::{
 use anyhow::{Result, ensure};
 #[cfg(test)]
 use half::bf16 as Float16E8M7;
+use half::slice::HalfBitsSliceExt;
 
 pub(super) fn round(value: f32) -> f32 {
     let bits = value.to_bits();
@@ -372,24 +373,22 @@ impl TransformerDecoder for Decoder {
         {
             measure!("engram_input", length * size_of::<u16>());
             let inputs = self.engram_inputs.host_mut(length)?;
-            let mut sample = 0;
+            let mut rows = Vec::with_capacity(batch);
             for block in blocks.iter() {
                 let mut history = engram::History::new(&self.memory.mapping);
                 for distance in (1..=3).rev() {
                     history.advance(&self.memory.mapping, block.session.previous(distance, 2))?;
                 }
                 for &token in block.tokens {
-                    let rows = history.advance(&self.memory.mapping, token)?;
-                    for (index, embedding) in self.memory.embeddings.iter().enumerate() {
-                        let start = index * elements + sample * 6144;
-                        let mut row = inputs[start..start + 6144].iter_mut();
-                        embedding.visit(store, &rows[index], |value| {
-                            *row.next().unwrap() = value.to_bits()
-                        })?;
-                        ensure!(row.len() == 0, "incomplete engram embedding");
-                    }
-                    sample += 1;
+                    rows.push(history.advance(&self.memory.mapping, token)?);
                 }
+            }
+            for (index, embedding) in self.memory.embeddings.iter().enumerate() {
+                embedding.gather_into(
+                    store,
+                    rows.iter().flat_map(|token| token[index].iter().copied()),
+                    inputs[index * elements..(index + 1) * elements].reinterpret_cast_mut(),
+                )?;
             }
         }
         let workspace = [work.input.address as usize, work.output.address as usize];
