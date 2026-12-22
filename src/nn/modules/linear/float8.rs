@@ -471,7 +471,7 @@ pub(crate) fn detect_current(store: &mut Store, family: &'static str) -> Result<
     Ok(())
 }
 
-pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<Plan> {
+pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<(Plan, bool)> {
     let mut private = store.private_plan()?;
     let store = private.as_mut().unwrap_or(store);
     let measured = devices
@@ -511,7 +511,7 @@ pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<Plan> {
         &[1, 2, 3, 4, 5, 6, 7, 8, 9]
     };
     store.put_slice(&format!("{GRAPH}/multiply/float32/e8m23"), scalar)?;
-    Ok(plan)
+    Ok((plan, available))
 }
 
 pub fn snapshot(store: &mut Store) -> Result<Value> {
@@ -692,7 +692,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
         configure(&mut store, "0")?;
-        assert_eq!(bind(&mut store, &[0])?.minimum, 0);
+        assert_eq!(bind(&mut store, &[0])?.0.minimum, 0);
         assert!(configure(&mut store, "7").is_err());
         configure(&mut store, "64")?;
         let prefill = requested(&mut store)?;
@@ -734,7 +734,8 @@ mod tests {
             select(&mut reopened, Policy::Auto, true, &devices)?.selected,
             trial.selected
         );
-        let plan = bind(&mut reopened, &[0])?;
+        let (plan, supports_bfloat16) = bind(&mut reopened, &[0])?;
+        assert_eq!(supports_bfloat16, capability >= 80);
         assert_eq!(plan.selected.len(), if capability >= 80 { 2 } else { 0 });
         let snapshot = snapshot(&mut reopened)?;
         assert_eq!(

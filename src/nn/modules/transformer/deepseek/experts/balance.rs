@@ -12,6 +12,7 @@ pub const INTERVAL: &str = "/inference/device/experts/rebalance_steps";
 pub const SHARED_MINIMUM: &str = "/inference/device/experts/shared_minimum_batch";
 pub const ROUTED_MINIMUM: &str =
     "/inference/device/experts/routed/float4/e2m1/tensor_core/minimum_batch";
+const ROUTED_PLAN: &str = "/execution/graphs/experts/routed/float4/e2m1/tensor_core/minimum_batch";
 const LOAD: &str = "/execution/experts/statistics/expert_tokens";
 const OWNERS: &str = "/execution/experts/placement/stripe_devices";
 const PLACEMENT: &str = "/execution/experts/placement/replica_experts";
@@ -40,6 +41,20 @@ fn read(store: &mut Store, path: &str) -> Result<usize> {
         return Ok(0);
     }
     Ok(store.scalar::<u32>(path)? as usize)
+}
+
+fn routed_minimum(store: &mut Store, supports_bfloat16: bool) -> Result<usize> {
+    let minimum = match store.contains(ROUTED_MINIMUM)? {
+        true => store.scalar::<u32>(ROUTED_MINIMUM)?,
+        false if supports_bfloat16 => 512,
+        false => 0,
+    };
+    ensure!(
+        minimum == 0 || supports_bfloat16,
+        "routed tensor cores require float16/e8m7"
+    );
+    store.put(ROUTED_PLAN, minimum)?;
+    Ok(minimum as usize)
 }
 
 pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
@@ -74,8 +89,10 @@ pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
 pub fn snapshot(store: &mut Store, plan: &mut Value) -> Result<()> {
     let _guard = store.lock("inference")?;
     plan.as_object_mut().unwrap().extend(settings(store)?);
-    if store.contains(STEPS)? {
-        plan[STEPS] = read(store, STEPS)?.into();
+    for key in [STEPS, ROUTED_PLAN] {
+        if store.contains(key)? {
+            plan[key] = read(store, key)?.into();
+        }
     }
     if store.contains(OWNERS)? {
         plan[OWNERS] = serde_json::json!(store.array::<u8>(OWNERS)?);
@@ -186,22 +203,15 @@ pub(super) struct Balance {
 }
 
 impl Balance {
-    pub(super) fn load(store: &mut Store, workers: &[Worker]) -> Result<(Option<Self>, usize)> {
+    pub(super) fn load(
+        store: &mut Store,
+        workers: &[Worker],
+        supports_bfloat16: bool,
+    ) -> Result<(Option<Self>, usize)> {
         let mut private = store.private_plan()?;
         let settings = private.as_mut().unwrap_or(store);
         let _guard = settings.lock("inference")?;
-        let minimum = read(settings, ROUTED_MINIMUM)?;
-        if minimum > 0 {
-            for worker in workers {
-                let plan =
-                    crate::rwkernel::KernelPlan::bind("deepseek_v41", worker.partition.device)?;
-                ensure!(
-                    plan.supports_bfloat16(),
-                    "routed tensor cores require float16/e8m7"
-                );
-            }
-            cuda_memory::select(workers[0].partition.device)?;
-        }
+        let minimum = routed_minimum(settings, supports_bfloat16)?;
         let slots = read(settings, REPLICAS)?;
         let interval = read(settings, INTERVAL)?;
         let relocate = settings.contains(RELOCATE)? && settings.scalar::<bool>(RELOCATE)?;
@@ -438,18 +448,27 @@ impl Balance {
 mod tests {
     use super::*;
     #[test]
-    fn routed_minimum_is_an_explicit_device_setting() -> Result<()> {
+    fn routed_plan_uses_all_device_capabilities_and_explicit_overrides() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
-        assert_eq!(read(&mut store, ROUTED_MINIMUM)?, 0);
+        assert_eq!(routed_minimum(&mut store, false)?, 0);
+        assert_eq!(routed_minimum(&mut store, true)?, 512);
+        assert_eq!(store.langtype(ROUTED_PLAN)?, "uint32");
+        assert!(!store.contains(ROUTED_MINIMUM)?);
         assert!(configure(&mut store, ROUTED_MINIMUM, "32").is_err());
-        configure(&mut store, ROUTED_MINIMUM, "512")?;
+        configure(&mut store, ROUTED_MINIMUM, "128")?;
         drop(store);
         let mut store = Store::open(directory.path())?;
         assert_eq!(store.langtype(ROUTED_MINIMUM)?, "uint32");
-        assert_eq!(settings(&mut store)?[ROUTED_MINIMUM], 512);
+        assert!(routed_minimum(&mut store, false).is_err());
+        assert_eq!(routed_minimum(&mut store, true)?, 128);
+        let mut plan = serde_json::json!({});
+        snapshot(&mut store, &mut plan)?;
+        assert_eq!(plan[ROUTED_PLAN], 128);
+        assert_eq!(plan[ROUTED_MINIMUM], 128);
         configure(&mut store, ROUTED_MINIMUM, "0")?;
-        assert_eq!(read(&mut store, ROUTED_MINIMUM)?, 0);
+        assert_eq!(routed_minimum(&mut store, true)?, 0);
+        assert_eq!(read(&mut store, ROUTED_PLAN)?, 0);
         Ok(())
     }
 

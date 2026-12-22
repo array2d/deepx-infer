@@ -178,7 +178,7 @@ impl Experts {
     pub fn load(store: &mut Store, only: Option<usize>) -> Result<Self> {
         let (devices, layers) = partitions(store, only)?;
         let placement: Vec<_> = devices.iter().map(|part| part.device).collect();
-        let plan = crate::nn::linear::float8::bind(store, &placement)?;
+        let (plan, supports_bfloat16) = crate::nn::linear::float8::bind(store, &placement)?;
         let primary = devices[0].device;
         let scale = store.scalar::<f64>("/model/deepseek/parameters/routed_scaling_factor")? as f32;
         let _guard = store.lock("device-weights")?;
@@ -214,7 +214,8 @@ impl Experts {
         drop(_guard);
         let mut experts = Self::new(workers, biases, scale, plan)?;
         if only.is_none() {
-            (experts.balance, experts.routed_minimum) = Balance::load(store, &experts.workers)?;
+            (experts.balance, experts.routed_minimum) =
+                Balance::load(store, &experts.workers, supports_bfloat16)?;
         }
         Ok(experts)
     }
