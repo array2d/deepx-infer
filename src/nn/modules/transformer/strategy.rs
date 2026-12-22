@@ -1,4 +1,5 @@
 use super::deepseek;
+use crate::nn::linear::float8::GRAPH as PROJECTIONS;
 use crate::storage::{Store, cluster, cuda_memory};
 use anyhow::{Result, ensure};
 use std::fs::File;
@@ -96,7 +97,7 @@ impl Strategy {
 
         if family == "deepseek_v41" {
             let projections = plan
-                .array::<u8>("/execution/graphs/projections/float8/e4m3/multiply/float16/e8m7")?
+                .array::<u8>(&format!("{PROJECTIONS}/multiply/float16/e8m7"))?
                 .to_vec();
             plan.put_slice(
                 &format!("{root}/projections/float8/e4m3/float16/e8m7/tiles"),
@@ -107,6 +108,8 @@ impl Strategy {
             plan.put(&format!("{root}/experts/per_device"), experts)?;
             details.push_str(&format!(" experts_per_device={experts}"));
             for key in [
+                &format!("{PROJECTIONS}/tensor_core/minimum_batch"),
+                &format!("{PROJECTIONS}/shapes/count"),
                 deepseek::experts::ROUTED_PLAN,
                 deepseek::INDEX_MATRIX_PLAN,
                 deepseek::HISTORY_MATRIX_PLAN,

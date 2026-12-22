@@ -10,7 +10,7 @@ pub(crate) use crate::rwkernel::project_grouped_float8;
 
 pub const MINIMUM: &str = "/inference/device/projections/float8/e4m3/tensor_core/minimum_batch";
 const DEVICES: &str = "/execution/devices";
-const GRAPH: &str = "/execution/graphs/projections/float8/e4m3";
+pub(crate) const GRAPH: &str = "/execution/graphs/projections/float8/e4m3";
 const TILES: [u8; 5] = [8, 16, 32, 64, 128];
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize)]
@@ -512,6 +512,14 @@ pub(crate) fn bind(
     ] {
         store.put(&format!("{GRAPH}/{name}/qualified"), value)?;
     }
+    store.put(
+        &format!("{GRAPH}/tensor_core/minimum_batch"),
+        u32::try_from(plan.minimum)?,
+    )?;
+    store.put(
+        &format!("{GRAPH}/shapes/count"),
+        u32::try_from(plan.selected.len())?,
+    )?;
     plan.publish(store, &format!("{GRAPH}/shapes/selection"))?;
     store.put_text(&format!("{GRAPH}/accumulator"), "float32/e8m23")?;
     store.put_slice(&format!("{GRAPH}/multiply/float16/e8m7"), &selected)?;
@@ -547,6 +555,8 @@ pub fn snapshot(store: &mut Store) -> Result<Value> {
             let key = format!("{GRAPH}/{name}/qualified");
             values[&key] = json!(store.scalar::<bool>(&key)?);
         }
+        let key = format!("{GRAPH}/tensor_core/minimum_batch");
+        values[&key] = json!(store.scalar::<u32>(&key)?);
         let key = format!("{GRAPH}/shapes/selection");
         values[&key] = json!(Plan::read(store, &key)?.selected);
         for format in ["float32/e8m23", "float16/e8m7"] {
@@ -768,6 +778,13 @@ mod tests {
         assert_eq!(supports_bfloat16, capability >= 80);
         assert_eq!(plan.selected.len(), if capability >= 80 { 2 } else { 0 });
         let snapshot = snapshot(&mut reopened)?;
+        let minimum = format!("{GRAPH}/tensor_core/minimum_batch");
+        assert_eq!(reopened.langtype(&minimum)?, "uint32");
+        assert_eq!(snapshot[&minimum], plan.minimum);
+        assert_eq!(
+            reopened.scalar::<u32>(&format!("{GRAPH}/shapes/count"))? as usize,
+            plan.selected.len()
+        );
         assert_eq!(
             snapshot[format!("/device/cuda/{}/compute/capability", devices[0])],
             capability
