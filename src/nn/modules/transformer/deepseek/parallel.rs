@@ -254,6 +254,26 @@ pub(super) enum HistoryExecution {
     Rows,
 }
 
+impl super::HistoryPlan {
+    fn execution<Requests: Iterator<Item = (Option<usize>, usize)>>(
+        &self,
+        batch: usize,
+        requests: impl Fn(usize) -> Requests,
+    ) -> HistoryExecution {
+        if self.primary_minimum > 0
+            && batch >= self.primary_minimum
+            && self.devices.ranks().len() > 1
+            && (0..SOURCES.len()).all(|source| requests(source).all(|(owner, _)| owner == Some(0)))
+        {
+            HistoryExecution::Primary
+        } else if self.devices.owner_routing(batch) {
+            HistoryExecution::Rows
+        } else {
+            HistoryExecution::Heads
+        }
+    }
+}
+
 fn row_rank(owner: Option<usize>, row: usize, ranks: usize) -> usize {
     owner.unwrap_or_else(|| row % ranks)
 }
@@ -372,7 +392,8 @@ impl ParallelAttention {
         routing: &mut [u64],
         requests: impl Fn(usize) -> Requests,
     ) {
-        self.execution = if self.history.devices.owner_routing(batch) {
+        self.execution = self.history.execution(batch, &requests);
+        if self.execution == HistoryExecution::Rows {
             let (buffers, orders) = routing.split_at_mut(GROUPS * 2);
             let groups = GROUPS / self.workers.len();
             for (group, pair) in buffers.chunks_exact_mut(2).enumerate() {
@@ -387,16 +408,7 @@ impl ParallelAttention {
             {
                 route_samples(rows, batch, requests(source));
             }
-            HistoryExecution::Rows
-        } else if self.history.primary_minimum > 0
-            && batch >= self.history.primary_minimum
-            && self.workers.len() > 1
-            && (0..SOURCES.len()).all(|source| requests(source).all(|(owner, _)| owner == Some(0)))
-        {
-            HistoryExecution::Primary
-        } else {
-            HistoryExecution::Heads
-        };
+        }
     }
 
     #[cfg(feature = "inference-profile")]
@@ -559,6 +571,37 @@ impl ParallelAttention {
             worker.project(chain, &input, 2, &worker.combined, &self.output)
         })
     }
+}
+
+#[test]
+fn history_placement_follows_every_request_and_source() {
+    use HistoryExecution::{Heads, Primary, Rows};
+    let mut plan = super::HistoryPlan {
+        devices: super::CacheDevices::new(&[3, 5]),
+        heads: [8; 8],
+        bounded_replay: false,
+        index_matrix: 0,
+        history_matrix: 128,
+        primary_minimum: 256,
+        minimum: 4,
+    };
+    let primary = |_| [(Some(0), 128), (Some(0), 128)].into_iter();
+    let mixed = |source| [(Some(0), 128), (Some(usize::from(source == 3)), 128)].into_iter();
+    let segmented = |_| [(None, 256)].into_iter();
+    assert_eq!(plan.execution(256, mixed), Heads);
+    plan.devices.history_owner_minimum = 128;
+    assert_eq!(plan.execution(127, |_| [(Some(0), 127)].into_iter()), Heads);
+    assert_eq!(plan.execution(128, |_| [(Some(0), 128)].into_iter()), Rows);
+    assert_eq!(plan.execution(256, primary), Primary);
+    assert_eq!(plan.execution(256, mixed), Rows);
+    assert_eq!(plan.execution(256, segmented), Rows);
+    assert_eq!(plan.execution(256, |_| [(Some(1), 256)].into_iter()), Rows);
+    assert_eq!(plan.execution(256, primary), Primary);
+    plan.primary_minimum = 0;
+    assert_eq!(plan.execution(256, primary), Rows);
+    plan.devices = super::CacheDevices::new(&[3]);
+    plan.primary_minimum = 128;
+    assert_eq!(plan.execution(256, primary), Heads);
 }
 
 #[test]

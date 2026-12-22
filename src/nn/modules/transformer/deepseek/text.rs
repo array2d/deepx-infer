@@ -560,15 +560,16 @@ mod tests {
             |scored, greedy| ForwardStage::sequence(256, scored, 512, false, greedy, LAYERS);
         let layers = stages(0, false).next().unwrap();
         assert!(matches!(layers, ForwardStage::Prefill { .. }));
-        assert_ne!(
-            layers.graph_key(256, HistoryExecution::Primary),
-            layers.graph_key(256, HistoryExecution::Heads)
-        );
-        let output = stages(2, false).nth(1).unwrap();
-        assert_eq!(
-            output.graph_key(256, HistoryExecution::Primary),
-            output.graph_key(256, HistoryExecution::Heads)
-        );
+        let graph_count = |stage: ForwardStage| {
+            use HistoryExecution::{Heads, Primary, Rows};
+            std::collections::BTreeSet::from(
+                [Heads, Primary, Rows].map(|mode| stage.graph_key(256, mode)),
+            )
+            .len()
+        };
+        assert_eq!(graph_count(layers), 3);
+        assert_eq!(graph_count(stages(256, false).next().unwrap()), 3);
+        assert_eq!(graph_count(stages(2, false).nth(1).unwrap()), 1);
         assert_eq!(stages(0, false).count(), 1);
         let prefix = ForwardStage::sequence(256, 0, 512, false, false, super::super::SOURCE_LAYERS);
         assert!(prefix.clone().next() != Some(layers));

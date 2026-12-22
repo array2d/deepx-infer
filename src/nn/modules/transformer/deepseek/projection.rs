@@ -477,6 +477,7 @@ mod tests {
         if history_matrix {
             configure(&mut store, super::super::HISTORY_MATRIX_MINIMUM, "8")?;
             configure(&mut store, super::super::OWNER_HISTORY_MINIMUM, "8")?;
+            configure(&mut store, super::super::PRIMARY_HISTORY_MINIMUM, "8")?;
         }
         let mut single = ParallelAttention::load(&mut store, vec![0], 1)?;
         configure(&mut store, SHARED_HISTORY_MINIMUM, "4")?;
@@ -494,15 +495,18 @@ mod tests {
                 let size = worker.routing_words(batch);
                 let mut routing = DeviceBuffer::<u64>::mapped(size.max(1))?;
                 if worker.execution == HistoryExecution::Rows {
+                    let primary = step % 3 == 0;
                     worker.plan_history(batch, routing.host_mut(size)?, |source| {
                         (0..batch).map(move |row| {
-                            (
-                                (step % 2 == 0).then_some((row + source + step) % devices.len()),
-                                1,
-                            )
+                            let owner = match step % 3 {
+                                0 => Some(0),
+                                1 => None,
+                                _ => Some((row + source + step) % devices.len()),
+                            };
+                            (owner, 1)
                         })
                     });
-                    assert_eq!(worker.execution, HistoryExecution::Rows);
+                    assert_eq!(worker.execution == HistoryExecution::Primary, primary);
                 }
                 let graph = crate::storage::cuda_graph::Graph::define(|recording| {
                     let (_, matrix) = worker.history.matrices(batch);

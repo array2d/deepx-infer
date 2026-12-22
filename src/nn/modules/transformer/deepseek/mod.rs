@@ -199,9 +199,8 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
         let primary_minimum = threshold(PRIMARY_HISTORY_MINIMUM)?;
         let history_matrix = threshold(HISTORY_MATRIX_MINIMUM)?;
         anyhow::ensure!(
-            owner_minimum == 0
-                || (primary_minimum == 0 && history_matrix > 0 && owner_minimum >= history_matrix),
-            "owner routing requires float16/e8m7 history matrices and excludes primary placement"
+            owner_minimum == 0 || (history_matrix > 0 && owner_minimum >= history_matrix),
+            "owner routing requires float16/e8m7 history matrices"
         );
         if index_parallel > 0 || index_matrix > 0 || history_matrix > 0 || primary_minimum > 0 {
             crate::rwkernel::prepare_attention_kernels(
@@ -485,7 +484,7 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     assert_eq!(plan.scalar::<u32>(OWNER_HISTORY_PLAN)?, 0);
     configure(&mut plan, OWNER_HISTORY_MINIMUM, "128")?;
     assert!(history_plan(&mut model, &[0]).is_err());
-    configure(&mut plan, PRIMARY_HISTORY_MINIMUM, "0")?;
+    configure(&mut plan, HISTORY_MATRIX_MINIMUM, "256")?;
     assert!(history_plan(&mut model, &[0]).is_err());
     configure(&mut plan, INDEX_MATRIX_MINIMUM, "2")?;
     configure(&mut plan, HISTORY_MATRIX_MINIMUM, "4")?;
@@ -496,6 +495,8 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
         assert_eq!(matrices.matrices(2), (true, false));
         assert_eq!(matrices.matrices(4), (true, true));
         assert_eq!(matrices.group(4), 8);
+        assert_eq!(plan.scalar::<u32>(OWNER_HISTORY_PLAN)?, 128);
+        assert_eq!(plan.scalar::<u32>(PRIMARY_HISTORY_PLAN)?, 256);
         assert_eq!(plan.scalar::<u32>(HISTORY_MATRIX_PLAN)?, 4);
         assert_eq!(plan.scalar::<u32>(INDEX_MATRIX_PLAN)?, 2);
     } else {
