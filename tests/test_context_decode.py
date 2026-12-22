@@ -159,7 +159,7 @@ class ContextDecode(TestCase):
 
     def test_larger_prefill_preserves_the_decode_budget(self):
         rows = self.trials()
-        for size in (64, 128, 256):
+        for size in (64, 128, 256, 512, 1024, 2048, 4096):
             for row in rows:
                 row["prefill_chunk"] = min(128, size)
             self.measure(rows, prefill_rows=size)

@@ -176,7 +176,9 @@ fn distribute(
         *slot = index;
         spare -= rows[index].min(share);
     }
-    order.sort_unstable_by_key(|&index| (arrivals[index], index));
+    if spare > 0 {
+        order.sort_unstable_by_key(|&index| (arrivals[index], index));
+    }
     for &index in order.iter() {
         let extra = rows[index].saturating_sub(share).min(spare);
         rows[index] = rows[index].min(share) + extra;
@@ -806,24 +808,24 @@ mod tests {
     fn full_batch_prefill_preserves_every_decode_slot() {
         let configuration = crate::modelloader::deepseek_defaults();
         let arrivals = [Instant::now(); 32];
-        for decoding in [0u32, 1, 16, 31, 32] {
-            let mask = ((1u64 << decoding) - 1) as u32;
-            let mut rows = [configuration.prefill_chunk; 32];
-            rows[..decoding as usize].fill(1);
-            distribute(
-                &mut rows,
-                &arrivals,
-                mask,
-                configuration.maximum_batch_tokens,
-                configuration.prefill_rows,
-            );
-            let (decode, prefill) = rows.split_at(decoding as usize);
-            assert!(decode.iter().all(|&count| count == 1));
-            assert!(prefill.iter().all(|&count| (8..=128).contains(&count)));
-            assert_eq!(
-                rows.iter().sum::<usize>(),
-                (decode.len() + prefill.len() * 128).min(256)
-            );
+        for budget in [256, 512, 1024, 2048, 4096] {
+            for decoding in 0..=32u32 {
+                let mask = ((1u64 << decoding) - 1) as u32;
+                let mut rows = [configuration.prefill_chunk; 32];
+                rows[..decoding as usize].fill(1);
+                distribute(&mut rows, &arrivals, mask, budget, budget);
+                let (decode, prefill) = rows.split_at(decoding as usize);
+                assert!(decode.iter().all(|&count| count == 1));
+                assert!(
+                    prefill
+                        .iter()
+                        .all(|&count| (budget / 32..=128).contains(&count))
+                );
+                assert_eq!(
+                    rows.iter().sum::<usize>(),
+                    (decode.len() + prefill.len() * 128).min(budget)
+                );
+            }
         }
     }
 

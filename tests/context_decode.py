@@ -14,7 +14,7 @@ from deepseek_batch_throughput import binary
 from kernel_library import layout
 
 
-page_rows = 128
+page_rows = layout.page_rows
 default_prefill_rows = 2 * page_rows
 lengths = (100, 1_000, 10_000)
 long_lengths = lengths + (100_000, 1_000_000)
@@ -273,7 +273,7 @@ if __name__ == "__main__":
     parser.add_argument("--scheduling", action="store_true")
     parser.add_argument("--draft-calibration", type=Path)
     parser.add_argument("--head-plan", type=Path)
-    parser.add_argument("--prefill-rows", choices=(32, 64, 128, 256), default=default_prefill_rows, type=int)
+    parser.add_argument("--prefill-rows", choices=(32, 64, 128, 256, 512, 1024, 2048, 4096), default=default_prefill_rows, type=int)
     arguments = parser.parse_args()
     if not run(arguments.directory, histogram(arguments.calibration) if arguments.calibration else None,
                arguments.batches, arguments.draft_widths, arguments.output_tokens, arguments.prefix,

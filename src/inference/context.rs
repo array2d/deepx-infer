@@ -187,7 +187,9 @@ fn stage(
             value.parse::<usize>()
         })?;
     ensure!(
-        matches!(prefill_rows, 32 | 64 | 128 | 256),
+        prefill_rows.is_power_of_two()
+            && (configuration::BATCH_LIMIT..=configuration::BATCH_LIMIT * PAGE_ROWS)
+                .contains(&prefill_rows),
         "invalid prefill rows"
     );
     configuration.maximum_batch_tokens = prefill_rows;
