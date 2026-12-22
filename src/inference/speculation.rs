@@ -216,6 +216,7 @@ fn align_prefill(
 
 pub(super) fn schedule<'a>(
     prompts: &'a mut [Prompt],
+    prefill: Option<super::configuration::PrefillPlan>,
     draft_limits: &[u8; super::configuration::BATCH_LIMIT],
     calibration: &calibration::Calibration,
     propose: impl FnOnce(&mut [DraftRequest<'_>]) -> Result<()>,
@@ -241,6 +242,19 @@ pub(super) fn schedule<'a>(
         );
         budget = budget.min(prompt.configuration.maximum_batch_tokens);
     }
+    let mut group_requests = batch;
+    if let Some(plan) = prefill
+        && decoding.count_ones() as usize != batch
+    {
+        budget = plan.maximum_tokens;
+        prefill_rows = plan.rows;
+        if prompts
+            .iter()
+            .all(|prompt| prompt.session.position() >= prompt.prefill_boundary)
+        {
+            group_requests = plan.group_requests;
+        }
+    }
     if decoding == 0 && batch > 1 {
         align_prefill(
             rows,
@@ -255,7 +269,14 @@ pub(super) fn schedule<'a>(
             }),
         );
     }
-    super::distribute(rows, &arrivals, decoding, budget, prefill_rows);
+    super::distribute(
+        rows,
+        &arrivals,
+        decoding,
+        budget,
+        prefill_rows,
+        group_requests,
+    );
     let batch = rows.iter().filter(|&&count| count != 0).count();
     let available =
         (budget - rows.iter().sum::<usize>()).min(decode_rows - decoding.count_ones() as usize);
@@ -440,7 +461,7 @@ mod tests {
         ] {
             let mut rows = [1024; 2];
             align_prefill(&mut rows, 1024, distances.into_iter());
-            super::super::distribute(&mut rows, &[std::time::Instant::now(); 2], 0, 1024, 1024);
+            super::super::distribute(&mut rows, &[std::time::Instant::now(); 2], 0, 1024, 1024, 2);
             assert_eq!(rows, expected);
         }
     }
@@ -545,7 +566,7 @@ mod tests {
         assert_eq!(prefill_demand(0, history, &prior, &configuration), 4);
         assert_eq!(prefill_demand(4, history, &[], &configuration), 2);
         let mut requests = [prefill_demand(4, history, &prior, &configuration), 8];
-        super::super::distribute(&mut requests, &[std::time::Instant::now(); 2], 0, 6, 6);
+        super::super::distribute(&mut requests, &[std::time::Instant::now(); 2], 0, 6, 6, 2);
         assert_eq!(requests, [1, 5]);
     }
 

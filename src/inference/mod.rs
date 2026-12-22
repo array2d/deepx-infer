@@ -37,6 +37,7 @@ use std::time::Instant;
 use tokenizers::Tokenizer;
 
 pub struct Engine {
+    prefill: Option<configuration::PrefillPlan>,
     draft_limits: [u8; configuration::BATCH_LIMIT],
     calibration: speculation::calibration::Calibration,
     readback: Readback,
@@ -160,6 +161,7 @@ fn distribute(
     decoding: u32,
     budget: usize,
     prefill_rows: usize,
+    group_requests: usize,
 ) {
     assert!(budget >= rows.len());
     let decode_count = decoding.count_ones() as usize;
@@ -169,22 +171,22 @@ fn distribute(
     }
     let mut indices = [0; configuration::BATCH_LIMIT];
     let order = &mut indices[..rows.len() - decode_count];
-    let share = available / order.len();
-    let mut spare = available;
     for (slot, index) in order
         .iter_mut()
         .zip((0..rows.len()).filter(|index| decoding & (1 << index) == 0))
     {
         *slot = index;
-        spare -= rows[index].min(share);
     }
-    if spare > 0 {
-        order.sort_unstable_by_key(|&index| (arrivals[index], index));
-    }
-    for &index in order.iter() {
-        let extra = rows[index].saturating_sub(share).min(spare);
-        rows[index] = rows[index].min(share) + extra;
-        spare -= extra;
+    order.sort_unstable_by_key(|&index| (arrivals[index], index));
+    let mut spare = available;
+    for group in order.chunks(group_requests) {
+        let share = spare / group.len();
+        spare -= group.iter().map(|&i| rows[i].min(share)).sum::<usize>();
+        for &index in group {
+            let extra = rows[index].saturating_sub(share).min(spare);
+            rows[index] = rows[index].min(share) + extra;
+            spare -= extra;
+        }
     }
 }
 
@@ -212,6 +214,7 @@ impl Engine {
         let plan = decoder.plan();
         let work = Workspace::new(plan.maximum)?;
         Ok(Self {
+            prefill: configuration::PrefillPlan::load(store.storage())?,
             draft_limits: InferenceStore::draft_limits(store.storage())?,
             calibration: speculation::calibration::Calibration::load(store.storage())?,
             readback: if InferenceStore::reject_downloads(store.storage())? {
@@ -419,10 +422,16 @@ impl Engine {
             .count();
         let (mut blocks, selected) = {
             measure!("schedule");
-            speculation::schedule(prompts, &self.draft_limits, &self.calibration, |requests| {
-                self.decoder
-                    .propose(self.store.storage(), &self.weights, requests)
-            })?
+            speculation::schedule(
+                prompts,
+                self.prefill,
+                &self.draft_limits,
+                &self.calibration,
+                |requests| {
+                    self.decoder
+                        .propose(self.store.storage(), &self.weights, requests)
+                },
+            )?
         };
         #[cfg(feature = "inference-profile")]
         let batch = blocks.len();
@@ -840,6 +849,22 @@ mod tests {
     }
 
     #[test]
+    fn prefill_groups_follow_arrival_and_spend_remaining_rows() {
+        let mut arrivals = [Instant::now(); 6];
+        arrivals[0] += std::time::Duration::from_secs(1);
+        let mut rows = [1024, 1, 256, 1024, 1, 1024];
+        distribute(&mut rows, &arrivals, 0b010010, 2048, 2048, 2);
+        assert_eq!(rows, [383, 1, 256, 1024, 1, 383]);
+        let mut rows = [1024, 1, 256, 1024, 1, 1024];
+        distribute(&mut rows, &arrivals, 0b010010, 1024, 512, 2);
+        assert_eq!(rows, [0, 1, 256, 256, 1, 0]);
+        let mut rows = [1024; 16];
+        distribute(&mut rows, &[Instant::now(); 16], 0, 4096, 4096, 4);
+        assert_eq!(rows[..4], [1024; 4]);
+        assert_eq!(rows[4..], [0; 12]);
+    }
+
+    #[test]
     fn full_batch_prefill_preserves_every_decode_slot() {
         let configuration = crate::modelloader::deepseek_defaults();
         let arrivals = [Instant::now(); 32];
@@ -848,7 +873,7 @@ mod tests {
                 let mask = ((1u64 << decoding) - 1) as u32;
                 let mut rows = [configuration.prefill_chunk; 32];
                 rows[..decoding as usize].fill(1);
-                distribute(&mut rows, &arrivals, mask, budget, budget);
+                distribute(&mut rows, &arrivals, mask, budget, budget, 32);
                 let (decode, prefill) = rows.split_at(decoding as usize);
                 assert!(decode.iter().all(|&count| count == 1));
                 assert!(
@@ -877,16 +902,17 @@ mod tests {
                 0,
                 configuration.maximum_batch_tokens,
                 configuration.prefill_rows,
+                32,
             );
             assert_eq!(rows, vec![expected; batch]);
         }
         let mut rows = [128, 1, 128, 1, 2];
         let mut order = arrivals;
         order[0] += std::time::Duration::from_secs(1);
-        distribute(&mut rows, &order, 0b1010, 128, 128);
+        distribute(&mut rows, &order, 0b1010, 128, 128, 32);
         assert_eq!(rows, [42, 1, 82, 1, 2]);
         let mut rows = [8, 1, 8, 1];
-        distribute(&mut rows, &order, 0b1010, 8, 1);
+        distribute(&mut rows, &order, 0b1010, 8, 1, 32);
         assert_eq!(rows, [0, 1, 1, 1]);
         for count in 1..=configuration::BATCH_LIMIT {
             for budget in count..=count * 32 {
@@ -901,7 +927,7 @@ mod tests {
                     }
                 }
                 let demand = rows.iter().sum::<usize>();
-                distribute(rows, &arrivals, decoding, budget, 32);
+                distribute(rows, &arrivals, decoding, budget, 32, 32);
                 assert_eq!(
                     rows.iter().sum::<usize>(),
                     demand.min(budget).min(32 + decoding.count_ones() as usize)

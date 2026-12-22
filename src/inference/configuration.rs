@@ -242,6 +242,81 @@ macro_rules! parameters {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrefillPlan {
+    pub(super) maximum_tokens: usize,
+    pub(super) rows: usize,
+    pub(super) group_requests: usize,
+}
+
+impl PrefillPlan {
+    const TOTAL: &str = "/inference/batch/maximum_tokens";
+    const ROWS: &str = "/inference/batch/prefill_rows";
+    const GROUP: &str = "/inference/batch/prefill_group_requests";
+
+    fn new(maximum_tokens: usize, rows: usize, group_requests: usize) -> Result<Self> {
+        ensure!(
+            maximum_tokens >= BATCH_LIMIT
+                && (1..=maximum_tokens).contains(&rows)
+                && (1..=BATCH_LIMIT).contains(&group_requests),
+            "invalid prefill plan"
+        );
+        Ok(Self {
+            maximum_tokens,
+            rows,
+            group_requests,
+        })
+    }
+
+    pub fn configure(
+        store: &mut Store,
+        maximum_tokens: usize,
+        rows: usize,
+        group_requests: usize,
+    ) -> Result<()> {
+        let _guard = store.lock("inference")?;
+        ensure!(
+            !store.contains("/model/published")?
+                && !store.contains("/inference/batch/maximum_requests")?,
+            "prefill plan requires isolated storage"
+        );
+        Self::new(maximum_tokens, rows, group_requests)?;
+        store.put(Self::TOTAL, maximum_tokens)?;
+        store.put(Self::ROWS, rows)?;
+        store.put(Self::GROUP, group_requests)
+    }
+
+    pub(super) fn load(model: &Store) -> Result<Option<Self>> {
+        let Some(mut store) = model.private_plan()? else {
+            return Ok(None);
+        };
+        let _guard = store.lock("inference")?;
+        if !store.contains(Self::GROUP)? {
+            return Ok(None);
+        }
+        let plan = Self::new(
+            store.scalar(Self::TOTAL)?,
+            store.scalar(Self::ROWS)?,
+            store.scalar(Self::GROUP)?,
+        )?;
+        eprintln!(
+            "strategy batch/maximum_tokens={} batch/prefill_rows={} batch/prefill_group_requests={}",
+            plan.maximum_tokens, plan.rows, plan.group_requests
+        );
+        Ok(Some(plan))
+    }
+
+    pub fn snapshot(store: &mut Store, result: &mut serde_json::Value) -> Result<()> {
+        let _guard = store.lock("inference")?;
+        if store.contains(Self::GROUP)? {
+            for key in [Self::TOTAL, Self::ROWS, Self::GROUP] {
+                result[key] = store.scalar::<usize>(key)?.into();
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct CacheBudget {
     layout: Layout,
     granularity: usize,
@@ -601,6 +676,39 @@ impl Configuration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_plan_is_typed_isolated_and_bound_at_load() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut model = Store::isolated_benchmark(directory.path())?;
+        Configuration::default().write(&mut model)?;
+        assert!(PrefillPlan::configure(&mut model, 2048, 2048, 4).is_err());
+        let mut plan = model.private_plan()?.unwrap();
+        assert_eq!(PrefillPlan::load(&model)?, None);
+        for (total, rows, group) in [
+            (31, 31, 1),
+            (32, 33, 1),
+            (32, 0, 1),
+            (32, 32, 0),
+            (32, 32, 33),
+        ] {
+            assert!(PrefillPlan::configure(&mut plan, total, rows, group).is_err());
+        }
+        PrefillPlan::configure(&mut plan, 2048, 2048, 4)?;
+        let loaded = PrefillPlan::load(&model)?.unwrap();
+        for key in [PrefillPlan::TOTAL, PrefillPlan::ROWS, PrefillPlan::GROUP] {
+            assert_eq!(plan.langtype(key)?, "uint64");
+        }
+        PrefillPlan::configure(&mut plan, 4096, 3072, 8)?;
+        assert_eq!(
+            (loaded.maximum_tokens, loaded.rows, loaded.group_requests),
+            (2048, 2048, 4)
+        );
+        assert_eq!(PrefillPlan::load(&model)?.unwrap().rows, 3072);
+        assert_eq!(model.scalar::<usize>(PrefillPlan::TOTAL)?, 32);
+        assert!(!model.contains(PrefillPlan::GROUP)?);
+        Ok(())
+    }
 
     #[test]
     fn rendered_input_and_output_share_the_published_context() -> Result<()> {

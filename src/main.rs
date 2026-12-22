@@ -1,7 +1,7 @@
 use anyhow::Result;
 use deepx_infer::inference::{
     Engine,
-    configuration::{Configuration, InferenceStore, PAGE_LIMIT},
+    configuration::{Configuration, InferenceStore, PAGE_LIMIT, PrefillPlan},
 };
 use deepx_infer::nn::linear::float8;
 use deepx_infer::storage::{Store, session};
@@ -46,10 +46,19 @@ fn main() -> Result<()> {
             let data = std::io::read_to_string(std::io::stdin())?;
             float8::record_benchmark(&mut Store::open(Path::new(path))?, data.as_bytes())
         }
+        [command, path, total, rows, requests] if command == "configure-prefill" => {
+            PrefillPlan::configure(
+                &mut Store::open(Path::new(path))?,
+                total.parse()?,
+                rows.parse()?,
+                requests.parse()?,
+            )
+        }
         [command, path] if command == "kernel-plan" => {
             let mut store = Store::open(Path::new(path))?;
             let mut plan = float8::snapshot(&mut store)?;
             deepseek::experts::snapshot(&mut store, &mut plan)?;
+            PrefillPlan::snapshot(&mut store, &mut plan)?;
             if store.contains(deepseek::HISTORY_HEADS_PLAN)? {
                 plan[deepseek::HISTORY_HEADS_PLAN] =
                     serde_json::json!(store.read(deepseek::HISTORY_HEADS_PLAN)?);

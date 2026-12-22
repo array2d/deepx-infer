@@ -311,7 +311,7 @@ mod tests {
         let limits = [5; 32];
         for (budget, candidates, expected) in [(32, 0, None), (32, 5, Some(0)), (64, 0, Some(0))] {
             let plan = Calibration(vec![[1, budget, 100, 16, 0, candidates]]);
-            let (blocks, _) = schedule(&mut prompts, &limits, &plan, |_| unreachable!())?;
+            let (blocks, _) = schedule(&mut prompts, None, &limits, &plan, |_| unreachable!())?;
             assert_eq!(blocks[0].draft_prompt_remaining, expected);
             assert_eq!(blocks[0].tokens.len(), 100);
         }
@@ -324,7 +324,7 @@ mod tests {
             ready_at: 0,
         });
         let disabled = Calibration(vec![[1, 32, 100, 16, 0, 0]]);
-        let (blocks, _) = schedule(&mut prompts, &limits, &disabled, |_| unreachable!())?;
+        let (blocks, _) = schedule(&mut prompts, None, &limits, &disabled, |_| unreachable!())?;
         assert_eq!(blocks[0].draft_prompt_remaining, Some(0));
         drop(blocks);
         drop(prompts);
