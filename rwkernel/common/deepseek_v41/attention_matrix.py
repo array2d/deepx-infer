@@ -1,11 +1,21 @@
 import tilelang.language as language
 from rwkernel.common.layout import attention_block_rows, index_offset, rotation_rows, segment_rows
 from rwkernel.common.quantization import decode_float4_e2m1
-from .attention import batch, heads, rotated_lane, score_stride, segment_address
+from .attention import batch, heads, rotated_lane, score_stride, segment_address, score_index_block
 from .experts import quantized_lane
 from .mixing import rounded
 
 sources = language.dynamic("sources")
+exponent_bias = 127
+dot_product_terms = 128
+significand_bits = 24
+accumulator_guard_bits = 1
+product_fraction_bits = 2
+maximum_product = 2 * 6
+maximum_product_units = (1 << product_fraction_bits) * maximum_product
+minimum_product_exponent = 2 * exponent_bias - 126 + product_fraction_bits
+maximum_product_exponent = 2 * exponent_bias + 127 - (dot_product_terms * maximum_product - 1).bit_length()
+exact_exponent_span = significand_bits - accumulator_guard_bits - (dot_product_terms * maximum_product_units - 1).bit_length()
 
 
 @language.prim_func
@@ -33,48 +43,93 @@ def score_index_matrix(
             factors = language.alloc_shared((32,), "float32")
             query = language.alloc_shared((32, 128), "bfloat16")
             keys = language.alloc_shared((64, 128), "bfloat16")
-            products = language.alloc_shared((32, 64), "float32")
-            products_fragment = language.alloc_fragment((64, 32), "float32")
+            addresses = language.alloc_shared((64,), "uint64")
+            spans = language.alloc_shared((4,), "int32")
             if thread < 32:
                 factors[thread] = weights[sample, thread]
-            for head, column in language.Parallel(32, 128):
-                query[head, column] = language.Cast("bfloat16", queries[sample, head, column])
+            maximum = language.alloc_local((1,), "int32")
+            minimum = language.alloc_local((1,), "int32")
+            maximum[0] = 0
+            minimum[0] = 255
+            for head in language.unroll(32):
+                value = queries[sample, head, thread]
+                query[head, thread] = language.Cast("bfloat16", value)
+                exponent = (language.reinterpret("int32", value) >> 23) & 255
+                minimum[0] = language.min(minimum[0], language.Select(value == 0.0, 255, exponent))
+                maximum[0] = language.max(maximum[0], exponent)
+            low = language.warp_reduce_min(minimum[0])
+            high = language.warp_reduce_max(maximum[0])
+            if thread % 32 == 0:
+                spans[thread // 32] = low | (high << 8)
+            language.sync_threads()
+            for part in language.unroll(4):
+                minimum[0] = language.min(minimum[0], spans[part] & 255)
+                maximum[0] = language.max(maximum[0], spans[part] >> 8)
             for iteration in language.serial(language.ceildiv(count - first, stripes * 8)):
                 start = first + iteration * stripes * 8
-                for offset in language.unroll(8, annotations={"pragma_unroll_factor": 2}):
-                    row = offset * 8 + thread // 16
-                    item = language.min(start + row // 8, count - 1)
-                    group = language.if_then_else(peaks == 0 and restricted, candidates[sample, item], item)
-                    address = segment_address(records, sample, index_offset, source, group * 8)
-                    words = language.make_tensor_from_addr(address, (segment_rows, 17), "uint32")
-                    index = language.min(group * 8 + row % 8, visible - 1) % segment_rows
-                    codes = words[index, thread % 16]
-                    scales = words[index, 16]
-                    for piece in language.unroll(8):
-                        value = decode_float4_e2m1(language.Cast("uint8", codes >> (piece * 4)), 0, scales, thread % 16 // 4)
-                        keys[row, thread % 16 * 8 + piece] = language.Cast("bfloat16", value)
-                language.clear(products_fragment)
-                language.gemm(keys, query, products_fragment, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
-                for row, head in language.Parallel(64, 32):
-                    products[head, row] = products_fragment[row, head]
-                language.sync_threads()
+                row = thread % 64
+                item = language.min(start + row // 8, count - 1)
+                group = language.if_then_else(peaks == 0 and restricted, candidates[sample, item], item)
+                address = segment_address(records, sample, index_offset, source, group * 8)
+                words = language.make_tensor_from_addr(address, (segment_rows, 17), "uint32")
+                index = language.min(group * 8 + row % 8, visible - 1) % segment_rows
                 if thread < 64:
+                    addresses[thread] = address + language.Cast("uint64", index * 68)
+                scales = words[index, 16]
+                lowest = language.alloc_local((1,), "int32")
+                highest = language.alloc_local((1,), "int32")
+                lowest[0] = 255
+                highest[0] = 0
+                for part in language.unroll(4):
+                    exponent = language.Cast("int32", (scales >> (part * 8)) & 255)
+                    lowest[0] = language.min(lowest[0], exponent)
+                    highest[0] = language.max(highest[0], exponent)
+                lower = minimum[0] + lowest[0]
+                upper = maximum[0] + highest[0]
+                outside = (upper - lower > exact_exponent_span or lower < minimum_product_exponent
+                           or upper > maximum_product_exponent or minimum[0] == 0 or lowest[0] < 2 or highest[0] > 252)
+                wide = language.call_extern("int32", "__syncthreads_or", language.Cast("int32", outside))
+                if wide != 0:
+                    block = start // 2 + thread // 32
+                    if block * 2 < count:
+                        score_index_block(records, candidates, scores, query, factors, sample, thread, block, count,
+                                          restricted, visible, source, peaks, True)
+                else:
+                    products = language.alloc_shared((16, 64), "float32")
+                    products_fragment = language.alloc_fragment((64, 32), "float32")
+                    for offset in language.unroll(8, annotations={"pragma_unroll_factor": 2}):
+                        row = offset * 8 + thread // 16
+                        words = language.make_tensor_from_addr(addresses[row], (17,), "uint32")
+                        codes = words[thread % 16]
+                        scales = words[16]
+                        for piece in language.unroll(8):
+                            value = decode_float4_e2m1(language.Cast("uint8", codes >> (piece * 4)), 0, scales, thread % 16 // 4)
+                            keys[row, thread % 16 * 8 + piece] = language.Cast("bfloat16", value)
+                    language.clear(products_fragment)
+                    language.gemm(keys, query, products_fragment, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
                     score = language.alloc_local((1,), "float32")
                     score[0] = 0.0
-                    for head in language.unroll(32, annotations={"pragma_unroll_factor": 8}):
-                        score[0] += factors[head] * language.max(0.0, products[head, thread])
-                    score[0] = rounded(score[0])
-                    output = start + thread // 8
-                    if peaks != 0:
-                        for stage in language.unroll(3):
-                            score[0] = language.max(score[0], language.shfl_xor(score[0], 1 << stage, 32))
-                        if thread % 8 == 0 and output < count:
-                            scores[sample, output] = language.if_then_else(
-                                source == 3 and (output + 1) * 8 >= visible, language.infinity("float32"), score[0])
-                    elif output < count:
-                        group = language.if_then_else(restricted, candidates[sample, output], output)
-                        if group * 8 + thread % 8 < visible:
-                            scores[sample, start * 8 + thread] = score[0]
+                    for half in language.unroll(2):
+                        for row, head in language.Parallel(64, 16):
+                            products[head, row] = products_fragment[row, half * 16 + head]
+                        language.sync_threads()
+                        if thread < 64:
+                            for head in language.unroll(16):
+                                score[0] += factors[half * 16 + head] * language.max(0.0, products[head, thread])
+                        language.sync_threads()
+                    if thread < 64:
+                        score[0] = rounded(score[0])
+                        output = start + thread // 8
+                        if peaks != 0:
+                            for stage in language.unroll(3):
+                                score[0] = language.max(score[0], language.shfl_xor(score[0], 1 << stage, 32))
+                            if thread % 8 == 0 and output < count:
+                                scores[sample, output] = language.if_then_else(
+                                    source == 3 and (output + 1) * 8 >= visible, language.infinity("float32"), score[0])
+                        elif output < count:
+                            group = language.if_then_else(restricted, candidates[sample, output], output)
+                            if group * 8 + thread % 8 < visible:
+                                scores[sample, start * 8 + thread] = score[0]
 
 
 @language.prim_func

@@ -80,18 +80,32 @@ def scan_segments(library, graph, devices, previous, records, queries, weights, 
     return dependencies
 
 
-def compare_scores(reference, candidate, matrix):
-    if not matrix:
-        assert torch.equal(reference.view(torch.int32), candidate.view(torch.int32))
-        return
-    valid = reference.isfinite()
-    assert torch.equal(reference[~valid].view(torch.int32), candidate[~valid].view(torch.int32))
-    difference = (candidate[valid] - reference[valid])
-    changed = difference.count_nonzero().item()
-    if changed:
-        error = (difference.norm() / reference[valid].norm()).item()
-        print(f"changed_scores={changed} relative_error={error:.8f}", flush=True)
-        assert error <= 0.001
+def verify_cancellation(library):
+    keys = torch.zeros(513, 128, device="cuda")
+    keys[:, [1, 33, 65, 97]] = 0.5
+    keys[:, 40] = 1.0
+    keys[0, [0, 64]] = 16384.0
+    keys[0, 40] = 0.125
+    keys[-1, 40] = 0.0625
+    packed = quantize(keys)[1]
+    table = torch.zeros(layout.table_size, dtype=torch.int64, device="cuda")
+    table[layout.index_offset + 3 * layout.segments] = packed.data_ptr()
+    query = torch.zeros(32, 128, device="cuda")
+    query[0, 0], query[0, 40], query[0, 64] = 256, 1, -256
+    weights = torch.ones(32, device="cuda")
+    records = torch.tensor([table.data_ptr(), 512], dtype=torch.int64, device="cuda")
+    scores = torch.full((520,), torch.nan, device="cuda")
+    candidates = torch.full((2048,), -1, dtype=torch.int32, device="cuda")
+    selected = torch.full((512,), -1, dtype=torch.int32, device="cuda")
+    select = kernel(library, "select_index_history", 6, 5)
+    for matrix in (0, 1):
+        assert library.set_attention_matrices(matrix, 0) == 0
+        scores.fill_(torch.nan)
+        selected.fill_(-1)
+        select(records, query, weights, scores, candidates, selected, 1, 1, 3, 1, 513)
+        assert torch.equal(scores[:513], keys[:, 40])
+        assert torch.equal(selected, torch.arange(512, device="cuda"))
+        assert scores[513:].isnan().all()
 
 
 def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0, matrix=False):
@@ -105,7 +119,7 @@ def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0
     scores = [torch.zeros(batch, width, device="cuda") for width in (reference, stride)]
 
     def verify_scores():
-        compare_scores(scores[0][:, :stride], scores[1], matrix)
+        assert torch.equal(scores[0][:, :stride].view(torch.int32), scores[1].view(torch.int32))
         assert not scores[0][:, stride:].count_nonzero()
 
     candidates = torch.full((2, 4, batch, 2048), -1, device="cuda", dtype=torch.int32)
@@ -195,9 +209,15 @@ def compare_segments(libraries, devices, matrix=False):
             keys[:, 64:].random_(110, 136)
             history.append(keys)
     table = torch.zeros(layout.table_size, device="cuda", dtype=torch.int64)
-    table[layout.index_offset:] = torch.tensor([keys.data_ptr() for keys in history])
-    for device in range(devices):
-        torch.cuda.synchronize(device)
+
+    def publish():
+        for device in range(devices):
+            torch.cuda.synchronize(device)
+        table[layout.index_offset:] = torch.tensor([keys.data_ptr() for keys in history], device="cuda")
+
+    publish()
+    if matrix:
+        print("wide scales", flush=True)
 
     def measure(length, batch):
         records = torch.tensor([[table.data_ptr(), length - 1 - row] for row in range(batch)],
@@ -221,7 +241,7 @@ def compare_segments(libraries, devices, matrix=False):
                 scores.fill_(torch.nan)
                 for replay in graphs:
                     replay()
-                compare_scores(*scores, matrix)
+                assert torch.equal(*scores.view(torch.int32)), (length, batch, change)
                 written = torch.arange(layout.score_rows, device="cuda") * 8 <= records[:, 1:].cuda()
                 assert torch.equal(~scores[0].isnan(), written), (length, batch, change)
         print(f"segments devices={devices} context={length} batch={batch} baseline_ms={before:.6f} "
@@ -234,8 +254,22 @@ def compare_segments(libraries, devices, matrix=False):
         for length in (100_000, 1_000_000):
             compare(libraries, table, range(length - count + 1, length + 1), None, devices=devices, matrix=matrix)
     if matrix:
-        for count in (1, 32, 128, 256, 512, 1024):
-            compare(libraries, table, range(10_001 - count, 10_001), None, matrix=True)
+        def prefill():
+            for count in (1, 32, 128, 256, 512, 1024):
+                compare(libraries, table, range(10_001 - count, 10_001), None, matrix=True)
+
+        prefill()
+        print("quantized normal inputs", flush=True)
+        for number, previous in enumerate(history):
+            with torch.cuda.device(previous.device):
+                values = torch.randn(layout.segment_rows, 128, device="cuda")
+                history[number] = quantize(values)[1]
+        publish()
+        prefill()
+        for count in (1, 32, 64):
+            for length in (100_000, 1_000_000):
+                measure(length, count)
+                compare(libraries, table, range(length - count + 1, length + 1), None, devices=devices, matrix=True)
 
 
 if __name__ == "__main__":
@@ -257,7 +291,7 @@ if __name__ == "__main__":
         from deepseek_indexer import segments
 
         assert arguments.segments and arguments.baseline.samefile(kernel_library())
-        assert libraries[1].set_attention_matrices(1, 0) == 0
+        verify_cancellation(libraries[1])
         verify_index(libraries[1])
         segments(libraries[1])
         assert libraries[1].set_attention_matrices(0, 0) == 0

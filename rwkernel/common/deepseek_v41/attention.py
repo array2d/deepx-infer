@@ -32,6 +32,63 @@ def fold_score_pairs(totals, lane, offset, distance):
         totals[index] = kept + language.shfl_xor(sent, distance, 32)
 
 
+@language.macro
+def score_index_block(records, candidates, scores, query_tile, factors, sample, thread, block, count,
+                      restricted, visible, source, peaks, matrix=False):
+    lane = thread % 8
+    keys = language.alloc_local((4, 4, 4), "float32")
+    score = language.alloc_local((1,), "float32")
+    score[0] = 0.0
+    groups_by_slot = language.alloc_local((2,), "int32")
+    for offset in language.unroll(2):
+        item = language.min(block * 2 + offset, count - 1)
+        groups_by_slot[offset] = language.if_then_else(peaks == 0 and restricted, candidates[sample, item], item)
+        address = segment_address(records, sample, index_offset, source, groups_by_slot[offset] * 8)
+        words = language.make_tensor_from_addr(address, (segment_rows, 17), "uint32")
+        for row in language.unroll(2):
+            index = language.min(groups_by_slot[offset] * 8 + row * 4 + thread % 32 // 8, visible - 1) % segment_rows
+            for part in language.unroll(4):
+                for piece in language.unroll(4):
+                    code = language.Cast("uint8", words[index, part * 4 + piece] >> (lane * 4))
+                    keys[offset * 2 + row, part, piece] = decode_float4_e2m1(
+                        code, 0, words[index, 16], part)
+    for head in language.unroll(32, annotations={"pragma_unroll_factor": 4}):
+        products = language.alloc_local((4, 4), "float32")
+        for row in language.unroll(4):
+            for piece in language.unroll(4):
+                products[row, piece] = 0.0
+        for part in language.unroll(4):
+            query = language.alloc_local((4,), "float32")
+            for piece in language.vectorized(4):
+                query[piece] = (language.Cast("float32", query_tile[head, part * 32 + piece * 8 + lane])
+                                if matrix else query_tile[head, part, lane, piece])
+            for piece in language.unroll(4):
+                for row in language.unroll(4):
+                    products[row, piece] += query[piece] * keys[row, part, piece]
+        totals = language.alloc_local((4,), "float32")
+        for row in language.unroll(4):
+            totals[row] = ((products[row, 0] + products[row, 2])
+                           + (products[row, 1] + products[row, 3]))
+        for stage in language.unroll(2):
+            fold_score_pairs(totals, lane, 2 >> stage, 4 >> stage)
+        total = totals[0] + language.shfl_xor(totals[0], 1, 32)
+        score[0] += factors[head] * language.max(0.0, total)
+    score[0] = rounded(score[0])
+    output = block * 2 + lane // 4
+    if peaks != 0:
+        for stage in language.unroll(3):
+            mask = language.Select(stage == 2, 2, 16 >> stage)
+            score[0] = language.max(score[0], language.shfl_xor(score[0], mask, 32))
+        if thread % 32 < 8 and lane % 4 == 0 and output < count:
+            scores[sample, output] = language.if_then_else(
+                source == 3 and (output + 1) * 8 >= visible, language.infinity("float32"), score[0])
+    elif lane % 2 == 0:
+        slot = lane % 4 // 2 * 4 + thread % 32 // 8
+        group = language.Select(lane < 4, groups_by_slot[0], groups_by_slot[1])
+        if output < count and group * 8 + slot < visible:
+            scores[sample, output * 8 + slot] = score[0]
+
+
 @language.prim_func
 def score_index_history(
     records: language.Tensor((batch, 2), "uint64"),
@@ -64,56 +121,8 @@ def score_index_history(
             first_block = first_group // 2 + stripe * 4 + thread // 32
             for iteration in language.serial(language.ceildiv(language.ceildiv(count, 2) - first_block, stripes * 4)):
                 block = first_block + iteration * stripes * 4
-                keys = language.alloc_local((4, 4, 4), "float32")
-                score = language.alloc_local((1,), "float32")
-                score[0] = 0.0
-                groups_by_slot = language.alloc_local((2,), "int32")
-                for offset in language.unroll(2):
-                    item = language.min(block * 2 + offset, count - 1)
-                    groups_by_slot[offset] = language.if_then_else(peaks == 0 and restricted, candidates[sample, item], item)
-                    address = segment_address(records, sample, index_offset, source, groups_by_slot[offset] * 8)
-                    words = language.make_tensor_from_addr(address, (segment_rows, 17), "uint32")
-                    for row in language.unroll(2):
-                        index = language.min(groups_by_slot[offset] * 8 + row * 4 + thread % 32 // 8, visible - 1) % segment_rows
-                        for part in language.unroll(4):
-                            for piece in language.unroll(4):
-                                code = language.Cast("uint8", words[index, part * 4 + piece] >> (lane * 4))
-                                keys[offset * 2 + row, part, piece] = decode_float4_e2m1(
-                                    code, 0, words[index, 16], part)
-                for head in language.unroll(32, annotations={"pragma_unroll_factor": 4}):
-                    products = language.alloc_local((4, 4), "float32")
-                    for row in language.unroll(4):
-                        for piece in language.unroll(4):
-                            products[row, piece] = 0.0
-                    for part in language.unroll(4):
-                        query = language.alloc_local((4,), "float32")
-                        for piece in language.vectorized(4):
-                            query[piece] = query_tile[head, part, lane, piece]
-                        for piece in language.unroll(4):
-                            for row in language.unroll(4):
-                                products[row, piece] += query[piece] * keys[row, part, piece]
-                    totals = language.alloc_local((4,), "float32")
-                    for row in language.unroll(4):
-                        totals[row] = ((products[row, 0] + products[row, 2])
-                                       + (products[row, 1] + products[row, 3]))
-                    for stage in language.unroll(2):
-                        fold_score_pairs(totals, lane, 2 >> stage, 4 >> stage)
-                    total = totals[0] + language.shfl_xor(totals[0], 1, 32)
-                    score[0] += factors[head] * language.max(0.0, total)
-                score[0] = rounded(score[0])
-                output = block * 2 + lane // 4
-                if peaks != 0:
-                    for stage in language.unroll(3):
-                        mask = language.Select(stage == 2, 2, 16 >> stage)
-                        score[0] = language.max(score[0], language.shfl_xor(score[0], mask, 32))
-                    if thread % 32 < 8 and lane % 4 == 0 and output < count:
-                        scores[sample, output] = language.if_then_else(
-                            source == 3 and (output + 1) * 8 >= visible, language.infinity("float32"), score[0])
-                elif lane % 2 == 0:
-                    slot = lane % 4 // 2 * 4 + thread % 32 // 8
-                    group = language.Select(lane < 4, groups_by_slot[0], groups_by_slot[1])
-                    if output < count and group * 8 + slot < visible:
-                        scores[sample, output * 8 + slot] = score[0]
+                score_index_block(records, candidates, scores, query_tile, factors, sample, thread, block, count,
+                                  restricted, visible, source, peaks)
 
 
 @language.macro
@@ -875,7 +884,8 @@ static int score_index(KernelChain* chain, int* candidates, const float* queries
 #if RWKERNEL_BFLOAT16
     if (index_matrix)
         return chain->append(reinterpret_cast<const void*>(score_index_matrix_kernel), dim3(stripes, batch), 128, arguments,
-                             32 * sizeof(float) + (32 + 64) * 128 * 2 + 32 * 64 * sizeof(float));
+                             32 * sizeof(float) + (32 + 64) * 128 * 2 + 16 * 64 * sizeof(float)
+                             + 64 * sizeof(uint64_t) + 4 * sizeof(int));
 #endif
     return chain->append(reinterpret_cast<const void*>(score_index_history_kernel), dim3(stripes, batch), 128, arguments, 32 * (128 + 1) * sizeof(float));
 }
