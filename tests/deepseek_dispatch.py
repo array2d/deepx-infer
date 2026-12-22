@@ -33,6 +33,39 @@ def verify_tiles(before, after, assignments):
     return groups
 
 
+def compare_activation(libraries, batch, shared):
+    from deepseek_indexer import kernel
+
+    assignments = batch if shared else batch * 6
+    gate, up = torch.randn(2, assignments, 2304, device="cuda")
+    records = torch.zeros(assignments + 1, 3, dtype=torch.int64, device="cuda")
+    records[1:, 2] = torch.randn(assignments, device="cuda").view(torch.int32)
+    outputs = torch.empty(2, assignments + 2, 2304, device="cuda")
+    rows = assignments if shared else (assignments + 7) // 8
+    records[0, 0] = rows
+
+    def build(index, graph):
+        with recording(libraries[index], graph):
+            kernel(libraries[index], "gate_expert", 4, 2)(
+                gate, up, records, outputs[index, 1:-1], assignments, int(shared))
+
+    with paired_replay(build) as (graphs, (before, after)):
+        for count in sorted({0, 1, 127, 128, 129, rows, assignments}):
+            if count > assignments:
+                continue
+            records[0, 0] = count
+            outputs.fill_(torch.nan)
+            for replay in graphs:
+                replay()
+            end = 1 + (assignments if shared else count)
+            assert outputs[:, 1:end].isfinite().all()
+            assert outputs[:, 0].isnan().all() and outputs[:, end:].isnan().all()
+            assert torch.equal(*outputs.view(torch.int32))
+            up.neg_()
+    print(f"batch={batch} shared={shared} rows={rows} baseline_ms={before:.6f} "
+          f"candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
+
+
 def compare_projection(libraries, weights, batch, pattern, tiled, tiled_baseline):
     from deepseek_indexer import kernel
 
@@ -254,6 +287,7 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--devices", type=int, choices=(1, 8), default=1)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--activation", action="store_true")
     mode.add_argument("--projection", action="store_true")
     mode.add_argument("--reduction", action="store_true")
     parser.add_argument("--tiled", action="store_true")
@@ -267,6 +301,12 @@ if __name__ == "__main__":
         assert torch.cuda.can_device_access_peer(0, device)
         assert runtime.cudaDeviceEnablePeerAccess(device, 0) == 0
     libraries = [ctypes.CDLL(str(path.resolve())) for path in (arguments.baseline, kernel_library())]
+    if arguments.activation:
+        assert arguments.devices == 1 and not arguments.tiled and not arguments.baseline.samefile(kernel_library())
+        for batch in (1, 32, 64, 256, 512, 1024):
+            for shared in (False, True):
+                compare_activation(libraries, batch, shared)
+        raise SystemExit
     if arguments.reduction:
         assert not arguments.tiled
         for device in range(1, arguments.devices):

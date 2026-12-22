@@ -37,6 +37,7 @@ def quantize_activation(precision):
 
 
 routed_blocks = 32
+routed_activation_rows = 128
 wide_projection_assignments = 256 * 6
 assignments = language.dynamic("assignments")
 batch = language.dynamic("batch")
@@ -200,22 +201,38 @@ def routed_projection(down, width):
     return routed_gate_up.with_attr("global_symbol", f"routed_gate_up_{width}")
 
 
+@language.macro
+def gated_activation(gate: language.float32, up: language.float32, coefficient: language.float32) -> language.float32:
+    value = language.min(gate, 10.0)
+    activation = coefficient * (value / (1.0 + language.exp(-value))) * language.min(10.0, language.max(-10.0, up))
+    return quantized_lane(activation)
+
+
 @language.prim_func
-def gated_activation(
+def shared_activation(
+    gate: language.Tensor((assignments, 2304), "float32"),
+    up: language.Tensor((assignments, 2304), "float32"),
+    result: language.Tensor((assignments, 2304), "float32"),
+):
+    with language.Kernel(9, assignments, threads=256) as (group, item):
+        column = group * 256 + language.get_thread_binding()
+        result[item, column] = gated_activation(gate[item, column], up[item, column], 1.0)
+
+
+@language.prim_func
+def routed_activation(
     gate: language.Tensor((assignments, 2304), "float32"),
     up: language.Tensor((assignments, 2304), "float32"),
     records: language.Tensor((assignments + 1, 3), "uint64"),
     result: language.Tensor((assignments, 2304), "float32"),
-    shared: language.int32,
 ):
-    with language.Kernel(9, assignments, threads=256) as (group, item):
-        if shared != 0 or item < language.Cast("int32", records[0, 0]):
-            column = group * 256 + language.get_thread_binding()
-            coefficient = language.if_then_else(shared != 0, 1.0,
-                language.reinterpret("float32", language.Cast("uint32", records[item + 1, 2])))
-            value = language.min(gate[item, column], 10.0)
-            activation = coefficient * (value / (1.0 + language.exp(-value))) * language.min(10.0, language.max(-10.0, up[item, column]))
-            result[item, column] = quantized_lane(activation)
+    with language.Kernel(9, language.min(assignments, routed_activation_rows), threads=256) as (group, first):
+        column = group * 256 + language.get_thread_binding()
+        count = language.Cast("int32", records[0, 0])
+        for item in language.serial(first, count, routed_activation_rows):
+            language.assume(0 <= item and item < assignments)
+            coefficient = language.reinterpret("float32", language.Cast("uint32", records[item + 1, 2]))
+            result[item, column] = gated_activation(gate[item, column], up[item, column], coefficient)
 
 
 @language.prim_func
@@ -565,7 +582,7 @@ def combine_experts(width, balanced):
     return combine.with_attr("global_symbol", f"combine_experts_{width}")
 
 
-expert_functions = [*(routed_projection(down, width) for down in (False, True) for width in (1, 2)), reduce_experts, quantize_activation("float32"), quantize_activation("bfloat16"), gated_activation, routing(384, 6, "route_experts"), *(dispatch(balanced, tiled) for balanced in (False, True) for tiled in (False, True)), distribute_experts, *(combine_experts(width, balanced) for width in (1, 4) for balanced in (False, True))]
+expert_functions = [*(routed_projection(down, width) for down in (False, True) for width in (1, 2)), reduce_experts, quantize_activation("float32"), quantize_activation("bfloat16"), shared_activation, routed_activation, routing(384, 6, "route_experts"), *(dispatch(balanced, tiled) for balanced in (False, True) for tiled in (False, True)), distribute_experts, *(combine_experts(width, balanced) for width in (1, 4) for balanced in (False, True))]
 
 
 expert_launches = """
@@ -647,10 +664,11 @@ extern "C" int project_grouped_down(const uint64_t* records, const float* input,
     bool wide = assignments >= {wide_projection_assignments};
     return submit(wide ? routed_down_2_kernel : routed_down_1_kernel, dim3(wide ? 320 : 640, min(assignments, {routed_blocks})), 128, 0, records, output, input, assignments);
 }}
-""" + """extern "C" int gate_expert(const float* gate, const float* up, const uint64_t* records, float* result, int assignments, int shared) {
-    return submit(gated_activation_kernel, dim3(9, assignments), 256, 0, gate, records, result, up, assignments, shared);
-}
-extern "C" int project_tiled_experts(const uint64_t* records, const void* input, float* gate, float* up,
+extern "C" int gate_expert(const float* gate, const float* up, const uint64_t* records, float* result, int assignments, int shared) {{
+    if (shared) return submit(shared_activation_kernel, dim3(9, assignments), 256, 0, gate, result, up, assignments);
+    return submit(routed_activation_kernel, dim3(9, min(assignments, {routed_activation_rows})), 256, 0, gate, records, result, up, assignments);
+}}
+""" + """extern "C" int project_tiled_experts(const uint64_t* records, const void* input, float* gate, float* up,
                                      float* activated, float* output, int assignments) {
 #if RWKERNEL_BFLOAT16
     constexpr int stride = 5120 * 2304 * 17 / 32;
