@@ -381,32 +381,44 @@ def attention_positions(
                 pairs[row] = base + language.Cast("uint64", slot * 2 * 3 * 2 * 512 * 4)
 
 
-@language.prim_func
-def project_pair(
-    inputs: language.Tensor((batch, 5120), "float32"),
-    weights: language.Tensor((512, 5120), "float32"),
-    gates: language.Tensor((512, 5120), "float32"),
-    pairs: language.Tensor((batch,), "uint64"),
-    records: language.Tensor((batch, 2), "uint64"),
-    source: language.int32,
-):
-    with language.Kernel(512, batch, threads=32) as (row, sample):
-        lane = language.get_thread_binding()
-        total = language.alloc_local((2,), "float32")
-        total[0] = 0.0
-        total[1] = 0.0
-        for group in language.serial(160):
-            column = group * 32 + lane
-            value = inputs[sample, column]
-            total[0] += weights[row, column] * value
-            total[1] += gates[row, column] * value
-        left = language.warp_reduce_sum(total[0])
-        right = language.warp_reduce_sum(total[1])
-        if lane == 0:
-            pair = language.make_tensor_from_addr(pairs[sample], (2, 3, 2, 512), "float32")
-            position = language.Cast("int32", records[sample, 1]) % 2
-            pair[position, source, 0, row] = left
-            pair[position, source, 1, row] = right
+def project_pair(tile):
+    warps = 4 if tile == 16 else 1
+
+    @language.prim_func
+    def project(
+        inputs: language.Tensor((batch, 5120), "float32"),
+        weights: language.Tensor((512, 5120), "float32"),
+        gates: language.Tensor((512, 5120), "float32"),
+        pairs: language.Tensor((batch,), "uint64"),
+        records: language.Tensor((batch, 2), "uint64"),
+        source: language.int32,
+    ):
+        with language.Kernel(512 // warps, language.ceildiv(batch, tile), threads=warps * 32) as (stripe, block):
+            thread = language.get_thread_binding()
+            lane = thread % 32
+            row = stripe * warps + thread // 32
+            total = language.alloc_local((tile, 2), "float32")
+            language.clear(total)
+            for group in language.unroll(160, annotations={"pragma_unroll_factor": 4}):
+                column = group * 32 + lane
+                weight = weights[row, column]
+                gate = gates[row, column]
+                for index in language.unroll(tile):
+                    sample = language.min(block * tile + index, batch - 1)
+                    value = inputs[sample, column]
+                    total[index, 0] += weight * value
+                    total[index, 1] += gate * value
+            for index in language.unroll(tile):
+                sample = block * tile + index
+                left = language.warp_reduce_sum(total[index, 0])
+                right = language.warp_reduce_sum(total[index, 1])
+                if lane == 0 and sample < batch:
+                    pair = language.make_tensor_from_addr(pairs[sample], (2, 3, 2, 512), "float32")
+                    position = language.Cast("int32", records[sample, 1]) % 2
+                    pair[position, source, 0, row] = left
+                    pair[position, source, 1, row] = right
+
+    return project.with_attr("global_symbol", f"project_pair_{tile}")
 
 
 @language.prim_func
@@ -791,7 +803,9 @@ extern "C" int expand_attention_positions(const uint64_t* requests, uint64_t* re
 }
 extern "C" int project_pair(const float* inputs, const float* weights, const float* gates, const uint64_t* pairs,
                             const uint64_t* records, int batch, int source) {
-    return submit(project_pair_kernel, dim3(512, batch), 32, 0, gates, inputs, pairs, records, weights, batch, source);
+    if (batch == 1) return submit(project_pair_1_kernel, 512, 32, 0, gates, inputs, pairs, records, weights, batch, source);
+    if (batch <= 8) return submit(project_pair_8_kernel, 512, 32, 0, gates, inputs, pairs, records, weights, batch, source);
+    return submit(project_pair_16_kernel, dim3(128, (batch + 15) / 16), 128, 0, gates, inputs, pairs, records, weights, batch, source);
 }
 extern "C" int normalize_compressed_projection(const uint64_t* pairs, const uint64_t* records, const float* gain,
                                                 float* result, int batch, int source) {

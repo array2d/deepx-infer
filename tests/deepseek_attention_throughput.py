@@ -215,6 +215,35 @@ def compare_normalization(libraries, batch, channels, ordered):
           f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
 
 
+def compare_pair_projection(libraries, batch):
+    from deepseek_indexer import kernel
+    from deepseek_mixing import recording
+
+    inputs = torch.randn(batch, 5120, device="cuda")
+    weights = torch.randn(3, 2, 512, 5120, device="cuda")
+    positions = torch.arange(batch, device="cuda") + 1_000_001
+    records = torch.stack((torch.zeros_like(positions), positions), dim=1)
+    outputs = torch.zeros(2, batch // 2 + 1, 2, 3, 2, 512, device="cuda")
+    addresses = torch.tensor([[row.data_ptr() for row in pairs] for pairs in outputs], device="cuda")
+    pairs = addresses[:, positions // 2 % addresses.shape[1]]
+
+    def build(index, graph):
+        project = kernel(libraries[index], "project_pair", 5, 2)
+        with recording(libraries[index], graph):
+            for source, (weight, gate) in enumerate(weights):
+                project(inputs, weight, gate, pairs[index], records, batch, source)
+
+    with paired_replay(build) as (graphs, (before, after)):
+        assert torch.equal(*outputs.view(torch.int32)) and outputs[0].count_nonzero()
+        inputs.neg_()
+        outputs.zero_()
+        for replay in graphs:
+            replay()
+        assert torch.equal(*outputs.view(torch.int32)) and outputs[0].count_nonzero()
+    print(f"workload=pair_projection batch={batch} baseline_ms={before:.6f} "
+          f"candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
+
+
 def compare_inputs(libraries, batch, indexed, ordered):
     from deepseek_indexer import kernel, rotate
     from deepseek_mixing import recording
@@ -323,6 +352,8 @@ if __name__ == "__main__":
     libraries = [baseline, indexed_library(kernel_library())]
     if arguments.projections:
         assert arguments.devices == 1
+        for count in (1, 2, 4, 8, 9, 15, 16, 17, 32, 63, 128, 255, 512, 1024):
+            compare_pair_projection(libraries, count)
         for count in (1, 8, 32, 128, 256, 512, 1024, 1920):
             compare_activation(libraries, count, 6144, engram=True)
         for count in (1, 2, 8, 16, 32, 64, 160):
