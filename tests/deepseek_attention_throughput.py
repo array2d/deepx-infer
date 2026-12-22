@@ -19,14 +19,15 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
     control = 8 if grouped else 1
     groups = (control, candidate_heads or control)
     draft = workload == "draft"
+    locality = workload == "locality"
     batch = len(lengths)
     heads = 64 if draft else 8
     layers = 1 if draft else 8
     projected = sources if draft else batch
 
     def cache_rows(device):
-        generator = torch.Generator(device=device).manual_seed(9261) if window is not None else None
-        return torch.randn(layers, batch, 640, 512, device=device, generator=generator).bfloat16()
+        generator = torch.Generator(device=device).manual_seed(9261) if window is not None or locality else None
+        return torch.randn(layers, batch, 640, 512, device=device, generator=generator, dtype=torch.bfloat16)
 
     rows = cache_rows(0)
     history = torch.zeros(layers, batch, 641, device="cuda", dtype=torch.int64)
@@ -43,13 +44,23 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
         offsets += torch.arange(batch, device="cuda")[:, None] * 640
     else:
         offsets = torch.randperm(batch * 640, device="cuda").view(batch, 640)
-    if workload == "prefill":
+    if locality:
+        replicas = [cache_rows(device) for device in devices]
+        local_addresses = torch.empty((len(devices), *history.shape), device="cuda", dtype=torch.int64)
+    if workload == "prefill" or locality:
         offsets[:, :128] = torch.arange(batch, device="cuda")[:, None] + torch.arange(128, device="cuda")
 
     def set_history(indices):
         for pointers, cache in zip(history, rows):
             pointers[:, 1:] = cache.data_ptr() + indices * 512 * cache.element_size()
             pointers[:, 1:].masked_fill_(torch.arange(640, device="cuda") >= pointers[:, :1], 0)
+
+        if locality:
+            for addresses, replica in zip(local_addresses, replicas):
+                addresses[:, :, 0] = history[:, :, 0]
+                pointers = history[:, :, 1:]
+                torch.add(pointers, replica.data_ptr() - rows.data_ptr(), out=addresses[:, :, 1:])
+                addresses[:, :, 1:].masked_fill_(pointers == 0, 0)
 
         if window is not None:
             columns = torch.arange(641, device="cuda")
@@ -90,7 +101,8 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
                 sink = sinks[device].data_ptr()
                 for layer in range(layers):
                     query = queries[device][layer].data_ptr()
-                    addresses = histories[index][layer].data_ptr()
+                    table = local_addresses[device] if locality and index else histories[index]
+                    addresses = table[layer].data_ptr()
                     result = results[device][index, layer].data_ptr()
                     assert append(chain, query, addresses, sink, rotations.data_ptr(), positions.data_ptr(),
                                   result, batch, heads, batch, groups[index]) == 0
@@ -100,6 +112,9 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
             if changed:
                 previous = [output[0].clone() for output in results]
                 rows.neg_()
+                if locality:
+                    for replica in replicas:
+                        replica.neg_()
                 if window is not None:
                     for cache in placements:
                         cache.neg_()
@@ -392,6 +407,7 @@ if __name__ == "__main__":
     modes.add_argument("--destinations", action="store_true")
     modes.add_argument("--projections", action="store_true")
     modes.add_argument("--placement", action="store_true")
+    modes.add_argument("--history-locality", action="store_true")
     modes.add_argument("--draft", action="store_true")
     arguments = parser.parse_args()
     torch.manual_seed(9261)
@@ -437,6 +453,12 @@ if __name__ == "__main__":
         assert arguments.baseline.samefile(kernel_library())
         select_groups(libraries, devices, rotations, arguments.head_plan)
         raise SystemExit
+    if arguments.history_locality:
+        assert arguments.baseline.samefile(kernel_library())
+        for count in (1, 32, 128, 256, 512):
+            for length in (128, 640):
+                compare(libraries, devices, rotations, [length] * count, int(count >= 4), "locality")
+        raise SystemExit
     if arguments.placement:
         assert arguments.baseline.samefile(kernel_library())
         for count in (1, 8, 32):
@@ -457,5 +479,8 @@ if __name__ == "__main__":
     for count in (1, 2, 4, 8, 16, 32, 64):
         for length in (32, 100, 128, 150, 200, 628, 640):
             compare(libraries, devices, rotations, [length] * count, int(count >= 4), "decode")
-    compare(libraries, devices, rotations, [640] * 32, 1, "prefill")
+    for count in (32, 127, 128, 129, 256, 512, 1024):
+        for length in (128, 640):
+            compare(libraries, devices, rotations, [length] * count, 1, "prefill")
+    compare(libraries, devices, rotations, range(1, 641), 1, "mixed")
     compare(libraries, devices, rotations, [640, *range(98, 129)], 1, "mixed")

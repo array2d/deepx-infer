@@ -597,14 +597,22 @@ def history_cache(indexed):
 history_groups = (1, 2, 4, 8)
 
 
-def history_attention(group, projected=True, padded_load=False):
+def history_attention(group, projected=True, padded_load=False, paired=False):
     grouped = group == 8
     tile = 16 if grouped else 8
     warps_per_head = tile // group
     channels = 16 // warps_per_head
     stripes = attention_block_rows // tile
     heads_per_section = 8 // stripes
-    slots = language.serial if grouped else language.unroll
+    stripes_per_step = 2 if paired else 1
+    rows_per_step = tile * stripes_per_step
+    storage = "bfloat16" if paired else "float32"
+    symbol = f"project_history_{group}" + ("_paired" if paired else "")
+
+    def slots(count):
+        if paired:
+            return language.unroll(count, annotations={"pragma_unroll_factor": 2})
+        return language.serial(count) if grouped else language.unroll(count)
 
     @language.macro
     def apply(query, history, sink, result, rotations, positions):
@@ -698,26 +706,30 @@ def history_attention(group, projected=True, padded_load=False):
                 denominator[0] *= factor
                 for index in language.unroll(channels):
                     output[index] *= factor
-                for stripe in language.unroll(stripes):
-                    if stripe * tile < count:
-                        for index in language.unroll(16):
-                            key = keys[stripe, index]
-                            rows[warp, index // 2, lane, index % 2] = (
-                                key if not padded_load else language.Select(stripe * tile + warp < count, key, -0.0)
-                            )
+                history_values = language.view(rows, (rows_per_step, 8, 32, 2), storage)
+                for section in language.unroll(stripes // stripes_per_step):
+                    first = section * rows_per_step
+                    if first < count:
+                        for part in language.unroll(stripes_per_step):
+                            stripe = section * stripes_per_step + part
+                            for index in language.unroll(16):
+                                key = keys[stripe, index]
+                                value = key if not padded_load else language.Select(stripe * tile + warp < count, key, -0.0)
+                                history_values[part * tile + warp, index // 2, lane, index % 2] = language.Cast(storage, value)
                         language.sync_threads()
-                        for slot in slots(language.min(count - stripe * tile, tile) if grouped else tile):
-                            row = stripe * tile + slot
+                        for slot in slots(language.min(count - first, rows_per_step) if grouped else rows_per_step):
+                            row = first + slot
                             probability = language.call_extern("float32", "__shfl_sync", language.uint32(4294967295),
-                                                               probabilities[stripe * tile // 32], row % 32)
+                                                               probabilities[first // 32], row % 32)
                             denominator[0] += probability
                             if grouped:
                                 coefficient = language.Cast("float32", language.Cast("bfloat16", probability))
                             else:
                                 coefficient = language.call_extern("float32", "__shfl_sync", language.uint32(4294967295),
-                                                                   coefficients[stripe * tile // 32], row % 32)
+                                                                   coefficients[first // 32], row % 32)
                             for index in language.unroll(channels):
-                                output[index] += coefficient * rows[slot, start // 64 + index // 2, lane, index % 2]
+                                value = history_values[slot, start // 64 + index // 2, lane, index % 2]
+                                output[index] += coefficient * language.Cast("float32", value)
                         language.sync_threads()
             denominator[0] += language.exp(sink[head] - maximum[0])
             for index in language.unroll(channels):
@@ -742,7 +754,7 @@ def history_attention(group, projected=True, padded_load=False):
             positions: language.Tensor((batch, 2), "uint64"),
         ):
             apply(query, history, sink, result, rotations, positions)
-        return project_attention.with_attr("global_symbol", f"project_history_{group}")
+        return project_attention.with_attr("global_symbol", symbol)
 
     @language.prim_func
     def attend(
@@ -793,9 +805,11 @@ def gather_projection(
 
 
 history_launches = "\n".join(
-    f"        case {group}: return chain->append(reinterpret_cast<const void*>(project_history_{group}_kernel), "
+    f"        case {group}: return chain->append(reinterpret_cast<const void*>({kernel}), "
     f"dim3(heads / {group}, batch), {threads}, arguments, ({threads // 32} * 512 + {group} * {attention_block_rows}) * sizeof(float));"
     for group in history_groups for threads in [512 if group == 8 else 256]
+    for kernel in ["batch >= 128 ? project_history_8_paired_kernel : project_history_8_kernel"
+                   if group == 8 else f"project_history_{group}_kernel"]
 )
 
 

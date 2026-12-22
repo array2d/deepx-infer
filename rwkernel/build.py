@@ -45,7 +45,7 @@ functions = [
     attention.distribute_queries, attention.store_index_keys,
     attention.encode_index_queries(4), attention.encode_index_queries(16),
     *(attention.history_attention(group, padded_load=group != 8 and padded_load) for group in attention.history_groups),
-    attention.history_attention(8, projected=False),
+    attention.history_attention(8, paired=True), attention.history_attention(8, projected=False),
     *mixing.mixing_functions, *float8_projections, *narrow.projections(), *experts.expert_functions,
     *dspark.dspark_functions,
     *(quantization.quantized8_pairs(output, tile) for output in formats for tile in (1, 2, 3, 4)),
