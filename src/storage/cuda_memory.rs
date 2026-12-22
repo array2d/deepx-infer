@@ -118,6 +118,15 @@ pub fn identity(device: i32) -> Result<String> {
     Ok(unsafe { CStr::from_ptr(bus.as_ptr()) }.to_str()?.into())
 }
 
+#[cfg(test)]
+pub(crate) fn eight_peer_devices() -> Result<[i32; 8]> {
+    const DEVICES: [i32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    static CONNECT: std::sync::Once = std::sync::Once::new();
+    CONNECT.call_once(|| connect(&DEVICES).expect("eight peer-connected CUDA devices"));
+    select(0)?;
+    Ok(DEVICES)
+}
+
 pub fn connect(devices: &[i32]) -> Result<()> {
     for &device in devices {
         for &peer in devices.iter().filter(|&&peer| peer != device) {

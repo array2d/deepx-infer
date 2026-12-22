@@ -533,8 +533,7 @@ mod tests {
     #[test]
     #[ignore = "requires eight CUDA devices with all-to-all peer access"]
     fn eight_devices_match_full_attention() -> Result<()> {
-        let devices = [0, 1, 2, 3, 4, 5, 6, 7];
-        cuda_memory::connect(&devices)?;
+        let devices = cuda_memory::eight_peer_devices()?;
         verify_parallel_attention(&devices, Plan::default())?;
         verify_parallel_attention(&devices, Plan::narrow_attention())
     }
@@ -542,8 +541,7 @@ mod tests {
     #[test]
     #[ignore = "requires eight CUDA devices with Float16 E8M7 tensor cores"]
     fn eight_tensor_core_devices_match_full_attention() -> Result<()> {
-        let devices = [0, 1, 2, 3, 4, 5, 6, 7];
-        cuda_memory::connect(&devices)?;
+        let devices = cuda_memory::eight_peer_devices()?;
         verify_parallel_attention(&devices, Plan::forced(8))
     }
 

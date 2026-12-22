@@ -283,8 +283,7 @@ mod tests {
     #[test]
     #[ignore = "requires eight CUDA devices with all-to-all peer access"]
     fn eight_devices_match_full_vocabulary() -> Result<()> {
-        let devices = [0, 1, 2, 3, 4, 5, 6, 7];
-        cuda_memory::connect(&devices)?;
+        let devices = cuda_memory::eight_peer_devices()?;
         verify_vocabulary(&devices)
     }
 }

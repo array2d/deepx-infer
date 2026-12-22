@@ -51,6 +51,17 @@ fn rank(scores: impl Iterator<Item = i32>, limit: usize) -> Vec<usize> {
     selected
 }
 
+fn history_devices() -> Result<Vec<i32>> {
+    match cuda_memory::device_count()? {
+        1 => {
+            cuda_memory::select(0)?;
+            Ok(vec![0])
+        }
+        8 => Ok(cuda_memory::eight_peer_devices()?.to_vec()),
+        _ => anyhow::bail!("expected one or eight devices"),
+    }
+}
+
 fn fill(session: &mut Session, start: usize, end: usize) -> Result<()> {
     let indexed = session.indexed.as_mut().unwrap();
     for (source, layer) in SOURCES.into_iter().enumerate() {
@@ -399,9 +410,7 @@ fn million_token_page_addresses_across_processes() -> Result<()> {
 #[test]
 #[ignore = "requires eight CUDA devices with peer access and isolated storage"]
 fn distributed_history_across_processes() -> Result<()> {
-    let devices = [0, 1, 2, 3, 4, 5, 6, 7];
-    cuda_memory::connect(&devices)?;
-    cuda_memory::select(devices[0])?;
+    let devices = cuda_memory::eight_peer_devices()?;
     verify_processes(&devices)
 }
 
@@ -679,9 +688,7 @@ fn index_row_partitions_preserve_query_and_candidate_order() -> Result<()> {
 #[test]
 #[ignore = "requires eight peer-connected CUDA devices with bfloat16 tensor cores"]
 fn eight_devices_match_index_row_partitions() -> Result<()> {
-    let devices = [0, 1, 2, 3, 4, 5, 6, 7];
-    cuda_memory::connect(&devices)?;
-    cuda_memory::select(0)?;
+    let devices = cuda_memory::eight_peer_devices()?;
     compare_index_partitions(&devices, &devices, true)
 }
 
@@ -856,11 +863,8 @@ fn latest_partial_block_is_reranked_without_future_rows() -> Result<()> {
 #[test]
 #[ignore = "requires one or eight CUDA devices with peer access and isolated KVSpace storage"]
 fn request_capacity_boundary() -> Result<()> {
-    let count = cuda_memory::device_count()?;
-    ensure!(matches!(count, 1 | 8), "expected one or eight devices");
-    let devices: Vec<_> = (0..count as i32).collect();
-    cuda_memory::connect(&devices)?;
-    cuda_memory::select(0)?;
+    let devices = history_devices()?;
+    let count = devices.len();
     let layout = Layout::indexed_on(CacheDevices::new(&devices));
     let window = vec![0; layout.page_bytes(1)];
     let mut tokens = [3u32; 1000];
@@ -938,11 +942,8 @@ fn request_capacity_boundary() -> Result<()> {
 #[test]
 #[ignore = "requires one or eight CUDA devices with peer access and isolated KVSpace storage"]
 fn private_tails_after_shared_segments() -> Result<()> {
-    let count = cuda_memory::device_count()?;
-    ensure!(matches!(count, 1 | 8), "expected one or eight devices");
-    let devices: Vec<_> = (0..count as i32).collect();
-    cuda_memory::connect(&devices)?;
-    cuda_memory::select(0)?;
+    let devices = history_devices()?;
+    let count = devices.len();
     let layout = Layout::indexed_on(CacheDevices::new(&devices));
     let tokens = vec![3u32; 100_000];
     let capacity = tokens.len() + 16;
