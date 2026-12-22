@@ -101,7 +101,7 @@ def selection(library):
             tables[sample, layout.window_pages + source * layout.segments] = memory[source].data_ptr()
     records = torch.tensor([[tables[i].data_ptr(), length - 1] for i, length in enumerate(lengths)],
                            device="cuda", dtype=torch.int64)
-    scores = torch.empty(batch, layout.score_rows, device="cuda")
+    scores = torch.empty(batch, lengths[-1], device="cuda")
     candidates = torch.empty(batch, 2048, device="cuda", dtype=torch.int32)
     rows = torch.empty(batch, 512, device="cuda", dtype=torch.int32)
     history = torch.empty(batch, 641, device="cuda", dtype=torch.int64)

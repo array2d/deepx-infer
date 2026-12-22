@@ -490,6 +490,7 @@ bindings! {
         scored: i32,
         vocabulary: i32,
     ) -> i32;
+    fn index_score_stride(extent: i32) -> i32;
     fn append_index_segment(
         chain: *mut KernelChain,
         records: *const u64,

@@ -11,8 +11,20 @@ pub(crate) struct KernelChain {
     pub previous: Handle,
 }
 
+impl KernelChain {
+    pub(crate) fn depends_on(&self, source: Handle) -> Result<()> {
+        check(unsafe { cudaGraphAddDependencies(self.graph, &source, &self.previous, 1) })
+    }
+}
+
 use crate::rwkernel::{last_kernel, record_kernels};
 unsafe extern "C" {
+    fn cudaGraphAddDependencies(
+        graph: Handle,
+        from: *const Handle,
+        to: *const Handle,
+        count: usize,
+    ) -> i32;
     fn cudaGraphAddEmptyNode(
         node: *mut Handle,
         graph: Handle,

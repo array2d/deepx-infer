@@ -1,7 +1,7 @@
 use super::{
     attention::{HEAD, LATENT},
     experts,
-    index::{HEADS, SCORE_ROWS, SEGMENT_ROWS, WIDTH},
+    index::{HEADS, SEGMENT_ROWS, WIDTH},
     projection::{Projections, SOURCES},
 };
 use crate::storage::{
@@ -13,7 +13,8 @@ use anyhow::Result;
 
 pub(crate) use crate::rwkernel::select_index_history;
 use crate::rwkernel::{
-    append_index_segment, prepare_index_queries, select_index_groups, store_index_keys,
+    append_index_segment, index_score_stride, prepare_index_queries, select_index_groups,
+    store_index_keys,
 };
 
 pub(crate) struct IndexSearch<'a> {
@@ -119,13 +120,29 @@ pub(super) struct Inputs<'a> {
 }
 
 impl Indexer {
-    pub(super) fn new(batch: usize) -> Result<Self> {
+    fn score_count(batch: usize, extent: usize) -> usize {
+        batch * unsafe { index_score_stride(extent as i32) as usize }
+    }
+
+    pub(super) fn reserve(&mut self, batch: usize, extent: usize) -> Result<bool> {
+        let scores = Self::score_count(batch, extent);
+        if batch * HEADS > self.weights.size {
+            *self = Self::new(batch, extent)?;
+        } else if scores > self.scores.size {
+            self.scores = DeviceBuffer::new(scores)?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn new(batch: usize, extent: usize) -> Result<Self> {
         Ok(Self {
             queries: DeviceBuffer::new(batch * HEADS * WIDTH)?,
             weights: DeviceBuffer::new(batch * HEADS)?,
             candidates: DeviceBuffer::new(batch * 2048)?,
             selected: DeviceBuffer::new(batch * super::index::SELECTED_ROWS)?,
-            scores: DeviceBuffer::new(batch * SCORE_ROWS)?,
+            scores: DeviceBuffer::new(Self::score_count(batch, extent))?,
             projected: DeviceBuffer::new(batch * WIDTH)?,
         })
     }

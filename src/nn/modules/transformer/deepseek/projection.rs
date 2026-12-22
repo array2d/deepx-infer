@@ -489,9 +489,12 @@ mod tests {
                 worker.latent().upload(0, &latent)?;
                 let graph = crate::storage::cuda_graph::Graph::define(|recording| {
                     worker.prepare_queries(gain.address, batch as i32)?;
+                    let query_ready = recording.last();
+                    recording.join(&[query_ready])?;
                     worker.forward(
                         recording,
                         Inputs {
+                            query_ready,
                             projections: &projections,
                             layer: 0,
                             batch: batch as i32,

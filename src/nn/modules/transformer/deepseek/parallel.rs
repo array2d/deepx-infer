@@ -200,7 +200,7 @@ impl Worker {
         cuda_memory::select(self.device)?;
         let mut chain = KernelChain {
             graph: recording.graph,
-            previous: recording.last(),
+            previous: input.query_ready,
         };
         let heads = (HEADS / self.count) as i32;
         let batch = input.batch;
@@ -221,6 +221,7 @@ impl Worker {
                 batch,
                 heads_per_block as i32,
             ))?;
+            chain.depends_on(recording.last())?;
             self.project(&mut chain, input, 1, &self.first, &self.second)?;
             check(append_gather(
                 &mut chain,
@@ -237,6 +238,7 @@ impl Worker {
 }
 
 pub(super) struct Inputs<'a> {
+    pub query_ready: Handle,
     pub projections: &'a Projections,
     pub layer: usize,
     pub batch: i32,

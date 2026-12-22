@@ -8,6 +8,7 @@ from .experts import quantized_lane
 from rwkernel.common.quantization import decode_float4_e2m1
 
 batch = language.dynamic("batch")
+score_stride = language.dynamic("score_stride")
 heads = language.dynamic("heads")
 width = language.dynamic("width")
 index_stripes = 512
@@ -36,7 +37,7 @@ def score_index_history(
     records: language.Tensor((batch, 2), "uint64"),
     queries: language.Tensor((batch, 32, 128), "float32"),
     weights: language.Tensor((batch, 32), "float32"),
-    scores: language.Tensor((batch, score_rows), "float32"),
+    scores: language.Tensor((batch, score_stride), "float32"),
     candidates: language.Tensor((batch, 2048), "int32"),
     ratio: language.int32,
     source: language.int32,
@@ -140,7 +141,7 @@ def preceding_count(value, thread, buckets):
 @language.prim_func
 def select_index_rows(
     records: language.Tensor((batch, 2), "uint64"),
-    scores: language.Tensor((batch, score_rows), "float32"),
+    scores: language.Tensor((batch, score_stride), "float32"),
     candidates: language.Tensor((batch, 2048), "int32"),
     selected: language.Tensor((batch, 512), "int32"),
     ratio: language.int32,
@@ -725,27 +726,36 @@ extern "C" int prepare_index_queries(float* queries, float* weights, const float
     if (batch < 16) return submit(encode_index_queries_4_kernel, dim3(8, batch), 512, 0, queries, records, rotations, weights, batch);
     return submit(encode_index_queries_16_kernel, dim3(2, batch), 512, 0, queries, records, rotations, weights, batch);
 }
+extern "C" int index_score_stride(int extent) {
+    return extent <= %d ? (extent + 7) / 8 * 8 : %d;
+}
 extern "C" int append_index_segment(KernelChain* chain, const uint64_t* records, const float* queries, const float* weights,
                                     float* scores, int* candidates, int batch, int ratio, int source, int number) {
+    int stride = %d;
     int first = number * %d;
     int groups = first + %d;
     int peaks = 1;
     int stripes = (%d + batch - 1) / batch;
-    void* arguments[] = {&candidates, &queries, &records, &scores, &weights, &batch, &first, &groups, &peaks, &ratio, &source, &stripes};
+    void* arguments[] = {&candidates, &queries, &records, &scores, &weights, &batch, &first, &groups, &peaks, &ratio, &stride, &source, &stripes};
     return chain->append(reinterpret_cast<const void*>(score_index_history_kernel), dim3(stripes, batch), 128, arguments, 32 * (128 + 1) * sizeof(float));
 }
+static int select_groups(int stride, const uint64_t* records, float* scores, int* candidates, int* selected, int batch, int ratio, int source, int peaks) {
+    return submit(select_index_rows_kernel, batch, %d, %d * sizeof(int), candidates, records, scores, selected, batch, peaks, ratio, stride, source);
+}
 extern "C" int select_index_groups(const uint64_t* records, float* scores, int* candidates, int* selected, int batch, int ratio, int source, int peaks) {
-    return submit(select_index_rows_kernel, batch, %d, %d * sizeof(int), candidates, records, scores, selected, batch, peaks, ratio, source);
+    return select_groups(%d, records, scores, candidates, selected, batch, ratio, source, peaks);
 }
 extern "C" int select_index_history(const uint64_t* records, const float* queries, const float* weights, float* scores, int* candidates, int* selected, int batch, int ratio, int source, int write_candidates, int extent) {
+    int stride = index_score_stride(extent);
+    int stripe_limit = extent <= %d && batch > 32 ? (%d + batch - 1) / batch : %d;
     int blocks = (extent / ratio + 7) / 8;
     int limit = source == 3 ? 2048 : 512;
     for (int peaks = write_candidates && blocks > limit; peaks >= 0; --peaks) {
         int groups = peaks ? blocks : std::min(blocks, limit);
-        int stripes = std::min((groups + 7) / 8, %d);
-        int status = submit(score_index_history_kernel, dim3(stripes, batch), 128, 32 * (128 + 1) * sizeof(float), candidates, queries, records, scores, weights, batch, 0, groups, peaks, ratio, source, stripes);
+        int stripes = std::min((groups + 7) / 8, stripe_limit);
+        int status = submit(score_index_history_kernel, dim3(stripes, batch), 128, 32 * (128 + 1) * sizeof(float), candidates, queries, records, scores, weights, batch, 0, groups, peaks, ratio, stride, source, stripes);
         if (status) return status;
-        status = select_index_groups(records, scores, candidates, selected, batch, ratio, source, peaks);
+        status = select_groups(stride, records, scores, candidates, selected, batch, ratio, source, peaks);
         if (status) return status;
     }
     return 0;
@@ -785,4 +795,4 @@ extern "C" int append_gather(KernelChain* chain, const float* source, const uint
     void* arguments[] = {&destinations, &source, &batch, &partitions, &rank, &width};
     return chain->append(reinterpret_cast<const void*>(gather_projection_kernel), dim3(width / 32, batch), 32, arguments);
 }
-""" % (segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2, index_stripes, history_launches)
+""" % (segment_rows, score_rows, score_rows, segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2, score_rows, segment_rows, 2 * index_stripes, index_stripes, history_launches)

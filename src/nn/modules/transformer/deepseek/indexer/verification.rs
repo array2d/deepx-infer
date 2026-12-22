@@ -13,6 +13,22 @@ use crate::storage::{Store, cuda_graph::Graph};
 use anyhow::{Result, ensure};
 use safetensors::Dtype;
 
+#[test]
+fn score_storage_tracks_the_largest_active_search() -> Result<()> {
+    let mut indexer = Indexer::new(32, 512)?;
+    assert_eq!(indexer.scores.size, 32 * 512);
+    assert!(indexer.reserve(1024, 1024)?);
+    assert_eq!(indexer.scores.size, 1024 * 1024);
+    let address = indexer.scores.address;
+    assert!(!indexer.reserve(32, 32768)?);
+    assert_eq!(address, indexer.scores.address);
+    assert!(indexer.reserve(32, 32769)?);
+    assert_eq!(indexer.scores.size, 32 * index::SCORE_ROWS);
+    assert!(!indexer.reserve(32, index::CONTEXT_TOKENS)?);
+    assert_eq!(Indexer::score_count(1, 1025), 1032);
+    Ok(())
+}
+
 fn column(store: &mut Store, name: &str, width: usize, column: usize) -> Result<Vec<f32>> {
     let bytes = store.weight_page(&format!("deepseek/{name}/weight"), 0)?;
     Ok(decode(bytes)
@@ -24,9 +40,9 @@ fn column(store: &mut Store, name: &str, width: usize, column: usize) -> Result<
 fn verify(store: &mut Store, device: i32) -> Result<()> {
     let mut projections = Projections::default();
     projections.open_indexer(store, device)?;
-    let mut indexer = Indexer::new(1)?;
-    let mut records = DeviceBuffer::<u64>::mapped(2)?;
     let extent = 4096;
+    let mut indexer = Indexer::new(1, extent)?;
+    let mut records = DeviceBuffer::<u64>::mapped(2)?;
     let mut angles = DeviceBuffer::new(extent * 64)?;
     angles.upload(
         0,

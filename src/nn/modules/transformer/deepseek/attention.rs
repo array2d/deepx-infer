@@ -119,7 +119,7 @@ impl Attention {
             extent: 0,
             prepared_positions: 0,
             indexer: (context > CONTEXT)
-                .then(|| indexer::Indexer::new(1))
+                .then(|| indexer::Indexer::new(1, CONTEXT))
                 .transpose()?,
             parallel: ParallelAttention::load(store, devices, LAYERS)?,
             sink,
@@ -135,14 +135,11 @@ impl Attention {
         })
     }
 
-    pub(super) fn prepare(&mut self, blocks: &mut [TokenBlock<'_>]) -> Result<()> {
+    pub(super) fn prepare(&mut self, blocks: &mut [TokenBlock<'_>]) -> Result<bool> {
         let batch = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
         self.parallel.reserve(batch)?;
         if batch * HISTORY > self.addresses.size {
             self.addresses = DeviceBuffer::new(batch * HISTORY)?;
-            if let Some(indexer) = &mut self.indexer {
-                *indexer = indexer::Indexer::new(batch)?;
-            }
             self.records = DeviceBuffer::mapped(batch * 2)?;
             self.keys = DeviceBuffer::new(batch * HEAD)?;
             self.compressed = DeviceBuffer::new(batch * HEAD)?;
@@ -190,7 +187,10 @@ impl Attention {
                 *pairs.next().unwrap() = block.session.pair_address(position);
             }
         }
-        Ok(())
+        match &mut self.indexer {
+            Some(indexer) => indexer.reserve(batch, self.extent),
+            None => Ok(false),
+        }
     }
 
     pub(super) fn forward(
@@ -280,6 +280,7 @@ impl Attention {
         let latent = self
             .parallel
             .prepare_queries(self.query_gain.address.wrapping_add(layer * LATENT), count)?;
+        let query_ready = recording.last();
         if let Some(indexer) = &mut self.indexer
             && self.extent / ratio as usize > index::SELECTED_ROWS
             && index::LAYERS.contains(&layer)
@@ -316,6 +317,7 @@ impl Attention {
         self.parallel.forward(
             recording,
             Inputs {
+                query_ready,
                 projections,
                 layer,
                 batch: count,

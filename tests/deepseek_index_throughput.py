@@ -60,13 +60,20 @@ def compare_inputs(libraries, rotations, batch, ordered):
           f"speedup={before / after:.4f}", flush=True)
 
 
-def compare(libraries, table, lengths):
+def compare(libraries, table, lengths, baseline_stride):
     batch = len(lengths)
     length = max(lengths)
     records = torch.tensor([[table.data_ptr(), size - 1] for size in lengths], dtype=torch.int64, pin_memory=True)
     queries = quantize(torch.randn(8, batch, 32, 128, device="cuda"))[0]
     weights = torch.randn(8, batch, 32, device="cuda").bfloat16().float() / 64
-    scores = torch.zeros(2, batch, layout.score_rows, device="cuda")
+    stride = libraries[1].index_score_stride(length)
+    reference = baseline_stride or libraries[0].index_score_stride(length)
+    scores = [torch.zeros(batch, width, device="cuda") for width in (reference, stride)]
+
+    def compare_scores():
+        assert torch.equal(scores[0][:, :stride].view(torch.int32), scores[1].view(torch.int32))
+        assert not scores[0][:, stride:].count_nonzero()
+
     candidates = torch.full((2, batch, 2048), -1, device="cuda", dtype=torch.int32)
     selected = torch.full((2, 8, batch, 512), -1, device="cuda", dtype=torch.int32)
     calls = [[], []]
@@ -77,13 +84,15 @@ def compare(libraries, table, lengths):
                          selected[index, layer], batch, 1 if source == 3 else 2, source, int(layer < 4), length)
             select(*arguments)
             calls[index].append(partial(select, *arguments))
-        for data in (scores, candidates, selected[:, layer]):
+        compare_scores()
+        for data in (candidates, selected[:, layer]):
             assert torch.equal(*data.view(torch.int32)), (length, batch, layer, data.shape, (data[0] != data[1]).sum().item())
 
     expected = selected[0].clone()
     selected.fill_(-1)
     candidates.fill_(-1)
-    scores.zero_()
+    for score in scores:
+        score.zero_()
 
     def build(index, graph):
         record = libraries[index].record_kernels
@@ -103,7 +112,8 @@ def compare(libraries, table, lengths):
         selected.fill_(-1)
         for replay in graphs:
             replay()
-        for data in (scores, candidates, selected):
+        compare_scores()
+        for data in (candidates, selected):
             assert torch.equal(*data.view(torch.int32)), (length, batch, "new inputs")
         assert not torch.equal(selected[0], expected)
     print(f"context={length} minimum={min(lengths)} batch={batch} baseline_ms={before:.4f} candidate_ms={after:.4f} "
@@ -169,6 +179,7 @@ if __name__ == "__main__":
         raise RuntimeError("assertions required")
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
+    parser.add_argument("--baseline-full-scores", dest="baseline_score_stride", action="store_const", const=layout.score_rows)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--inputs", action="store_true")
     modes.add_argument("--segments", type=int, choices=(1, 8))
@@ -188,7 +199,9 @@ if __name__ == "__main__":
     packed[:, :, 64:].random_(110, 136)
     addresses = [segment.data_ptr() for segment in packed.flatten(0, 1).split(layout.segment_rows)]
     table = torch.tensor([0] * layout.index_offset + addresses, device="cuda", dtype=torch.int64)
+    for count in (256, 512, 1024):
+        compare(libraries, table, [1000] * count, arguments.baseline_score_stride)
     for count in (1, 8, 32):
         for context in (1_000, 4096, 10_000, 65536, 100_000, 131072, 262144, 524288, 655360, 1_000_000, layout.context_tokens):
-            compare(libraries, table, range(context - count + 1, context + 1))
-    compare(libraries, table, [layout.context_tokens, *range(8192, 8223)])
+            compare(libraries, table, range(context - count + 1, context + 1), arguments.baseline_score_stride)
+    compare(libraries, table, [layout.context_tokens, *range(8192, 8223)], arguments.baseline_score_stride)

@@ -319,11 +319,10 @@ impl TransformerDecoder for Decoder {
         blocks: &mut [TokenBlock<'_>],
     ) -> Result<Logits<'a>> {
         let batch: usize = blocks.iter().map(|block| block.tokens.len()).sum();
-        if batch * 6144 * engram::LAYERS.len() > self.inputs.size {
+        self.experts.reserve(batch)?;
+        if self.attention.prepare(blocks)? {
             self.graphs.clear();
         }
-        self.experts.reserve(batch)?;
-        self.attention.prepare(blocks)?;
         let scored = self.streams.begin(store, weights, blocks)?;
         let greedy = scored > 0 && greedy_batch(blocks);
         let extent = batch * 5 * WIDTH;
@@ -346,6 +345,7 @@ impl TransformerDecoder for Decoder {
         let elements = batch * 6144;
         let length = elements * engram::LAYERS.len();
         if self.inputs.size < length {
+            self.graphs.clear();
             self.inputs = DeviceBuffer::mapped(length)?;
         }
         {
