@@ -286,12 +286,7 @@ impl Attention {
             }
         }
         quantize(work, elements)?;
-        projections.project(
-            &format!("{root}/wkv"),
-            &work.input,
-            &mut self.keys,
-            elements,
-        )?;
+        let quantized = recording.last();
         projections.project(
             &format!("{root}/wq_a"),
             &work.input,
@@ -302,10 +297,18 @@ impl Attention {
             .parallel
             .prepare_queries(self.query_gain.address.wrapping_add(layer * LATENT), count)?;
         let query_ready = recording.last();
+        recording.resume(quantized);
+        projections.project(
+            &format!("{root}/wkv"),
+            &work.input,
+            &mut self.keys,
+            elements,
+        )?;
         if let Some(indexer) = &mut self.indexer
             && self.extent / ratio as usize > index::SELECTED_ROWS
             && index::LAYERS.contains(&layer)
         {
+            recording.join(&[query_ready, recording.last()])?;
             indexer.query(
                 recording,
                 &self.parallel.devices,
