@@ -68,6 +68,7 @@ pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
         super::super::INDEX_PARALLEL_MINIMUM,
         super::super::INDEX_MATRIX_MINIMUM,
         super::super::OWNER_HISTORY_MINIMUM,
+        super::super::REPLICATED_HISTORY_MAXIMUM,
         super::super::REQUEST_HISTORY_MINIMUM,
         super::super::PRIMARY_HISTORY_MINIMUM,
         super::super::HISTORY_MATRIX_MINIMUM,

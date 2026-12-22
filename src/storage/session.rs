@@ -14,6 +14,13 @@ use shared_prefix::PageHash;
 
 pub(crate) type CacheReservation = [usize; 8];
 
+#[derive(Clone, Copy, PartialEq)]
+enum HistoryPlacement {
+    Segmented,
+    Request,
+    Replicated,
+}
+
 #[derive(Clone, Copy)]
 pub struct CacheDevices {
     devices: [i32; 8],
@@ -22,7 +29,8 @@ pub struct CacheDevices {
     pub(crate) index_parallel_minimum: usize,
     pub(crate) history_owner_minimum: usize,
     pub(crate) request_history_minimum: usize,
-    request_local: bool,
+    pub(crate) replicated_history_maximum: usize,
+    placement: HistoryPlacement,
 }
 
 impl CacheDevices {
@@ -35,7 +43,8 @@ impl CacheDevices {
             index_parallel_minimum: 0,
             history_owner_minimum: 0,
             request_history_minimum: 0,
-            request_local: false,
+            replicated_history_maximum: 0,
+            placement: HistoryPlacement::Segmented,
         };
         placement.devices[..devices.len()].copy_from_slice(devices);
         placement
@@ -125,6 +134,8 @@ impl Layout {
 
     pub(crate) fn cache_bytes(self, capacity: usize, granularity: usize) -> CacheReservation {
         let page = self.page_bytes(granularity);
+        let rows = self.resident_rows(capacity);
+        let pages = rows.div_ceil(PAGE_ROWS);
         let mut bytes = CacheReservation::default();
         match self.restoration {
             Restoration::CommonPrefix => {
@@ -134,10 +145,14 @@ impl Layout {
             Restoration::Checkpoint { .. } => {}
             Restoration::Indexed { devices, .. } => {
                 bytes = devices.unallocated(capacity, granularity, [0; 4]);
+                let replica = devices
+                    .replica_bytes(capacity, pages)
+                    .next_multiple_of(granularity);
+                for reserved in &mut bytes[1..devices.count] {
+                    *reserved += replica;
+                }
             }
         }
-        let rows = self.resident_rows(capacity);
-        let pages = rows.div_ceil(PAGE_ROWS);
         bytes[self.window_rank(capacity)] += pages * page;
         bytes[0] += self.address_table(pages).slots() * size_of::<u64>()
             + self.paired_slots(rows) * self.paired_width() * size_of::<f32>();

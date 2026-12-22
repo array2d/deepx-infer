@@ -42,6 +42,10 @@ pub const INDEX_PARALLEL_MINIMUM: &str =
 pub const INDEX_PARALLEL_PLAN: &str = "/execution/graphs/attention/indexer/parallel/minimum_batch";
 pub const INDEX_MATRIX_MINIMUM: &str =
     "/inference/device/attention/indexer/float16/e8m7/tensor_core/minimum_batch";
+pub const REPLICATED_HISTORY_MAXIMUM: &str =
+    "/inference/device/attention/history/replicated/maximum_capacity";
+pub const REPLICATED_HISTORY_PLAN: &str =
+    "/execution/graphs/attention/history/replicated/maximum_capacity";
 pub const REQUEST_HISTORY_MINIMUM: &str =
     "/inference/device/attention/history/request_local/minimum_capacity";
 pub const REQUEST_HISTORY_PLAN: &str =
@@ -200,6 +204,11 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
         let index_matrix = threshold(INDEX_MATRIX_MINIMUM)?.unwrap_or(automatic);
         let owner_minimum = threshold(OWNER_HISTORY_MINIMUM)?.unwrap_or(0);
         let request_minimum = threshold(REQUEST_HISTORY_MINIMUM)?.unwrap_or(0);
+        let replicated = threshold(REPLICATED_HISTORY_MAXIMUM)?.unwrap_or(0);
+        anyhow::ensure!(
+            replicated == 0 || (devices.len() == 8 && replicated as usize <= index::CONTEXT_TOKENS),
+            "replicated attention requires eight devices and a valid capacity"
+        );
         anyhow::ensure!(
             request_minimum == 0 || owner_minimum > 0,
             "request-local history requires owner routing"
@@ -225,9 +234,11 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
         let mut placement = CacheDevices::new(devices);
         placement.index_parallel_minimum = index_parallel as usize;
         placement.history_owner_minimum = owner_minimum as usize;
+        placement.replicated_history_maximum = replicated as usize;
         placement.request_history_minimum = request_minimum as usize;
         plan.put(INDEX_PARALLEL_PLAN, index_parallel)?;
         plan.put(INDEX_MATRIX_PLAN, index_matrix)?;
+        plan.put(REPLICATED_HISTORY_PLAN, replicated)?;
         plan.put(REQUEST_HISTORY_PLAN, request_minimum)?;
         plan.put(OWNER_HISTORY_PLAN, owner_minimum)?;
         plan.put(PRIMARY_HISTORY_PLAN, primary_minimum)?;
@@ -282,6 +293,7 @@ pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
         }
         INDEX_PARALLEL_MINIMUM
         | INDEX_MATRIX_MINIMUM
+        | REPLICATED_HISTORY_MAXIMUM
         | REQUEST_HISTORY_MINIMUM
         | OWNER_HISTORY_MINIMUM
         | PRIMARY_HISTORY_MINIMUM
@@ -515,6 +527,11 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     assert_eq!(model.read("/execution/devices")?, b"resident");
     assert!(!model.contains(float8::MINIMUM)?);
     assert_eq!(plan.scalar::<u32>(OWNER_HISTORY_PLAN)?, 0);
+    assert_eq!(plan.scalar::<u32>(REPLICATED_HISTORY_PLAN)?, 0);
+    assert_eq!(plan.langtype(REPLICATED_HISTORY_PLAN)?, "uint32");
+    configure(&mut plan, REPLICATED_HISTORY_MAXIMUM, "131328")?;
+    assert!(history_plan(&mut model, &[0]).is_err());
+    configure(&mut plan, REPLICATED_HISTORY_MAXIMUM, "0")?;
     assert_eq!(plan.scalar::<u32>(REQUEST_HISTORY_PLAN)?, 0);
     configure(&mut plan, REQUEST_HISTORY_MINIMUM, "32768")?;
     assert!(history_plan(&mut model, &[0]).is_err());

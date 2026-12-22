@@ -541,7 +541,10 @@ def store_key_row(keys, gain, rotations, page, sample, position, layer, row, ord
         page[layer, row, channel] = language.Cast("bfloat16", quantized_lane(value[0]))
 
 
-def history_cache(indexed, *, store_only=False):
+def history_cache(indexed, *, store_only=False, replicated=False):
+    ranks = 8 if replicated else 1
+    sections = 5 if store_only else 6
+
     @language.prim_func
     def cache_shared(
         records: language.Tensor((batch, 2), "uint64"),
@@ -550,32 +553,40 @@ def history_cache(indexed, *, store_only=False):
         rotations: language.Tensor((context_tokens, 32, 2), "float32"),
         ordered: language.int32,
         compressed: language.Tensor((batch, 512), "float32"),
-        history: language.Tensor((batch, 641), "uint64"),
+        history: language.Tensor((batch * ranks, 641), "uint64"),
         selected: language.Tensor((batch, 512), "int32"),
         layer: language.int32,
         ratio: language.int32,
         source: language.int32,
         write_compressed: language.int32,
     ):
-        with language.Kernel(5 if store_only else 6, batch, threads=128) as (section, sample):
+        with language.Kernel(sections * ranks, batch, threads=128) as (block, sample):
+            rank = block // sections
+            section = block % sections
+            destination = rank * batch + sample
             lane = language.get_thread_binding()
             position = language.Cast("int32", records[sample, 1])
             length = position + 1
             if indexed:
-                table = language.make_tensor_from_addr(records[sample, 0], (table_size,), "uint64")
+                tables = language.make_tensor_from_addr(records[sample, 0], (ranks, table_size), "uint64")
+                owner = language.if_then_else(tables[rank, 0] == 0, 0, rank) if replicated else rank
+                table_address = records[sample, 0] + language.Cast("uint64", owner * table_size * 8)
+                table = language.make_tensor_from_addr(table_address, (table_size,), "uint64")
                 page = language.make_tensor_from_addr(table[position // page_rows % window_pages], (40, page_rows, 512), "bfloat16")
             else:
+                owner = rank
                 table = language.make_tensor_from_addr(records[sample, 0], (language.ceildiv(length, page_rows),), "uint64")
                 page = language.make_tensor_from_addr(table[position // page_rows], (44, page_rows, 512), "bfloat16")
             if section == 0:
-                store_key_row(keys, gain, rotations, page, sample, position, layer, position % page_rows, ordered)
+                if owner == rank:
+                    store_key_row(keys, gain, rotations, page, sample, position, layer, position % page_rows, ordered)
             else:
                 index = (section - 1) * 128 + lane
-                if write_compressed != 0 and index < 512:
+                if write_compressed != 0 and index < 512 and owner == rank:
                     if indexed:
                         if length % ratio == 0:
                             row = language.truncdiv(position, ratio)
-                            address = segment_address(records, sample, window_pages, source - 40, row)
+                            address = table[window_pages + (source - 40) * segments + row // segment_rows]
                             segment = language.make_tensor_from_addr(address, (segment_rows, 512), "bfloat16")
                             segment[row % segment_rows, index] = compressed_lane(compressed, sample, index, rotations, position, ratio)
                     else:
@@ -586,23 +597,25 @@ def history_cache(indexed, *, store_only=False):
                     visible = language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
                     count = window + language.min(visible, 512)
                     if index == 0:
-                        history[sample, 0] = language.Cast("uint64", count)
+                        history[destination, 0] = language.Cast("uint64", count)
                     if index < count:
                         if indexed:
                             if index < window:
                                 row = length - window + index
                                 offset = (layer * page_rows + row % page_rows) * cache_row_bytes
-                                history[sample, index + 1] = table[row // page_rows % window_pages] + language.Cast("uint64", offset)
+                                history[destination, index + 1] = table[row // page_rows % window_pages] + language.Cast("uint64", offset)
                             else:
                                 slot = index - window
                                 row = language.if_then_else(visible > 512, selected[sample, slot], slot)
-                                base = segment_address(records, sample, window_pages, source - 40, row)
-                                history[sample, index + 1] = base + language.Cast("uint64", (row % segment_rows) * cache_row_bytes)
+                                base = table[window_pages + (source - 40) * segments + row // segment_rows]
+                                history[destination, index + 1] = base + language.Cast("uint64", (row % segment_rows) * cache_row_bytes)
                         else:
                             row = language.if_then_else(index < window, length - window + index, (index - window + 1) * ratio - 1)
                             level = language.if_then_else(index < window, layer, source)
                             offset = (level * page_rows + row % page_rows) * cache_row_bytes
-                            history[sample, index + 1] = table[row // page_rows] + language.Cast("uint64", offset)
+                            history[destination, index + 1] = table[row // page_rows] + language.Cast("uint64", offset)
+    if replicated:
+        return cache_shared.with_attr("global_symbol", "store_replicated_replay_source" if store_only else "cache_replicated_attention_input")
     if store_only:
         return cache_shared.with_attr("global_symbol", "store_replay_source")
     return cache_shared.with_attr("global_symbol", "cache_indexed" if indexed else "cache_shared")
@@ -953,6 +966,15 @@ extern "C" int cache_attention_input(const uint64_t* records, const float* keys,
                                      int batch, int layer, int ratio, int source, int write_compressed) {
     if (selected) return submit(cache_indexed_kernel, dim3(6, batch), 128, reduction_storage(512), compressed, gain, history, keys, records, rotations, selected, batch, layer, ordered_reduction, ratio, source, write_compressed);
     return submit(cache_shared_kernel, dim3(6, batch), 128, reduction_storage(512), compressed, gain, history, keys, records, rotations, batch, layer, ordered_reduction, ratio, source, write_compressed);
+}
+extern "C" int store_replicated_replay_source(const uint64_t* records, const float* keys, const float* gain, const float* rotations,
+                                    const float* compressed, int batch, int layer, int source) {
+    return submit(store_replicated_replay_source_kernel, dim3(5 * 8, batch), 128, reduction_storage(512), compressed, gain, keys, records, rotations, batch, layer, ordered_reduction, 1, source, 1);
+}
+extern "C" int cache_replicated_attention_input(const uint64_t* records, const float* keys, const float* gain, const float* rotations,
+                                     const float* compressed, uint64_t* history, const int* selected,
+                                     int batch, int layer, int ratio, int source, int write_compressed) {
+    return submit(cache_replicated_attention_input_kernel, dim3(6 * 8, batch), 128, reduction_storage(512), compressed, gain, history, keys, records, rotations, selected, batch, layer, ordered_reduction, ratio, source, write_compressed);
 }
 static constexpr unsigned shared_attention_bytes = (16 * 512 + 8 * 64) * sizeof(float);
 extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int batch) {

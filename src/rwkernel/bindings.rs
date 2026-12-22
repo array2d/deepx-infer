@@ -141,6 +141,30 @@ bindings! {
         source: i32,
         write_compressed: i32,
     ) -> i32;
+    fn store_replicated_replay_source(
+        records: *const u64,
+        keys: *const f32,
+        gain: *const f32,
+        rotations: *const f32,
+        compressed: *const f32,
+        batch: i32,
+        layer: i32,
+        source: i32,
+    ) -> i32;
+    fn cache_replicated_attention_input(
+        records: *const u64,
+        keys: *const f32,
+        gain: *const f32,
+        rotations: *const f32,
+        compressed: *const f32,
+        history: *mut u64,
+        selected: *const i32,
+        batch: i32,
+        layer: i32,
+        ratio: i32,
+        source: i32,
+        write_compressed: i32,
+    ) -> i32;
     fn capture_streams(hidden: *const f32, result: *mut f32, batch: i32, layer: i32) -> i32;
     fn collapse_streams(
         embedding: *const f32,

@@ -5,7 +5,7 @@ use super::{
     dspark,
     experts::{LAYERS, WIDTH},
     index, indexer,
-    parallel::{Inputs, ParallelAttention},
+    parallel::{HistoryExecution, Inputs, ParallelAttention},
     projection::{Projections, SOURCES, quantize},
     text::vector,
 };
@@ -20,7 +20,7 @@ pub(super) const CONTEXT: usize = 512;
 pub(crate) const HEAD: usize = 512;
 pub(crate) const PAIRED_WIDTH: usize = (SOURCES.len() - 1) * 2 * HEAD;
 pub(super) const LATENT: usize = 1280;
-const HISTORY: usize = 1 + 128 + super::index::SELECTED_ROWS;
+pub(super) const HISTORY: usize = 1 + 128 + super::index::SELECTED_ROWS;
 
 pub(crate) use crate::rwkernel::cache_attention_input;
 pub(super) use crate::rwkernel::normalize_projection;
@@ -151,9 +151,13 @@ impl Attention {
         );
         let batch = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
         self.parallel.reserve(batch)?;
-        let expanded = batch * HISTORY > self.addresses.size;
+        let replicated = blocks
+            .iter()
+            .any(|block| block.session.replicated_history());
+        let tables = self.parallel.history.devices.history_tables();
+        let expanded = batch * tables * HISTORY > self.addresses.size;
         if expanded {
-            self.addresses = DeviceBuffer::new(batch * HISTORY)?;
+            self.addresses = DeviceBuffer::new(batch * tables * HISTORY)?;
             self.requests =
                 DeviceBuffer::mapped(1 + 6 * batch + self.parallel.routing_words(batch))?;
             self.records = DeviceBuffer::new(batch * 2)?;
@@ -194,14 +198,18 @@ impl Attention {
             .requests
             .host_mut(offset + self.parallel.routing_words(batch))?
             .split_at_mut(offset);
-        self.parallel.plan_history(batch, routing, |source| {
-            blocks.iter().map(move |block| {
-                (
-                    block.session.history_owner(source, block.positions().end),
-                    block.tokens.len(),
-                )
-            })
-        });
+        if replicated {
+            self.parallel.execution = HistoryExecution::Replicated;
+        } else {
+            self.parallel.plan_history(batch, routing, |source| {
+                blocks.iter().map(move |block| {
+                    (
+                        block.session.history_owner(source, block.positions().end),
+                        block.tokens.len(),
+                    )
+                })
+            });
+        }
         #[cfg(feature = "inference-profile")]
         self.parallel.profile_history(batch, blocks, layers);
         requests[0] = blocks.len() as u64;
@@ -324,7 +332,11 @@ impl Attention {
             batch * WIDTH,
         )?;
         check(unsafe {
-            crate::rwkernel::store_replay_source(
+            let store = match self.parallel.execution {
+                HistoryExecution::Replicated => crate::rwkernel::store_replicated_replay_source,
+                _ => crate::rwkernel::store_replay_source,
+            };
+            store(
                 inputs.records,
                 self.keys.address,
                 self.key_gain.address.add(layer * HEAD),
@@ -394,7 +406,13 @@ impl Attention {
         {
             measure!("cache_batch");
             check(unsafe {
-                cache_attention_input(
+                let cache = match self.parallel.execution {
+                    HistoryExecution::Replicated => {
+                        crate::rwkernel::cache_replicated_attention_input
+                    }
+                    _ => cache_attention_input,
+                };
+                cache(
                     self.records.address,
                     self.keys.address,
                     self.key_gain.address.add(layer * HEAD),

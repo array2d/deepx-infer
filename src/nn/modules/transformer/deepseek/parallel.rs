@@ -198,7 +198,8 @@ impl Worker {
         input: &Inputs<'_>,
         destinations: &[u64; GROUPS],
         heads_per_block: usize,
-        history_device: i32,
+        execution: HistoryExecution,
+        primary: i32,
     ) -> Result<()> {
         let heads = (HEADS / self.count) as i32;
         let batch = input.batch;
@@ -206,11 +207,18 @@ impl Worker {
         let second = self.second.address;
         unsafe {
             self.project(chain, input, 0, &self.first, &self.second)?;
+            let (history_device, rank) = match execution {
+                HistoryExecution::Primary => (primary, 0),
+                HistoryExecution::Replicated => (self.device, self.rank),
+                _ => (self.device, 0),
+            };
             cuda_memory::on_device(history_device, || {
                 check(append_history_attention(
                     chain,
                     second,
-                    input.history,
+                    input
+                        .history
+                        .add(rank * batch as usize * super::attention::HISTORY),
                     input.sink.add(self.rank * heads as usize),
                     input.rotations,
                     input.records,
@@ -250,6 +258,7 @@ impl Worker {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum HistoryExecution {
     Heads,
+    Replicated,
     Primary,
     Rows,
 }
@@ -460,6 +469,9 @@ impl ParallelAttention {
                             distributed += usize::from(owner.is_none()) * compressed * (HEADS / 16);
                         }
                         (HistoryExecution::Primary, _) => queries += remote,
+                        (HistoryExecution::Replicated, _) if block.session.replicated_history() => {
+                            sinks += remote
+                        }
                         _ => {
                             sinks += remote;
                             rows += (window + compressed).next_multiple_of(alignment)
@@ -550,18 +562,14 @@ impl ParallelAttention {
         } else {
             let heads_per_block = self.history.group(input.batch as usize);
             self.stage(recording, input.query_ready, |worker, chain| {
-                let device = if self.execution == HistoryExecution::Primary {
-                    self.workers[0].device
-                } else {
-                    worker.device
-                };
                 worker.heads(
                     chain,
                     history_ready,
                     &input,
                     &destinations,
                     heads_per_block,
-                    device,
+                    self.execution,
+                    self.workers[0].device,
                 )
             })?;
         }

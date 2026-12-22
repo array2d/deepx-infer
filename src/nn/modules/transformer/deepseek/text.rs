@@ -577,14 +577,14 @@ mod tests {
         let layers = stages(0, false).next().unwrap();
         assert!(matches!(layers, ForwardStage::Prefill { .. }));
         let graph_count = |stage: ForwardStage| {
-            use HistoryExecution::{Heads, Primary, Rows};
+            use HistoryExecution::{Heads, Primary, Replicated, Rows};
             std::collections::BTreeSet::from(
-                [Heads, Primary, Rows].map(|mode| stage.graph_key(256, mode)),
+                [Heads, Primary, Replicated, Rows].map(|mode| stage.graph_key(256, mode)),
             )
             .len()
         };
-        assert_eq!(graph_count(layers), 3);
-        assert_eq!(graph_count(stages(256, false).next().unwrap()), 3);
+        assert_eq!(graph_count(layers), 4);
+        assert_eq!(graph_count(stages(256, false).next().unwrap()), 4);
         assert_eq!(graph_count(stages(2, false).nth(1).unwrap()), 1);
         assert_eq!(stages(0, false).count(), 1);
         let prefix = ForwardStage::sequence(256, 0, 512, false, false, super::super::LAST_SOURCE);

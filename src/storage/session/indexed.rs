@@ -1,8 +1,8 @@
 mod transfer;
 
 use super::{
-    CacheActivity, CacheDevices, CacheReservation, DeviceHistory, HistoryTable, Layout, PAGE_ROWS,
-    Restoration, SessionLock, Store,
+    CacheActivity, CacheDevices, CacheReservation, DeviceHistory, HistoryPlacement, HistoryTable,
+    Layout, PAGE_ROWS, Restoration, SessionLock, Store,
     shared_prefix::{PageHash, directory, published},
 };
 use crate::{
@@ -26,7 +26,9 @@ const COMPRESSED_ROW_BYTES: usize = Layout::DEEPSEEK_INDEXED.row_bytes();
 impl Layout {
     pub(super) fn address_table(self, pages: usize) -> HistoryTable {
         match self.restoration {
-            Restoration::Indexed { .. } => HistoryTable::Indexed(TABLE_SIZE),
+            Restoration::Indexed { devices, .. } => {
+                HistoryTable::Indexed(TABLE_SIZE * devices.history_tables())
+            }
             _ => HistoryTable::Pages(pages),
         }
     }
@@ -44,7 +46,8 @@ impl Layout {
                 index_parallel_minimum: 0,
                 history_owner_minimum: 0,
                 request_history_minimum: 0,
-                request_local: false,
+                replicated_history_maximum: 0,
+                placement: HistoryPlacement::Segmented,
             },
         },
     };
@@ -52,7 +55,12 @@ impl Layout {
     pub(super) fn window_rank(self, capacity: usize) -> usize {
         match self.restoration {
             Restoration::Indexed { devices, .. }
-                if devices.request_local
+                if devices.placement == HistoryPlacement::Replicated =>
+            {
+                0
+            }
+            Restoration::Indexed { devices, .. }
+                if devices.placement == HistoryPlacement::Request
                     || (capacity < SEGMENT_ROWS && devices.owner_routing(capacity)) =>
             {
                 devices.private_rank
@@ -93,8 +101,15 @@ impl Layout {
 
     pub(crate) fn for_temporary_request(mut self, capacity: usize) -> Self {
         if let Restoration::Indexed { devices, .. } = &mut self.restoration {
-            devices.request_local =
-                devices.request_history_minimum > 0 && capacity >= devices.request_history_minimum;
+            devices.placement = if capacity <= devices.replicated_history_maximum {
+                HistoryPlacement::Replicated
+            } else if devices.request_history_minimum > 0
+                && capacity >= devices.request_history_minimum
+            {
+                HistoryPlacement::Request
+            } else {
+                HistoryPlacement::Segmented
+            };
         }
         self
     }
@@ -122,6 +137,24 @@ fn ratio(source: usize) -> usize {
 }
 
 impl CacheDevices {
+    pub(crate) fn history_tables(self) -> usize {
+        if self.replicated_history_maximum > 0 {
+            self.count
+        } else {
+            1
+        }
+    }
+
+    pub(super) fn replica_bytes(self, capacity: usize, pages: usize) -> usize {
+        if self.placement != HistoryPlacement::Replicated {
+            return 0;
+        }
+        let rows = (0..SOURCES.len())
+            .map(|source| capacity / ratio(source))
+            .sum::<usize>();
+        (pages * LAYERS * PAGE_ROWS + rows) * COMPRESSED_ROW_BYTES
+    }
+
     pub(crate) fn owner_routing(self, batch: usize) -> bool {
         self.history_owner_minimum > 0 && batch >= self.history_owner_minimum && self.count > 1
     }
@@ -143,16 +176,16 @@ impl CacheDevices {
     }
 
     fn compressed_rank(self, index_rank: usize) -> usize {
-        if self.request_local {
-            self.private_rank
-        } else {
-            index_rank
+        match self.placement {
+            HistoryPlacement::Segmented => index_rank,
+            HistoryPlacement::Request => self.private_rank,
+            HistoryPlacement::Replicated => 0,
         }
     }
 
     fn history_owner(self, capacity: usize, source: usize, end: usize) -> Option<usize> {
-        if self.request_local {
-            return Some(self.private_rank);
+        if self.placement != HistoryPlacement::Segmented {
+            return Some(self.compressed_rank(0));
         }
         let count = (end / ratio(source)).div_ceil(SEGMENT_ROWS);
         let first = self.owner(capacity, source, 0);
@@ -282,6 +315,7 @@ pub(super) struct IndexedHistory {
     devices: CacheDevices,
     capacity: usize,
     sources: [Vec<Segment>; 4],
+    replicas: Vec<DeviceMapping>,
     mapped_end: usize,
     pub(super) shared: Vec<PageHash>,
 }
@@ -308,11 +342,38 @@ impl super::Session {
             .map_or(0, |indexed| self.layout.window_rank(indexed.capacity))
     }
 
+    pub(crate) fn replicated_history(&self) -> bool {
+        self.indexed
+            .as_ref()
+            .is_some_and(|history| !history.replicas.is_empty())
+    }
+
     pub(crate) fn history_owner(&self, source: usize, end: usize) -> Option<usize> {
         match &self.indexed {
             Some(indexed) => indexed.devices.history_owner(indexed.capacity, source, end),
             None => Some(0),
         }
+    }
+}
+
+fn replica_addresses(table: &mut [u64], base: u64, capacity: usize, pages: usize) {
+    let page_bytes = PAGE_ROWS * LAYERS * COMPRESSED_ROW_BYTES;
+    for (page, address) in table[..WINDOW_PAGES].iter_mut().enumerate() {
+        *address = base + ((page % pages) * page_bytes) as u64;
+    }
+    let mut start = base + (pages * page_bytes) as u64;
+    for (source, entries) in table[WINDOW_PAGES..INDEX_OFFSET]
+        .chunks_exact_mut(SEGMENTS)
+        .enumerate()
+    {
+        let rows = capacity / ratio(source);
+        for (number, address) in entries[..rows.div_ceil(SEGMENT_ROWS)]
+            .iter_mut()
+            .enumerate()
+        {
+            *address = start + (number * SEGMENT_ROWS * COMPRESSED_ROW_BYTES) as u64;
+        }
+        start += (rows * COMPRESSED_ROW_BYTES) as u64;
     }
 }
 
@@ -347,8 +408,22 @@ impl IndexedHistory {
             shared.len() == position / SEGMENT_ROWS,
             "invalid index segment count"
         );
+        let mut replicas = Vec::new();
+        let bytes = devices.replica_bytes(capacity, history.pages.len());
+        if bytes > 0 {
+            ensure!(position == 0, "replicated history requires a fresh request");
+            let primary = devices.devices[0];
+            for &device in &devices.ranks()[1..] {
+                replicas.push(cuda_memory::on_device(device, || {
+                    let replica = DeviceMapping::allocate_bytes(bytes)?;
+                    replica.grant_access(&[primary], primary)?;
+                    Ok(replica)
+                })?);
+            }
+        }
         let mut indexed = Self {
             devices,
+            replicas,
             capacity,
             sources: Default::default(),
             mapped_end: 0,
@@ -406,7 +481,7 @@ impl IndexedHistory {
         if end <= self.mapped_end {
             return Ok(());
         }
-        let mut slots = [0; TABLE_SIZE];
+        let mut slots = vec![0; TABLE_SIZE * self.devices.history_tables()];
         for (slot, page) in slots[..WINDOW_PAGES]
             .iter_mut()
             .zip(history.pages.iter().cycle())
@@ -469,6 +544,17 @@ impl IndexedHistory {
                 slots[WINDOW_PAGES + slot] = segment.compressed.address() as u64;
                 slots[INDEX_OFFSET + slot] = segment.index.address() as u64;
             }
+        }
+        for (table, replica) in slots[TABLE_SIZE..]
+            .chunks_exact_mut(TABLE_SIZE)
+            .zip(&self.replicas)
+        {
+            replica_addresses(
+                table,
+                replica.address() as u64,
+                self.capacity,
+                history.pages.len(),
+            );
         }
         history.addresses.upload(0, &slots)?;
         self.mapped_end = covered;
@@ -567,6 +653,72 @@ mod tests {
     use super::*;
     use crate::storage::session::{Session, fork, release};
     const LAYOUT: Layout = Layout::DEEPSEEK_INDEXED;
+
+    #[test]
+    fn replicated_addresses_fit_reserved_history() -> Result<()> {
+        let mut devices = CacheDevices::new(&[7, 1, 3, 4, 0, 5, 6, 2]);
+        devices.history_owner_minimum = 128;
+        devices.request_history_minimum = SEGMENT_ROWS;
+        devices.replicated_history_maximum = SEGMENTS * SEGMENT_ROWS;
+        let granularity = 2 << 20;
+        for capacity in [
+            256,
+            4097,
+            SEGMENT_ROWS - 1,
+            SEGMENT_ROWS,
+            65537,
+            131328,
+            1_000_256,
+            SEGMENTS * SEGMENT_ROWS,
+        ] {
+            let layout = Layout::indexed_on(devices)
+                .with_prefill(1024)?
+                .for_request(5);
+            let pages = layout.resident_rows(capacity).div_ceil(PAGE_ROWS);
+            let local = layout.for_temporary_request(capacity);
+            let Restoration::Indexed {
+                devices: placement, ..
+            } = local.restoration
+            else {
+                unreachable!()
+            };
+            assert_eq!(local.window_rank(capacity), 0);
+            assert_eq!(placement.compressed_rank(5), 0);
+            assert_eq!(layout.address_table(pages).slots(), TABLE_SIZE * 8);
+            let mut table = [0; TABLE_SIZE];
+            let base = 1u64 << 40;
+            replica_addresses(&mut table, base, capacity, pages);
+            for (index, &address) in table[..WINDOW_PAGES].iter().enumerate() {
+                assert_eq!(
+                    address - base,
+                    (index % pages * layout.page_bytes(1)) as u64
+                );
+            }
+            let mut bytes = pages * layout.page_bytes(1);
+            for source in 0..4 {
+                for row in (0..capacity / ratio(source)).step_by(SEGMENT_ROWS) {
+                    assert_eq!(
+                        table[WINDOW_PAGES + source * SEGMENTS + row / SEGMENT_ROWS],
+                        base + bytes as u64
+                    );
+                    bytes +=
+                        (capacity / ratio(source) - row).min(SEGMENT_ROWS) * COMPRESSED_ROW_BYTES;
+                }
+            }
+            assert_eq!(placement.replica_bytes(capacity, pages), bytes);
+            let original = layout.cache_bytes(capacity, granularity);
+            let replicated = local.cache_bytes(capacity, granularity);
+            assert_eq!(
+                replicated.iter().sum::<usize>() - original.iter().sum::<usize>(),
+                7 * bytes.next_multiple_of(granularity)
+            );
+            assert!(replicated[1..].iter().all(|&reserved| reserved >= bytes));
+        }
+        devices.replicated_history_maximum = 65536;
+        let layout = Layout::indexed_on(devices).for_request(1);
+        assert_eq!(layout.for_temporary_request(65537).window_rank(65537), 1);
+        Ok(())
+    }
 
     #[test]
     fn window_follows_private_history_in_the_device_budget() -> Result<()> {

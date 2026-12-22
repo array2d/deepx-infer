@@ -506,6 +506,120 @@ fn verify_segment_writes(session: &Session, table: u64, tested: &mut [bool]) -> 
 
 #[test]
 #[ignore = "requires eight CUDA devices with peer access and isolated storage"]
+fn eight_devices_match_replicated_history() -> Result<()> {
+    let devices = cuda_memory::eight_peer_devices()?;
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let capacity = SEGMENT_ROWS * 2 + 2;
+    let mut placement = CacheDevices::new(&devices);
+    placement.replicated_history_maximum = capacity;
+    let layout = Layout::indexed_on(placement).for_request(1);
+    let mut sessions = [
+        Session::start(
+            &mut store,
+            "replicated",
+            &[],
+            capacity,
+            layout.for_temporary_request(capacity),
+            false,
+        )?,
+        Session::start(&mut store, "segmented", &[], capacity, layout, false)?,
+    ];
+    let position = capacity - 1;
+    let mut tables = [0; 2];
+    for (session, table) in sessions.iter_mut().zip(&mut tables) {
+        session.advance_device(&vec![1; position]);
+        *table = session.attention_table(capacity, &devices[1..])?;
+    }
+    let stride = 1 + PAGE_ROWS + SELECTED_ROWS;
+    let mut records = DeviceBuffer::new(4)?;
+    let mut gain = DeviceBuffer::new(WIDTH)?;
+    let mut values = DeviceBuffer::new(2 * WIDTH)?;
+    let mut rotations = DeviceBuffer::new(capacity * 64)?;
+    let mut selected = DeviceBuffer::new(2 * SELECTED_ROWS)?;
+    let history = DeviceBuffer::new(16 * stride)?;
+    gain.upload(0, &[1.; WIDTH])?;
+    rotations.upload((position - 1) * 64, &[0., 1.].repeat(64))?;
+    let indexed = sessions[0].indexed.as_ref().unwrap();
+    assert_eq!(indexed.replicas.len(), 7);
+    assert!(!sessions[1].replicated_history());
+    for source in [0, 3] {
+        let layer = SOURCES[source];
+        let row = position / ratio(source);
+        selected.upload(0, &vec![row as i32; 2 * SELECTED_ROWS])?;
+        let graph = Graph::define(|_| unsafe {
+            if source == 3 {
+                check(crate::rwkernel::store_replicated_replay_source(
+                    records.address,
+                    values.address,
+                    gain.address,
+                    rotations.address,
+                    values.address,
+                    2,
+                    layer as i32,
+                    (LAYERS + source) as i32,
+                ))?;
+            }
+            check(crate::rwkernel::cache_replicated_attention_input(
+                records.address,
+                values.address,
+                gain.address,
+                rotations.address,
+                values.address,
+                history.address,
+                selected.address,
+                2,
+                layer as i32,
+                ratio(source) as i32,
+                (LAYERS + source) as i32,
+                i32::from(source != 3),
+            ))
+        })?;
+        for slot in 0..2 {
+            let current = position as u64;
+            records.upload(0, &[tables[slot], current, tables[1 - slot], current])?;
+            values.upload(0, &[[6.; WIDTH], [-6.; WIDTH]].as_flattened())?;
+            graph.launch()?;
+            let addresses = history.download(history.size)?;
+            let pointer = |rank: usize, sample: usize, offset: usize| {
+                addresses[(2 * rank + sample) * stride + offset]
+            };
+            for (rank, replica) in indexed.replicas.iter().enumerate() {
+                let device = devices[rank + 1];
+                assert_eq!(replica.device(), device);
+                for offset in 0..stride {
+                    assert_eq!(
+                        pointer(rank + 1, 1 - slot, offset),
+                        pointer(0, 1 - slot, offset)
+                    );
+                }
+                assert_eq!(pointer(rank + 1, slot, 0), (stride - 1) as u64);
+                for offset in [PAGE_ROWS, stride - 1] {
+                    let address = pointer(rank + 1, slot, offset);
+                    let start =
+                        (address - replica.address() as u64) as usize / COMPRESSED_ROW_BYTES;
+                    let mut actual = [0u16; WIDTH];
+                    cuda_memory::on_device(device, || {
+                        download_layers_into(
+                            replica,
+                            COMPRESSED_ROW_BYTES,
+                            start,
+                            1,
+                            bytemuck::cast_slice_mut(&mut actual),
+                        )
+                    })?;
+                    let magnitude = if offset == PAGE_ROWS { 1. } else { 6. };
+                    let expected = if slot == 0 { magnitude } else { -magnitude };
+                    assert_eq!(actual, [Float16E8M7::from_f32(expected).to_bits(); WIDTH]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires eight CUDA devices with peer access and isolated storage"]
 fn eight_devices_match_request_local_history() -> Result<()> {
     let devices = cuda_memory::eight_peer_devices()?;
     let directory = tempfile::tempdir()?;
