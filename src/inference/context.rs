@@ -1,4 +1,4 @@
-use super::speculation::calibration::{hexadecimal, profile, window};
+use super::speculation::calibration::{CALIBRATION_BATCHES, hexadecimal, profile, window};
 use super::*;
 use crate::storage::session::PAGE_ROWS;
 use sha2::{Digest, Sha256};
@@ -369,7 +369,9 @@ fn decode() -> Result<()> {
     let widths = list("DEEPX_INFER_BENCHMARK_DRAFT_WIDTHS")?;
     ensure!(
         batches.windows(2).all(|row| row[0] < row[1])
-            && batches.iter().all(|batch| [1, 8, 32].contains(batch)),
+            && batches
+                .iter()
+                .all(|batch| CALIBRATION_BATCHES.contains(batch)),
         "invalid batches"
     );
     ensure!(
@@ -436,7 +438,12 @@ fn context_benchmark_window() -> Result<()> {
     for length in [256, 2_048, 16_384, 131_072, 1_000_000] {
         assert_eq!(window(length, 100)?, 1_048_576);
     }
-    assert_eq!(window(655_360, 393_216)?, 1_048_576);
+    assert_eq!(window(1_000_000, 48_576)?, 1_048_576);
+    assert_eq!(window(131_072, 384_000)?, 1_048_576);
+    for output in [48_577, 131_072, 384_000, 393_216] {
+        assert!(window(1_000_000, output).is_err());
+        assert!(window(1_048_576 - output, output).is_err());
+    }
     for length in [100, 999_999, 1_000_001, 1_048_476, 1_048_576] {
         assert!(window(length, 100).is_err());
     }

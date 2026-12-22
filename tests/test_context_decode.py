@@ -48,13 +48,14 @@ class ContextDecode(TestCase):
         self.assertEqual(result["untested"], [1_000_000])
 
     def test_million_input_respects_the_output_budget(self):
-        for output, boundary in [(100, 1_000_000), (48_576, 1_000_000), (48_577, 999_999), (393_216, 655_360)]:
+        for output in (256, 2_048, 16_384, 48_576, 48_577, 131_072, 384_000, 393_216):
             stream = StringIO()
             with redirect_stdout(stream):
                 self.assertTrue(benchmark(lambda length: {(1, 0): 90}, output, long_context=True))
             records = [json.loads(line) for line in stream.getvalue().splitlines()]
-            self.assertEqual([row["prompt_tokens"] for row in records], [256, 2048, 16_384, 131_072, boundary])
-            self.assertEqual(records[-1]["request_capacity"], boundary + output)
+            expected = [256, 2_048, 16_384, 131_072] + ([1_000_000] if output <= 48_576 else [])
+            self.assertEqual([row["prompt_tokens"] for row in records], expected)
+            self.assertEqual(records[-1]["request_capacity"], expected[-1] + output)
 
     def test_short_run_ignores_stale_long_output_environment(self):
         environment = dict(DEEPX_INFER_BENCHMARK_STORE="model", DEEPX_INFER_BENCHMARK_OUTPUT_TOKENS="393216",

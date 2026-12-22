@@ -10,19 +10,16 @@ use std::path::Path;
 const ROOT: &str = "/execution/benchmarks/decoding/enumeration/";
 const MINIMUM_SPEEDUP: f64 = 1.05;
 
-fn input_lengths(output: usize) -> Result<[usize; 5]> {
+pub(crate) const CALIBRATION_BATCHES: &[usize] = &[1, 4, 8, 16, 32];
+
+fn input_lengths(output: usize) -> Result<&'static [usize]> {
     use deepseek::index::{CONTEXT_TOKENS, MAXIMUM_OUTPUT_TOKENS};
     ensure!(
         (2..=MAXIMUM_OUTPUT_TOKENS).contains(&output),
         "invalid output limit"
     );
-    Ok([
-        256,
-        2_048,
-        16_384,
-        131_072,
-        1_000_000.min(CONTEXT_TOKENS - output),
-    ])
+    const LENGTHS: &[usize] = &[256, 2_048, 16_384, 131_072, 1_000_000];
+    Ok(&LENGTHS[..LENGTHS.partition_point(|&length| length + output <= CONTEXT_TOKENS)])
 }
 
 #[cfg(test)]
@@ -189,7 +186,7 @@ impl Evidence {
         let lengths = input_lengths(self.output_limit)?;
         let lengths = match self.maximum_input_tokens {
             limit if limit == lengths[2] => &lengths[..3],
-            limit if limit == lengths[4] => &lengths[..],
+            limit if Some(&limit) == lengths.last() => lengths,
             _ => anyhow::bail!("invalid context benchmark limit"),
         };
         ensure!(
@@ -197,7 +194,10 @@ impl Evidence {
                 && matches!(self.prefix.as_str(), "shared" | "independent")
                 && self.output_limit > 2
                 && !self.batches.is_empty()
-                && self.batches.iter().all(|batch| matches!(batch, 1 | 8 | 32))
+                && self
+                    .batches
+                    .iter()
+                    .all(|batch| CALIBRATION_BATCHES.contains(batch))
                 && self.widths.len() > 1
                 && self.widths[0] == 0
                 && self.widths.last() <= Some(&5)
