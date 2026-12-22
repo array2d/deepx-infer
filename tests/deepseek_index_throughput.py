@@ -1,7 +1,6 @@
 from kernel_library import indexed_library, kernel_library, layout
 import argparse
 import ctypes
-from functools import partial
 from pathlib import Path
 
 import torch
@@ -60,7 +59,28 @@ def compare_inputs(libraries, rotations, batch, ordered):
           f"speedup={before / after:.4f}", flush=True)
 
 
-def compare(libraries, table, lengths, baseline_stride, rescore=False):
+def segment_owner(source, number, devices):
+    group = number if source == 3 else number * 2
+    return (group // 2 * 5 + source + group % 2) % devices
+
+
+def scan_segments(library, graph, devices, previous, records, queries, weights, scores, candidates,
+                  batch, ratio, source, length):
+    count = (length // ratio + layout.segment_rows - 1) // layout.segment_rows
+    dependencies = (ctypes.c_void_p * count)()
+    append = library.append_index_segment
+    append.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 4
+    for number in range(count):
+        reader = segment_owner(source, number, devices) if number else 0
+        with torch.cuda.device(reader):
+            chain = (ctypes.c_void_p * 2)(graph, previous)
+            assert append(chain, records.data_ptr(), queries.data_ptr(), weights.data_ptr(),
+                          scores.data_ptr(), candidates.data_ptr(), batch, ratio, source, number) == 0
+            dependencies[number] = chain[1]
+    return dependencies
+
+
+def compare(libraries, table, lengths, baseline_stride, rescore=False, devices=0):
     batch = len(lengths)
     length = max(lengths)
     records = torch.tensor([[table.data_ptr(), size - 1] for size in lengths], dtype=torch.int64, pin_memory=True)
@@ -85,7 +105,7 @@ def compare(libraries, table, lengths, baseline_stride, rescore=False):
             select(*arguments)
             if rescore:
                 arguments = (*arguments[:-2], 0, length)
-            calls[index].append(partial(select, *arguments))
+            calls[index].append(arguments)
         compare_scores()
         for data in (candidates, selected[:, layer]):
             assert torch.equal(*data.view(torch.int32)), (length, batch, layer, data.shape, (data[0] != data[1]).sum().item())
@@ -98,15 +118,27 @@ def compare(libraries, table, lengths, baseline_stride, rescore=False):
         score.zero_()
 
     def build(index, graph):
-        record = libraries[index].record_kernels
-        record.restype = None
-        record(graph, None)
-        try:
-            for invoke in calls[index]:
-                invoke()
-        finally:
-            record(None, None)
+        from deepseek_mixing import recording
 
+        library = libraries[index]
+        library.last_kernel.restype = ctypes.c_void_p
+        select = kernel(library, "select_index_history", 6, 5)
+        choose = kernel(library, "select_index_groups", 4, 4)
+        with recording(library, graph):
+            for arguments in calls[index]:
+                ratio, source, write_candidates, extent = arguments[-4:]
+                if devices and write_candidates and extent // ratio > layout.segment_rows:
+                    dependencies = scan_segments(library, graph, devices, library.last_kernel(),
+                                                 *arguments[:5], batch, ratio, source, extent)
+                    barrier = ctypes.c_void_p()
+                    assert runtime.cudaGraphAddEmptyNode(ctypes.byref(barrier), graph, dependencies,
+                                                         ctypes.c_size_t(len(dependencies))) == 0
+                    library.record_kernels(graph, barrier)
+                    choose(records, scores[index], candidates[index, source], arguments[5], batch, ratio, source, 1)
+                    arguments = (*arguments[:-2], 0, extent)
+                select(*arguments)
+
+    runtime = ctypes.CDLL("libcudart.so.12")
     with paired_replay(build) as (graphs, (before, after)):
         for actual in selected:
             assert torch.equal(actual, expected), (length, batch, "graph replay")
@@ -120,7 +152,8 @@ def compare(libraries, table, lengths, baseline_stride, rescore=False):
         for data in (candidates, selected):
             assert torch.equal(*data.view(torch.int32)), (length, batch, "new inputs")
         assert not torch.equal(selected[0], expected)
-    print(f"context={length} minimum={min(lengths)} batch={batch} baseline_ms={before:.4f} candidate_ms={after:.4f} "
+    prefix = f"segmented_layers devices={devices} " if devices else ""
+    print(f"{prefix}context={length} minimum={min(lengths)} batch={batch} baseline_ms={before:.4f} candidate_ms={after:.4f} "
           f"speedup={before / after:.3f} selected_rows={selected[0].numel()}", flush=True)
 
 
@@ -131,14 +164,15 @@ def compare_segments(libraries, devices):
             with torch.cuda.device(reader):
                 assert torch.cuda.can_device_access_peer(reader, owner)
                 assert runtime.cudaDeviceEnablePeerAccess(owner, 0) == 0
-    owners = [(number // 2 * 5 + 3 + number % 2) % devices for number in range(layout.segments)]
     history = []
-    for owner in owners:
-        keys = torch.randint(0, 256, (layout.segment_rows, 68), device=owner, dtype=torch.uint8)
-        keys[:, 64:].random_(110, 136)
-        history.append(keys)
+    for source in range(4):
+        for number in range(layout.segments):
+            owner = segment_owner(source, number, devices)
+            keys = torch.randint(0, 256, (layout.segment_rows, 68), device=owner, dtype=torch.uint8)
+            keys[:, 64:].random_(110, 136)
+            history.append(keys)
     table = torch.zeros(layout.table_size, device="cuda", dtype=torch.int64)
-    table[-layout.segments:] = torch.tensor([keys.data_ptr() for keys in history])
+    table[layout.index_offset:] = torch.tensor([keys.data_ptr() for keys in history])
     for device in range(devices):
         torch.cuda.synchronize(device)
 
@@ -151,13 +185,8 @@ def compare_segments(libraries, devices):
         candidates = torch.full((batch, 2048), -1, device="cuda", dtype=torch.int32)
 
         def build(index, graph):
-            append = libraries[index].append_index_segment
-            append.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 4
-            for number, owner in enumerate(owners[:(length + layout.segment_rows - 1) // layout.segment_rows]):
-                with torch.cuda.device(owner if number else 0):
-                    chain = (ctypes.c_void_p * 2)(graph, None)
-                    assert append(chain, records.data_ptr(), queries.data_ptr(), weights.data_ptr(),
-                                  scores[index].data_ptr(), candidates.data_ptr(), batch, 1, 3, number) == 0
+            scan_segments(libraries[index], graph, devices, None, records, queries, weights, scores[index],
+                          candidates, batch, 1, 3, length)
 
         with paired_replay(build) as (graphs, (before, after)):
             for change in (False, True):
@@ -176,6 +205,9 @@ def compare_segments(libraries, devices):
     for count in (1, 3, 8, 32, 64):
         for length in (32769, 100_000, 1_000_000):
             measure(length, count)
+    for count in (1, 32, 64):
+        for length in (100_000, 1_000_000):
+            compare(libraries, table, range(length - count + 1, length + 1), None, devices=devices)
 
 
 if __name__ == "__main__":
