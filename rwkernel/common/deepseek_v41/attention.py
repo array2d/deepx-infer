@@ -884,8 +884,7 @@ static int score_index(KernelChain* chain, int* candidates, const float* queries
 #if RWKERNEL_BFLOAT16
     if (index_matrix)
         return chain->append(reinterpret_cast<const void*>(score_index_matrix_kernel), dim3(stripes, batch), 128, arguments,
-                             32 * sizeof(float) + (32 + 64) * 128 * 2 + 16 * 64 * sizeof(float)
-                             + 64 * sizeof(uint64_t) + 4 * sizeof(int));
+                             32 * sizeof(float) + (32 + 64) * 128 * 2 + 16 * 64 * sizeof(float) + 4 * sizeof(int));
 #endif
     return chain->append(reinterpret_cast<const void*>(score_index_history_kernel), dim3(stripes, batch), 128, arguments, 32 * (128 + 1) * sizeof(float));
 }

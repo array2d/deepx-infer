@@ -270,6 +270,12 @@ def compare_segments(libraries, devices, matrix=False):
             for length in (100_000, 1_000_000):
                 measure(length, count)
                 compare(libraries, table, range(length - count + 1, length + 1), None, devices=devices, matrix=True)
+        print("mixed scales", flush=True)
+        keys = history[3 * layout.segments]
+        keys[512:1024, 64] = 115
+        keys[512:1024, 67] = 135
+        torch.cuda.synchronize(keys.device)
+        compare(libraries, table, range(1409, 1537), None, matrix=True)
 
 
 if __name__ == "__main__":

@@ -43,7 +43,6 @@ def score_index_matrix(
             factors = language.alloc_shared((32,), "float32")
             query = language.alloc_shared((32, 128), "bfloat16")
             keys = language.alloc_shared((64, 128), "bfloat16")
-            addresses = language.alloc_shared((64,), "uint64")
             spans = language.alloc_shared((4,), "int32")
             if thread < 32:
                 factors[thread] = weights[sample, thread]
@@ -67,15 +66,18 @@ def score_index_matrix(
                 maximum[0] = language.max(maximum[0], spans[part] >> 8)
             for iteration in language.serial(language.ceildiv(count - first, stripes * 8)):
                 start = first + iteration * stripes * 8
-                row = thread % 64
-                item = language.min(start + row // 8, count - 1)
+                slot = thread // 16
+                lane = thread % 16
+                item = language.min(start + slot, count - 1)
                 group = language.if_then_else(peaks == 0 and restricted, candidates[sample, item], item)
                 address = segment_address(records, sample, index_offset, source, group * 8)
                 words = language.make_tensor_from_addr(address, (segment_rows, 17), "uint32")
-                index = language.min(group * 8 + row % 8, visible - 1) % segment_rows
-                if thread < 64:
-                    addresses[thread] = address + language.Cast("uint64", index * 68)
-                scales = words[index, 16]
+                packed = language.alloc_local((8,), "uint32")
+                for index in language.unroll(8):
+                    row = language.min(group * 8 + index, visible - 1) % segment_rows
+                    packed[index] = words[row, lane]
+                key = language.min(group * 8 + lane % 8, visible - 1) % segment_rows
+                scales = words[key, 16]
                 lowest = language.alloc_local((1,), "int32")
                 highest = language.alloc_local((1,), "int32")
                 lowest[0] = 255
@@ -97,14 +99,14 @@ def score_index_matrix(
                 else:
                     products = language.alloc_shared((16, 64), "float32")
                     products_fragment = language.alloc_fragment((64, 32), "float32")
-                    for offset in language.unroll(8, annotations={"pragma_unroll_factor": 2}):
-                        row = offset * 8 + thread // 16
-                        words = language.make_tensor_from_addr(addresses[row], (17,), "uint32")
-                        codes = words[thread % 16]
-                        scales = words[16]
+                    for offset in language.unroll(8):
+                        row = slot * 8 + offset
+                        codes = packed[offset]
+                        row_scales = language.call_extern(
+                            "uint32", "__shfl_sync", language.uint32(4294967295), scales, offset, 16)
                         for piece in language.unroll(8):
-                            value = decode_float4_e2m1(language.Cast("uint8", codes >> (piece * 4)), 0, scales, thread % 16 // 4)
-                            keys[row, thread % 16 * 8 + piece] = language.Cast("bfloat16", value)
+                            value = decode_float4_e2m1(language.Cast("uint8", codes >> (piece * 4)), 0, row_scales, lane // 4)
+                            keys[row, lane * 8 + piece] = language.Cast("bfloat16", value)
                     language.clear(products_fragment)
                     language.gemm(keys, query, products_fragment, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
                     score = language.alloc_local((1,), "float32")
