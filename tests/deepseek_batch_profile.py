@@ -114,14 +114,17 @@ def fixed_batch_profile(path, normal, shared_minimum):
             stages_ms_per_step=total["stage_milliseconds_per_step"])), flush=True)
 
 
-def attention_logical_bytes(positions, partitions, history_read):
+def attention_logical_bytes(positions, partitions, transfers):
     remote = partitions - 1
     remote_heads = 64 * remote // partitions
     layers = 40 * positions
+    query = transfers["remote_history_query_read"]
+    projected_heads = layers * remote_heads - query // (512 * 4)
     return dict(latent_read=layers * remote * 1280 * 4,
-                history_read=history_read,
-                rotation_read=layers * remote_heads * 2 * 64 * 4,
-                sink_read=layers * remote_heads * 4,
+                history_read=transfers["remote_history_read"],
+                query_read=query, attention_write=query,
+                rotation_read=projected_heads * 2 * 64 * 4,
+                sink_read=projected_heads * 4,
                 gather_write=layers * remote * 8192 * 4,
                 output_write=layers * remote * 5120 * 4 // partitions)
 
@@ -133,7 +136,7 @@ def communication(steps):
     mesh = transfers["dispatch_stripe_write"] + transfers["combine_stripe_read"]
     per_owner = transfers["combine_stripe_read"] // (partitions - 1) if partitions > 1 else 0
     primary = stripes + per_owner + per_owner // 2
-    return dict(attention_logical_bytes=attention_logical_bytes(sum(step["positions"] for step in steps), partitions, transfers["remote_history_read"]),
+    return dict(attention_logical_bytes=attention_logical_bytes(sum(step["positions"] for step in steps), partitions, transfers),
                 primary_tensor_bytes=primary, other_peer_tensor_bytes=stripes + mesh - primary,
                 all_tensor_bytes=stripes + mesh, previous_primary_tensor_bytes=2 * per_owner * partitions,
                 primary_metadata_bytes=transfers["dispatch_metadata_write"])

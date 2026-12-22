@@ -71,7 +71,7 @@ pub(super) fn vector(store: &mut Store, path: &str, length: usize) -> Result<Vec
 
 use crate::rwkernel::{set_attention_matrices, set_reduction_order};
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum ForwardStage {
     Prefill {
         layers: usize,
@@ -90,6 +90,14 @@ enum ForwardStage {
 }
 
 impl ForwardStage {
+    fn graph_key(self, batch: usize, primary_history: bool) -> (usize, Self, bool) {
+        (
+            batch,
+            self,
+            primary_history && !matches!(self, Self::Output { .. }),
+        )
+    }
+
     fn sequence(
         batch: usize,
         scored: usize,
@@ -124,7 +132,7 @@ struct ForwardGraph {
 
 pub struct Decoder {
     reduction: super::ReductionOrder,
-    graphs: std::collections::BTreeMap<(usize, ForwardStage), ForwardGraph>,
+    graphs: std::collections::BTreeMap<(usize, ForwardStage, bool), ForwardGraph>,
     draft: Option<DSpark>,
     workspace: [usize; 2],
     projections: Projections,
@@ -397,7 +405,7 @@ impl TransformerDecoder for Decoder {
         let extent = batch * 5 * WIDTH;
         if scored > self.tokens.size {
             self.graphs
-                .retain(|(_, stage), _| matches!(stage, ForwardStage::Prefill { .. }));
+                .retain(|(_, stage, _), _| matches!(stage, ForwardStage::Prefill { .. }));
             self.tokens = DeviceBuffer::mapped(scored)?;
             if let Some(vocabulary) = &mut self.vocabulary {
                 vocabulary.reserve(scored)?;
@@ -463,8 +471,9 @@ impl TransformerDecoder for Decoder {
             greedy,
             layers,
         );
-        for stage in stages.clone() {
-            let key = (batch, stage);
+        let primary_history = self.attention.parallel.primary_history;
+        let keys = stages.map(|stage| stage.graph_key(batch, primary_history));
+        for key @ (_, stage, _) in keys.clone() {
             if self.graphs.contains_key(&key) {
                 continue;
             }
@@ -512,15 +521,15 @@ impl TransformerDecoder for Decoder {
         }
         {
             measure!("graph_execution");
-            for stage in stages.clone() {
-                self.graphs[&(batch, stage)].executable.launch()?;
+            for key in keys.clone() {
+                self.graphs[&key].executable.launch()?;
             }
             self.experts.verify_schedule(0..layers, batch)?;
             self.experts.observe(store, scored == batch)?;
         }
         #[cfg(feature = "inference-profile")]
-        for stage in stages {
-            self.graphs[&(batch, stage)].timeline.collect()?;
+        for key in keys {
+            self.graphs[&key].timeline.collect()?;
         }
         for block in blocks {
             block.session.advance_device(block.tokens);
@@ -550,6 +559,9 @@ mod tests {
             |scored, greedy| ForwardStage::sequence(256, scored, 512, false, greedy, LAYERS);
         let layers = stages(0, false).next().unwrap();
         assert!(matches!(layers, ForwardStage::Prefill { .. }));
+        assert_ne!(layers.graph_key(256, true), layers.graph_key(256, false));
+        let output = stages(2, false).nth(1).unwrap();
+        assert_eq!(output.graph_key(256, true), output.graph_key(256, false));
         assert_eq!(stages(0, false).count(), 1);
         let prefix = ForwardStage::sequence(256, 0, 512, false, false, super::super::SOURCE_LAYERS);
         assert!(prefix.clone().next() != Some(layers));

@@ -98,6 +98,13 @@ impl CacheDevices {
         (self.index_reader(source, number) + self.private_rank) % self.count
     }
 
+    fn primary_history(self, capacity: usize, end: usize) -> bool {
+        (0..SOURCES.len()).all(|source| {
+            (0..(end / ratio(source)).div_ceil(SEGMENT_ROWS))
+                .all(|number| self.owner(capacity, source, number) == 0)
+        })
+    }
+
     pub(super) fn unallocated(
         self,
         capacity: usize,
@@ -241,6 +248,14 @@ pub(super) fn window(position: usize, pages: usize) -> impl Iterator<Item = (usi
                 position.min((page + 1) * PAGE_ROWS) - first,
             )
         })
+}
+
+impl super::Session {
+    pub(crate) fn history_on_primary(&self, end: usize) -> bool {
+        self.indexed
+            .as_ref()
+            .is_none_or(|indexed| indexed.devices.primary_history(indexed.capacity, end))
+    }
 }
 
 impl IndexedHistory {
@@ -487,6 +502,24 @@ mod tests {
     use super::*;
     use crate::storage::session::{Session, fork, release};
     const LAYOUT: Layout = Layout::DEEPSEEK_INDEXED;
+
+    #[test]
+    fn attention_execution_follows_the_actual_segment_owners() {
+        for count in [2, 4, 8] {
+            let mut devices = CacheDevices::new(&[0, 1, 2, 3, 4, 5, 6, 7][..count]);
+            for rank in 0..count {
+                devices.private_rank = rank;
+                for capacity in [10100, SEGMENT_ROWS - 1, SEGMENT_ROWS, 100100, 1000100] {
+                    for end in [1, 512, 10000, capacity] {
+                        assert_eq!(
+                            devices.primary_history(capacity, end),
+                            rank == 0 && capacity < SEGMENT_ROWS
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_segments_that_can_seal_use_the_shared_placement() {

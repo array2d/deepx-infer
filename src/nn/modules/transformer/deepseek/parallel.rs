@@ -196,6 +196,7 @@ impl Worker {
         input: &Inputs<'_>,
         destinations: &[u64; GROUPS],
         heads_per_block: usize,
+        history_device: i32,
     ) -> Result<Handle> {
         cuda_memory::select(self.device)?;
         let mut chain = KernelChain {
@@ -208,19 +209,21 @@ impl Worker {
         let second = self.second.address;
         unsafe {
             self.project(&mut chain, input, 0, &self.first, &self.second)?;
-            check(append_history_attention(
-                &mut chain,
-                second,
-                input.history,
-                input.sink.add(self.rank * heads as usize),
-                input.rotations,
-                input.records,
-                first,
-                batch,
-                heads,
-                batch,
-                heads_per_block as i32,
-            ))?;
+            cuda_memory::on_device(history_device, || {
+                check(append_history_attention(
+                    &mut chain,
+                    second,
+                    input.history,
+                    input.sink.add(self.rank * heads as usize),
+                    input.rotations,
+                    input.records,
+                    first,
+                    batch,
+                    heads,
+                    batch,
+                    heads_per_block as i32,
+                ))
+            })?;
             chain.depends_on(recording.last())?;
             self.project(&mut chain, input, 1, &self.first, &self.second)?;
             check(append_attention_gather(
@@ -250,6 +253,7 @@ pub(super) struct Inputs<'a> {
 
 pub(super) struct ParallelAttention {
     pub(super) history: super::HistoryPlan,
+    pub(super) primary_history: bool,
     workers: Vec<Worker>,
     pub output: DeviceBuffer,
 }
@@ -279,6 +283,7 @@ impl ParallelAttention {
         cuda_memory::select(devices[0])?;
         Ok(Self {
             history,
+            primary_history: false,
             workers,
             output: DeviceBuffer::new(WIDTH)?,
         })
@@ -318,6 +323,9 @@ impl ParallelAttention {
         blocks: &[super::super::TokenBlock<'_>],
         layers: usize,
     ) -> usize {
+        if self.primary_history {
+            return 0;
+        }
         let partitions = self.workers.len();
         let remote_heads = HEADS / partitions * (partitions - 1);
         let heads_per_block = self.history.group(batch);
@@ -370,7 +378,14 @@ impl ParallelAttention {
         let nodes = self
             .workers
             .iter()
-            .map(|worker| worker.heads(recording, &input, &destinations, heads_per_block))
+            .map(|worker| {
+                let device = if self.primary_history {
+                    self.workers[0].device
+                } else {
+                    worker.device
+                };
+                worker.heads(recording, &input, &destinations, heads_per_block, device)
+            })
             .collect::<Result<Vec<_>>>()?;
         recording.join(&nodes)?;
         let mut outputs = Vec::with_capacity(self.workers.len());

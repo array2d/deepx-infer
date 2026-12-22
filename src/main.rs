@@ -44,6 +44,7 @@ fn main() -> Result<()> {
                 deepseek::REPLAY_ROWS,
                 deepseek::INDEX_PARALLEL_PLAN,
                 deepseek::INDEX_MATRIX_PLAN,
+                deepseek::PRIMARY_HISTORY_PLAN,
                 deepseek::HISTORY_MATRIX_PLAN,
             ] {
                 if store.contains(key)? {
@@ -109,6 +110,7 @@ fn main() -> Result<()> {
                     | deepseek::BOUNDED_REPLAY
                     | deepseek::INDEX_PARALLEL_MINIMUM
                     | deepseek::INDEX_MATRIX_MINIMUM
+                    | deepseek::PRIMARY_HISTORY_MINIMUM
                     | deepseek::HISTORY_MATRIX_MINIMUM
                     | deepseek::HISTORY_HEADS
                     | deepseek::PARALLEL_VOCABULARY

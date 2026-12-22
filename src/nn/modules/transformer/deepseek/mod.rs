@@ -44,6 +44,9 @@ pub const INDEX_PARALLEL_MINIMUM: &str =
 pub const INDEX_PARALLEL_PLAN: &str = "/execution/graphs/attention/indexer/parallel/minimum_batch";
 pub const INDEX_MATRIX_MINIMUM: &str =
     "/inference/device/attention/indexer/float16/e8m7/tensor_core/minimum_batch";
+pub const PRIMARY_HISTORY_MINIMUM: &str =
+    "/inference/device/attention/history/primary/minimum_batch";
+pub const PRIMARY_HISTORY_PLAN: &str = "/execution/graphs/attention/history/primary/minimum_batch";
 pub const HISTORY_MATRIX_MINIMUM: &str =
     "/inference/device/attention/history/float16/e8m7/tensor_core/minimum_batch";
 pub const INDEX_MATRIX_PLAN: &str =
@@ -117,6 +120,7 @@ struct HistoryPlan {
     bounded_replay: bool,
     index_matrix: usize,
     history_matrix: usize,
+    primary_minimum: usize,
     minimum: usize,
 }
 
@@ -146,6 +150,15 @@ impl HistoryPlan {
             self.index_matrix > 0 && batch >= self.index_matrix,
             self.history_matrix > 0 && batch >= self.history_matrix,
         )
+    }
+
+    fn primary_history(&self, batch: usize, blocks: &[super::TokenBlock<'_>]) -> bool {
+        self.primary_minimum > 0
+            && batch >= self.primary_minimum
+            && self.devices.ranks().len() > 1
+            && blocks
+                .iter()
+                .all(|block| block.session.history_on_primary(block.positions().end))
     }
 
     fn group(&self, batch: usize) -> usize {
@@ -189,8 +202,9 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
         };
         let index_parallel = threshold(INDEX_PARALLEL_MINIMUM)?;
         let index_matrix = threshold(INDEX_MATRIX_MINIMUM)?;
+        let primary_minimum = threshold(PRIMARY_HISTORY_MINIMUM)?;
         let history_matrix = threshold(HISTORY_MATRIX_MINIMUM)?;
-        if index_parallel > 0 || index_matrix > 0 || history_matrix > 0 {
+        if index_parallel > 0 || index_matrix > 0 || history_matrix > 0 || primary_minimum > 0 {
             crate::rwkernel::prepare_attention_kernels(
                 devices,
                 index_matrix > 0,
@@ -201,6 +215,7 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
         placement.index_parallel_minimum = index_parallel as usize;
         plan.put(INDEX_PARALLEL_PLAN, index_parallel)?;
         plan.put(INDEX_MATRIX_PLAN, index_matrix)?;
+        plan.put(PRIMARY_HISTORY_PLAN, primary_minimum)?;
         plan.put(HISTORY_MATRIX_PLAN, history_matrix)?;
         plan.put(SHARED_HISTORY_PLAN, minimum)?;
         plan.put_slice(HISTORY_HEADS_PLAN, &heads)?;
@@ -219,6 +234,7 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
             bounded_replay,
             index_matrix: index_matrix as usize,
             history_matrix: history_matrix as usize,
+            primary_minimum: primary_minimum as usize,
             heads,
             minimum: minimum as usize,
         })
@@ -249,9 +265,10 @@ pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
                 .collect::<Result<Vec<u8>, _>>()?;
             store.put_slice(path, &history_heads(&groups)?)
         }
-        INDEX_PARALLEL_MINIMUM | INDEX_MATRIX_MINIMUM | HISTORY_MATRIX_MINIMUM => {
-            store.put(path, value.parse::<u32>()?)
-        }
+        INDEX_PARALLEL_MINIMUM
+        | INDEX_MATRIX_MINIMUM
+        | PRIMARY_HISTORY_MINIMUM
+        | HISTORY_MATRIX_MINIMUM => store.put(path, value.parse::<u32>()?),
         SHARED_HISTORY_MINIMUM => store.put(path, value.parse::<std::num::NonZeroU32>()?.get()),
         REDUCTION_ORDER => store.put_text(path, ReductionOrder::parse(value)?.name()),
         PLACEMENT => store.put_slice(path, &experts::placement(value.as_bytes())?),
@@ -373,6 +390,7 @@ fn replay_covers_every_decoder_dependency() {
         bounded_replay: true,
         index_matrix: 0,
         history_matrix: 0,
+        primary_minimum: 0,
     };
     for prompt in [
         REPLAY_TAIL - 1,
@@ -435,11 +453,16 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     assert!(configure(&mut plan, HISTORY_HEADS, "1,2,3,4,4,8,8,8").is_err());
     assert_eq!(plan.scalar::<u32>(REPLAY_ROWS)?, 0);
     assert_eq!(plan.scalar::<u32>(INDEX_PARALLEL_PLAN)?, 0);
+    assert_eq!(plan.scalar::<u32>(PRIMARY_HISTORY_PLAN)?, 0);
+    configure(&mut plan, PRIMARY_HISTORY_MINIMUM, "256")?;
     configure(&mut plan, INDEX_PARALLEL_MINIMUM, "128")?;
     configure(&mut plan, BOUNDED_REPLAY, "true")?;
     configure(&mut plan, HISTORY_HEADS, "2,4,4,4,8,8,8,8")?;
     let selected = history_plan(&mut model, &[0])?;
     assert!(selected.bounded_replay);
+    assert_eq!(selected.primary_minimum, 256);
+    assert_eq!(plan.scalar::<u32>(PRIMARY_HISTORY_PLAN)?, 256);
+    assert!(!model.contains(PRIMARY_HISTORY_PLAN)?);
     assert_eq!(selected.devices.index_parallel_minimum, 128);
     assert_eq!(plan.scalar::<u32>(INDEX_PARALLEL_PLAN)?, 128);
     assert!(!model.contains(INDEX_PARALLEL_PLAN)?);

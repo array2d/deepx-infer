@@ -406,7 +406,7 @@ pub(super) fn quantize(work: &mut Workspace, size: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn verify_parallel_attention(devices: &[i32], plan: Plan) -> Result<()> {
+    fn verify_parallel_attention(devices: &[i32], plan: Plan, history_matrix: bool) -> Result<()> {
         use super::parallel::{Inputs, ParallelAttention};
         cuda_memory::select(0)?;
         let directory = tempfile::tempdir()?;
@@ -474,6 +474,9 @@ mod tests {
         configure(&mut store, SHARED_HISTORY_MINIMUM, "33")?;
         let mut gain = DeviceBuffer::new(1280)?;
         gain.upload(0, &[1.; 1280])?;
+        if history_matrix {
+            configure(&mut store, super::super::HISTORY_MATRIX_MINIMUM, "8")?;
+        }
         let mut single = ParallelAttention::load(&mut store, vec![0], 1)?;
         configure(&mut store, SHARED_HISTORY_MINIMUM, "4")?;
         let mut parallel = ParallelAttention::load(&mut store, devices.to_vec(), 1)?;
@@ -488,6 +491,11 @@ mod tests {
                 worker.reserve(batch)?;
                 worker.latent().upload(0, &latent)?;
                 let graph = crate::storage::cuda_graph::Graph::define(|recording| {
+                    let (_, matrix) = worker.history.matrices(batch);
+                    assert_eq!(matrix, history_matrix && batch >= 8);
+                    crate::storage::cuda_memory::check(unsafe {
+                        crate::rwkernel::set_attention_matrices(0, matrix.into())
+                    })?;
                     worker.prepare_queries(gain.address, batch as i32)?;
                     let query_ready = recording.last();
                     recording.join(&[query_ready])?;
@@ -509,7 +517,13 @@ mod tests {
                 worker.output.download(batch * WIDTH)
             };
             let reference = evaluate(&mut single)?;
+            parallel.primary_history = false;
             let result = evaluate(&mut parallel)?;
+            parallel.primary_history = true;
+            assert!(
+                result == evaluate(&mut parallel)?,
+                "history placement mismatch for {batch} rows"
+            );
             assert!(reference.iter().all(|x| x.is_finite()) && reference.iter().any(|x| *x != 0.));
             assert!(
                 reference == result,
@@ -525,24 +539,25 @@ mod tests {
     #[test]
     fn partitioned_attention_matches_full_heads() -> Result<()> {
         for count in [2, 4, 8] {
-            verify_parallel_attention(&vec![0; count], Plan::default())?;
+            verify_parallel_attention(&vec![0; count], Plan::default(), false)?;
         }
-        verify_parallel_attention(&[0; 8], Plan::narrow_attention())
+        verify_parallel_attention(&[0; 8], Plan::narrow_attention(), false)
     }
 
     #[test]
     #[ignore = "requires eight CUDA devices with all-to-all peer access"]
     fn eight_devices_match_full_attention() -> Result<()> {
         let devices = cuda_memory::eight_peer_devices()?;
-        verify_parallel_attention(&devices, Plan::default())?;
-        verify_parallel_attention(&devices, Plan::narrow_attention())
+        verify_parallel_attention(&devices, Plan::default(), false)?;
+        verify_parallel_attention(&devices, Plan::narrow_attention(), false)
     }
 
     #[test]
     #[ignore = "requires eight CUDA devices with Float16 E8M7 tensor cores"]
     fn eight_tensor_core_devices_match_full_attention() -> Result<()> {
         let devices = cuda_memory::eight_peer_devices()?;
-        verify_parallel_attention(&devices, Plan::forced(8))
+        verify_parallel_attention(&devices, Plan::forced(8), false)?;
+        verify_parallel_attention(&devices, Plan::forced(8), true)
     }
 
     #[test]

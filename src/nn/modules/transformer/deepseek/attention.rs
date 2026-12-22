@@ -177,6 +177,16 @@ impl Attention {
             }
             self.prepared_positions = stop;
         }
+        self.parallel.primary_history = self.parallel.history.primary_history(batch, blocks);
+        measure!(
+            "remote_history_query_read",
+            if self.parallel.primary_history {
+                let ranks = self.parallel.history.devices.ranks().len();
+                batch * layers * (64 - 64 / ranks) * HEAD * size_of::<f32>()
+            } else {
+                0
+            }
+        );
         measure!(
             "remote_history_read",
             self.parallel.remote_history_bytes(batch, blocks, layers)
