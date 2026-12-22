@@ -348,6 +348,66 @@ def distribute_experts(
 
 
 def dispatch(balanced, tiled):
+    warps = 12 if tiled else 1
+    threads = warps * 32
+
+    @language.macro
+    def route_owner(expert, group, experts, placement):
+        if balanced:
+            return language.Cast("int32", placement[expert, group % 8] & 7)
+        else:
+            return expert // experts
+
+    @language.macro
+    def count_routes(routes, placement, experts, rank, pending, totals, total, tile_count, groups, warp, lane):
+        thread = language.get_thread_binding()
+        for index in language.unroll(warps):
+            pending[index, thread] = 0
+        language.sync_threads()
+        assigned = language.alloc_local((1,), "int32")
+        assigned[0] = 0
+        for part in language.serial(groups):
+            group = warp * groups + part
+            slot = group * 32 + lane
+            index = language.min(slot, batch * 6 - 1)
+            expert = language.Cast("int32", routes[index // 6, index % 6, 0])
+            language.assume(0 <= expert and expert < 384)
+            device = route_owner(expert, group, experts, placement)
+            if slot < batch * 6 and device == rank:
+                language.atomic_add(pending[warp, expert], 1)
+                assigned[0] += 1
+        subtotal = language.warp_reduce_sum(assigned[0])
+        if lane == 0:
+            totals[1, warp] = subtotal
+        language.sync_threads()
+        accumulated = language.alloc_local((1,), "int32")
+        accumulated[0] = 0
+        for index in language.unroll(warps):
+            count = pending[index, thread]
+            pending[index, thread] = accumulated[0]
+            accumulated[0] += count
+        tiles = language.ceildiv(accumulated[0], 16)
+        running = language.alloc_local((1,), "int32")
+        running[0] = tiles
+        for step in language.unroll(5):
+            distance = 1 << step
+            previous = language.call_extern("int32", "__shfl_up_sync", language.uint32(4294967295), running[0], distance)
+            if lane >= distance:
+                running[0] += previous
+        if lane == 31:
+            totals[0, warp] = running[0]
+        language.sync_threads()
+        start = language.alloc_local((1,), "int32")
+        start[0] = running[0] - tiles
+        for index in language.unroll(warps):
+            start[0] += language.if_then_else(index < warp, totals[0, index], 0)
+            total[0] += language.if_then_else(index < warp, totals[1, index], 0)
+            tile_count[0] += totals[0, index]
+        for index in language.unroll(warps):
+            pending[index, thread] += start[0] * 16
+        pending[warps, thread] = start[0] * 16 + accumulated[0]
+        language.sync_threads()
+
     @language.prim_func
     def dispatch_experts(
         routes: language.Tensor((batch, 6, 2), "float32"),
@@ -362,16 +422,16 @@ def dispatch(balanced, tiled):
         experts: language.int32,
         stride: language.int32,
     ):
-        with language.Kernel(partitions, 2, threads=32) as (rank, section):
-            lane = language.get_thread_binding()
+        with language.Kernel(partitions, 2, threads=threads) as (rank, section):
+            thread = language.get_thread_binding()
+            lane = thread % 32
+            warp = thread // 32
+            pending = language.alloc_shared((warps + 1 if tiled else 3, 384), "int32")
+            totals = language.alloc_shared((2, warps), "int32")
             if section == 0:
                 records = language.make_tensor_from_addr(addresses[rank, 40], (batch * 6 + 1, 3), "uint64")
                 indices = language.make_tensor_from_addr(addresses[rank, 41], (batch * 6,), "int32")
                 partners = language.view(records, (batch * 6 + 1, 6), "uint32")
-                pending = language.alloc_shared((3, 384), "int32")
-                for index in language.unroll(3):
-                    for block in language.unroll(384 // 32):
-                        pending[index, block * 32 + lane] = 0
                 total = language.alloc_local((1,), "int32")
                 invalid = language.alloc_local((1,), "int32")
                 tile_count = language.alloc_local((1,), "int32")
@@ -379,7 +439,15 @@ def dispatch(balanced, tiled):
                 total[0] = 0
                 invalid[0] = 0
                 base = addresses[rank, 45 if balanced else layer]
-                for group in language.serial(language.ceildiv(batch * 6, 32)):
+                groups = language.ceildiv(batch * 6, threads)
+                if tiled:
+                    count_routes(routes, placement, experts, rank, pending, totals, total, tile_count, groups, warp, lane)
+                else:
+                    for index in language.unroll(3):
+                        for block in language.unroll(384 // 32):
+                            pending[index, block * 32 + lane] = 0
+                for part in language.serial(groups):
+                    group = warp * groups + part
                     language.sync_threads()
                     slot = group * 32 + lane
                     index = language.min(slot, batch * 6 - 1)
@@ -387,15 +455,12 @@ def dispatch(balanced, tiled):
                     language.assume(0 <= expert and expert < 384)
                     coefficient = routes[index // 6, index % 6, 1]
                     destination = language.alloc_local((1,), "uint64")
-                    device = language.alloc_local((1,), "int32")
+                    device = route_owner(expert, group, experts, placement)
                     if balanced:
-                        location = placement[expert, group % 8]
-                        device[0] = language.Cast("int32", location & 7)
-                        destination[0] = location - language.Cast("uint64", device[0])
+                        destination[0] = placement[expert, group % 8] - language.Cast("uint64", device)
                     else:
-                        device[0] = expert // experts
                         destination[0] = base + language.Cast("uint64", expert % experts) * stride
-                    assigned = slot < batch * 6 and device[0] == rank
+                    assigned = slot < batch * 6 and device == rank
                     active = language.Cast("uint32", language.ballot_sync(assigned))
                     lower = (language.uint32(1) << lane) - language.uint32(1)
                     item = total[0] + language.call_extern("int32", "__popc", active & lower)
@@ -414,22 +479,14 @@ def dispatch(balanced, tiled):
                         records[item + 1, 2] = language.Cast("uint64", language.reinterpret("uint32", coefficient))
                     if tiled:
                         tiles = language.make_tensor_from_addr(addresses[rank, 40] + language.Cast("uint64", (batch * 6 + 1) * 24), (384 + language.ceildiv(batch * 6, 16), 17), "int32")
-                        ordinal = pending[2, expert] + language.call_extern("int32", "__popc", matches & lower)
-                        starts = language.Cast("uint32", language.ballot_sync(assigned and ordinal % 16 == 0))
-                        current = matches & starts & (lower | (language.uint32(1) << lane))
-                        leader_lane = 31 - language.call_extern("int32", "__clz", current | language.uint32(1))
-                        before = (language.uint32(1) << leader_lane) - language.uint32(1)
-                        tile = language.if_then_else(language.Cast("int32", current) == 0, pending[0, expert], tile_count[0] + language.call_extern("int32", "__popc", starts & before))
-                        last = language.Cast("int32", matches >> lane) == 1
-                        language.sync_threads()
+                        ordinal = pending[warp, expert] + language.call_extern("int32", "__popc", matches & lower)
+                        language.sync_warp()
                         if assigned:
-                            tiles[tile, ordinal % 16 + 1] = item + 1
-                            if last or ordinal % 16 == 15:
-                                tiles[tile, 0] = ordinal % 16 + 1
-                            if last:
-                                pending[0, expert] = tile
-                                pending[2, expert] = (ordinal + 1) % 16
-                        tile_count[0] += language.call_extern("int32", "__popc", starts)
+                            tiles[ordinal // 16, ordinal % 16 + 1] = item + 1
+                            if ordinal % 16 == 0:
+                                tiles[ordinal // 16, 0] = language.min(16, pending[warps, expert] - ordinal)
+                            if language.Cast("int32", matches >> lane) == 1:
+                                pending[warp, expert] = ordinal + 1
                     else:
                         waiting = language.alloc_local((3,), "int32")
                         waiting[0] = pending[0, expert]
@@ -463,12 +520,15 @@ def dispatch(balanced, tiled):
                     if language.isinf(coefficient) or language.isnan(coefficient):
                         invalid[0] = 1
                     total[0] += language.call_extern("int32", "__popc", active)
-                failed = language.warp_reduce_max(invalid[0])
-                if lane == 0:
+                if tiled:
+                    invalid[0] = language.call_extern("int32", "__syncthreads_or", invalid[0])
+                else:
+                    invalid[0] = language.warp_reduce_max(invalid[0])
+                if thread == threads - 32:
                     records[0, 0] = language.Cast("uint64", total[0])
                     if tiled:
                         records[0, 1] = language.Cast("uint64", tile_count[0])
-                    statistics[rank, 0] = language.if_then_else(failed == 0, total[0], -1)
+                    statistics[rank, 0] = language.if_then_else(invalid[0] == 0, total[0], -1)
             else:
                 endpoints = language.make_tensor_from_addr(addresses[rank, 42], (batch, partitions, 2), "uint64")
                 target = lane % partitions
@@ -476,18 +536,15 @@ def dispatch(balanced, tiled):
                 sum_base = addresses[target, 44]
                 samples = language.alloc_local((1,), "int32")
                 samples[0] = 0
-                for block in language.serial(language.ceildiv(batch, 32)):
+                for part in language.serial(language.ceildiv(batch, threads)):
+                    block = part * warps + warp
                     sample = block * 32 + lane
                     targets = language.alloc_local((1,), "int32")
                     targets[0] = 0
                     if sample < batch:
                         for pick in language.unroll(6):
                             logical = language.Cast("int32", routes[sample, pick, 0])
-                            if balanced:
-                                owner = language.Cast("int32", placement[logical, ((sample * 6 + pick) // 32) % 8] & 7)
-                                targets[0] |= 1 << owner
-                            else:
-                                targets[0] |= 1 << (logical // experts)
+                            targets[0] |= 1 << route_owner(logical, (sample * 6 + pick) // 32, experts, placement)
                         if balanced:
                             shared = addresses[sample // shared_rows, 44] + language.Cast("uint64", sample % shared_rows) * 20480
                             endpoints[sample, 0, 1] = shared
@@ -506,7 +563,14 @@ def dispatch(balanced, tiled):
                             if not balanced:
                                 address = sum_base + language.Cast("uint64", request) * 20480
                                 endpoints[request, target, 1] = language.if_then_else(active_sample != 0, address, language.uint64(0))
-                if lane == 0:
+                if tiled:
+                    if lane == 0:
+                        totals[0, warp] = samples[0]
+                    language.sync_threads()
+                if thread == 0:
+                    if tiled:
+                        for index in language.unroll(1, warps):
+                            samples[0] += totals[0, index]
                     statistics[rank, 1] = samples[0]
 
     name = "dispatch_balanced" if balanced else "dispatch_experts"
@@ -632,12 +696,12 @@ extern "C" int dispatch_balanced(const float* routes, const uint64_t* addresses,
 }
 extern "C" int dispatch_experts_tiled(const float* routes, const uint64_t* addresses, int* statistics,
                                  int batch, int partitions, int layer, int experts, int stride) {
-    return submit(dispatch_experts_tiled_kernel, dim3(partitions, 2), 32, 3 * 384 * sizeof(int), addresses, routes, statistics, batch, experts, layer, partitions, stride);
+    return submit(dispatch_experts_tiled_kernel, dim3(partitions, 2), 384, (13 * 384 + 24) * sizeof(int), addresses, routes, statistics, batch, experts, layer, partitions, stride);
 }
 extern "C" int dispatch_balanced_tiled(const float* routes, const uint64_t* addresses, int* statistics,
                                  int batch, int partitions, int experts, const uint64_t* placement,
                                  int* histogram, uint64_t* outputs, int shared_rows) {
-    return submit(dispatch_balanced_tiled_kernel, dim3(partitions, 2), 32, 3 * 384 * sizeof(int), addresses, histogram, outputs, placement, routes, statistics, batch, int(histogram != nullptr), experts, partitions, shared_rows);
+    return submit(dispatch_balanced_tiled_kernel, dim3(partitions, 2), 384, (13 * 384 + 24) * sizeof(int), addresses, histogram, outputs, placement, routes, statistics, batch, int(histogram != nullptr), experts, partitions, shared_rows);
 }
 template<typename Kernel>
 static int combine_channels_by_batch(Kernel scalar, Kernel vector, const uint64_t* addresses, float* result, int batch, int partitions, int rank) {

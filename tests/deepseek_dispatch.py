@@ -193,7 +193,7 @@ def compare_reduction(libraries, devices, batch, balanced):
           f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
 
 
-def compare(libraries, devices, batch, balanced, tiled):
+def compare(libraries, devices, batch, balanced, tiled, tiled_baseline):
     partitions = len(devices)
     experts = 384 // partitions
     shared_rows = batch // partitions if batch % partitions == 0 else batch
@@ -224,7 +224,7 @@ def compare(libraries, devices, batch, balanced, tiled):
         library = libraries[index]
         pointer = ctypes.c_void_p
         integer = ctypes.c_int
-        suffix = "_tiled" if tiled and index else ""
+        suffix = "_tiled" if tiled and (index or tiled_baseline) else ""
         dispatch_balanced = getattr(library, "dispatch_balanced" + suffix)
         dispatch_experts = getattr(library, "dispatch_experts" + suffix)
         dispatch_balanced.argtypes = [pointer] * 3 + [integer] * 3 + [pointer] * 3 + [integer]
@@ -250,13 +250,17 @@ def compare(libraries, devices, batch, balanced, tiled):
         return [buffer.to("cpu", copy=True) for buffer in buffers]
 
     with paired_replay(build) as (graphs, (before, after)):
-        for scenario in ("mixed", "striped", "hot", "invalid"):
+        for scenario in ("mixed", "striped", "hot", "invalid", "recovered"):
             if scenario == "striped":
                 routes[:, :, 0] = torch.arange(batch * 6, device="cuda").view(batch, 6) % 48
             if scenario == "hot":
                 routes[:, :, 0] = torch.arange(6, device="cuda")
             if scenario == "invalid":
+                routes[0, 0, 1] = torch.inf
                 routes[-1, -1, 1] = torch.nan
+            if scenario == "recovered":
+                routes[:, :, 1].uniform_(-1., 1.)
+                routes[:, :, 0] = torch.arange(378, 384, device="cuda")
             expected, actual = map(evaluate, graphs)
             for slot, (old, new) in enumerate(zip(expected, actual, strict=True)):
                 if 3 <= slot < 3 + partitions:
@@ -294,7 +298,7 @@ if __name__ == "__main__":
     parser.add_argument("--tiled-baseline", action="store_true")
     arguments = parser.parse_args()
     if arguments.tiled_baseline:
-        assert arguments.projection and arguments.tiled and not arguments.baseline.samefile(kernel_library())
+        assert arguments.tiled and not arguments.baseline.samefile(kernel_library())
     torch.manual_seed(613)
     runtime = ctypes.CDLL("libcudart.so.12")
     for device in range(1, arguments.devices):
@@ -336,5 +340,5 @@ if __name__ == "__main__":
         for partitions in (1, 2, 4, 8):
             devices = [rank % arguments.devices for rank in range(partitions)]
             batches = (1, 4, 5, 6, 8, 16, 31, 32, 33, 64, 160) if partitions == 8 else (1, 33)
-            for batch in ((1, 63, 128, 511, 1024, 4096) if arguments.tiled else batches):
-                compare(libraries, devices, batch, balanced, arguments.tiled)
+            for batch in ((1, 63, 64, 65, 127, 128, 129, 383, 384, 385, 511, 512, 1024, 4096) if arguments.tiled else batches):
+                compare(libraries, devices, batch, balanced, arguments.tiled, arguments.tiled_baseline)
