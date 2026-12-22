@@ -158,12 +158,13 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
 #if RWKERNEL_BFLOAT16
         else if (minimum && remaining >= minimum) {
             tile = minimum >= 32 ? minimum : remaining >= 32 ? 32 : remaining >= 16 ? 16 : 8;
-            int tail = remaining % tile;
-            partial = minimum >= 32 && tail >= 16 && 4 * tail >= tile;
+            partial = remaining % tile != 0;
             blocks = remaining / tile + partial;
             kernel = partial && tile == 128 ? reinterpret_cast<const void*>(project_float8_tensor_core_128_partial_kernel)
                    : partial && tile == 64 ? reinterpret_cast<const void*>(project_float8_tensor_core_64_partial_kernel)
-                   : partial ? reinterpret_cast<const void*>(project_float8_tensor_core_32_partial_kernel)
+                   : partial && tile == 32 ? reinterpret_cast<const void*>(project_float8_tensor_core_32_partial_kernel)
+                   : partial && tile == 16 ? reinterpret_cast<const void*>(project_float8_tensor_core_16_partial_kernel)
+                   : partial ? reinterpret_cast<const void*>(project_float8_tensor_core_8_partial_kernel)
                    : tile == 128 ? reinterpret_cast<const void*>(project_float8_tensor_core_128_kernel)
                    : tile == 64 ? reinterpret_cast<const void*>(project_float8_tensor_core_64_kernel)
                    : tile == 32 ? reinterpret_cast<const void*>(project_float8_tensor_core_32_kernel)

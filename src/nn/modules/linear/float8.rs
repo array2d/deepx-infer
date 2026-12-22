@@ -95,9 +95,7 @@ fn probe(family: &'static str, device: i32) -> Result<KernelPlan> {
     if plan.supports_bfloat16() {
         for batch in TILES {
             verify(batch.into(), batch.into())?;
-            if batch >= 32 {
-                verify(i32::from(batch) * 3 / 2, batch.into())?;
-            }
+            verify(i32::from(batch) * 3 / 2, batch.into())?;
         }
     }
     Ok(plan)
@@ -145,7 +143,7 @@ impl Selection {
     fn uses_tile(&self, tile: u32) -> bool {
         match self.minimum {
             0 => false,
-            8 | 16 => tile >= self.minimum && tile <= 32 && self.batch & tile != 0,
+            8 | 16 => tile == 1 << self.batch.min(32).ilog2(),
             width => tile == width,
         }
     }
@@ -596,6 +594,13 @@ mod tests {
         maximum.maximum_error_ratio = 0.0101;
         let mut tail = sample(4096, 24, 1.45);
         tail.selection.minimum = 16;
+        for (batch, width) in [(9, 8), (15, 8), (17, 16), (24, 16), (31, 16), (32, 32)] {
+            let choice = sample(4096, batch, 1.5).selection;
+            assert_eq!(
+                TILES.map(|tile| choice.uses_tile(tile.into())),
+                TILES.map(|tile| tile == width)
+            );
+        }
         let mut plan = Plan::candidates(&[
             sample(4096, 8, 1.08),
             sample(4096, 9, 0.80),

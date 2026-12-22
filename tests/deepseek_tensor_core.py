@@ -54,31 +54,38 @@ def compare(name, rows, columns, groups, calls, library, batches, calibrate, pre
             errors.append(dict(relative_norm=relative, maximum_absolute=maximum, maximum_ratio=ratio,
                                differences=int(difference.count_nonzero())))
             assert relative <= 0.006 and ratio <= 0.01, (name, batch, errors)
-            if minimum:
-                split = batch // minimum * minimum
-                torch.testing.assert_close(outputs[index][:split], outputs[1][:split], rtol=0, atol=0)
-                if minimum >= 32 and batch - split >= max(16, minimum // 4):
-                    aligned = torch.empty((minimum, rows), device="cuda")
-                    assert project(chain, weight.data_ptr(), scale.data_ptr(), vector[-minimum:].data_ptr(),
-                                   aligned.data_ptr(), rows, columns, groups, minimum, 1, minimum, 0) == 0
-                    torch.testing.assert_close(outputs[index][-minimum:], aligned, rtol=0, atol=0)
-                    if prefill:
-                        def build(candidate, graph):
-                            recording = (ctypes.c_void_p * 2)(graph, None)
-                            if candidate:
-                                launch(index, recording=recording)
-                            else:
-                                launch(index, 0, split, recording)
-                                launch(index, split, batch, recording)
+            if not minimum:
+                continue
+            expected = outputs[int(batch >= minimum)]
+            torch.testing.assert_close(outputs[index], expected, rtol=0, atol=0)
+            if batch >= minimum and batch % minimum:
+                shift = batch // 2
+                rotated = vector.roll(shift, 0)
+                shifted = torch.empty((batch, rows), device="cuda")
+                assert project(chain, weight.data_ptr(), scale.data_ptr(), rotated.data_ptr(),
+                               shifted.data_ptr(), rows, columns, groups, batch, 1, minimum, 0) == 0
+                assert torch.equal(shifted.view(torch.int32), outputs[index].roll(shift, 0).view(torch.int32))
+                aligned = torch.empty((minimum, rows), device="cuda")
+                assert project(chain, weight.data_ptr(), scale.data_ptr(), vector[-minimum:].data_ptr(),
+                               aligned.data_ptr(), rows, columns, groups, minimum, 1, minimum, 0) == 0
+                torch.testing.assert_close(outputs[index][-minimum:], aligned, rtol=0, atol=0)
+                if prefill:
+                    split = batch // minimum * minimum
 
-                        with paired_replay(build) as ((original, partial), (before, after)):
-                            original()
-                            torch.testing.assert_close(outputs[index][split:], outputs[0][split:], rtol=0, atol=0)
-                            partial()
-                            torch.testing.assert_close(outputs[index][-minimum:], aligned, rtol=0, atol=0)
-                        tails[index] = dict(split_ms=before, partial_ms=after, tail_speedup=before / after)
-                else:
-                    torch.testing.assert_close(outputs[index][split:], outputs[0][split:], rtol=0, atol=0)
+                    def build(candidate, graph):
+                        recording = (ctypes.c_void_p * 2)(graph, None)
+                        if candidate:
+                            launch(index, recording=recording)
+                        else:
+                            launch(index, 0, split, recording)
+                            launch(index, split, batch, recording)
+
+                    with paired_replay(build) as ((original, partial), (before, after)):
+                        original()
+                        torch.testing.assert_close(outputs[index][split:], outputs[0][split:], rtol=0, atol=0)
+                        partial()
+                        torch.testing.assert_close(outputs[index][-minimum:], aligned, rtol=0, atol=0)
+                    tails[index] = dict(split_ms=before, partial_ms=after, tail_speedup=before / after)
         if not calls:
             continue
         count = len(minima) if calibrate or prefill else 2
@@ -153,7 +160,7 @@ if __name__ == "__main__":
     batches = decode_batches
     primary = dimensions
     if options.prefill:
-        batches = (32, 63, 64, 95, 100, 127, 128, 129, 256, 512, 1000, 1024)
+        batches = (32, 63, 64, 95, 100, 127, 128, 129, 200, 256, 512, 976, 1000, 1024)
     if options.calibrate:
         batches += prefill_rows
         assert len(set(targets)) == len(targets) == 8
