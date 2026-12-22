@@ -817,11 +817,11 @@ extern "C" int select_index_groups(const uint64_t* records, float* scores, int* 
 }
 extern "C" int select_index_history(const uint64_t* records, const float* queries, const float* weights, float* scores, int* candidates, int* selected, int batch, int ratio, int source, int write_candidates, int extent) {
     int stride = index_score_stride(extent);
-    int stripe_limit = extent <= %d && batch > 32 ? (%d + batch - 1) / batch : %d;
     int blocks = (extent / ratio + 7) / 8;
     int limit = source == 3 ? 2048 : 512;
     for (int peaks = write_candidates && blocks > limit; peaks >= 0; --peaks) {
         int groups = peaks ? blocks : std::min(blocks, limit);
+        int stripe_limit = groups <= %d && batch > 32 ? (%d + batch - 1) / batch : %d;
         int stripes = std::min((groups + 7) / 8, stripe_limit);
         int status = submit(score_index_history_kernel, dim3(stripes, batch), 128, 32 * (128 + 1) * sizeof(float), candidates, queries, records, scores, weights, batch, 0, groups, peaks, ratio, stride, source, stripes);
         if (status) return status;
@@ -875,4 +875,4 @@ extern "C" int append_attention_gather(KernelChain* chain, const float* source, 
                          &batch, &partitions, &rank, &vectors};
     return chain->append(reinterpret_cast<const void*>(gather_projection_kernel), dim3(width / 512, batch), 128, arguments);
 }
-""" % (segment_rows, score_rows, score_rows, segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2, score_rows, segment_rows, 2 * index_stripes, index_stripes, history_launches)
+""" % (segment_rows, score_rows, score_rows, segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2, score_rows, segment_rows // 8, 2 * index_stripes, index_stripes, history_launches)

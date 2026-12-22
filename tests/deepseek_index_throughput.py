@@ -60,7 +60,7 @@ def compare_inputs(libraries, rotations, batch, ordered):
           f"speedup={before / after:.4f}", flush=True)
 
 
-def compare(libraries, table, lengths, baseline_stride):
+def compare(libraries, table, lengths, baseline_stride, rescore=False):
     batch = len(lengths)
     length = max(lengths)
     records = torch.tensor([[table.data_ptr(), size - 1] for size in lengths], dtype=torch.int64, pin_memory=True)
@@ -74,15 +74,17 @@ def compare(libraries, table, lengths, baseline_stride):
         assert torch.equal(scores[0][:, :stride].view(torch.int32), scores[1].view(torch.int32))
         assert not scores[0][:, stride:].count_nonzero()
 
-    candidates = torch.full((2, batch, 2048), -1, device="cuda", dtype=torch.int32)
+    candidates = torch.full((2, 4, batch, 2048), -1, device="cuda", dtype=torch.int32)
     selected = torch.full((2, 8, batch, 512), -1, device="cuda", dtype=torch.int32)
     calls = [[], []]
     for layer, source in enumerate((0, 1, 2, 3, 3, 3, 3, 3)):
         for index, library in enumerate(libraries):
             select = kernel(library, "select_index_history", 6, 5)
-            arguments = (records, queries[layer], weights[layer], scores[index], candidates[index],
+            arguments = (records, queries[layer], weights[layer], scores[index], candidates[index, source],
                          selected[index, layer], batch, 1 if source == 3 else 2, source, int(layer < 4), length)
             select(*arguments)
+            if rescore:
+                arguments = (*arguments[:-2], 0, length)
             calls[index].append(partial(select, *arguments))
         compare_scores()
         for data in (candidates, selected[:, layer]):
@@ -90,7 +92,8 @@ def compare(libraries, table, lengths, baseline_stride):
 
     expected = selected[0].clone()
     selected.fill_(-1)
-    candidates.fill_(-1)
+    if not rescore:
+        candidates.fill_(-1)
     for score in scores:
         score.zero_()
 
@@ -107,7 +110,8 @@ def compare(libraries, table, lengths, baseline_stride):
     with paired_replay(build) as (graphs, (before, after)):
         for actual in selected:
             assert torch.equal(actual, expected), (length, batch, "graph replay")
-        records[:, 1] -= 1
+        if not rescore:
+            records[:, 1] -= 1
         weights.neg_()
         selected.fill_(-1)
         for replay in graphs:
@@ -181,6 +185,7 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--baseline-full-scores", dest="baseline_score_stride", action="store_const", const=layout.score_rows)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--rescore", action="store_true")
     modes.add_argument("--inputs", action="store_true")
     modes.add_argument("--segments", type=int, choices=(1, 8))
     arguments = parser.parse_args()
@@ -199,9 +204,16 @@ if __name__ == "__main__":
     packed[:, :, 64:].random_(110, 136)
     addresses = [segment.data_ptr() for segment in packed.flatten(0, 1).split(layout.segment_rows)]
     table = torch.tensor([0] * layout.index_offset + addresses, device="cuda", dtype=torch.int64)
+    if arguments.rescore:
+        for context in (65_536, 100_000, 1_000_000):
+            for count in (32, 33, 128, 256, 512):
+                compare(libraries, table, range(context - count + 1, context + 1), arguments.baseline_score_stride, True)
+        raise SystemExit
     for count in (256, 512, 1024):
         compare(libraries, table, [1000] * count, arguments.baseline_score_stride)
     for count in (1, 8, 32):
         for context in (1_000, 4096, 10_000, 65536, 100_000, 131072, 262144, 524288, 655360, 1_000_000, layout.context_tokens):
             compare(libraries, table, range(context - count + 1, context + 1), arguments.baseline_score_stride)
+    for context in (65_536, 100_000, 1_000_000):
+        compare(libraries, table, range(context - 63, context + 1), arguments.baseline_score_stride)
     compare(libraries, table, [layout.context_tokens, *range(8192, 8223)], arguments.baseline_score_stride)
