@@ -11,7 +11,7 @@ pub(crate) use crate::rwkernel::project_grouped_float8;
 pub const MINIMUM: &str = "/inference/device/projections/float8/e4m3/tensor_core/minimum_batch";
 const DEVICES: &str = "/execution/devices";
 const GRAPH: &str = "/execution/graphs/projections/float8/e4m3";
-const TILES: [u8; 3] = [8, 16, 32];
+const TILES: [u8; 5] = [8, 16, 32, 64, 128];
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,8 +26,8 @@ fn parse(value: &str) -> Result<Policy> {
     match value {
         "auto" => Ok(Policy::Auto),
         "trial" => Ok(Policy::Trial),
-        "0" | "8" | "16" | "32" | "64" => Ok(Policy::Minimum(value.parse()?)),
-        _ => anyhow::bail!("expected auto, trial, 0, 8, 16, 32 or 64"),
+        "0" | "8" | "16" | "32" | "64" | "128" => Ok(Policy::Minimum(value.parse()?)),
+        _ => anyhow::bail!("expected auto, trial, 0, 8, 16, 32, 64 or 128"),
     }
 }
 
@@ -50,20 +50,21 @@ pub fn policy(store: &mut Store) -> Result<Value> {
 fn probe(family: &'static str, device: i32) -> Result<KernelPlan> {
     let plan = KernelPlan::bind(family, device)?;
     const COLUMNS: usize = 256;
+    const ROWS: usize = TILES[TILES.len() - 1] as usize;
     let mut weight = DeviceBuffer::<u8>::new(32 * COLUMNS)?;
     let mut scale = DeviceBuffer::<u8>::new(COLUMNS / 32)?;
-    let mut vector = DeviceBuffer::new(32 * COLUMNS)?;
-    let mut output = DeviceBuffer::mapped(1024)?;
+    let mut vector = DeviceBuffer::new(ROWS * COLUMNS)?;
+    let mut output = DeviceBuffer::mapped(ROWS * 32)?;
     weight.upload(0, &[56; 32 * COLUMNS])?;
     scale.upload(0, &[127; COLUMNS / 32])?;
     vector.upload(
         0,
-        &(1..=32)
+        &(1..=ROWS)
             .flat_map(|sample| [sample as f32; COLUMNS])
             .collect::<Vec<_>>(),
     )?;
     let mut verify = |batch: i32, minimum: i32| -> Result<()> {
-        output.host_mut(1024)?.fill(f32::NAN);
+        output.host_mut(ROWS * 32)?.fill(f32::NAN);
         check(unsafe {
             project_grouped_float8(
                 weight.address,
@@ -92,7 +93,7 @@ fn probe(family: &'static str, device: i32) -> Result<KernelPlan> {
     }
     if plan.supports_bfloat16() {
         for batch in TILES {
-            verify(batch.into(), 8)?;
+            verify(batch.into(), batch.into())?;
         }
     }
     Ok(plan)
@@ -138,12 +139,11 @@ pub(crate) fn report_selection() {
 
 impl Selection {
     fn uses_tile(&self, tile: u32) -> bool {
-        self.minimum > 0
-            && tile >= self.minimum
-            && match tile {
-                32 => self.batch >= 32,
-                _ => self.batch & tile != 0,
-            }
+        match self.minimum {
+            0 => false,
+            8 | 16 => tile >= self.minimum && tile <= 32 && self.batch & tile != 0,
+            width => tile == width,
+        }
     }
 
     fn shape(&self) -> (usize, usize, usize, usize) {
@@ -177,13 +177,13 @@ impl Measurement {
                 && columns > 0
                 && columns.is_multiple_of(256)
                 && (BATCHES.contains(&batch)
-                    || (PREFILL_ROWS.contains(&batch) && choice.minimum == 32))
+                    || (PREFILL_ROWS.contains(&batch) && choice.minimum >= 32))
                 && self.different_elements <= rows * batch
                 && self.speedup > 0.0,
             "invalid projection measurement"
         );
         let accurate = match (choice.minimum, choice.narrow_tile) {
-            (8 | 16 | 32, 0) if choice.batch >= choice.minimum => {
+            (8 | 16 | 32 | 64 | 128, 0) if choice.batch >= choice.minimum => {
                 (0.0..=0.006).contains(&self.relative_error)
                     && (0.0..=0.01).contains(&self.maximum_error_ratio)
             }
@@ -487,7 +487,7 @@ pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<Plan> {
     let selected: Vec<u8> = TILES
         .into_iter()
         .filter(|&tile| {
-            (plan.minimum > 0 && i32::from(tile) >= plan.minimum.min(32))
+            (plan.minimum > 0 && (plan.minimum..=plan.minimum.max(32)).contains(&i32::from(tile)))
                 || plan
                     .selected
                     .iter()
@@ -658,6 +658,23 @@ mod tests {
         assert_eq!(plan.selected.len(), 4);
         assert_eq!(plan.kernel(4096, 1280, 1, 1024), (32, 0));
         assert_eq!(plan.kernel(4096, 1280, 1, 1023), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_selects_fastest_measured_tile_per_shape() -> Result<()> {
+        let samples = [(32, 1.2), (64, 1.5), (128, 1.3)].map(|(minimum, speedup)| {
+            let mut measurement = sample(4096, 256, speedup);
+            measurement.selection.minimum = minimum;
+            measurement
+        });
+        let plan = Plan::candidates(&samples)?;
+        assert_eq!(plan.kernel(4096, 1280, 1, 256), (64, 0));
+        assert_eq!(plan.kernel(4096, 1280, 1, 128), (0, 0));
+        assert_eq!(
+            TILES.map(|tile| plan.selected[0].uses_tile(tile.into())),
+            [false, false, false, true, false]
+        );
         Ok(())
     }
 

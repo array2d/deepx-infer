@@ -10,6 +10,7 @@ import sys
 threshold = "/inference/device/projections/float8/e4m3/tensor_core/minimum_batch"
 batches = (1, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32)
 prefill_rows = (64, 100, 128, 256, 512, 1000, 1024)
+prefill_tiles = (32, 64, 128)
 binary = Path("target/release/deepx-infer")
 
 
@@ -71,7 +72,7 @@ def measurements(path, devices):
     assert measured == devices
     choices = {(batch, minimum) for batch in batches if batch >= 8
                for minimum in ((8, 16) if batch in (24, 31) else (8,))}
-    choices.update((rows, 32) for rows in prefill_rows)
+    choices.update((rows, tile) for rows in prefill_rows for tile in prefill_tiles if tile <= rows)
     shapes = {key[:3] for key in samples}
     assert len(shapes) == 8 and set(samples) == {(*shape, *choice, 0) for shape in shapes for choice in choices}
     results = []
@@ -165,7 +166,7 @@ def run(store, directory, calibrate, trial):
         for identity in devices:
             root = f"/device/cuda/{identity}"
             assert plan[f"{root}/compute/capability"] == 80
-            assert plan[f"{root}/kernels/projections/float8/e4m3/float16/e8m7"] == [8, 16, 32]
+            assert plan[f"{root}/kernels/projections/float8/e4m3/float16/e8m7"] == [8, 16, *prefill_tiles]
             assert plan[f"{root}/kernels/plan/family"] == "deepseek_v41"
             assert plan[f"{root}/kernels/plan/image"] == "sm80"
             assert plan[f"{root}/kernels/plan/execution"] == "native"

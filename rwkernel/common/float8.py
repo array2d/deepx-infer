@@ -135,9 +135,11 @@ extern "C" int append_grouped(KernelChain* chain, const unsigned char* weight, c
         }
 #if RWKERNEL_BFLOAT16
         else if (minimum && remaining >= minimum) {
-            tile = remaining >= 32 ? 32 : remaining >= 16 ? 16 : 8;
+            tile = minimum >= 32 ? minimum : remaining >= 32 ? 32 : remaining >= 16 ? 16 : 8;
             blocks = remaining / tile;
-            kernel = tile == 32 ? reinterpret_cast<const void*>(project_float8_tensor_core_32_kernel)
+            kernel = tile == 128 ? reinterpret_cast<const void*>(project_float8_tensor_core_128_kernel)
+                   : tile == 64 ? reinterpret_cast<const void*>(project_float8_tensor_core_64_kernel)
+                   : tile == 32 ? reinterpret_cast<const void*>(project_float8_tensor_core_32_kernel)
                    : tile == 16 ? reinterpret_cast<const void*>(project_float8_tensor_core_16_kernel)
                                 : reinterpret_cast<const void*>(project_float8_tensor_core_8_kernel);
             shared = (32 + tile) * 32 * sizeof(bfloat16_t);

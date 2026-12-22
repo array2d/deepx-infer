@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import median
 
 import torch
-from deepseek_batch_throughput import batches as decode_batches, prefill_rows
+from deepseek_batch_throughput import batches as decode_batches, prefill_rows, prefill_tiles
 from deepseek_float8 import dimensions, measure
 
 
@@ -25,8 +25,9 @@ def compare(name, rows, columns, groups, calls, library, batches, calibrate, pre
         vector = torch.randn(batch, groups, columns, device="cuda").bfloat16().float()
         reference = torch.bmm(vector.transpose(0, 1), matrix.transpose(1, 2))
         reference = reference.transpose(0, 1).reshape(batch, rows).bfloat16().float()
-        minimum = 32 if batch in prefill_rows else 8
-        minima = [0, 32, 64] if prefill else [0, minimum]
+        minima = [0, 8]
+        if prefill or batch in prefill_rows:
+            minima = [0, *(tile for tile in prefill_tiles if tile <= batch)]
         if calibrate and batch in (24, 31):
             minima.append(16)
         if not (calibrate or prefill) and name == "wo_b_rank":
@@ -52,8 +53,7 @@ def compare(name, rows, columns, groups, calls, library, batches, calibrate, pre
                                differences=int(difference.count_nonzero())))
             assert relative <= 0.006 and ratio <= 0.01, (name, batch, errors)
             if minimum:
-                tile = min(32, minimum)
-                split = batch // tile * tile if batch >= minimum else 0
+                split = batch // minimum * minimum
                 torch.testing.assert_close(outputs[index][:split], outputs[1][:split], rtol=0, atol=0)
                 torch.testing.assert_close(outputs[index][split:], outputs[0][split:], rtol=0, atol=0)
         count = len(minima) if calibrate or prefill else 2
@@ -128,7 +128,7 @@ if __name__ == "__main__":
     batches = decode_batches
     primary = dimensions
     if options.prefill:
-        batches = (32, 63, 64, 95, 100, 128, 256, 512, 1024)
+        batches = (32, 63, 64, 95, 100, 127, 128, 129, 256, 512, 1000, 1024)
     if options.calibrate:
         batches += prefill_rows
         assert len(set(targets)) == len(targets) == 8
