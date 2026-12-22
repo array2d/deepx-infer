@@ -3,7 +3,7 @@ use crate::inference::{
     chat::Message,
     configuration::{CacheBudget, CacheReservation, Configuration, InferenceStore},
 };
-use crate::storage::Store;
+use crate::storage::{Store, session::Layout};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -357,6 +357,7 @@ fn stream_reply(
 
 struct Pending {
     slot: usize,
+    layout: Layout,
     submission: Submission,
     reservation: CacheReservation,
     bypasses: usize,
@@ -465,7 +466,7 @@ fn admit(
         return;
     }
     let streaming = configuration.stream;
-    match engine.prepare_batch_tokens(&name, &input, configuration, started, pending.slot) {
+    match engine.prepare_batch_tokens(&name, &input, configuration, started, pending.layout) {
         Ok(mut prompt) => {
             prompt.temporary = temporary;
             let progress = streaming.then(|| Progress::open(&reply));
@@ -518,11 +519,15 @@ fn enqueue(
     match engine
         .request_capacity(&submission.input, &submission.configuration)
         .and_then(|capacity| {
-            budget
-                .with_prefill(submission.configuration.prefill_chunk)?
-                .reservation(capacity, occupied)
+            budget.for_submission(
+                submission.configuration.prefill_chunk,
+                capacity,
+                submission.session.is_none() && !submission.configuration.reuse_prompt,
+                occupied,
+            )
         }) {
-        Ok((slot, reservation)) => waiting.push_back(Pending {
+        Ok((slot, reservation, layout)) => waiting.push_back(Pending {
+            layout,
             slot,
             submission,
             reservation,
@@ -702,6 +707,7 @@ mod tests {
         (
             Pending {
                 slot: 0,
+                layout: Layout::DEEPSEEK_INDEXED,
                 submission: Submission {
                     session: None,
                     input: vec![1],

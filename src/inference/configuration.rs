@@ -249,18 +249,25 @@ pub(crate) struct CacheBudget {
 }
 
 impl CacheBudget {
-    pub(crate) fn with_prefill(&self, rows: usize) -> Result<Self> {
-        Ok(Self {
-            layout: self.layout.with_prefill(rows)?,
-            ..*self
-        })
+    pub(crate) fn for_submission(
+        &self,
+        rows: usize,
+        capacity: usize,
+        temporary: bool,
+        occupied: impl IntoIterator<Item = usize>,
+    ) -> Result<(usize, CacheReservation, Layout)> {
+        let mut layout = self.layout.with_prefill(rows)?;
+        if temporary {
+            layout = layout.for_temporary_request(capacity);
+        }
+        Self { layout, ..*self }.reservation(capacity, occupied)
     }
 
-    pub(crate) fn reservation(
+    fn reservation(
         &self,
         capacity: usize,
         occupied: impl IntoIterator<Item = usize>,
-    ) -> Result<(usize, CacheReservation)> {
+    ) -> Result<(usize, CacheReservation, Layout)> {
         let mut counts = [0; 8];
         for rank in occupied {
             counts[rank] += 1;
@@ -268,15 +275,11 @@ impl CacheBudget {
         (0..self.bytes.len())
             .filter(|&rank| self.bytes[rank] > 0)
             .map(|rank| {
-                (
-                    rank,
-                    self.layout
-                        .for_request(rank)
-                        .cache_bytes(capacity, self.granularity),
-                )
+                let layout = self.layout.for_request(rank);
+                (rank, layout.cache_bytes(capacity, self.granularity), layout)
             })
-            .filter(|(_, bytes)| self.fits(*bytes))
-            .min_by_key(|&(rank, _)| counts[rank])
+            .filter(|(_, bytes, _)| self.fits(*bytes))
+            .min_by_key(|&(rank, ..)| counts[rank])
             .context("request exceeds device page budget")
     }
 
@@ -791,10 +794,9 @@ mod tests {
         let larger = CacheBudget {
             bytes: [usize::MAX; 8],
             ..budget
-        }
-        .with_prefill(512)?;
+        };
         assert_eq!(
-            larger.reservation(CONTEXT_TOKENS, [])?.1[0] - limit,
+            larger.for_submission(512, CONTEXT_TOKENS, false, [])?.1[0] - limit,
             6 * 3 * granularity + 384 * 3072 * size_of::<f32>()
         );
         let tighter = CacheBudget {
@@ -802,6 +804,33 @@ mod tests {
             ..budget
         };
         assert!(tighter.reservation(CONTEXT_TOKENS, []).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_history_reserves_the_same_layout_it_executes() -> Result<()> {
+        let mut devices = crate::storage::session::CacheDevices::new(&[7, 1, 3, 4, 0, 5, 6, 2]);
+        devices.history_owner_minimum = 128;
+        devices.request_history_minimum = 32768;
+        let granularity = 2 << 20;
+        let mut budget = CacheBudget {
+            layout: Layout::indexed_on(devices),
+            granularity,
+            bytes: [usize::MAX; 8],
+        };
+        for capacity in [32767, 32768, 65537, 131172, 1048576] {
+            let (rank, shared, _) = budget.for_submission(1024, capacity, false, 0..3)?;
+            let (local, bytes, layout) = budget.for_submission(1024, capacity, true, 0..3)?;
+            assert_eq!((rank, local), (3, 3));
+            assert_eq!(layout.cache_bytes(capacity, granularity), bytes);
+            assert_eq!(bytes.iter().sum::<usize>(), shared.iter().sum::<usize>());
+            assert_eq!(bytes == shared, capacity < 32768);
+            if capacity >= 32768 {
+                budget.bytes[3] = bytes[3] - 1;
+                assert_eq!(budget.for_submission(1024, capacity, true, 0..3)?.0, 4);
+                budget.bytes[3] = usize::MAX;
+            }
+        }
         Ok(())
     }
 
@@ -834,7 +863,7 @@ mod tests {
         assert!(!remaining.fits(request));
         let mut occupied = Vec::new();
         for slot in 0..32 {
-            let (rank, bytes) = budget.reservation(1016, occupied.iter().copied())?;
+            let (rank, bytes, _) = budget.reservation(1016, occupied.iter().copied())?;
             assert_eq!(rank, slot % 8);
             occupied.push(rank);
             let mut expected = layout.cache_bytes(1016, granularity);

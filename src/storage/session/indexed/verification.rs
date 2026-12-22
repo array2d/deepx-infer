@@ -78,17 +78,16 @@ fn fill(session: &mut Session, start: usize, end: usize) -> Result<()> {
             let keys: Vec<_> = (first..stop)
                 .map(|row| encode_key(&expand(features(layer, row))))
                 .collect();
-            indexed
-                .devices
-                .segment(indexed.capacity, source, first / SEGMENT_ROWS, || {
-                    segment.compressed.upload_bytes(
-                        offset * COMPRESSED_ROW_BYTES,
-                        bytemuck::cast_slice(&values),
-                    )?;
-                    segment
-                        .index
-                        .upload_bytes(offset * KEY_BYTES, keys.as_flattened())
-                })?;
+            cuda_memory::on_device(segment.compressed.device(), || {
+                segment
+                    .compressed
+                    .upload_bytes(offset * COMPRESSED_ROW_BYTES, bytemuck::cast_slice(&values))
+            })?;
+            cuda_memory::on_device(segment.index.device(), || {
+                segment
+                    .index
+                    .upload_bytes(offset * KEY_BYTES, keys.as_flattened())
+            })?;
             first = stop;
         }
     }
@@ -467,6 +466,9 @@ fn verify_segment_writes(session: &Session, table: u64, tested: &mut [bool]) -> 
                 let mut key = [0; KEY_BYTES];
                 download_bytes(&segment.index, &mut key)?;
                 assert_eq!(key, encode_key(&[1.; 128]));
+                Ok(())
+            })?;
+            cuda_memory::on_device(segment.compressed.device(), || {
                 let mut row = [0u16; WIDTH];
                 download_bytes(&segment.compressed, bytemuck::cast_slice_mut(&mut row))?;
                 assert_eq!(row, [Float16E8M7::from_f32(6.).to_bits(); WIDTH]);
@@ -498,6 +500,59 @@ fn verify_segment_writes(session: &Session, table: u64, tested: &mut [bool]) -> 
                 })?;
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires eight CUDA devices with peer access and isolated storage"]
+fn eight_devices_match_request_local_history() -> Result<()> {
+    let devices = cuda_memory::eight_peer_devices()?;
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let tokens = vec![3; 4 * SEGMENT_ROWS];
+    let capacity = tokens.len() + 100;
+    let mut expected = None;
+    for minimum in [0, SEGMENT_ROWS] {
+        let mut placement = CacheDevices::new(&devices);
+        placement.history_owner_minimum = 128;
+        placement.request_history_minimum = minimum;
+        let layout = Layout::indexed_on(placement)
+            .for_temporary_request(capacity)
+            .for_request(1);
+        let name = format!("history-{minimum}");
+        let mut session = Session::start(&mut store, &name, &tokens, capacity, layout, false)?;
+        for chunk in tokens.chunks(PAGE_ROWS) {
+            session.attention_table(session.position() + chunk.len(), &devices[1..])?;
+            session.advance_device(chunk);
+        }
+        let table = session.attention_table(capacity - 1, &devices[1..])?;
+        let indexed = session.indexed.as_ref().unwrap();
+        for (source, segments) in indexed.sources.iter().enumerate() {
+            assert_eq!(
+                session.history_owner(source, tokens.len()),
+                (minimum > 0).then_some(1)
+            );
+            for (number, segment) in segments.iter().enumerate() {
+                let rank = indexed.devices.owner(capacity, source, number);
+                assert_eq!(segment.index.device(), devices[rank]);
+                assert_eq!(
+                    segment.compressed.device(),
+                    devices[if minimum > 0 { 1 } else { rank }]
+                );
+            }
+        }
+        let window = vec![0; layout.page_bytes(1)];
+        for page in &mut session.history.pages {
+            assert_eq!(page.device(), devices[usize::from(minimum > 0)]);
+            cuda_memory::on_device(page.device(), || page.upload_bytes(0, &window))?;
+        }
+        fill(&mut session, 0, capacity - 1)?;
+        let (digest, _) = measure_boundary(std::slice::from_ref(&session), &devices)?;
+        assert_eq!(*expected.get_or_insert(digest), digest);
+        verify_segment_writes(&session, table, &mut [false; 8])?;
+        session.discard();
+        release(&mut store, &name)?;
     }
     Ok(())
 }

@@ -22,7 +22,7 @@ use crate::{
     },
     storage::{
         Store,
-        session::{CacheActivity, Session},
+        session::{CacheActivity, Layout, Session},
     },
     weight::Weights,
 };
@@ -316,7 +316,8 @@ impl Engine {
         configuration: Configuration,
         started: Instant,
     ) -> Result<Prompt> {
-        self.prepare_batch_tokens(name, input, configuration, started, 0)
+        let layout = self.plan.layout.with_prefill(configuration.prefill_chunk)?;
+        self.prepare_batch_tokens(name, input, configuration, started, layout)
     }
 
     pub(crate) fn prepare_batch_tokens(
@@ -325,7 +326,7 @@ impl Engine {
         input: &[u32],
         configuration: Configuration,
         started: Instant,
-        slot: usize,
+        layout: Layout,
     ) -> Result<Prompt> {
         configuration.validate()?;
         ensure!(
@@ -348,10 +349,7 @@ impl Engine {
             name,
             input,
             capacity,
-            self.plan
-                .layout
-                .with_prefill(configuration.prefill_chunk)?
-                .for_request(slot),
+            layout,
             configuration.reuse_prompt,
         )?;
         Ok(Prompt {

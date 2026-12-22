@@ -21,6 +21,8 @@ pub struct CacheDevices {
     private_rank: usize,
     pub(crate) index_parallel_minimum: usize,
     pub(crate) history_owner_minimum: usize,
+    pub(crate) request_history_minimum: usize,
+    request_local: bool,
 }
 
 impl CacheDevices {
@@ -32,6 +34,8 @@ impl CacheDevices {
             private_rank: 0,
             index_parallel_minimum: 0,
             history_owner_minimum: 0,
+            request_history_minimum: 0,
+            request_local: false,
         };
         placement.devices[..devices.len()].copy_from_slice(devices);
         placement

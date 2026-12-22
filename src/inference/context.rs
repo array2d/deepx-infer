@@ -287,6 +287,7 @@ fn stage(
             configuration.prefill_rows = rows;
             configuration.prefill_chunk = chunk;
             configuration.speculative_tokens = width;
+            let layout = engine.plan.layout.with_prefill(chunk)?;
             for trial in 0..4 {
                 let result = (|| {
                     let mut prompts = Vec::with_capacity(batch);
@@ -299,7 +300,7 @@ fn stage(
                             input,
                             configuration.clone(),
                             Instant::now(),
-                            slot,
+                            layout.for_request(slot),
                         )?);
                     }
                     if mode == "schedule" {

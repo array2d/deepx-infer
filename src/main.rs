@@ -60,6 +60,7 @@ fn main() -> Result<()> {
                 deepseek::INDEX_PARALLEL_PLAN,
                 deepseek::INDEX_MATRIX_PLAN,
                 deepseek::OWNER_HISTORY_PLAN,
+                deepseek::REQUEST_HISTORY_PLAN,
                 deepseek::PRIMARY_HISTORY_PLAN,
                 deepseek::HISTORY_MATRIX_PLAN,
             ] {
@@ -127,6 +128,7 @@ fn main() -> Result<()> {
                     | deepseek::INDEX_PARALLEL_MINIMUM
                     | deepseek::INDEX_MATRIX_MINIMUM
                     | deepseek::OWNER_HISTORY_MINIMUM
+                    | deepseek::REQUEST_HISTORY_MINIMUM
                     | deepseek::PRIMARY_HISTORY_MINIMUM
                     | deepseek::HISTORY_MATRIX_MINIMUM
                     | deepseek::HISTORY_HEADS

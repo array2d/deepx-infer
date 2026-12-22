@@ -115,6 +115,7 @@ impl Strategy {
                 deepseek::HISTORY_MATRIX_PLAN,
                 deepseek::PRIMARY_HISTORY_PLAN,
                 deepseek::OWNER_HISTORY_PLAN,
+                deepseek::REQUEST_HISTORY_PLAN,
                 deepseek::INDEX_PARALLEL_PLAN,
                 deepseek::REPLAY_ROWS,
             ] {

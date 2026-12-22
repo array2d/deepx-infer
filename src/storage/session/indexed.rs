@@ -43,6 +43,8 @@ impl Layout {
                 private_rank: 0,
                 index_parallel_minimum: 0,
                 history_owner_minimum: 0,
+                request_history_minimum: 0,
+                request_local: false,
             },
         },
     };
@@ -50,7 +52,8 @@ impl Layout {
     pub(super) fn window_rank(self, capacity: usize) -> usize {
         match self.restoration {
             Restoration::Indexed { devices, .. }
-                if capacity < SEGMENT_ROWS && devices.owner_routing(capacity) =>
+                if devices.request_local
+                    || (capacity < SEGMENT_ROWS && devices.owner_routing(capacity)) =>
             {
                 devices.private_rank
             }
@@ -86,6 +89,14 @@ impl Layout {
             ensure!(rows <= PAGE_ROWS, "prefill exceeds page");
         }
         Ok(self)
+    }
+
+    pub(crate) fn for_temporary_request(mut self, capacity: usize) -> Self {
+        if let Restoration::Indexed { devices, .. } = &mut self.restoration {
+            devices.request_local =
+                devices.request_history_minimum > 0 && capacity >= devices.request_history_minimum;
+        }
+        self
     }
 
     pub(crate) fn for_request(mut self, slot: usize) -> Self {
@@ -131,7 +142,18 @@ impl CacheDevices {
         }
     }
 
+    fn compressed_rank(self, index_rank: usize) -> usize {
+        if self.request_local {
+            self.private_rank
+        } else {
+            index_rank
+        }
+    }
+
     fn history_owner(self, capacity: usize, source: usize, end: usize) -> Option<usize> {
+        if self.request_local {
+            return Some(self.private_rank);
+        }
         let count = (end / ratio(source)).div_ceil(SEGMENT_ROWS);
         let first = self.owner(capacity, source, 0);
         (1..count)
@@ -150,9 +172,10 @@ impl CacheDevices {
             let length = capacity / ratio(source);
             for number in allocated..length.div_ceil(SEGMENT_ROWS) {
                 let rows = (length - number * SEGMENT_ROWS).min(SEGMENT_ROWS);
-                bytes[self.owner(capacity, source, number)] += (rows * COMPRESSED_ROW_BYTES)
-                    .next_multiple_of(granularity)
-                    + (rows * KEY_BYTES).next_multiple_of(granularity);
+                let rank = self.owner(capacity, source, number);
+                bytes[self.compressed_rank(rank)] +=
+                    (rows * COMPRESSED_ROW_BYTES).next_multiple_of(granularity);
+                bytes[rank] += (rows * KEY_BYTES).next_multiple_of(granularity);
             }
         }
         bytes
@@ -195,13 +218,6 @@ struct Segment {
 }
 
 impl Segment {
-    fn allocate(rows: usize) -> Result<Self> {
-        Ok(Self {
-            compressed: DeviceMapping::allocate_bytes(rows * COMPRESSED_ROW_BYTES)?,
-            index: DeviceMapping::allocate_bytes(rows * KEY_BYTES)?,
-        })
-    }
-
     fn checkpoint(
         &self,
         store: &mut Store,
@@ -404,31 +420,45 @@ impl IndexedHistory {
             let count = (end / ratio).div_ceil(SEGMENT_ROWS);
             covered = covered.min((count * SEGMENT_ROWS + 1) * ratio - 1);
             for number in previous..count {
-                self.devices.segment(self.capacity, source, number, || {
-                    if number == self.sources[source].len() {
-                        let segment = Segment::allocate(self.segment_rows(source, number))?;
-                        self.sources[source].push(segment);
-                    }
-                    let segment = &self.sources[source][number];
-                    let rank = self.devices.owner(self.capacity, source, number);
-                    let mut readers = self.devices;
-                    readers.devices.swap(0, rank);
-                    let primary = self.devices.devices[0];
-                    let writer = if number < self.shared.len() / ratio {
-                        -1
-                    } else {
-                        primary
+                let devices = self.devices;
+                let index_rank = devices.owner(self.capacity, source, number);
+                let compressed_rank = devices.compressed_rank(index_rank);
+                if number == self.sources[source].len() {
+                    let rows = self.segment_rows(source, number);
+                    let allocate = |rank: usize, stride| {
+                        cuda_memory::on_device(devices.devices[rank], || {
+                            DeviceMapping::allocate_bytes(rows * stride)
+                        })
                     };
-                    let scorer = self.devices.shared_rank(source, number);
-                    let peers = [primary, self.devices.devices[scorer]];
-                    let start = usize::from(rank == 0);
-                    let end = 1 + usize::from(scorer != 0 && scorer != rank);
-                    let index_readers = if readers.index_parallel_minimum > 0 {
-                        &readers.ranks()[1..]
-                    } else {
-                        &peers[start..end]
-                    };
-                    segment.index.grant_access(index_readers, writer)?;
+                    self.sources[source].push(Segment {
+                        compressed: allocate(compressed_rank, COMPRESSED_ROW_BYTES)?,
+                        index: allocate(index_rank, KEY_BYTES)?,
+                    });
+                }
+                let segment = &self.sources[source][number];
+                let primary = devices.devices[0];
+                let writer = if number < self.shared.len() / ratio {
+                    -1
+                } else {
+                    primary
+                };
+                let scorer = devices.shared_rank(source, number);
+                let peers = [primary, devices.devices[scorer]];
+                let start = usize::from(index_rank == 0);
+                let end = 1 + usize::from(scorer != 0 && scorer != index_rank);
+                let mut readers = devices;
+                readers.devices.swap(0, index_rank);
+                let index_readers = if devices.index_parallel_minimum > 0 {
+                    &readers.ranks()[1..]
+                } else {
+                    &peers[start..end]
+                };
+                cuda_memory::on_device(segment.index.device(), || {
+                    segment.index.grant_access(index_readers, writer)
+                })?;
+                let mut readers = devices;
+                readers.devices.swap(0, compressed_rank);
+                cuda_memory::on_device(segment.compressed.device(), || {
                     segment
                         .compressed
                         .grant_access(&readers.ranks()[1..], writer)
