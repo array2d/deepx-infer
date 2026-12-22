@@ -30,7 +30,7 @@ def stage_times(step):
 def graphics_intervals(step):
     stages = step["inclusive"]
     layers = stages["gpu_attention_block"]["calls"]
-    assert layers in (21, 40) and stages["gpu_feed_forward_block"]["calls"] == layers
+    assert layers in (20, 40) and stages["gpu_feed_forward_block"]["calls"] == layers
     assert stages.get("gpu_attention_owned_history", {}).get("calls", 0) in (0, layers - 2)
     intervals = {}
     for block, prefix, required, optional, remainder in (
@@ -49,7 +49,7 @@ def graphics_intervals(step):
             residual -= record["nanoseconds"]
         assert residual >= 0
         intervals[prefix + remainder] = residual
-    for name, count in (("gpu_engram", 2), ("gpu_output_head", int(step["scores"] > 0))):
+    for name, count in (("gpu_engram", 2), ("gpu_replay_source", int(layers == 20)), ("gpu_output_head", int(step["scores"] > 0))):
         assert stages.get(name, {}).get("calls", 0) == count
         if count:
             intervals[name] = stages[name]["nanoseconds"]

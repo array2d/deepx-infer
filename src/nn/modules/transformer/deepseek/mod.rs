@@ -36,8 +36,8 @@ pub const READY: &str = "/model/deepseek/ready";
 pub const PLACEMENT: &str = "/inference/device/expert_placement";
 pub const BOUNDED_REPLAY: &str = "/inference/device/attention/history/bounded_replay";
 pub const REPLAY_ROWS: &str = "/execution/graphs/attention/history/replay_rows";
-const SOURCE_LAYERS: usize = SOURCES[SOURCES.len() - 1] + 1;
-const DECODER_LAYERS: usize = experts::LAYERS - SOURCE_LAYERS;
+const LAST_SOURCE: usize = SOURCES[SOURCES.len() - 1];
+const DECODER_LAYERS: usize = experts::LAYERS - LAST_SOURCE - 1;
 const REPLAY_TAIL: usize = DECODER_LAYERS * (index::PAGE_ROWS - 1) + index::PAGE_ROWS + 1;
 pub const INDEX_PARALLEL_MINIMUM: &str =
     "/inference/device/attention/indexer/parallel/minimum_batch";
@@ -141,7 +141,7 @@ impl HistoryPlan {
 
     fn layers(&self, mut requests: impl Iterator<Item = (Option<usize>, usize)>) -> usize {
         if requests.all(|(prompt, end)| end <= self.replay_start(prompt)) {
-            SOURCE_LAYERS
+            LAST_SOURCE
         } else {
             experts::LAYERS
         }
@@ -409,7 +409,7 @@ fn replay_covers_every_decoder_dependency() {
     ] {
         let start = plan.replay_start(Some(prompt));
         let mut earliest = prompt - index::PAGE_ROWS - 1;
-        for _ in SOURCE_LAYERS..experts::LAYERS {
+        for _ in LAST_SOURCE + 1..experts::LAYERS {
             earliest = earliest.saturating_sub(index::PAGE_ROWS - 1);
         }
         assert_eq!(earliest, start);
@@ -417,7 +417,7 @@ fn replay_covers_every_decoder_dependency() {
             let skipped = start / chunk * chunk;
             let request = |end| (Some(prompt), end);
             if skipped > 0 {
-                assert_eq!(plan.layers([request(skipped)].into_iter()), SOURCE_LAYERS);
+                assert_eq!(plan.layers([request(skipped)].into_iter()), LAST_SOURCE);
                 assert_eq!(
                     plan.layers([request(skipped), (None, 1)].into_iter()),
                     experts::LAYERS

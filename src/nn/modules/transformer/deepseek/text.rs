@@ -308,6 +308,14 @@ impl Decoder {
                 })?;
             }
         }
+        if layers == super::LAST_SOURCE {
+            self.streams
+                .prepare_input(recording, &mut work.input, 2 * layers)?;
+            self.attention
+                .store_replay_source(work, &self.projections, batch)?;
+            #[cfg(feature = "inference-profile")]
+            recording.mark("gpu_replay_source")?;
+        }
         Ok(())
     }
 
@@ -571,7 +579,7 @@ mod tests {
         assert_eq!(graph_count(stages(256, false).next().unwrap()), 3);
         assert_eq!(graph_count(stages(2, false).nth(1).unwrap()), 1);
         assert_eq!(stages(0, false).count(), 1);
-        let prefix = ForwardStage::sequence(256, 0, 512, false, false, super::super::SOURCE_LAYERS);
+        let prefix = ForwardStage::sequence(256, 0, 512, false, false, super::super::LAST_SOURCE);
         assert!(prefix.clone().next() != Some(layers));
         assert_eq!(prefix.count(), 1);
         for greedy in [false, true] {

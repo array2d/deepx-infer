@@ -109,13 +109,15 @@ def prefill_windows(library):
 
 def decoder_replay(library):
     cache = kernel(library, "cache_attention_input", 7, 5)
+    store = kernel(library, "store_replay_source", 5, 3)
     attend = library.append_history_attention
     attend.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4
     chain = (ctypes.c_void_p * 2)()
     length, batch = 4096, 1024
     floor = length - 19 * 127 - 129
     pages = torch.empty(layout.window_pages, 40, 128, 512, dtype=torch.bfloat16, device="cuda")
-    compressed = torch.randn(512, 512, dtype=torch.bfloat16, device="cuda")
+    compressed = torch.empty(length, 512, dtype=torch.bfloat16, device="cuda")
+    projected = torch.randn(length, 512, device="cuda")
     table = torch.zeros(layout.table_size, dtype=torch.int64, device="cuda")
     table[:layout.window_pages] = torch.tensor([page.data_ptr() for page in pages])
     table[layout.window_pages + 3 * layout.segments] = compressed.data_ptr()
@@ -128,24 +130,34 @@ def decoder_replay(library):
     positions = torch.arange(length, device="cuda")
     records = torch.stack((torch.full_like(positions, table.data_ptr()), positions), 1)
     hidden = torch.randn(length, 8, 512, device="cuda").repeat(2, 1, 1, 1)
-    for layer in range(21, 40):
+    for layer in range(20, 40):
         update = torch.full_like(hidden, torch.nan)
         for index, first in enumerate((0, floor // batch * batch)):
             pages.fill_(torch.nan)
-            for start in range(first, length, batch):
+            if layer == 20:
+                compressed.fill_(torch.nan)
+            for start in range(0 if layer == 20 else first, length, batch):
                 rows = slice(start, start + batch)
                 boundary = min(start, floor) if index else 0
                 records[rows, 1] = positions[rows] | (boundary << 32)
                 query = hidden[index, rows]
                 keys = query[:, 0].contiguous()
-                cache(records[rows], keys, gain, rotations, keys, history, selected, batch, layer, 1, 43, 0)
+                if start < first:
+                    store(records[rows], keys, gain, rotations, projected[rows], batch, layer, 43)
+                    assert torch.equal(compressed[rows].view(torch.int16), prefix_compressed)
+                    assert torch.equal(pages[:batch // 128, layer].view(torch.int16), prefix_window)
+                    continue
+                cache(records[rows], keys, gain, rotations, projected[rows], history, selected, batch, layer, 1, 43, int(layer == 20))
+                if layer == 20 and start == 0:
+                    prefix_compressed = compressed[rows].view(torch.int16).clone()
+                    prefix_window = pages[:batch // 128, layer].view(torch.int16).clone()
                 assert attend(chain, query.data_ptr(), history.data_ptr(), sink.data_ptr(), rotations.data_ptr(),
                               records[rows].data_ptr(), update[index, rows].data_ptr(), batch, 8, batch, 8) == 0
             assert update[index, first:].isfinite().all()
         valid = floor + (layer - 20) * 127
         assert torch.equal(*update[:, valid:].view(torch.int32)), layer
         hidden.add_(update)
-    print("decoder replay matched all 19 layers and final 129 rows")
+    print("decoder replay matched source cache, all 20 layers and final 129 rows")
 
 
 def selection(library):

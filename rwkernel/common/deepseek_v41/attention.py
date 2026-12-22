@@ -541,7 +541,7 @@ def store_key_row(keys, gain, rotations, page, sample, position, layer, row, ord
         page[layer, row, channel] = language.Cast("bfloat16", quantized_lane(value[0]))
 
 
-def history_cache(indexed):
+def history_cache(indexed, *, store_only=False):
     @language.prim_func
     def cache_shared(
         records: language.Tensor((batch, 2), "uint64"),
@@ -557,7 +557,7 @@ def history_cache(indexed):
         source: language.int32,
         write_compressed: language.int32,
     ):
-        with language.Kernel(6, batch, threads=128) as (section, sample):
+        with language.Kernel(5 if store_only else 6, batch, threads=128) as (section, sample):
             lane = language.get_thread_binding()
             position = language.Cast("int32", records[sample, 1])
             length = position + 1
@@ -580,28 +580,31 @@ def history_cache(indexed):
                             segment[row % segment_rows, index] = compressed_lane(compressed, sample, index, rotations, position, ratio)
                     else:
                         page[source, position % page_rows, index] = compressed_lane(compressed, sample, index, rotations, position, ratio)
-                floor = language.if_then_else(layer > 20, language.Cast("int32", records[sample, 1] >> 32), 0)
-                window = language.min(length - floor, page_rows)
-                visible = language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
-                count = window + language.min(visible, 512)
-                if index == 0:
-                    history[sample, 0] = language.Cast("uint64", count)
-                if index < count:
-                    if indexed:
-                        if index < window:
-                            row = length - window + index
-                            offset = (layer * page_rows + row % page_rows) * cache_row_bytes
-                            history[sample, index + 1] = table[row // page_rows % window_pages] + language.Cast("uint64", offset)
+                if not store_only:
+                    floor = language.if_then_else(layer > 20, language.Cast("int32", records[sample, 1] >> 32), 0)
+                    window = language.min(length - floor, page_rows)
+                    visible = language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
+                    count = window + language.min(visible, 512)
+                    if index == 0:
+                        history[sample, 0] = language.Cast("uint64", count)
+                    if index < count:
+                        if indexed:
+                            if index < window:
+                                row = length - window + index
+                                offset = (layer * page_rows + row % page_rows) * cache_row_bytes
+                                history[sample, index + 1] = table[row // page_rows % window_pages] + language.Cast("uint64", offset)
+                            else:
+                                slot = index - window
+                                row = language.if_then_else(visible > 512, selected[sample, slot], slot)
+                                base = segment_address(records, sample, window_pages, source - 40, row)
+                                history[sample, index + 1] = base + language.Cast("uint64", (row % segment_rows) * cache_row_bytes)
                         else:
-                            slot = index - window
-                            row = language.if_then_else(visible > 512, selected[sample, slot], slot)
-                            base = segment_address(records, sample, window_pages, source - 40, row)
-                            history[sample, index + 1] = base + language.Cast("uint64", (row % segment_rows) * cache_row_bytes)
-                    else:
-                        row = language.if_then_else(index < window, length - window + index, (index - window + 1) * ratio - 1)
-                        level = language.if_then_else(index < window, layer, source)
-                        offset = (level * page_rows + row % page_rows) * cache_row_bytes
-                        history[sample, index + 1] = table[row // page_rows] + language.Cast("uint64", offset)
+                            row = language.if_then_else(index < window, length - window + index, (index - window + 1) * ratio - 1)
+                            level = language.if_then_else(index < window, layer, source)
+                            offset = (level * page_rows + row % page_rows) * cache_row_bytes
+                            history[sample, index + 1] = table[row // page_rows] + language.Cast("uint64", offset)
+    if store_only:
+        return cache_shared.with_attr("global_symbol", "store_replay_source")
     return cache_shared.with_attr("global_symbol", "cache_indexed" if indexed else "cache_shared")
 
 
@@ -940,6 +943,10 @@ extern "C" int distribute_attention_queries(float* values, const float* gain, co
     return submit(distribute_queries_kernel, batch, 128, reduction_storage(1280), gain, values,
                   destinations[1], destinations[2], destinations[3], destinations[4],
                   destinations[5], destinations[6], destinations[7], batch, ordered_reduction, partitions);
+}
+extern "C" int store_replay_source(const uint64_t* records, const float* keys, const float* gain, const float* rotations,
+                                    const float* compressed, int batch, int layer, int source) {
+    return submit(store_replay_source_kernel, dim3(5, batch), 128, reduction_storage(512), compressed, gain, keys, records, rotations, batch, layer, ordered_reduction, 1, source, 1);
 }
 extern "C" int cache_attention_input(const uint64_t* records, const float* keys, const float* gain, const float* rotations,
                                      const float* compressed, uint64_t* history, const int* selected,

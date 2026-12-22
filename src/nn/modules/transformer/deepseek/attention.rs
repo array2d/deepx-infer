@@ -237,16 +237,13 @@ impl Attention {
         })
     }
 
-    pub(super) fn forward(
+    fn prepare_history<'a>(
         &mut self,
-        recording: &crate::storage::cuda_graph::Recording,
-        work: &mut Workspace,
-        projections: &Projections,
+        work: &Workspace,
+        projections: &'a Projections,
         layer: usize,
         batch: usize,
-    ) -> Result<&DeviceBuffer> {
-        measure!("attention");
-        let root = format!("layers/{layer}/attn");
+    ) -> Result<indexer::Inputs<'a>> {
         let elements = batch * WIDTH;
         let count = batch.try_into()?;
         let rotations = self
@@ -254,13 +251,7 @@ impl Attention {
             .address
             .wrapping_add(usize::from(layer >= 2) * (self.rotations.size / 2));
         let sources = SOURCES.partition_point(|&first| first <= layer);
-        let source = if sources == 0 {
-            0
-        } else {
-            LAYERS + sources - 1
-        };
-        let write_compressed = SOURCES.contains(&layer);
-        let ratio = if layer < 20 { 2 } else { 1 };
+        let ratio = if layer < super::LAST_SOURCE { 2 } else { 1 };
         let inputs = indexer::Inputs {
             projections,
             layer,
@@ -271,8 +262,8 @@ impl Attention {
             ratio,
             source: sources as i32 - 1,
         };
-        if write_compressed {
-            let path = format!("{root}/compressor");
+        if SOURCES.contains(&layer) {
+            let path = format!("layers/{layer}/attn/compressor");
             let index = sources - 1;
             if ratio == 2 {
                 check(unsafe {
@@ -308,6 +299,54 @@ impl Attention {
                 indexer.key(&inputs, &self.compressed)?;
             }
         }
+        Ok(inputs)
+    }
+
+    pub(super) fn store_replay_source(
+        &mut self,
+        work: &mut Workspace,
+        projections: &Projections,
+        batch: usize,
+    ) -> Result<()> {
+        let layer = super::LAST_SOURCE;
+        let inputs = self.prepare_history(work, projections, layer, batch)?;
+        let (quantized_input, _) = quantize(work, batch * WIDTH)?;
+        projections.project(
+            &format!("layers/{layer}/attn/wkv"),
+            quantized_input,
+            &mut self.keys,
+            batch * WIDTH,
+        )?;
+        check(unsafe {
+            crate::rwkernel::store_replay_source(
+                inputs.records,
+                self.keys.address,
+                self.key_gain.address.add(layer * HEAD),
+                inputs.rotations,
+                self.compressed.address,
+                batch.try_into()?,
+                layer as i32,
+                LAYERS as i32 + inputs.source,
+            )
+        })
+    }
+
+    pub(super) fn forward(
+        &mut self,
+        recording: &crate::storage::cuda_graph::Recording,
+        work: &mut Workspace,
+        projections: &Projections,
+        layer: usize,
+        batch: usize,
+    ) -> Result<&DeviceBuffer> {
+        measure!("attention");
+        let root = format!("layers/{layer}/attn");
+        let elements = batch * WIDTH;
+        let count = batch.try_into()?;
+        let inputs = self.prepare_history(work, projections, layer, batch)?;
+        let rotations = inputs.rotations;
+        let ratio = inputs.ratio;
+        let source = usize::try_from(inputs.source).ok();
         let (quantized_input, hidden) = quantize(work, elements)?;
         #[cfg(feature = "inference-profile")]
         recording.section("gpu_attention_prepare")?;
@@ -362,8 +401,8 @@ impl Attention {
                     count,
                     layer as i32,
                     ratio,
-                    source as i32,
-                    write_compressed.into(),
+                    source.map_or(0, |index| (LAYERS + index) as i32),
+                    SOURCES.contains(&layer).into(),
                 )
             })?;
         }
@@ -380,7 +419,7 @@ impl Attention {
                 records: self.records.address,
                 history: self.addresses.address,
                 routing: self.requests.address.wrapping_add(1 + 6 * batch),
-                source: sources.checked_sub(1),
+                source,
                 sink: self.sink.address.wrapping_add(layer * 64),
             },
         )?;

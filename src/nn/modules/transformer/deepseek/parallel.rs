@@ -442,7 +442,7 @@ impl ParallelAttention {
                     .and_then(|index| block.session.history_owner(index, block.positions().end));
                 for (row, position) in (first..).zip(block.positions()) {
                     let length = position + 1;
-                    let floor = if layer < super::SOURCE_LAYERS {
+                    let floor = if layer <= super::LAST_SOURCE {
                         0
                     } else {
                         floor

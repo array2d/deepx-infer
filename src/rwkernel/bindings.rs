@@ -117,6 +117,16 @@ bindings! {
         pairs: *mut u64,
         batch: i32,
     ) -> i32;
+    fn store_replay_source(
+        records: *const u64,
+        keys: *const f32,
+        gain: *const f32,
+        rotations: *const f32,
+        compressed: *const f32,
+        batch: i32,
+        layer: i32,
+        source: i32,
+    ) -> i32;
     fn cache_attention_input(
         records: *const u64,
         keys: *const f32,
