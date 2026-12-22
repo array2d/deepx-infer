@@ -6,7 +6,7 @@ use super::super::{DraftRequest, TokenBlock, select_greedy_tokens};
 use super::{
     attention::{HEAD, LATENT, normalize_projection},
     computation::{ExpertWorkspace, quantize_vector},
-    experts::{INTERMEDIATE, WIDTH},
+    experts::{ExpertTile, INTERMEDIATE, WIDTH},
     mixing::Streams,
     projection::{Projections, VOCABULARY},
     vocabulary::{ParallelVocabulary, VocabularyOutput},
@@ -290,7 +290,7 @@ impl Batch {
             rows,
             &parameters.plan,
         )?;
-        experts.reduce(rows, true, false)?;
+        experts.reduce(rows, true, ExpertTile::Scalar)?;
         Ok(())
     }
 

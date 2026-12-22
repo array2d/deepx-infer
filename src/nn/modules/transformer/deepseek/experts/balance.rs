@@ -1,4 +1,4 @@
-use super::{COUNT, LAYERS, ROUTED_BYTES, SHARED_BYTES, Worker};
+use super::{COUNT, ExpertTile, LAYERS, ROUTED_BYTES, SHARED_BYTES, Worker};
 use crate::storage::{
     DeviceMapping, Store,
     cuda_memory::{self, DeviceBuffer},
@@ -14,6 +14,10 @@ pub const ROUTED_MINIMUM: &str =
     "/inference/device/experts/routed/float4/e2m1/tensor_core/minimum_batch";
 pub(crate) const ROUTED_PLAN: &str =
     "/execution/graphs/experts/routed/float4/e2m1/tensor_core/minimum_batch";
+pub const ROUTED_WIDE_MINIMUM: &str =
+    "/inference/device/experts/routed/float4/e2m1/tensor_core/rows_32/minimum_batch";
+pub(crate) const ROUTED_WIDE_PLAN: &str =
+    "/execution/graphs/experts/routed/float4/e2m1/tensor_core/rows_32/minimum_batch";
 const LOAD: &str = "/execution/experts/statistics/expert_tokens";
 const OWNERS: &str = "/execution/experts/placement/stripe_devices";
 const PLACEMENT: &str = "/execution/experts/placement/replica_experts";
@@ -31,7 +35,7 @@ pub fn configure(store: &mut Store, key: &str, text: &str) -> Result<()> {
         "invalid observation interval"
     );
     ensure!(
-        key != ROUTED_MINIMUM || value == 0 || value >= 64,
+        !matches!(key, ROUTED_MINIMUM | ROUTED_WIDE_MINIMUM) || value == 0 || value >= 64,
         "routed tensor cores require at least 64 rows"
     );
     store.put(key, value)
@@ -44,7 +48,23 @@ fn read(store: &mut Store, path: &str) -> Result<usize> {
     Ok(store.scalar::<u32>(path)? as usize)
 }
 
-fn routed_minimum(store: &mut Store, supports_bfloat16: bool) -> Result<usize> {
+#[derive(Default)]
+pub(super) struct RoutedPlan {
+    minimum: usize,
+    wide_minimum: usize,
+}
+
+impl RoutedPlan {
+    pub(super) fn tile(&self, batch: usize) -> ExpertTile {
+        match batch {
+            n if self.minimum == 0 || n < self.minimum => ExpertTile::Scalar,
+            n if self.wide_minimum != 0 && n >= self.wide_minimum => ExpertTile::Rows32,
+            _ => ExpertTile::Rows16,
+        }
+    }
+}
+
+fn routed_plan(store: &mut Store, supports_bfloat16: bool) -> Result<RoutedPlan> {
     let minimum = match store.contains(ROUTED_MINIMUM)? {
         true => store.scalar::<u32>(ROUTED_MINIMUM)?,
         false if supports_bfloat16 => 512,
@@ -54,8 +74,17 @@ fn routed_minimum(store: &mut Store, supports_bfloat16: bool) -> Result<usize> {
         minimum == 0 || supports_bfloat16,
         "routed tensor cores require float16/e8m7"
     );
+    let wide_minimum = read(store, ROUTED_WIDE_MINIMUM)?;
+    ensure!(
+        wide_minimum == 0 || (minimum > 0 && wide_minimum >= minimum as usize),
+        "32-row groups require an enabled routed plan and a matching or higher threshold"
+    );
     store.put(ROUTED_PLAN, minimum)?;
-    Ok(minimum as usize)
+    store.put(ROUTED_WIDE_PLAN, wide_minimum as u32)?;
+    Ok(RoutedPlan {
+        minimum: minimum as usize,
+        wide_minimum,
+    })
 }
 
 pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
@@ -65,6 +94,7 @@ pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
         INTERVAL,
         SHARED_MINIMUM,
         ROUTED_MINIMUM,
+        ROUTED_WIDE_MINIMUM,
         super::super::INDEX_PARALLEL_MINIMUM,
         super::super::INDEX_MATRIX_MINIMUM,
         super::super::OWNER_HISTORY_MINIMUM,
@@ -92,7 +122,7 @@ pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
 pub fn snapshot(store: &mut Store, plan: &mut Value) -> Result<()> {
     let _guard = store.lock("inference")?;
     plan.as_object_mut().unwrap().extend(settings(store)?);
-    for key in [STEPS, ROUTED_PLAN] {
+    for key in [STEPS, ROUTED_PLAN, ROUTED_WIDE_PLAN] {
         if store.contains(key)? {
             plan[key] = read(store, key)?.into();
         }
@@ -210,11 +240,11 @@ impl Balance {
         store: &mut Store,
         workers: &[Worker],
         supports_bfloat16: bool,
-    ) -> Result<(Option<Self>, usize)> {
+    ) -> Result<(Option<Self>, RoutedPlan)> {
         let mut private = store.private_plan()?;
         let settings = private.as_mut().unwrap_or(store);
         let _guard = settings.lock("inference")?;
-        let minimum = routed_minimum(settings, supports_bfloat16)?;
+        let routing = routed_plan(settings, supports_bfloat16)?;
         let slots = read(settings, REPLICAS)?;
         let interval = read(settings, INTERVAL)?;
         let relocate = settings.contains(RELOCATE)? && settings.scalar::<bool>(RELOCATE)?;
@@ -224,7 +254,7 @@ impl Balance {
         );
         let shared_minimum = read(settings, SHARED_MINIMUM)?;
         if slots == 0 && shared_minimum == 0 {
-            return Ok((None, minimum));
+            return Ok((None, routing));
         }
         let devices = workers.len();
         ensure!(
@@ -245,7 +275,7 @@ impl Balance {
         drop(_guard);
         let mut plan = Self::allocate(workers, slots, relocate, shared_minimum, interval, private)?;
         plan.install(store, workers, &load)?;
-        Ok((Some(plan), minimum))
+        Ok((Some(plan), routing))
     }
 
     pub(super) fn allocate(
@@ -454,8 +484,8 @@ mod tests {
     fn routed_plan_uses_all_device_capabilities_and_explicit_overrides() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
-        assert_eq!(routed_minimum(&mut store, false)?, 0);
-        assert_eq!(routed_minimum(&mut store, true)?, 512);
+        assert_eq!(routed_plan(&mut store, false)?.minimum, 0);
+        assert_eq!(routed_plan(&mut store, true)?.minimum, 512);
         assert_eq!(store.langtype(ROUTED_PLAN)?, "uint32");
         assert!(!store.contains(ROUTED_MINIMUM)?);
         assert!(configure(&mut store, ROUTED_MINIMUM, "32").is_err());
@@ -463,14 +493,33 @@ mod tests {
         drop(store);
         let mut store = Store::open(directory.path())?;
         assert_eq!(store.langtype(ROUTED_MINIMUM)?, "uint32");
-        assert!(routed_minimum(&mut store, false).is_err());
-        assert_eq!(routed_minimum(&mut store, true)?, 128);
+        assert!(routed_plan(&mut store, false).is_err());
+        assert_eq!(routed_plan(&mut store, true)?.minimum, 128);
         let mut plan = serde_json::json!({});
         snapshot(&mut store, &mut plan)?;
         assert_eq!(plan[ROUTED_PLAN], 128);
         assert_eq!(plan[ROUTED_MINIMUM], 128);
+        assert_eq!(plan[ROUTED_WIDE_PLAN], 0);
+        assert_eq!(
+            routed_plan(&mut store, true)?.tile(1024),
+            ExpertTile::Rows16
+        );
+        configure(&mut store, ROUTED_WIDE_MINIMUM, "64")?;
+        assert!(routed_plan(&mut store, true).is_err());
+        configure(&mut store, ROUTED_WIDE_MINIMUM, "1024")?;
+        let routing = routed_plan(&mut store, true)?;
+        assert_eq!(routing.tile(127), ExpertTile::Scalar);
+        assert_eq!(routing.tile(128), ExpertTile::Rows16);
+        assert_eq!(routing.tile(1023), ExpertTile::Rows16);
+        assert_eq!(routing.tile(1024), ExpertTile::Rows32);
+        assert_eq!(routing.tile(4096), ExpertTile::Rows32);
+        assert_eq!(store.langtype(ROUTED_WIDE_PLAN)?, "uint32");
+        snapshot(&mut store, &mut plan)?;
+        assert_eq!(plan[ROUTED_WIDE_PLAN], 1024);
         configure(&mut store, ROUTED_MINIMUM, "0")?;
-        assert_eq!(routed_minimum(&mut store, true)?, 0);
+        assert!(routed_plan(&mut store, true).is_err());
+        configure(&mut store, ROUTED_WIDE_MINIMUM, "0")?;
+        assert_eq!(routed_plan(&mut store, true)?.minimum, 0);
         assert_eq!(read(&mut store, ROUTED_PLAN)?, 0);
         Ok(())
     }

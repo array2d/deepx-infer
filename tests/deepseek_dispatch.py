@@ -10,25 +10,26 @@ from deepseek_routed import compare_groups
 from kernel_library import kernel_library
 
 
-def route_storage(assignments, device, tiled):
-    extra = ((384 + (assignments + 15) // 16) * 17 + 1) // 2 if tiled else 0
+def route_storage(assignments, device, tile_rows):
+    words = [(min(384, assignments) + (assignments + size - 1) // size) * (size + 1) for size in (16, 32)]
+    extra = (max(words) + 1) // 2 if tile_rows else 0
     return torch.empty((assignments + 1) * 3 + extra, dtype=torch.int64, device=device)
 
 
-def verify_tiles(before, after, assignments):
+def verify_tiles(before, after, assignments, tile_rows):
     end = (assignments + 1) * 3
     count, groups = after[:2].tolist()
     assert count == before[0] and 0 <= count <= assignments
-    assert 0 <= groups <= 384 + (assignments + 15) // 16
+    assert 0 <= groups <= min(384, assignments) + (assignments + tile_rows - 1) // tile_rows
     previous, current = (buffer[:end].view(-1, 3)[1:count + 1] for buffer in (before, after))
     assert torch.equal(previous[:, 0], current[:, 0])
     assert torch.equal(previous[:, 1:].int(), current[:, 1:].int())
     expected = {}
     for item, address in enumerate(current[:, 0].tolist(), 1):
         expected.setdefault(address, []).append(item)
-    chunks = [items[i:i + 16] for items in expected.values() for i in range(0, len(items), 16)]
-    tiles = after[end:].view(torch.int32)[:groups * 17].view(-1, 17).tolist()
-    assert all(1 <= tile[0] <= 16 for tile in tiles)
+    chunks = [items[i:i + tile_rows] for items in expected.values() for i in range(0, len(items), tile_rows)]
+    tiles = after[end:].view(torch.int32)[:groups * (tile_rows + 1)].view(-1, tile_rows + 1).tolist()
+    assert all(1 <= tile[0] <= tile_rows for tile in tiles)
     assert sorted(tile[1:1 + tile[0]] for tile in tiles) == sorted(chunks)
     return groups
 
@@ -97,8 +98,9 @@ def compare_projection(libraries, weights, batch, pattern, tiled, tiled_baseline
         gate, up, activated, partial = (tensor[index, 1:-1] for tensor in storage)
         with recording(library, graph):
             if tiled and (index or tiled_baseline):
-                kernel(library, "dispatch_experts_tiled", 3, 5)(routes, addresses, statistics, batch, 8, 0, 48, weights.stride(0))
-                kernel(library, "project_tiled_experts", 6, 1)(records[0], inputs, gate, up, activated, partial, assignments)
+                size = tiled if index else 16
+                kernel(library, f"dispatch_experts_tiled_{size}", 3, 5)(routes, addresses, statistics, batch, 8, 0, 48, weights.stride(0))
+                kernel(library, f"project_tiled_experts_{size}", 6, 1)(records[0], inputs, gate, up, activated, partial, assignments)
             else:
                 kernel(library, "dispatch_experts", 3, 5)(routes, addresses, statistics, batch, 8, 0, 48, weights.stride(0))
                 kernel(library, "project_grouped_gate_up", 4, 1)(records[0], inputs, gate, up, assignments)
@@ -117,7 +119,7 @@ def compare_projection(libraries, weights, batch, pattern, tiled, tiled_baseline
                 tables.append(records[0].cpu())
             count = tables[0][0].item()
             if tiled:
-                groups = verify_tiles(*tables, assignments)
+                groups = verify_tiles(*tables, assignments, tiled)
             else:
                 _, triples, groups = compare_groups(*(table.view(-1, 3) for table in tables))
                 if pattern == "hot":
@@ -138,7 +140,7 @@ def compare_projection(libraries, weights, batch, pattern, tiled, tiled_baseline
             assert not count or result.count_nonzero()
             inputs.neg_()
             routes[:, :, 1].neg_()
-    print(f"batch={batch} pattern={pattern} rank=0 assigned={count} tiled={tiled} groups={groups} errors={errors} "
+    print(f"batch={batch} pattern={pattern} rank=0 assigned={count} tile_rows={tiled} groups={groups} errors={errors} "
           f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
 
 
@@ -224,7 +226,7 @@ def compare(libraries, devices, batch, balanced, tiled, tiled_baseline):
         library = libraries[index]
         pointer = ctypes.c_void_p
         integer = ctypes.c_int
-        suffix = "_tiled" if tiled and (index or tiled_baseline) else ""
+        suffix = f"_tiled_{tiled if index else 16}" if tiled and (index or tiled_baseline) else ""
         dispatch_balanced = getattr(library, "dispatch_balanced" + suffix)
         dispatch_experts = getattr(library, "dispatch_experts" + suffix)
         dispatch_balanced.argtypes = [pointer] * 3 + [integer] * 3 + [pointer] * 3 + [integer]
@@ -265,7 +267,7 @@ def compare(libraries, devices, batch, balanced, tiled, tiled_baseline):
             for slot, (old, new) in enumerate(zip(expected, actual, strict=True)):
                 if 3 <= slot < 3 + partitions:
                     if tiled:
-                        verify_tiles(old, new, batch * 6)
+                        verify_tiles(old, new, batch * 6, tiled)
                     else:
                         compare_groups(old.view(-1, 3), new.view(-1, 3))
                 else:
@@ -280,7 +282,7 @@ def compare(libraries, devices, batch, balanced, tiled, tiled_baseline):
             if balanced:
                 assert torch.equal(histogram, 20 * torch.bincount(routes[:, :, 0].long().flatten(), minlength=384))
 
-    print(f"partitions={partitions} batch={batch} balanced={int(balanced)} layers=40 "
+    print(f"partitions={partitions} batch={batch} balanced={int(balanced)} tile_rows={tiled} layers=40 "
           f"baseline_ms={before:.6f} candidate_ms={after:.6f} speedup={before / after:.4f}", flush=True)
 
 
@@ -294,11 +296,11 @@ if __name__ == "__main__":
     mode.add_argument("--activation", action="store_true")
     mode.add_argument("--projection", action="store_true")
     mode.add_argument("--reduction", action="store_true")
-    parser.add_argument("--tiled", action="store_true")
+    parser.add_argument("--tiled", type=int, nargs="?", const=16, default=0, choices=(16, 32))
     parser.add_argument("--tiled-baseline", action="store_true")
     arguments = parser.parse_args()
     if arguments.tiled_baseline:
-        assert arguments.tiled and not arguments.baseline.samefile(kernel_library())
+        assert arguments.tiled == 32 or (arguments.tiled == 16 and not arguments.baseline.samefile(kernel_library()))
     torch.manual_seed(613)
     runtime = ctypes.CDLL("libcudart.so.12")
     for device in range(1, arguments.devices):
@@ -332,7 +334,12 @@ if __name__ == "__main__":
         weights[:, :, elements // 2:].random_(115, 130)
         if arguments.tiled:
             assert torch.cuda.get_device_capability()[0] >= 8
-        for batch in ((64, 127, 256, 512, 1024) if arguments.tiled else (1, 3, 7, 8, 16, 24, 32, 64, 128, 255, 256, 257, 512, 1024)):
+        batches = {
+            0: (1, 3, 7, 8, 16, 24, 32, 64, 128, 255, 256, 257, 512, 1024),
+            16: (64, 127, 256, 512, 1024),
+            32: (64, 127, 256, 512, 1024, 1025, 2048),
+        }
+        for batch in batches[arguments.tiled]:
             for pattern in ("mixed", "clustered", "striped", "hot"):
                 compare_projection(libraries, weights, batch, pattern, arguments.tiled, arguments.tiled_baseline)
         raise SystemExit

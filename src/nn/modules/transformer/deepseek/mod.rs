@@ -283,6 +283,7 @@ pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
         experts::REPLICAS
         | experts::INTERVAL
         | experts::ROUTED_MINIMUM
+        | experts::ROUTED_WIDE_MINIMUM
         | experts::SHARED_MINIMUM => experts::configure(store, path, value),
         HISTORY_HEADS => {
             let groups = value

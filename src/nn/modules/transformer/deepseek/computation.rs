@@ -1,5 +1,5 @@
 use super::dspark;
-use super::experts::{ACTIVE, COUNT, INTERMEDIATE, WIDTH};
+use super::experts::{ACTIVE, COUNT, ExpertTile, INTERMEDIATE, WIDTH};
 use crate::{
     nn::modules::linear::float8::{Plan, project_grouped_float8},
     storage::{
@@ -12,8 +12,13 @@ use anyhow::{Context, Result, ensure};
 pub(super) use crate::rwkernel::quantize_vector;
 use crate::rwkernel::{
     gate_expert, project_grouped_down, project_grouped_gate_up, project_router,
-    project_tiled_experts, sum_experts,
+    project_tiled_experts_16, project_tiled_experts_32, sum_experts,
 };
+
+fn route_words(assignments: usize) -> usize {
+    let groups = |rows| (COUNT.min(assignments) + assignments.div_ceil(rows)) * (rows + 1);
+    (assignments + 1) * 3 + groups(16).max(groups(32)).div_ceil(2)
+}
 
 pub(super) struct ExpertWorkspace<const ROUTES: usize = ACTIVE> {
     device: i32,
@@ -34,9 +39,7 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         let assignments = batch * ROUTES;
         Ok(Self {
             device,
-            records: DeviceBuffer::new(
-                (assignments + 1) * 3 + ((COUNT + assignments.div_ceil(16)) * 17).div_ceil(2),
-            )?,
+            records: DeviceBuffer::new(route_words(assignments))?,
             indices: DeviceBuffer::new(batch * ACTIVE)?,
             endpoints: DeviceBuffer::new(batch * 8 * 2)?,
             input: DeviceBuffer::new(batch * WIDTH)?,
@@ -78,14 +81,14 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         Ok(&self.sum)
     }
 
-    fn activate(&mut self, count: usize, shared: bool) -> Result<()> {
+    fn activate(&mut self, count: i32, shared: bool) -> Result<()> {
         check(unsafe {
             gate_expert(
                 self.gate.address,
                 self.up.address,
                 self.records.address,
                 self.activated.address,
-                count.try_into()?,
+                count,
                 shared.into(),
             )
         })
@@ -131,7 +134,7 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         };
         projection(0, &self.sum, &self.gate, INTERMEDIATE, WIDTH)?;
         projection(2, &self.sum, &self.up, INTERMEDIATE, WIDTH)?;
-        self.activate(batch, true)?;
+        self.activate(batch.try_into()?, true)?;
         projection(1, &self.activated, &self.sum, WIDTH, INTERMEDIATE)
     }
 
@@ -146,24 +149,30 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         ]
     }
 
-    pub(super) fn project_routes(&mut self, batch: usize, tiled: bool) -> Result<()> {
+    pub(super) fn project_routes(&mut self, batch: usize, tile: ExpertTile) -> Result<()> {
         measure!("routed_experts");
         const { assert!(ROUTES == dspark::ROUTES || ROUTES == ACTIVE) }
         let assignments = batch * ROUTES;
         let count = assignments.try_into()?;
-        if tiled {
-            return check(unsafe {
-                project_tiled_experts(
-                    self.records.address,
-                    self.input.address,
-                    self.gate.address,
-                    self.up.address,
-                    self.activated.address,
-                    self.partial.address,
-                    count,
-                )
-            });
-        }
+        let project = match tile {
+            ExpertTile::Scalar => return self.project_scalar(count),
+            ExpertTile::Rows16 => project_tiled_experts_16,
+            ExpertTile::Rows32 => project_tiled_experts_32,
+        };
+        check(unsafe {
+            project(
+                self.records.address,
+                self.input.address,
+                self.gate.address,
+                self.up.address,
+                self.activated.address,
+                self.partial.address,
+                count,
+            )
+        })
+    }
+
+    fn project_scalar(&mut self, count: i32) -> Result<()> {
         check(unsafe {
             project_grouped_gate_up(
                 self.records.address,
@@ -173,7 +182,7 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
                 count,
             )
         })?;
-        self.activate(assignments, false)?;
+        self.activate(count, false)?;
         check(unsafe {
             project_grouped_down(
                 self.records.address,
@@ -184,8 +193,8 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         })
     }
 
-    pub(super) fn reduce(&mut self, batch: usize, shared: bool, tiled: bool) -> Result<()> {
-        self.project_routes(batch, tiled)?;
+    pub(super) fn reduce(&mut self, batch: usize, shared: bool, tile: ExpertTile) -> Result<()> {
+        self.project_routes(batch, tile)?;
         check(unsafe {
             sum_experts(
                 self.partial.address,
@@ -196,5 +205,19 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
                 shared.into(),
             )
         })
+    }
+}
+
+#[test]
+fn route_words_cover_each_expert_tail() {
+    for batch in 1..=4096 {
+        let assignments = batch * ACTIVE;
+        let available = (route_words(assignments) - (assignments + 1) * 3) * 2;
+        for rows in [16, 32] {
+            for experts in 1..=COUNT.min(assignments) {
+                let tiles = experts + (assignments - experts) / rows;
+                assert!(tiles * (rows + 1) <= available);
+            }
+        }
     }
 }

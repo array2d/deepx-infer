@@ -190,7 +190,11 @@ bindings! {
         routes: *const f32, addresses: *const u64, statistics: *mut i32, batch: i32, partitions: i32, experts: i32,
         placement: *const u64, histogram: *mut i32, outputs: *mut u64, shared_rows: i32,
     ) -> i32;
-    fn dispatch_balanced_tiled(
+    fn dispatch_balanced_tiled_16(
+        routes: *const f32, addresses: *const u64, statistics: *mut i32, batch: i32, partitions: i32, experts: i32,
+        placement: *const u64, histogram: *mut i32, outputs: *mut u64, shared_rows: i32,
+    ) -> i32;
+    fn dispatch_balanced_tiled_32(
         routes: *const f32, addresses: *const u64, statistics: *mut i32, batch: i32, partitions: i32, experts: i32,
         placement: *const u64, histogram: *mut i32, outputs: *mut u64, shared_rows: i32,
     ) -> i32;
@@ -216,7 +220,17 @@ bindings! {
         experts: i32,
         stride: i32,
     ) -> i32;
-    fn dispatch_experts_tiled(
+    fn dispatch_experts_tiled_16(
+        routes: *const f32,
+        addresses: *const u64,
+        statistics: *mut i32,
+        batch: i32,
+        partitions: i32,
+        layer: i32,
+        experts: i32,
+        stride: i32,
+    ) -> i32;
+    fn dispatch_experts_tiled_32(
         routes: *const f32,
         addresses: *const u64,
         statistics: *mut i32,
@@ -443,7 +457,16 @@ bindings! {
         up: *mut f32,
         assignments: i32,
     ) -> i32;
-    fn project_tiled_experts(
+    fn project_tiled_experts_16(
+        records: *const u64,
+        input: *const u16,
+        gate: *mut f32,
+        up: *mut f32,
+        activated: *mut f32,
+        output: *mut f32,
+        assignments: i32,
+    ) -> i32;
+    fn project_tiled_experts_32(
         records: *const u64,
         input: *const u16,
         gate: *mut f32,

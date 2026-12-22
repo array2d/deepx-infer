@@ -7,15 +7,22 @@ use crate::{
     storage::{DeviceMapping, Store},
 };
 use anyhow::{Context, Result, ensure};
-use balance::Balance;
-pub(crate) use balance::ROUTED_PLAN;
+use balance::{Balance, RoutedPlan};
 pub use balance::{
-    INTERVAL, RELOCATE, REPLICAS, ROUTED_MINIMUM, SHARED_MINIMUM, configure, record, settings,
-    snapshot,
+    INTERVAL, RELOCATE, REPLICAS, ROUTED_MINIMUM, ROUTED_WIDE_MINIMUM, SHARED_MINIMUM, configure,
+    record, settings, snapshot,
 };
+pub(crate) use balance::{ROUTED_PLAN, ROUTED_WIDE_PLAN};
 use half::bf16 as Float16E8M7;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ExpertTile {
+    Scalar,
+    Rows16,
+    Rows32,
+}
 
 pub const LAYERS: usize = 40;
 pub const COUNT: usize = 384;
@@ -133,8 +140,9 @@ pub struct Route {
 }
 
 use crate::rwkernel::{
-    combine_balanced, combine_channels, dispatch_balanced, dispatch_balanced_tiled,
-    dispatch_experts, dispatch_experts_tiled, distribute_channels, route_experts,
+    combine_balanced, combine_channels, dispatch_balanced, dispatch_balanced_tiled_16,
+    dispatch_balanced_tiled_32, dispatch_experts, dispatch_experts_tiled_16,
+    dispatch_experts_tiled_32, distribute_channels, route_experts,
 };
 
 fn read_routes(output: &DeviceBuffer, batch: usize) -> Result<Vec<Route>> {
@@ -168,7 +176,7 @@ pub struct Experts {
     addresses: DeviceBuffer<u64>,
     statistics: DeviceBuffer<i32>,
     balance: Option<Balance>,
-    routed_minimum: usize,
+    routing: RoutedPlan,
     pub(super) decoding: bool,
     scale: f32,
 }
@@ -230,7 +238,7 @@ impl Experts {
         drop(_guard);
         let mut experts = Self::new(workers, biases, scale, plan)?;
         if only.is_none() {
-            (experts.balance, experts.routed_minimum) =
+            (experts.balance, experts.routing) =
                 Balance::load(store, &experts.workers, supports_bfloat16)?;
         }
         Ok(experts)
@@ -247,7 +255,7 @@ impl Experts {
         let mut experts = Self {
             plan,
             balance: None,
-            routed_minimum: 0,
+            routing: RoutedPlan::default(),
             decoding: false,
             schedules: BTreeMap::new(),
             computations: BTreeMap::new(),
@@ -389,16 +397,16 @@ impl Experts {
         let rows = batch.try_into()?;
         let devices = partitions.try_into()?;
         let statistics = self.statistics.address.wrapping_add(layer * partitions * 2);
-        let tiled = self.routed_minimum > 0 && batch >= self.routed_minimum;
-        let schedule_balanced = if tiled {
-            dispatch_balanced_tiled
-        } else {
-            dispatch_balanced
+        let tile = self.routing.tile(batch);
+        let schedule_balanced = match tile {
+            ExpertTile::Scalar => dispatch_balanced,
+            ExpertTile::Rows16 => dispatch_balanced_tiled_16,
+            ExpertTile::Rows32 => dispatch_balanced_tiled_32,
         };
-        let schedule = if tiled {
-            dispatch_experts_tiled
-        } else {
-            dispatch_experts
+        let schedule = match tile {
+            ExpertTile::Scalar => dispatch_experts,
+            ExpertTile::Rows16 => dispatch_experts_tiled_16,
+            ExpertTile::Rows32 => dispatch_experts_tiled_32,
         };
         let shared_rows = self
             .balance
@@ -461,8 +469,8 @@ impl Experts {
                     &self.plan,
                 )?;
                 match self.balance {
-                    Some(_) => worker.work.project_routes(batch, tiled)?,
-                    None => worker.work.reduce(batch, true, tiled)?,
+                    Some(_) => worker.work.project_routes(batch, tile)?,
+                    None => worker.work.reduce(batch, true, tile)?,
                 }
                 completed.push(recording.last());
             }
@@ -491,8 +499,8 @@ impl Experts {
                     .shared(weights, offset, shared_rows, &self.plan)?;
             }
             match self.balance {
-                Some(_) => worker.work.project_routes(batch, tiled)?,
-                None => worker.work.reduce(batch, false, tiled)?,
+                Some(_) => worker.work.project_routes(batch, tile)?,
+                None => worker.work.reduce(batch, false, tile)?,
             }
             completed.push(recording.last());
         }

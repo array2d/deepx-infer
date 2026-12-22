@@ -111,6 +111,7 @@ impl Strategy {
                 &format!("{PROJECTIONS}/tensor_core/minimum_batch"),
                 &format!("{PROJECTIONS}/shapes/count"),
                 deepseek::experts::ROUTED_PLAN,
+                deepseek::experts::ROUTED_WIDE_PLAN,
                 deepseek::INDEX_MATRIX_PLAN,
                 deepseek::HISTORY_MATRIX_PLAN,
                 deepseek::PRIMARY_HISTORY_PLAN,
