@@ -19,6 +19,7 @@ pub struct CacheDevices {
     devices: [i32; 8],
     count: usize,
     private_rank: usize,
+    pub(crate) index_parallel_minimum: usize,
 }
 
 impl CacheDevices {
@@ -28,6 +29,7 @@ impl CacheDevices {
             devices: [0; 8],
             count: devices.len(),
             private_rank: 0,
+            index_parallel_minimum: 0,
         };
         placement.devices[..devices.len()].copy_from_slice(devices);
         placement

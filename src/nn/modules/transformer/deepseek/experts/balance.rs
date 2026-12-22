@@ -49,6 +49,7 @@ pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
         INTERVAL,
         SHARED_MINIMUM,
         ROUTED_MINIMUM,
+        super::super::INDEX_PARALLEL_MINIMUM,
         super::super::INDEX_MATRIX_MINIMUM,
         super::super::HISTORY_MATRIX_MINIMUM,
     ] {

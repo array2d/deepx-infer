@@ -190,7 +190,7 @@ impl Attention {
             let positions = block.positions();
             let table = block
                 .session
-                .attention_table(positions.end, &self.parallel.devices[1..])?;
+                .attention_table(positions.end, &self.parallel.history.devices.ranks()[1..])?;
             let (base, capacity) = block.session.pair_storage();
             let floor = self.parallel.history.window_floor(block);
             *span = [
@@ -318,7 +318,7 @@ impl Attention {
             recording.join(&[query_ready, recording.last()])?;
             indexer.query(
                 recording,
-                &self.parallel.devices,
+                self.parallel.history.devices,
                 &inputs,
                 &work.output,
                 latent,

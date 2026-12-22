@@ -252,7 +252,6 @@ pub(super) struct ParallelAttention {
     pub(super) history: super::HistoryPlan,
     workers: Vec<Worker>,
     pub output: DeviceBuffer,
-    pub devices: Vec<i32>,
 }
 
 impl ParallelAttention {
@@ -281,7 +280,6 @@ impl ParallelAttention {
         Ok(Self {
             history,
             workers,
-            devices,
             output: DeviceBuffer::new(WIDTH)?,
         })
     }
@@ -320,7 +318,7 @@ impl ParallelAttention {
         blocks: &[super::super::TokenBlock<'_>],
         layers: usize,
     ) -> usize {
-        let partitions = self.devices.len();
+        let partitions = self.workers.len();
         let remote_heads = HEADS / partitions * (partitions - 1);
         let heads_per_block = self.history.group(batch);
         let groups = remote_heads / heads_per_block;
@@ -361,7 +359,7 @@ impl ParallelAttention {
             worker.second = DeviceBuffer::new(size)?;
             worker.combined = DeviceBuffer::new(batch * OUTPUT)?;
         }
-        cuda_memory::select(self.devices[0])?;
+        cuda_memory::select(self.workers[0].device)?;
         self.output = DeviceBuffer::new(batch * WIDTH)?;
         Ok(())
     }
@@ -385,7 +383,7 @@ impl ParallelAttention {
             worker.project(&mut chain, &input, 2, &worker.combined, &self.output)?;
             outputs.push(chain.previous);
         }
-        cuda_memory::select(self.devices[0])?;
+        cuda_memory::select(self.workers[0].device)?;
         recording.join(&outputs)
     }
 }

@@ -83,7 +83,13 @@ fn verify(store: &mut Store, device: i32) -> Result<()> {
             if SOURCES.contains(&layer) {
                 indexer.key(&inputs, &compressed)?;
             }
-            indexer.query(recording, &[device], &inputs, &hidden, &latent)
+            indexer.query(
+                recording,
+                CacheDevices::new(&[device]),
+                &inputs,
+                &hidden,
+                &latent,
+            )
         })?;
         let scales = store
             .weight_page(&format!("deepseek/{root}/wq_b/scale"), 0)?

@@ -1,7 +1,7 @@
 use super::{
     attention::{HEAD, LATENT},
     experts,
-    index::{HEADS, SEGMENT_ROWS, WIDTH},
+    index::{HEADS, SEGMENT_ROWS, SELECTED_ROWS, WIDTH},
     projection::{Projections, SOURCES},
 };
 use crate::storage::{
@@ -16,6 +16,8 @@ use crate::rwkernel::{
     append_index_segment, index_score_stride, prepare_index_queries, select_index_groups,
     store_index_keys,
 };
+
+const CANDIDATE_GROUPS: usize = 2048;
 
 pub(crate) struct IndexSearch<'a> {
     pub records: *const u64,
@@ -34,13 +36,12 @@ impl IndexSearch<'_> {
     pub(crate) fn select(
         &self,
         recording: &Recording,
-        devices: &[i32],
+        placement: CacheDevices,
         write_candidates: bool,
     ) -> Result<()> {
         let rows = self.extent / self.ratio as usize;
         let segmented = write_candidates && rows > SEGMENT_ROWS;
         if segmented {
-            let placement = CacheDevices::new(devices);
             let previous = recording.last();
             let mut dependencies = Vec::with_capacity(rows.div_ceil(SEGMENT_ROWS));
             for number in 0..rows.div_ceil(SEGMENT_ROWS) {
@@ -49,7 +50,7 @@ impl IndexSearch<'_> {
                     graph: recording.graph,
                     previous,
                 };
-                cuda_memory::on_device(devices[rank], || {
+                cuda_memory::on_device(placement.ranks()[rank], || {
                     check(unsafe {
                         append_index_segment(
                             &mut chain,
@@ -81,18 +82,43 @@ impl IndexSearch<'_> {
                 )
             })?;
         }
+        let batch = self.batch as usize;
+        let candidates = write_candidates && !segmented;
+        let minimum = placement.index_parallel_minimum;
+        let partitions = placement.ranks().len().min(batch);
+        if minimum == 0 || batch < minimum || partitions == 1 {
+            return self.select_rows(0..batch, candidates);
+        }
+        let previous = recording.last();
+        let mut dependencies = [previous; 8];
+        for (rank, dependency) in dependencies[..partitions].iter_mut().enumerate() {
+            let start = rank * batch / partitions;
+            let end = (rank + 1) * batch / partitions;
+            *dependency = cuda_memory::on_device(placement.ranks()[rank], || {
+                recording.resume(previous);
+                self.select_rows(start..end, candidates)?;
+                Ok(recording.last())
+            })?;
+        }
+        recording.join(&dependencies[..partitions])
+    }
+
+    fn select_rows(&self, rows: std::ops::Range<usize>, write_candidates: bool) -> Result<()> {
+        let first = rows.start;
         check(unsafe {
             select_index_history(
-                self.records,
-                self.queries.address,
-                self.weights.address,
-                self.scores.address,
-                self.candidates.address,
-                self.selected.address,
-                self.batch,
+                self.records.add(first * 2),
+                self.queries.address.add(first * HEADS * WIDTH),
+                self.weights.address.add(first * HEADS),
+                self.scores
+                    .address
+                    .add(Indexer::score_count(first, self.extent)),
+                self.candidates.address.add(first * CANDIDATE_GROUPS),
+                self.selected.address.add(first * SELECTED_ROWS),
+                rows.len() as i32,
                 self.ratio,
                 self.source,
-                (write_candidates && !segmented).into(),
+                write_candidates.into(),
                 self.extent as i32,
             )
         })
@@ -140,8 +166,8 @@ impl Indexer {
         Ok(Self {
             queries: DeviceBuffer::new(batch * HEADS * WIDTH)?,
             weights: DeviceBuffer::new(batch * HEADS)?,
-            candidates: DeviceBuffer::new(batch * 2048)?,
-            selected: DeviceBuffer::new(batch * super::index::SELECTED_ROWS)?,
+            candidates: DeviceBuffer::new(batch * CANDIDATE_GROUPS)?,
+            selected: DeviceBuffer::new(batch * SELECTED_ROWS)?,
             scores: DeviceBuffer::new(Self::score_count(batch, extent))?,
             projected: DeviceBuffer::new(batch * WIDTH)?,
         })
@@ -170,7 +196,7 @@ impl Indexer {
     pub(super) fn query(
         &mut self,
         recording: &Recording,
-        devices: &[i32],
+        placement: CacheDevices,
         inputs: &Inputs<'_>,
         hidden: &DeviceBuffer,
         latent: &DeviceBuffer,
@@ -207,7 +233,7 @@ impl Indexer {
             source: inputs.source,
             extent: inputs.extent,
         }
-        .select(recording, devices, SOURCES.contains(&inputs.layer))
+        .select(recording, placement, SOURCES.contains(&inputs.layer))
     }
 }
 

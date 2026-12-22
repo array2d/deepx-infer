@@ -159,14 +159,18 @@ pub(crate) fn direct_attention_alignment() -> usize {
     active().direct_attention_alignment
 }
 
-pub(crate) fn prepare_attention_matrices(devices: &[i32], history: bool) -> Result<()> {
+pub(crate) fn prepare_attention_kernels(devices: &[i32], index: bool, history: bool) -> Result<()> {
     let target = device_kernels()?.target;
+    ensure!(
+        !(index || history) || target >= 80,
+        "float16/e8m7 attention matrices require sm80 or later"
+    );
     for &device in devices {
         cuda_memory::on_device(device, || {
             let kernels = device_kernels()?;
             ensure!(
-                kernels.target == target && target >= 80,
-                "attention matrices require the same float16/e8m7 kernel image on every device"
+                kernels.target == target,
+                "parallel attention requires the same kernel image on every device"
             );
             if history {
                 cuda_memory::check(unsafe { prepare_history_matrix() })?;

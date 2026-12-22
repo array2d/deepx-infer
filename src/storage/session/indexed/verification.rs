@@ -186,9 +186,8 @@ fn verify(sessions: &mut [Session], peers: &[i32]) -> Result<()> {
                     extent: length,
                 };
                 let devices = sessions[0].indexed.as_ref().unwrap().devices;
-                let graph = Graph::define(|recording| {
-                    search.select(recording, devices.ranks(), base == layer)
-                })?;
+                let graph =
+                    Graph::define(|recording| search.select(recording, devices, base == layer))?;
                 graph.launch()?;
                 unsafe {
                     check(cache_attention_input(
@@ -496,7 +495,7 @@ fn verify_segment_writes(session: &Session, table: u64, tested: &mut [bool]) -> 
 
 fn verify_private_history(store: &mut Store, devices: &[i32]) -> Result<()> {
     let capacity = 1016;
-    let layout = Layout::indexed_on(devices);
+    let layout = Layout::indexed_on(CacheDevices::new(devices));
     let tokens = vec![3; capacity];
     let mut tested = vec![false; devices.len()];
     for slot in 0..devices.len() {
@@ -549,7 +548,7 @@ fn verify_private_history(store: &mut Store, devices: &[i32]) -> Result<()> {
 }
 
 fn verify_processes(devices: &[i32]) -> Result<()> {
-    let layout = Layout::indexed_on(devices);
+    let layout = Layout::indexed_on(CacheDevices::new(devices));
     let tokens = vec![3; CONTEXT];
     if let Some(directory) = env::var_os(DIRECTORY) {
         let mut store = Store::open(Path::new(&directory))?;
@@ -673,6 +672,132 @@ fn verify_processes(devices: &[i32]) -> Result<()> {
 }
 
 #[test]
+fn index_row_partitions_preserve_query_and_candidate_order() -> Result<()> {
+    compare_index_partitions(&[0], &[0; 8], false)
+}
+
+#[test]
+#[ignore = "requires eight peer-connected CUDA devices with bfloat16 tensor cores"]
+fn eight_devices_match_index_row_partitions() -> Result<()> {
+    let devices = [0, 1, 2, 3, 4, 5, 6, 7];
+    cuda_memory::connect(&devices)?;
+    cuda_memory::select(0)?;
+    compare_index_partitions(&devices, &devices, true)
+}
+
+fn compare_index_partitions(owners: &[i32], readers: &[i32], matrix: bool) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let mut placement = CacheDevices::new(owners);
+    placement.index_parallel_minimum = 2;
+    let mut cases = vec![(3, 1029), (17, 10001), (33, 2 * SEGMENT_ROWS + 3)];
+    if matrix {
+        crate::rwkernel::prepare_attention_kernels(owners, true, false)?;
+        cases.extend([
+            (128, 10000),
+            (512, 10000),
+            (1024, 10000),
+            (64, 100000),
+            (64, 1000000),
+        ]);
+    }
+    let capacity = cases.last().unwrap().1;
+    let layout = Layout::indexed_on(placement).for_request(1);
+    let mut session = Session::start(&mut store, "index", &[3], capacity, layout, false)?;
+    session.advance_device(&vec![3; capacity - 1]);
+    let table = session.attention_table(capacity, &owners[1..])?;
+    fill(&mut session, 0, capacity)?;
+    for (batch, extent) in cases {
+        let mut records = DeviceBuffer::new(batch * 2)?;
+        let mut queries = DeviceBuffer::new(batch * 32 * 128)?;
+        let mut weights = DeviceBuffer::new(batch * 32)?;
+        queries.upload(
+            0,
+            &(0..batch * 32)
+                .flat_map(|i| expand(features(21, i)))
+                .collect::<Vec<_>>(),
+        )?;
+        weights.upload(
+            0,
+            &(0..batch * 32).map(|i| signal(21, i)).collect::<Vec<_>>(),
+        )?;
+        let mut reindex_weights = DeviceBuffer::new(batch * 32)?;
+        reindex_weights.upload(
+            0,
+            &(0..batch * 32).map(|i| signal(25, i)).collect::<Vec<_>>(),
+        )?;
+        let stride = unsafe { crate::rwkernel::index_score_stride(extent as i32) } as usize;
+        let mut scores = DeviceBuffer::new(batch * stride)?;
+        let mut candidates = DeviceBuffer::new(batch * 2048)?;
+        let mut selected = DeviceBuffer::new(batch * SELECTED_ROWS)?;
+        for source in [0, 3] {
+            let capture = |minimum| {
+                let mut devices = CacheDevices::new(readers);
+                devices.index_parallel_minimum = minimum;
+                Graph::define(|recording| {
+                    check(unsafe { crate::rwkernel::set_attention_matrices(matrix.into(), 0) })?;
+                    let mut search = IndexSearch {
+                        records: records.address,
+                        queries: &queries,
+                        weights: &weights,
+                        scores: &scores,
+                        candidates: &candidates,
+                        selected: &selected,
+                        batch: batch as i32,
+                        ratio: ratio(source) as i32,
+                        source: source as i32,
+                        extent,
+                    };
+                    search.select(recording, devices, true)?;
+                    search.weights = &reindex_weights;
+                    search.select(recording, devices, false)
+                })
+            };
+            let graphs = [capture(0)?, capture(2)?];
+            for spacing in [extent / batch, 1] {
+                let positions: Vec<_> = (0..batch)
+                    .flat_map(|i| [table, (extent - 1 - i * spacing) as u64])
+                    .collect();
+                records.upload(0, &positions)?;
+                let mut evaluate = |graph: &Graph| -> Result<_> {
+                    scores.upload(0, &vec![0.; scores.size])?;
+                    candidates.upload(0, &vec![-1; candidates.size])?;
+                    selected.upload(0, &vec![-1; selected.size])?;
+                    graph.launch()?;
+                    let mut digest = Sha256::new();
+                    digest.update(bytemuck::cast_slice(&scores.download(scores.size)?));
+                    digest.update(bytemuck::cast_slice(&candidates.download(candidates.size)?));
+                    digest.update(bytemuck::cast_slice(&selected.download(selected.size)?));
+                    Ok(digest.finalize())
+                };
+                assert_eq!(
+                    evaluate(&graphs[0])?,
+                    evaluate(&graphs[1])?,
+                    "source={source} extent={extent} batch={batch} spacing={spacing}"
+                );
+            }
+            if matrix {
+                let _scope = cuda_memory::Readback::RejectInference.enter();
+                let mut timings = [[0; 7]; 2];
+                for trial in 0..7 {
+                    for order in [trial % 2, 1 - trial % 2] {
+                        let start = std::time::Instant::now();
+                        graphs[order].launch()?;
+                        cuda_memory::synchronize()?;
+                        timings[order][trial] = start.elapsed().as_micros();
+                    }
+                }
+                println!(
+                    "source={source} extent={extent} batch={batch} serial_us={:?} parallel_us={:?}",
+                    timings[0], timings[1]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn latest_partial_block_is_reranked_without_future_rows() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut store = Store::open(directory.path())?;
@@ -736,7 +861,7 @@ fn request_capacity_boundary() -> Result<()> {
     let devices: Vec<_> = (0..count as i32).collect();
     cuda_memory::connect(&devices)?;
     cuda_memory::select(0)?;
-    let layout = Layout::indexed_on(&devices);
+    let layout = Layout::indexed_on(CacheDevices::new(&devices));
     let window = vec![0; layout.page_bytes(1)];
     let mut tokens = [3u32; 1000];
     let directory = tempfile::tempdir()?;
@@ -818,7 +943,7 @@ fn private_tails_after_shared_segments() -> Result<()> {
     let devices: Vec<_> = (0..count as i32).collect();
     cuda_memory::connect(&devices)?;
     cuda_memory::select(0)?;
-    let layout = Layout::indexed_on(&devices);
+    let layout = Layout::indexed_on(CacheDevices::new(&devices));
     let tokens = vec![3u32; 100_000];
     let capacity = tokens.len() + 16;
     let cached = tokens.len() - PAGE_ROWS;
@@ -958,7 +1083,11 @@ fn measure_boundary(sessions: &[Session], devices: &[i32]) -> Result<([u8; 32], 
                     source: source as i32,
                     extent,
                 }
-                .select(recording, devices, true)?;
+                .select(
+                    recording,
+                    sessions[0].indexed.as_ref().unwrap().devices,
+                    true,
+                )?;
             }
             check(unsafe {
                 cache_attention_input(

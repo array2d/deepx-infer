@@ -42,6 +42,7 @@ fn main() -> Result<()> {
             for key in [
                 deepseek::SHARED_HISTORY_PLAN,
                 deepseek::REPLAY_ROWS,
+                deepseek::INDEX_PARALLEL_PLAN,
                 deepseek::INDEX_MATRIX_PLAN,
                 deepseek::HISTORY_MATRIX_PLAN,
             ] {
@@ -106,6 +107,7 @@ fn main() -> Result<()> {
                 key.as_str(),
                 float8::MINIMUM
                     | deepseek::BOUNDED_REPLAY
+                    | deepseek::INDEX_PARALLEL_MINIMUM
                     | deepseek::INDEX_MATRIX_MINIMUM
                     | deepseek::HISTORY_MATRIX_MINIMUM
                     | deepseek::HISTORY_HEADS

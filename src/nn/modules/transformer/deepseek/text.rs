@@ -347,7 +347,7 @@ impl TransformerDecoder for Decoder {
             vocabulary: VOCABULARY,
             stops: vec![1],
             layout: if self.attention.indexer.is_some() {
-                Layout::indexed_on(&self.attention.parallel.devices)
+                Layout::indexed_on(self.attention.parallel.history.devices)
             } else {
                 Layout {
                     layers: LAYERS + SOURCES.len(),

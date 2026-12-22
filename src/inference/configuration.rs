@@ -809,7 +809,9 @@ mod tests {
     fn indexed_reservation_requires_room_on_every_device() -> Result<()> {
         use crate::nn::modules::transformer::deepseek::index::CONTEXT_TOKENS;
         let granularity = 2 * 1024 * 1024;
-        let layout = Layout::indexed_on(&[7, 1, 3, 4, 0, 5, 6, 2]);
+        let layout = Layout::indexed_on(crate::storage::session::CacheDevices::new(&[
+            7, 1, 3, 4, 0, 5, 6, 2,
+        ]));
         let request = layout.cache_bytes(CONTEXT_TOKENS, granularity);
         let local = Layout::DEEPSEEK_INDEXED.cache_bytes(CONTEXT_TOKENS, granularity);
         assert_eq!(request.iter().sum::<usize>(), local[0]);

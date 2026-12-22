@@ -41,6 +41,7 @@ impl Layout {
                 devices: [0; 8],
                 count: 1,
                 private_rank: 0,
+                index_parallel_minimum: 0,
             },
         },
     };
@@ -62,11 +63,11 @@ impl Layout {
         self
     }
 
-    pub(crate) fn indexed_on(devices: &[i32]) -> Self {
+    pub(crate) fn indexed_on(devices: CacheDevices) -> Self {
         Self {
             restoration: Restoration::Indexed {
                 prefill_pages: 1,
-                devices: CacheDevices::new(devices),
+                devices,
             },
             ..Self::DEEPSEEK_INDEXED
         }
@@ -369,7 +370,12 @@ impl IndexedHistory {
                     let peers = [primary, self.devices.devices[scorer]];
                     let start = usize::from(rank == 0);
                     let end = 1 + usize::from(scorer != 0 && scorer != rank);
-                    segment.index.grant_access(&peers[start..end], writer)?;
+                    let index_readers = if readers.index_parallel_minimum > 0 {
+                        &readers.ranks()[1..]
+                    } else {
+                        &peers[start..end]
+                    };
+                    segment.index.grant_access(index_readers, writer)?;
                     segment
                         .compressed
                         .grant_access(&readers.ranks()[1..], writer)
@@ -484,7 +490,7 @@ mod tests {
 
     #[test]
     fn only_segments_that_can_seal_use_the_shared_placement() {
-        let layout = Layout::indexed_on(&[0, 1, 2, 3, 4, 5, 6, 7]);
+        let layout = Layout::indexed_on(CacheDevices::new(&[0, 1, 2, 3, 4, 5, 6, 7]));
         let granularity = 2 * 1024 * 1024;
         for capacity in [
             SEGMENT_ROWS - 1,
