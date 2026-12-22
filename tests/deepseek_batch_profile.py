@@ -27,7 +27,37 @@ def stage_times(step):
     return stages
 
 
+def graphics_intervals(step):
+    stages = step["inclusive"]
+    layers = stages["gpu_attention_block"]["calls"]
+    assert layers in (21, 40) and stages["gpu_feed_forward_block"]["calls"] == layers
+    assert stages.get("gpu_attention_owned_history", {}).get("calls", 0) in (0, layers - 2)
+    intervals = {}
+    for block, prefix, required, optional, remainder in (
+        ("gpu_attention_block", "gpu_attention_", ("prepare", "projections", "cache_path", "heads_and_gather"),
+         ("indexer_and_query_wait", "owned_history"), "output_and_mix"),
+        ("gpu_feed_forward_block", "gpu_expert_", ("dispatch", "distribute", "compute", "combine"), (), "mix"),
+    ):
+        residual = stages[block]["nanoseconds"]
+        for name in required + optional:
+            key = prefix + name
+            if name in optional and key not in stages:
+                continue
+            record = stages[key]
+            assert 0 < record["calls"] <= layers and (name in optional or record["calls"] == layers)
+            intervals[key] = record["nanoseconds"]
+            residual -= record["nanoseconds"]
+        assert residual >= 0
+        intervals[prefix + remainder] = residual
+    for name, count in (("gpu_engram", 2), ("gpu_output_head", int(step["scores"] > 0))):
+        assert stages.get(name, {}).get("calls", 0) == count
+        if count:
+            intervals[name] = stages[name]["nanoseconds"]
+    return intervals
+
+
 def summarize(steps):
+    intervals = Counter()
     positions = sum(step["positions"] for step in steps)
     times = Counter()
     calls = Counter()
@@ -35,6 +65,7 @@ def summarize(steps):
     stages = Counter()
     for step in steps:
         stages.update(stage_times(step))
+        intervals.update(graphics_intervals(step))
         for name, measurement in step["inclusive"].items():
             times[name] += measurement["nanoseconds"]
             calls[name] += measurement["calls"]
@@ -44,6 +75,7 @@ def summarize(steps):
     return dict(steps=len(steps), positions=positions, milliseconds=elapsed / 1e6,
                 stage_milliseconds_per_step={key: value / len(steps) / 1e6 for key, value in stages.items()},
                 stage_microseconds_per_position={key: value / positions / 1000 for key, value in stages.items()},
+                graphics_milliseconds={key: value / 1e6 for key, value in intervals.most_common()},
                 inclusive_milliseconds={key: value / 1e6 for key, value in times.items()},
                 calls=calls, transfer_bytes=transfers)
 
@@ -55,16 +87,16 @@ def verify_transfers(step, shared_minimum=0):
     calls = Counter({name: record["calls"] for name, record in measurements.items()})
     assert measurements.keys().isdisjoint({"peer_copy", "upload", "download"})
     assert calls["schedule"] == calls["forward"] == calls["expert_schedule"] == calls["graph_execution"] == 1
-    assert calls["graph_definition"] in (0, 1)
-    assert calls["gpu_attention_block"] == calls["gpu_feed_forward_block"] == 40
-    assert calls["gpu_engram"] == 2 and calls["gpu_output_head"] == int(scored > 0)
+    graphics_intervals(step)
+    layers = calls["gpu_attention_block"]
+    assert calls["layer_definition"] <= calls["graph_definition"] <= 1 + int(0 < scored < positions)
     for name in ("attention", "cache_batch", "experts"):
-        assert calls[name] == 40 * calls["graph_definition"]
-    partitions, remainder = divmod(measurements["expert_schedule"]["bytes"], 40 * 2 * 4)
+        assert calls[name] == layers * calls["layer_definition"]
+    partitions, remainder = divmod(measurements["expert_schedule"]["bytes"], layers * 2 * 4)
     assert remainder == 0 and partitions in (1, 2, 4, 8)
     distributed = 0 < shared_minimum <= positions and positions % partitions == 0
     workers = partitions if distributed else 1
-    assert calls["shared_expert"] == 40 * calls["graph_definition"] * workers + 3 * calls["dspark_definition"]
+    assert calls["shared_expert"] == layers * calls["layer_definition"] * workers + 3 * calls["dspark_definition"]
     assert measurements["position_records"]["bytes"] == (1 + 6 * step["requests"]) * 8
     assert measurements["embedding_input"]["bytes"] == positions * 5120 * 4
     assert measurements["engram_input"]["bytes"] == positions * 2 * 6144 * 2
@@ -72,10 +104,10 @@ def verify_transfers(step, shared_minimum=0):
     assert measurements.get("logits_output", {}).get("bytes", 0) == scored * 4
     stripe = 5120 * 4 // partitions
     for name in ("source_stripe_read", "shared_stripe_read", "result_stripe_write"):
-        assert measurements[name]["bytes"] == stripe * positions * 40 * (partitions - 1)
+        assert measurements[name]["bytes"] == stripe * positions * layers * (partitions - 1)
     routed = measurements["combine_stripe_read"]["bytes"]
     assert routed == 2 * measurements["dispatch_stripe_write"]["bytes"]
-    assert routed <= stripe * positions * 40 * (partitions - 1) * min(6, partitions - 1)
+    assert routed <= stripe * positions * layers * (partitions - 1) * min(6, partitions - 1)
     if partitions > 1:
         assert routed % ((partitions - 1) * stripe) == 0
         assert measurements["dispatch_metadata_write"]["bytes"] > 0
@@ -111,32 +143,34 @@ def fixed_batch_profile(path, normal, shared_minimum):
             draft_ms_per_request_step=times.get("draft", 0) / row["request_steps"],
             forward_ms_per_position=times["forward"] / total["positions"],
             profile_ms_per_step=total["milliseconds"] / row["steps"],
+            graphics_milliseconds=total["graphics_milliseconds"],
             stages_ms_per_step=total["stage_milliseconds_per_step"])), flush=True)
 
 
-def attention_logical_bytes(positions, partitions, transfers):
+def attention_logical_bytes(layer_positions, partitions, transfers):
     remote = partitions - 1
-    layers = 40 * positions
     query = transfers["remote_history_query_read"]
     sinks = transfers["remote_history_sink_read"]
-    return dict(latent_read=layers * remote * 1280 * 4,
+    return dict(latent_read=layer_positions * remote * 1280 * 4,
                 history_read=transfers["remote_history_read"],
                 distributed_history_read_limit=transfers["distributed_history_read_limit"],
                 query_read=query, attention_write=query,
                 rotation_read=sinks * 2 * 64,
                 sink_read=sinks,
-                gather_write=layers * remote * 8192 * 4,
-                output_write=layers * remote * 5120 * 4 // partitions)
+                gather_write=layer_positions * remote * 8192 * 4,
+                output_write=layer_positions * remote * 5120 * 4 // partitions)
 
 
 def communication(steps):
     transfers = summarize(steps)["transfer_bytes"]
-    partitions = steps[0]["inclusive"]["expert_schedule"]["bytes"] // (40 * 2 * 4)
+    layer_positions = sum(step["positions"] * step["inclusive"]["gpu_attention_block"]["calls"] for step in steps)
+    first = steps[0]["inclusive"]
+    partitions = first["expert_schedule"]["bytes"] // (first["gpu_attention_block"]["calls"] * 2 * 4)
     stripes = sum(transfers[key] for key in ("source_stripe_read", "shared_stripe_read", "result_stripe_write"))
     mesh = transfers["dispatch_stripe_write"] + transfers["combine_stripe_read"]
     per_owner = transfers["combine_stripe_read"] // (partitions - 1) if partitions > 1 else 0
     primary = stripes + per_owner + per_owner // 2
-    return dict(attention_logical_bytes=attention_logical_bytes(sum(step["positions"] for step in steps), partitions, transfers),
+    return dict(attention_logical_bytes=attention_logical_bytes(layer_positions, partitions, transfers),
                 primary_tensor_bytes=primary, other_peer_tensor_bytes=stripes + mesh - primary,
                 all_tensor_bytes=stripes + mesh, previous_primary_tensor_bytes=2 * per_owner * partitions,
                 primary_metadata_bytes=transfers["dispatch_metadata_write"])

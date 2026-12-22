@@ -3,7 +3,7 @@ use std::{cell::RefCell, collections::BTreeMap, time::Instant};
 
 use crate::storage::{
     cuda_graph::{Handle, Recording},
-    cuda_memory::check,
+    cuda_memory::{check, current_device, on_device},
 };
 use anyhow::Result;
 use std::ptr::null_mut;
@@ -22,6 +22,7 @@ unsafe extern "C" {
 }
 
 struct Marker {
+    section: bool,
     name: &'static str,
     event: Handle,
 }
@@ -32,14 +33,45 @@ impl Drop for Marker {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Timeline(Vec<Marker>);
+pub(crate) struct Timeline {
+    device: i32,
+    markers: Vec<Marker>,
+}
+
+impl Recording {
+    pub(crate) fn start_profile(&self) -> Result<()> {
+        self.timeline.replace(Some(Timeline {
+            device: current_device()?,
+            markers: Vec::new(),
+        }));
+        self.mark("start")
+    }
+
+    pub(crate) fn section(&self, name: &'static str) -> Result<()> {
+        self.record_interval(name, true)
+    }
+
+    pub(crate) fn mark(&self, name: &'static str) -> Result<()> {
+        self.record_interval(name, false)
+    }
+
+    fn record_interval(&self, name: &'static str, section: bool) -> Result<()> {
+        if let Some(timeline) = self.timeline.borrow_mut().as_mut() {
+            on_device(timeline.device, || timeline.append(self, name, section))?;
+        }
+        Ok(())
+    }
+}
 
 impl Timeline {
-    pub(crate) fn mark(&mut self, recording: &Recording, name: &'static str) -> Result<()> {
+    fn append(&mut self, recording: &Recording, name: &'static str, section: bool) -> Result<()> {
         let mut event = null_mut();
         check(unsafe { cudaEventCreate(&mut event) })?;
-        self.0.push(Marker { name, event });
+        self.markers.push(Marker {
+            name,
+            event,
+            section,
+        });
         let previous = recording.last();
         let mut node = null_mut();
         check(unsafe {
@@ -57,15 +89,23 @@ impl Timeline {
 
     pub(crate) fn collect(&self) -> Result<()> {
         TOTALS.with_borrow_mut(|totals| {
-            for pair in self.0.windows(2) {
+            let mut block = 0;
+            for pair in self.markers.windows(2) {
                 let mut milliseconds = 0.;
                 check(unsafe {
                     cudaEventElapsedTime(&mut milliseconds, pair[0].event, pair[1].event)
                 })?;
                 let total = totals.entry(pair[1].name).or_default();
                 total.calls += 1;
-                total.nanoseconds += (milliseconds * 1_000_000.).round() as u128;
+                let elapsed = (milliseconds * 1_000_000.).round() as u128;
+                block += elapsed;
+                total.nanoseconds += if pair[1].section {
+                    elapsed
+                } else {
+                    std::mem::take(&mut block)
+                };
             }
+            assert!(!self.markers.last().unwrap().section);
             Ok(())
         })
     }
@@ -150,10 +190,10 @@ mod tests {
         let mut input = cuda_memory::DeviceBuffer::new(65536)?;
         input.upload(0, &vec![1.; input.size])?;
         let output = cuda_memory::DeviceBuffer::new(input.size)?;
-        let mut timeline = Timeline::default();
+        let mut timeline = None;
         let graph = Graph::define(|recording| {
-            timeline.mark(recording, "start")?;
-            for _ in 0..3 {
+            recording.start_profile()?;
+            for index in 0..6 {
                 check(unsafe {
                     crate::rwkernel::quantize_vector(
                         input.address,
@@ -161,17 +201,24 @@ mod tests {
                         input.size as i32,
                     )
                 })?;
-                timeline.mark(recording, "gpu_stage")?;
+                if index % 3 < 2 {
+                    recording.section("gpu_substage")?;
+                } else {
+                    recording.mark("gpu_stage")?;
+                }
             }
+            timeline = recording.timeline.take();
             Ok(())
         })?;
         for _ in 0..2 {
             begin();
             graph.launch()?;
             cuda_memory::synchronize()?;
-            timeline.collect()?;
+            timeline.as_ref().unwrap().collect()?;
             TOTALS.with_borrow(|totals| {
-                assert_eq!(totals["gpu_stage"].calls, 3);
+                assert_eq!(totals["gpu_stage"].calls, 2);
+                assert_eq!(totals["gpu_substage"].calls, 4);
+                assert!(totals["gpu_substage"].nanoseconds <= totals["gpu_stage"].nanoseconds);
                 assert!(totals["gpu_stage"].nanoseconds > 0);
                 assert!(!totals.contains_key("start"));
             });

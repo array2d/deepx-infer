@@ -61,7 +61,11 @@ impl Graph {
     pub(crate) fn define(nodes: impl FnOnce(&Recording) -> Result<()>) -> Result<Self> {
         Self::instantiate(|graph| {
             check(unsafe { cudaGraphCreate(graph, 0) })?;
-            let recording = Recording { graph: *graph };
+            let recording = Recording {
+                graph: *graph,
+                #[cfg(feature = "inference-profile")]
+                timeline: Default::default(),
+            };
             recording.resume(null_mut());
             nodes(&recording)
         })
@@ -95,6 +99,8 @@ impl Drop for Graph {
 }
 
 pub(crate) struct Recording {
+    #[cfg(feature = "inference-profile")]
+    pub(crate) timeline: std::cell::RefCell<Option<crate::inference_profile::Timeline>>,
     pub(crate) graph: Handle,
 }
 

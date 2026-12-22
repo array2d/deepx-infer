@@ -412,6 +412,8 @@ impl Experts {
                 ),
             }
         })?;
+        #[cfg(feature = "inference-profile")]
+        recording.section("gpu_expert_dispatch")?;
         let dispatch = recording.last();
         let mut transfers = Vec::with_capacity(partitions);
         let mut completed = Vec::with_capacity(partitions + 1);
@@ -443,6 +445,8 @@ impl Experts {
             }
         }
         recording.join(&transfers)?;
+        #[cfg(feature = "inference-profile")]
+        recording.section("gpu_expert_distribute")?;
         let distributed = recording.last();
         completed.push(distributed);
         for (rank, worker) in self
@@ -470,6 +474,8 @@ impl Experts {
             completed.push(recording.last());
         }
         recording.join(&completed)?;
+        #[cfg(feature = "inference-profile")]
+        recording.section("gpu_expert_compute")?;
         let ready = recording.last();
         let mut results = Vec::with_capacity(partitions);
         for (rank, worker) in self.workers.iter().enumerate() {
@@ -496,7 +502,10 @@ impl Experts {
             results.push(recording.last());
         }
         cuda_memory::select(primary)?;
-        recording.join(&results)
+        recording.join(&results)?;
+        #[cfg(feature = "inference-profile")]
+        recording.section("gpu_expert_combine")?;
+        Ok(())
     }
 
     pub(super) fn forward_device(&mut self, layer: usize, batch: usize) -> Result<&DeviceBuffer> {

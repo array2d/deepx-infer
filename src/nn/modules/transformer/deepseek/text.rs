@@ -232,7 +232,6 @@ impl Decoder {
         batch: usize,
         layers: usize,
         capture: bool,
-        #[cfg(feature = "inference-profile")] timeline: &mut crate::inference_profile::Timeline,
     ) -> Result<()> {
         self.attention.expand_positions(batch)?;
         let elements = batch * 6144;
@@ -254,7 +253,7 @@ impl Decoder {
                 )?;
                 self.streams.inject(&work.input, &self.gates[index])?;
                 #[cfg(feature = "inference-profile")]
-                timeline.mark(recording, "gpu_engram")?;
+                recording.mark("gpu_engram")?;
             }
             if capture && layer >= DSpark::CAPTURE_START {
                 self.draft.as_mut().unwrap().capture(
@@ -302,14 +301,11 @@ impl Decoder {
                 recording.join(&[coefficients, recording.last()])?;
                 self.streams.expand(update, next)?;
                 #[cfg(feature = "inference-profile")]
-                timeline.mark(
-                    recording,
-                    if branch == 0 {
-                        "gpu_attention_block"
-                    } else {
-                        "gpu_feed_forward_block"
-                    },
-                )?;
+                recording.mark(if branch == 0 {
+                    "gpu_attention_block"
+                } else {
+                    "gpu_feed_forward_block"
+                })?;
             }
         }
         Ok(())
@@ -488,10 +484,10 @@ impl TransformerDecoder for Decoder {
             }
             measure!("graph_definition");
             #[cfg(feature = "inference-profile")]
-            let mut timeline = crate::inference_profile::Timeline::default();
+            let mut timeline = None;
             let executable = Graph::define(|recording| {
                 #[cfg(feature = "inference-profile")]
-                timeline.mark(recording, "start")?;
+                recording.start_profile()?;
                 unsafe {
                     set_reduction_order(
                         matches!(self.reduction, super::ReductionOrder::Ordered).into(),
@@ -502,20 +498,16 @@ impl TransformerDecoder for Decoder {
                     let (index, history) = self.attention.parallel.history.matrices(batch);
                     check(unsafe { set_attention_matrices(index.into(), history.into()) })?;
                     self.experts.decoding = scored == batch;
-                    self.record_layers(
-                        recording,
-                        work,
-                        batch,
-                        layers,
-                        capture,
-                        #[cfg(feature = "inference-profile")]
-                        &mut timeline,
-                    )?;
+                    self.record_layers(recording, work, batch, layers, capture)?;
                 }
                 if !matches!(stage, ForwardStage::Prefill { .. }) {
                     self.record_output(recording, work, scored, greedy)?;
                     #[cfg(feature = "inference-profile")]
-                    timeline.mark(recording, "gpu_output_head")?;
+                    recording.mark("gpu_output_head")?;
+                }
+                #[cfg(feature = "inference-profile")]
+                {
+                    timeline = recording.timeline.take();
                 }
                 Ok(())
             })?;
@@ -524,7 +516,7 @@ impl TransformerDecoder for Decoder {
                 ForwardGraph {
                     executable,
                     #[cfg(feature = "inference-profile")]
-                    timeline,
+                    timeline: timeline.unwrap(),
                 },
             );
         }

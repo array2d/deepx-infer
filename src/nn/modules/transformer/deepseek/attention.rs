@@ -309,6 +309,8 @@ impl Attention {
             }
         }
         quantize(work, elements)?;
+        #[cfg(feature = "inference-profile")]
+        recording.section("gpu_attention_prepare")?;
         let quantized = recording.last();
         projections.project(
             &format!("{root}/wq_a"),
@@ -327,6 +329,8 @@ impl Attention {
             &mut self.keys,
             elements,
         )?;
+        #[cfg(feature = "inference-profile")]
+        recording.section("gpu_attention_projections")?;
         if let Some(indexer) = &mut self.indexer
             && self.extent / ratio as usize > index::SELECTED_ROWS
             && index::LAYERS.contains(&layer)
@@ -339,6 +343,8 @@ impl Attention {
                 &work.output,
                 latent,
             )?;
+            #[cfg(feature = "inference-profile")]
+            recording.section("gpu_attention_indexer_and_query_wait")?;
         }
         {
             measure!("cache_batch");
@@ -361,6 +367,8 @@ impl Attention {
                 )
             })?;
         }
+        #[cfg(feature = "inference-profile")]
+        recording.section("gpu_attention_cache_path")?;
         self.parallel.forward(
             recording,
             Inputs {

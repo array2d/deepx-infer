@@ -530,6 +530,8 @@ impl ParallelAttention {
                     )
                 })
             })?;
+            #[cfg(feature = "inference-profile")]
+            recording.section("gpu_attention_owned_history")?;
             self.stage(recording, recording.last(), |worker, chain| {
                 worker.gather(chain, &input, &destinations)
             })?;
@@ -551,6 +553,8 @@ impl ParallelAttention {
                 )
             })?;
         }
+        #[cfg(feature = "inference-profile")]
+        recording.section("gpu_attention_heads_and_gather")?;
         self.stage(recording, recording.last(), |worker, chain| {
             worker.project(chain, &input, 2, &worker.combined, &self.output)
         })
