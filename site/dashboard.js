@@ -1,4 +1,4 @@
-import { readRuns, compareRuns, metricsFor as measurements, measurementTime, ranking, seriesName, workloadKey, requestTimings } from './benchmarks.js'
+import { readRuns, compareRuns, metricsFor as measurements, measurementTime, ranking, seriesName, measurementGroup, workloadKey, requestTimings } from './benchmarks.js'
 
 const byId = id => document.getElementById(id)
 const chinese = new URLSearchParams(location.search).get('lang') === 'zh'
@@ -47,11 +47,39 @@ const color = run => colors.get(seriesName(run))
 const format = value => Number.isFinite(value) ? number.format(value) : '—'
 const hardware = run => run.graphics_processor_count + ' × ' + run.graphics_processor.replace(/^NVIDIA (GeForce )?/, '') +
   (run.device_memory_mebibytes ? ' · ' + Math.round(run.device_memory_mebibytes / 1024) + ' GiB' : '')
-const workload = run => [run.measurement_scope === 'mixed_schedule' ? run.workload :
-  run.measurement_scope === 'streaming_end_to_end' ? run.benchmark_tool.split('/').at(-1) : run.measurement_scope.replaceAll('_', ' '),
-  run.input_tokens_per_request + language(' in / ', ' 输入 / ') + run.output_tokens_per_request + language(' out', ' 输出'),
-  run.prefix_reuse_enabled ? language('prefix reuse', '前缀复用') : '', run.speculative_tokens ? language('draft ', '草稿 ') + run.speculative_tokens : '',
-  run.temperature ? 'T ' + run.temperature : '', run.weight_format.split(',')[0]].filter(Boolean).join(' · ')
+const tasks = {
+  arithmetic: language('Arithmetic', '算术'),
+  coding: language('Coding', '代码编写'),
+  information_retrieval: language('Information retrieval', '信息检索'),
+  integer_enumeration: language('Integer enumeration', '整数枚举')
+}
+const measurementsByGroup = {
+  calibrated_batch: language('Calibrated batch', '自适应候选数'),
+  coding_turn: language('Coding turn', '多轮代码任务'),
+  decode_only: language('Decode only', '仅解码'),
+  disaggregated_prefill_decode: language('Split prefill and decode', '预填充与解码分离'),
+  dual_node: language('Dual node', '双节点对照'),
+  failed_semantic_probe: language('Failed readiness check', '就绪检查失败'),
+  fixed_batch: language('Fixed batch', '固定批次'),
+  mixed_schedule: language('Mixed scheduling', '混合调度'),
+  segmented_context: language('Segmented context', '分段上下文'),
+  single_node_continuous: language('Single node · continuous', '单节点连续调度'),
+  single_node_serial: language('Single node · serial', '单节点串行'),
+  streaming_end_to_end: language('End-to-end streaming', '端到端流式')
+}
+
+function configuration(run) {
+  if (run.measurement_scope === 'streaming_end_to_end') return run.benchmark_tool.split('/').at(-1)
+  if (run.measurement_scope === 'mixed_schedule' || run.measurement_scope === 'coding_turn') return run.workload
+  if (run.workload.startsWith('Single request, prefill ')) return run.workload.slice('Single request, '.length)
+  return [
+    run.temperature ? language('Temperature ', '温度 ') + run.temperature : language('Greedy', '贪心'),
+    run.speculative_tokens ? run.speculative_tokens + language(' candidates', ' 个候选') : '',
+    run.prefix_reuse_enabled ? language('prefix reuse', '前缀复用') : ''
+  ].filter(Boolean).join(' · ')
+}
+
+const engineLabel = run => run.engine === 'SGLang' ? run.engine : seriesName(run)
 
 function element(tag, className, text) {
   const node = document.createElement(tag)
@@ -83,7 +111,7 @@ function commitLink(run) {
 
 function showDetails(run) {
   const metrics = metricsFor(run)
-  byId('detail-title').replaceChildren(marker(run), run.engine, commitLink(run))
+  byId('detail-title').replaceChildren(marker(run), engineLabel(run), commitLink(run))
   const content = byId('detail-content')
   content.replaceChildren(element('p', '', run.model + ' · ' + displayTime(run) + ' UTC'))
   const measurements = element('div', 'measurements')
@@ -96,23 +124,31 @@ function showDetails(run) {
   const timings = requestTimings(run)
   if (timings.length) {
     const timeline = element('div', 'timeline')
-    const duration = Math.max(...timings.map(row => row[4]))
+    const duration = Math.max(...timings.map(row => row.end))
     const scale = value => value / duration * 100 + '%'
-    for (const [task, start, first, last, end] of timings) {
+    for (const { task, start, queue, first, last, end } of timings) {
       const line = element('div', 'request')
       const range = element('span', 'range')
       const waiting = element('i', 'waiting')
       const decoding = element('i', 'decoding')
+      if (queue != null) {
+        const queued = element('i', 'queued')
+        queued.style.width = scale(queue)
+        range.append(queued)
+      }
       waiting.style.marginLeft = scale(start)
-      waiting.style.width = scale(first - start)
-      decoding.style.width = scale(last - first)
+      waiting.style.width = scale(first - (queue ?? start))
+      decoding.style.width = scale((last ?? end) - first)
       range.append(waiting, decoding)
-      line.title = 'First token ' + format((first - start) / 1000) + ' ms · Decode ' + format((last - first) / 1000) + ' ms'
+      line.title = language('Time to first token ', '首个 token 延迟 ') + format((first - start) / 1000) + ' ms'
       line.append('#' + task, range, format((end - start) / 1000000) + ' s')
       timeline.append(line)
     }
     const legend = element('div', 'legend')
-    legend.append(element('i', 'waiting'), metrics[2].name, element('i', 'decoding'), metrics[1].short)
+    const queued = timings[0].queue != null
+    if (queued) legend.append(element('i', 'queued'), language('Queue', '排队'))
+    legend.append(element('i', 'waiting'), language('Start to first token', '启动至首个 token'), element('i', 'decoding'),
+      queued ? language('First token to completion', '首个 token 至完成') : language('Decode', '解码'))
     content.append(element('h3', '', language('Request timeline', '请求时间线')), legend, timeline)
   }
   const fields = element('dl')
@@ -138,7 +174,7 @@ function drawRanking(rows, metric) {
   const maximum = Math.max(...rows.map(run => run[metric.key]))
   for (const run of rows) {
     const row = button('', () => showDetails(run), 'rank')
-    const label = element('span', 'engine', run.engine)
+    const label = element('span', 'engine', engineLabel(run))
     label.append(element('small', '', run.attention_backend))
     const bar = element('span', 'bar')
     bar.style.backgroundColor = color(run)
@@ -217,7 +253,7 @@ function historyTable(metrics) {
   const search = byId('search')
   function render() {
     const query = search.value.toLowerCase().trim()
-    const matches = rows.filter(run => [run.engine, run.attention_backend, run.engine_commit, run.engine_tag]
+    const matches = rows.filter(run => [seriesName(run), run.attention_backend, run.engine_commit, run.engine_tag]
       .join(' ').toLowerCase().includes(query))
     const numeric = metrics.some(metric => metric.key === order)
     const value = run => order === 'time' ? measurementTime(run) : order === 'engine_commit' ? versions(run) : run[order]
@@ -229,7 +265,7 @@ function historyTable(metrics) {
     for (const run of matches) {
       const row = element('tr')
       const engine = button('', () => showDetails(run), 'row-name')
-      engine.append(marker(run), run.engine, run.trial ? language(' · trial ', ' · 轮次 ') + run.trial : '', element('small', '', run.attention_backend))
+      engine.append(marker(run), engineLabel(run), run.trial ? language(' · trial ', ' · 轮次 ') + run.trial : '', element('small', '', run.attention_backend))
       const first = element('td')
       first.append(engine)
       const version = element('td')
@@ -273,7 +309,7 @@ function filter(id, runs, key, label) {
   const select = byId(id)
   const groups = Map.groupBy(runs, key)
   const choices = Array.from(groups, ([value, rows]) => [label(rows[0]), value, new Set(rows.map(seriesName)).size])
-  choices.sort(([a], [b]) => numericOrder.compare(a, b))
+  choices.sort(([a], [b]) => numericOrder.compare(a.replaceAll(',', ''), b.replaceAll(',', '')))
   const previous = groups.has(select.value) ? select.value : choices.reduce((best, next) => next[2] > best[2] ? next : best)[1]
   select.replaceChildren(...choices.map(([name, value]) => {
     const duplicated = choices.some(([other, id]) => name === other && id !== value)
@@ -303,7 +339,11 @@ function dashboard(runs) {
   function update(changeWorkload = false) {
     const models = filter('model', runs, run => run.model, run => run.model)
     const devices = filter('hardware', models, hardware, hardware)
-    const selection = filter('workload', devices, workloadKey, workload)
+    const byTask = filter('task', devices, run => run.task_type, run => tasks[run.task_type])
+    const byInput = filter('input', byTask, run => String(run.input_tokens_per_request), run => whole.format(run.input_tokens_per_request))
+    const byOutput = filter('output', byInput, run => String(run.output_tokens_per_request), run => whole.format(run.output_tokens_per_request))
+    const byMeasurement = filter('measurement', byOutput, measurementGroup, run => measurementsByGroup[measurementGroup(run)])
+    const selection = filter('workload', byMeasurement, workloadKey, configuration)
     if (changeWorkload) {
       metrics = metricsFor(selection[0])
       selectedMetric = metrics.find(metric => metric.key === selectedMetric?.key) ?? metrics[0]
@@ -325,14 +365,20 @@ function dashboard(runs) {
       option.ariaPressed = load === concurrency
       return option
     }))
+    renderTable(selection.filter(run => run.concurrency === concurrency))
+    byId('performance').hidden = !metrics.length
+    byId('failure').hidden = Boolean(metrics.length)
+    if (!metrics.length) {
+      byId('failure').textContent = selection[0].engine + language(' failed before generation. ', ' 在生成前失败。') + selection[0].output_validation
+      return
+    }
     const series = compareRuns(selection, selectedMetric)
     drawRanking(ranking(series, concurrency, selectedMetric), selectedMetric)
     drawScaling(series, loads, selectedMetric, concurrency, changeConcurrency)
-    renderTable(selection.filter(run => run.concurrency === concurrency))
     Array.from(byId('metrics').children).forEach((item, index) => { item.ariaPressed = metrics[index] === selectedMetric })
   }
 
-  for (const id of ['model', 'hardware', 'workload']) byId(id).onchange = () => update(true)
+  for (const select of document.querySelectorAll('.filters select')) select.onchange = () => update(true)
   byId('close').onclick = () => byId('details').close()
   byId('details').onclick = event => {
     if (event.target === byId('details')) byId('details').close()

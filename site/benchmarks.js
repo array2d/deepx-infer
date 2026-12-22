@@ -16,11 +16,17 @@ const prefill = { name: 'Prefill', short: 'Prefill', key: 'prefill_tokens_per_se
 
 export function metricsFor(run) {
   switch (run.measurement_scope) {
+    case 'failed_semantic_probe': return []
     case 'decode_only': return [batchDecode]
     case 'mixed_schedule': return [metrics[0], metrics[2], metrics[3]]
     case 'calibrated_batch':
     case 'fixed_batch': return [metrics[0], batchDecode, metrics[2]]
     case 'segmented_context': return [prefill, metrics[1], metrics[2]]
+    case 'single_node_continuous':
+    case 'single_node_serial':
+    case 'disaggregated_prefill_decode':
+    case 'disaggregated_pipeline':
+    case 'dual_replicas':
     case 'coding_turn':
     case 'streaming_end_to_end': return metrics
     default: throw new Error('Unknown measurement scope')
@@ -30,7 +36,16 @@ export function metricsFor(run) {
 export const measurementTime = run => run.started_at_utc ?? run.result_at_utc
 
 export function seriesName(run) {
-  return run.engine === 'SGLang' ? run.engine + ' · ' + run.attention_backend : run.engine
+  switch (run.measurement_scope) {
+    case 'single_node_continuous':
+    case 'single_node_serial': {
+      const [, pod] = run.benchmark_settings.match(/\bstage \d+ ([AB]),/)
+      return run.engine + ' · Pod ' + pod
+    }
+    case 'dual_replicas': return run.engine + ' · Dual replicas'
+    case 'disaggregated_pipeline': return run.engine + ' · Prefill/decode pipeline'
+    default: return run.engine === 'SGLang' ? run.engine + ' · ' + run.attention_backend : run.engine
+  }
 }
 
 export function compareRuns(runs, metric) {
@@ -59,14 +74,26 @@ export function ranking(series, concurrency, metric) {
     .filter(Boolean).sort((left, right) => direction * (left[metric.key] - right[metric.key]))
 }
 
+export function measurementGroup(run) {
+  return ['dual_replicas', 'disaggregated_pipeline'].includes(run.measurement_scope) ? 'dual_node' : run.measurement_scope
+}
+
 export function workloadKey(run) {
-  return [run.measurement_scope, run.model_revision, run.input_tokens_per_request, run.output_tokens_per_request, run.weight_format, run.model_sha256,
+  const prompt = String(run.workload).replace(/ SHA256 of concatenated binary input hashes in slot order [a-f0-9]{64}\.$/, '')
+  return [run.task_type, measurementGroup(run), run.model_revision, run.input_tokens_per_request, run.output_tokens_per_request, run.weight_format, run.model_sha256,
     run.tokenizer_sha256, run.context_limit_tokens, run.temperature, run.prefix_reuse_enabled,
-    run.speculative_tokens, run.benchmark_tool, run.workload, run.measurement_method].join('\u241f')
+    run.speculative_tokens, run.benchmark_tool, prompt, run.measurement_method].join('\u241f')
 }
 
 export function requestTimings(run) {
   const [header, ...rows] = (run.request_timings_microseconds ?? '').trim().split(/\r?\n/)
-  if (header !== 'task,start,first_content,last_content,end') return []
-  return rows.map(line => line.split(',').map(Number))
+  if (!header) return []
+  const timings = rows.map(line => line.split(',').map(Number))
+  switch (header) {
+    case 'task,start,first_content,last_content,end':
+      return timings.map(([task, start, first, last, end]) => ({ task, start, first, last, end }))
+    case 'index,queue,first,completion':
+      return timings.map(([task, queue, first, end]) => ({ task, start: 0, queue, first, end }))
+    default: throw new Error('Unknown request timing columns: ' + header)
+  }
 }

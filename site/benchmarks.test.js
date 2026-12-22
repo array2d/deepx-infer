@@ -2,15 +2,20 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import initialize from 'sql.js'
-import { readRuns, metricsFor, measurementTime, compareRuns, ranking, workloadKey } from './benchmarks.js'
+import { readRuns, metricsFor, measurementTime, compareRuns, ranking, workloadKey, requestTimings, seriesName } from './benchmarks.js'
 
 test('the published SQLite snapshot opens and exposes the benchmark columns', async () => {
   const sqlite = await initialize()
   const database = new sqlite.Database(readFileSync('../benchmark/sqlitedb'))
   assert.equal(database.exec('PRAGMA quick_check')[0].values[0][0], 'ok')
+  const columns = database.exec("SELECT name FROM pragma_table_info('inference_benchmark') WHERE [notnull] = 1")[0].values.flat()
+  assert.ok(columns.includes('task_type'))
   const runs = readRuns(database)
   assert.ok(runs.length)
   for (const run of runs) {
+    assert.ok(run.task_type.trim() && run.workload.trim())
+    assert.ok(seriesName(run))
+    if (run.request_timings_microseconds) assert.equal(requestTimings(run).length, run.requests)
     assert.ok(Number.isFinite(Date.parse(measurementTime(run))))
     for (const { key } of metricsFor(run)) assert.ok(Number.isFinite(run[key]), key)
   }
@@ -38,9 +43,39 @@ test('ranking uses the latest complete measurement and separates backends and co
 })
 
 test('different workloads, weights and prefix reuse settings stay separate', () => {
-  for (const key of ['measurement_scope', 'model_revision', 'model_sha256', 'prefix_reuse_enabled', 'workload', 'speculative_tokens']) {
+  for (const key of ['task_type', 'input_tokens_per_request', 'output_tokens_per_request', 'measurement_scope', 'model_revision', 'model_sha256', 'prefix_reuse_enabled', 'workload', 'speculative_tokens']) {
     assert.notEqual(workloadKey(baseline), workloadKey({ ...baseline, [key]: 1 }))
   }
+})
+
+test('a failed readiness check has no performance metrics or ranking', () => {
+  const failure = { ...baseline, measurement_scope: 'failed_semantic_probe', successful_requests: 0 }
+  assert.deepEqual(metricsFor(failure), [])
+  assert.equal(compareRuns([failure], metrics[0]).size, 0)
+  assert.throws(() => metricsFor({ measurement_scope: 'unknown' }), /Unknown measurement scope/)
+})
+
+test('the two deployment modes share one comparison without merging their trials or pods', () => {
+  const replicas = { ...baseline, measurement_scope: 'dual_replicas' }
+  const pipeline = { ...baseline, measurement_scope: 'disaggregated_pipeline', output_tokens_per_second: 20 }
+  assert.equal(workloadKey(replicas), workloadKey(pipeline))
+  assert.deepEqual(ranking(compareRuns([pipeline, replicas], metrics[0]), 4, metrics[0]), [replicas, pipeline])
+  for (const measurement_scope of ['single_node_continuous', 'single_node_serial']) {
+    const pods = ['A', 'B'].map(pod => ({ ...baseline, measurement_scope, benchmark_settings: 't100 stage 4 ' + pod + ', run' }))
+    assert.equal(compareRuns(pods, metrics[0]).size, 2)
+  }
+})
+
+test('concurrency changes the input digest but preserves the streaming workload', () => {
+  const run = (count, digest) => ({ ...baseline, concurrency: count, measurement_scope: 'streaming_end_to_end',
+    workload: 'Enumeration. SHA256 of concatenated binary input hashes in slot order ' + digest.repeat(64) + '.' })
+  assert.equal(workloadKey(run(1, 'a')), workloadKey(run(4, 'b')))
+})
+
+test('request timelines distinguish queueing, last content and completion', () => {
+  const read = request_timings_microseconds => requestTimings({ request_timings_microseconds })
+  assert.deepEqual(read('index,queue,first,completion\n1,35,40,60'), [{ task: 1, start: 0, queue: 35, first: 40, end: 60 }])
+  assert.deepEqual(read('task,start,first_content,last_content,end\n1,35,40,55,60'), [{ task: 1, start: 35, first: 40, last: 55, end: 60 }])
 })
 
 test('batch decode uses the median trial from the latest report', () => {

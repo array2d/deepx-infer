@@ -44,22 +44,29 @@
       <section class="filters" aria-label="Benchmark filters">
         <label><span data-zh="模型">Model</span><select id="model"></select></label>
         <label><span data-zh="硬件">Hardware</span><select id="hardware"></select></label>
-        <label><span data-zh="测试负载">Workload</span><select id="workload"></select></label>
+        <label><span data-zh="任务类型">Task type</span><select id="task"></select></label>
+        <label><span data-zh="每请求输入 token">Input tokens per request</span><select id="input"></select></label>
+        <label><span data-zh="每请求输出 token 目标">Target output tokens</span><select id="output"></select></label>
+        <label><span data-zh="测量方式">Measurement</span><select id="measurement"></select></label>
+        <label><span data-zh="测试配置">Configuration</span><select id="workload"></select></label>
         <div><span data-zh="并发数">Concurrency</span><div id="concurrency" class="segment" role="group" aria-label="Concurrent requests"></div></div>
       </section>
-      <div id="metrics" role="group" aria-label="Comparison metric"></div>
-      <section class="charts" aria-label="Benchmark charts">
-        <article class="panel">
-          <div class="title"><h2 data-zh="引擎排名">Engine ranking</h2><span id="direction"></span></div>
-          <p id="ranking-caption"></p>
-          <div id="ranking" aria-live="polite"></div>
-        </article>
-        <article class="panel">
-          <div class="title"><h2 data-zh="并发性能">Concurrency scaling</h2><span id="unit"></span></div>
-          <p id="scaling-caption"></p>
-          <div id="scaling"></div>
-        </article>
-      </section>
+      <p id="failure" hidden></p>
+      <div id="performance">
+        <div id="metrics" role="group" aria-label="Comparison metric"></div>
+        <section class="charts" aria-label="Benchmark charts">
+          <article class="panel">
+            <div class="title"><h2 data-zh="引擎排名">Engine ranking</h2><span id="direction"></span></div>
+            <p id="ranking-caption"></p>
+            <div id="ranking" aria-live="polite"></div>
+          </article>
+          <article class="panel">
+            <div class="title"><h2 data-zh="并发性能">Concurrency scaling</h2><span id="unit"></span></div>
+            <p id="scaling-caption"></p>
+            <div id="scaling"></div>
+          </article>
+        </section>
+      </div>
     </div>
     <section class="history panel" id="history">
       <div class="title">
