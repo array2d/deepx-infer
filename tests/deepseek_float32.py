@@ -2,11 +2,9 @@ import argparse
 import ctypes
 import json
 from pathlib import Path
-from statistics import median
 
 import torch
 from cuda_graph import paired_replay
-from deepseek_float8 import measure
 from deepseek_indexer import kernel
 from deepseek_mixing import recording
 from kernel_library import kernel_library
@@ -61,26 +59,29 @@ def compare_vocabulary(baseline, library, devices):
                               candidate_ms=after, speedup=before / after)), flush=True)
 
 
-def compare(baseline, library, name, rows, columns):
+def compare(baseline, library, name, rows, columns, batches):
     projections = [kernel(source, f"project_{name}", 3, 1) for source in (baseline, library)]
     weight = torch.empty(rows, columns, device="cuda").normal_()
-    for batch in (*range(1, 34), 64, 65):
+    for batch in batches:
         vector = torch.randn(batch, columns, device="cuda")
         buffers = torch.full((2, batch + 2, rows), torch.nan, device="cuda")
         outputs = buffers[:, 1:-1]
 
-        def launch(index):
-            projections[index](weight, vector, outputs[index], batch)
+        def build(index, graph):
+            with recording((baseline, library)[index], graph):
+                projections[index](weight, vector, outputs[index], batch)
 
-        launch(0)
-        launch(1)
-        assert buffers[:, [0, -1]].isnan().all() and outputs.isfinite().all()
-        torch.testing.assert_close(outputs[0], outputs[1], atol=0, rtol=0)
-        samples = [[], []]
-        for turn in range(4):
-            for index in (turn % 2, 1 - turn % 2):
-                samples[index].append(measure(lambda: launch(index), 3 if name == "vocabulary" else 32))
-        before, after = map(median, samples)
+        def verify():
+            assert buffers[:, [0, -1]].isnan().all() and outputs.isfinite().all()
+            assert torch.equal(*outputs.view(torch.int32)), (name, batch)
+
+        with paired_replay(build) as (graphs, (before, after)):
+            verify()
+            vector.normal_()
+            outputs.fill_(torch.nan)
+            for replay in graphs:
+                replay()
+            verify()
         print(json.dumps(dict(matrix=name, batch=batch, baseline_ms=before, candidate_ms=after,
                               speedup=before / after)), flush=True)
 
@@ -90,7 +91,9 @@ if __name__ == "__main__":
         raise RuntimeError("assertions required")
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
-    parser.add_argument("--vocabulary-devices", type=int, choices=(1, 8))
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--vocabulary-devices", type=int, choices=(1, 8))
+    modes.add_argument("--prefill", action="store_true")
     arguments = parser.parse_args()
     torch.manual_seed(1320)
     baseline = ctypes.CDLL(str(arguments.baseline.resolve()))
@@ -98,5 +101,12 @@ if __name__ == "__main__":
     if arguments.vocabulary_devices:
         compare_vocabulary(baseline, library, arguments.vocabulary_devices)
     else:
-        for shape in [("mixing", 24, 20480), ("router", 384, 5120), ("vocabulary", 129280, 5120)]:
-            compare(baseline, library, *shape)
+        batches = [*range(1, 34), 64, 65]
+        if arguments.prefill:
+            boundaries = (64, 96, 128, 192, 256, 384, 512, 1024)
+            tails = {threshold + offset for threshold in boundaries for offset in (-1, 0, 1, 7, 15)}
+            batches = sorted(tails.union(batches, (1920, 4096)))
+        for shape in [("mixing", 24, 20480), ("router", 384, 5120)]:
+            compare(baseline, library, *shape, batches)
+        if not arguments.prefill:
+            compare(baseline, library, "vocabulary", 129280, 5120, batches)

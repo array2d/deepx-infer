@@ -45,10 +45,14 @@ def projection(name, rows, columns, tile, warps, unroll, rows_per_warp):
                     if lane == 0:
                         result[block, index, row + output] = summed
 
-    return predict.with_attr("global_symbol", f"{name}_projection_{tile}")
+    return predict.with_attr("global_symbol", f"{name}_projection_{tile}_{rows_per_warp}")
 
 
-def grouped_projections(short_unroll_limit=9):
+def grouped_projections(short_unroll_limit=9, mixing_batches=(64, 384), router_batches=(32, 96)):
+    prefill = {
+        "mixing": [(mixing_batches[0], 4, 2, 4, 4), (mixing_batches[1], 8, 8, 1, 2)],
+        "router": [(router_batches[0], 8, 4, 2, 2), (router_batches[1], 16, 8, 1, 1)],
+    }
     projections = [vocabulary_input]
     launchers = ["""
 extern "C" int distribute_vocabulary_input(const float* source, float* local, int elements) {
@@ -64,26 +68,31 @@ extern "C" int distribute_vocabulary_input(const float* source, float* local, in
         parameter = ", int stride" if name == "vocabulary_partition" else ""
         argument = ", stride" if parameter else ""
         pitch = "stride" if parameter else rows
-        kernels = []
         vocabulary = name.startswith("vocabulary")
-        for tile in range(1, limit + 1):
-            factor = 2 if vocabulary and tile <= short_unroll_limit else unroll
-            rows_per_warp = 4 if vocabulary and tile >= 8 else 1
-            stripes = rows // (warps * rows_per_warp)
-            projections.append(projection(name, rows, columns, tile, warps, factor, rows_per_warp))
-            kernels.append(f"{{reinterpret_cast<const void*>({name}_projection_{tile}_kernel), {stripes}}}")
+        shapes = [(tile, tile, 4 if vocabulary and tile >= 8 else 1, warps,
+                   2 if vocabulary and tile <= short_unroll_limit else unroll)
+                  for tile in range(1, limit + 1)]
+        kernels = []
+        choice = f"(remaining < {limit} ? remaining : {limit}) - 1"
+        for minimum, tile, channels, block_warps, factor in shapes + prefill.get(name, []):
+            if minimum > limit:
+                choice = f"remaining >= {minimum} ? {len(kernels)} : {choice}"
+            stripes = rows // (block_warps * channels)
+            function = projection(name, rows, columns, tile, block_warps, factor, channels)
+            projections.append(function)
+            symbol = function.attrs["global_symbol"]
+            kernels.append(f"{{reinterpret_cast<const void*>({symbol}_kernel), {stripes}, {block_warps * 32}, {tile}}}")
         launchers.append(f"""
 extern "C" int project_{name}(const float* weight, const float* vector, float* result, int batch{parameter}) {{
-    static const struct {{ const void* function; unsigned stripes; }} kernels[] = {{{", ".join(kernels)}}};
+    static const struct {{ const void* function; unsigned stripes, threads; int tile; }} kernels[] = {{{", ".join(kernels)}}};
     for (int start = 0; start < batch;) {{
         int remaining = batch - start;
-        int tile = remaining < {limit} ? remaining : {limit};
-        int blocks = remaining / tile;
-        auto kernel = kernels[tile - 1];
-        int status = submit(kernel.function, dim3(kernel.stripes, blocks), {warps * 32}, 0,
+        auto kernel = kernels[{choice}];
+        int blocks = remaining / kernel.tile;
+        int status = submit(kernel.function, dim3(kernel.stripes, blocks), kernel.threads, 0,
                             result + start * {pitch}, vector + start * {columns}, weight, blocks{argument});
         if (status) return status;
-        start += blocks * tile;
+        start += blocks * kernel.tile;
     }}
     return cudaSuccess;
 }}
