@@ -22,6 +22,7 @@ questions = [
     "请用三句话解释为什么月亮有圆缺。",
     "Write a Python function to sort a list of integers.",
     "Give a detailed explanation of the water cycle.",
+    " hello" * 160,
 ]
 
 
@@ -192,6 +193,15 @@ def verify_sampling():
 def verify_service():
     configure("cache/reuse_prompt", "false")
     complete(0, "warm", 1)
+    anonymous, usage = complete(4, None, 2)
+    activity = usage["prompt_tokens_details"]["key_value_cache"]
+    assert usage["prompt_tokens"] > 128
+    assert activity["written_rows"] == activity["published_pages"] == 0
+    named, _ = complete(4, "retained", 2)
+    assert named == anonymous
+    branch = experiment + "branch"
+    subprocess.run([binary, "fork-session", store, experiment + "retained", branch], check=True)
+    sessions.add(branch)
     serial = trial(1)
     assert trial(4) == serial
     with request(0, "stream", 64, True) as response:

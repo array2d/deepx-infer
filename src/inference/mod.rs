@@ -484,7 +484,8 @@ impl Engine {
                 &self.tokenizer,
                 &self.vocabulary,
                 |error| reject(index, error),
-            )? {
+            )? || !prompt.configuration.reuse_prompt
+            {
                 continue;
             }
             measure!("publish_cache");

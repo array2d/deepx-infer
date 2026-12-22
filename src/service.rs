@@ -451,7 +451,8 @@ fn admit(
         started,
     } = pending.submission;
     let busy = |name: &str| clients.iter().any(|client| client.name == name);
-    let temporary = session.is_none() && busy(&configuration.default_session);
+    let temporary =
+        session.is_none() && (!configuration.reuse_prompt || busy(&configuration.default_session));
     let name = if temporary {
         (0..)
             .map(|slot| format!("batch-{nonce}-{slot}"))
