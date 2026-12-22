@@ -72,13 +72,10 @@ impl Prompt {
 
     fn prepare<'a>(
         &'a mut self,
-        batch: usize,
         allowance: usize,
         proposed: &'a mut usize,
         conditional: &'a mut [f32; PROPOSAL_LIMIT],
     ) -> Option<DraftRequest<'a>> {
-        self.activity.iterations += 1;
-        self.activity.peak_batch_requests = self.activity.peak_batch_requests.max(batch);
         let position = self.session.position();
         let end = (position + allowance).min(self.history.len());
         let known = &self.history[position..end];
@@ -220,7 +217,7 @@ pub(super) fn schedule<'a>(
     draft_limits: &[u8; super::configuration::BATCH_LIMIT],
     calibration: &calibration::Calibration,
     propose: impl FnOnce(&mut [DraftRequest<'_>]) -> Result<()>,
-) -> Result<(Vec<TokenBlock<'a>>, u32)> {
+) -> Result<(Vec<TokenBlock<'a>>, u32, usize)> {
     let batch = prompts.len();
     let mut limits = [0; super::configuration::BATCH_LIMIT];
     let rows = &mut limits[..batch];
@@ -300,7 +297,7 @@ pub(super) fn schedule<'a>(
         } else {
             count
         };
-        if let Some(request) = prompt.prepare(batch, allowance, proposed, conditional) {
+        if let Some(request) = prompt.prepare(allowance, proposed, conditional) {
             requests.push(request);
         }
     }
@@ -343,18 +340,45 @@ pub(super) fn schedule<'a>(
             .map(|(prompt, &count)| prompt.block(count, calibrated))
             .collect(),
         selected,
+        (selected & decoding).count_ones() as usize,
     ))
 }
 
 #[derive(Default, Serialize)]
 pub struct DecodingActivity {
     pub iterations: usize,
+    pub prefill_iterations: usize,
+    pub mixed_decode_iterations: usize,
     pub peak_batch_requests: usize,
+    pub first_sample_batch_requests: usize,
+    pub first_sample_batch_positions: usize,
     pub proposed_tokens: usize,
     pub accepted_tokens: usize,
     pub session_proposals: usize,
     pub model_proposals: usize,
     pub model_accepted_tokens: usize,
+}
+
+impl DecodingActivity {
+    pub(super) fn record_batch(
+        &mut self,
+        requests: usize,
+        positions: usize,
+        decoding: usize,
+        scores: usize,
+    ) {
+        self.iterations += 1;
+        self.peak_batch_requests = self.peak_batch_requests.max(requests);
+        if self.first_sample_batch_requests != 0 {
+            self.mixed_decode_iterations += usize::from(decoding < requests);
+            return;
+        }
+        self.prefill_iterations += 1;
+        if scores != 0 {
+            self.first_sample_batch_requests = requests;
+            self.first_sample_batch_positions = positions;
+        }
+    }
 }
 
 fn prefill_demand(
@@ -448,6 +472,21 @@ fn propose<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_activity_tracks_only_the_first_scoring_step_and_mixed_decode() {
+        let mut activity = DecodingActivity::default();
+        activity.record_batch(4, 4096, 0, 0);
+        activity.record_batch(8, 2048, 2, 3);
+        activity.record_batch(16, 1024, 8, 1);
+        activity.record_batch(16, 32, 16, 2);
+        assert_eq!(activity.iterations, 4);
+        assert_eq!(activity.prefill_iterations, 2);
+        assert_eq!(activity.mixed_decode_iterations, 1);
+        assert_eq!(activity.peak_batch_requests, 16);
+        assert_eq!(activity.first_sample_batch_requests, 8);
+        assert_eq!(activity.first_sample_batch_positions, 2048);
+    }
 
     #[test]
     fn prefill_aligns_only_full_batches_near_a_shared_transition() {

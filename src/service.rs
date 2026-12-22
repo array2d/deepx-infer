@@ -222,7 +222,6 @@ fn serve_request(
             respond(request, status, json!({"error":{"message":message}}))
         }
         Reply::Finish(generation) => {
-            let generated = generation.tokens.len();
             if raw {
                 let mut response = envelope(
                     json!([{"index":0,"text":generation.text,"logprobs":null,"finish_reason":generation.finish_reason()}]),
@@ -236,8 +235,7 @@ fn serve_request(
                 200,
                 json!({"id":identifier,"object":"chat.completion","created":now.as_secs(),"model":model,
                 "choices":[{"index":0,"message":message,"finish_reason":generation.finish_reason()}],
-                "usage":{"prompt_tokens":generation.prompt_tokens,"completion_tokens":generated,"total_tokens":generation.prompt_tokens+generated,
-                "decoding":generation.decoding,"prompt_tokens_details":{"cached_tokens":generation.cached,"key_value_cache":generation.key_value_cache}}}),
+                "usage":usage(&generation)}),
             )
         }
         Reply::Start(ready) => {
@@ -263,7 +261,7 @@ fn serve_request(
 fn usage(generation: &Generation) -> Value {
     let generated = generation.tokens.len();
     json!({"prompt_tokens":generation.prompt_tokens,"completion_tokens":generated,"total_tokens":generation.prompt_tokens+generated,
-        "prompt_tokens_details":{"cached_tokens":generation.cached}})
+        "decoding":generation.decoding,"prompt_tokens_details":{"cached_tokens":generation.cached,"key_value_cache":generation.key_value_cache}})
 }
 
 fn stream_reply(
@@ -861,13 +859,21 @@ mod tests {
             decode_tokens_per_second: None,
         }))?;
         let mut output = Vec::new();
-        stream_reply(&mut output, events, ready, true, false, None, |delta, _| {
-            delta.to_string()
-        })?;
+        stream_reply(
+            &mut output,
+            events,
+            ready,
+            true,
+            false,
+            Some(json!({})),
+            |delta, _| delta.to_string(),
+        )?;
         let output = String::from_utf8(output)?;
         assert!(output.contains(r#"{"reasoning_content":"a"}"#));
         assert!(output.contains(r#"{"content":"b"}"#));
         assert!(output.contains(r#"{"content":"c"}"#));
+        assert!(output.contains(r#""first_sample_batch_positions":0"#));
+        assert!(output.contains(r#""mixed_decode_iterations":0"#));
         Ok(())
     }
 

@@ -136,6 +136,13 @@ def verify_mixed(profile):
     assert sum(step["prefill_positions"] for step in steps) == sum(usage["prompt_tokens"] for _, usage in results)
     assert sum(step["decode_positions"] for step in steps) == sum(usage["completion_tokens"] - 1 for _, usage in results)
     assert sum(step["scores"] for step in steps) == sum(usage["completion_tokens"] for _, usage in results)
+    activities = [usage["decoding"] for _, usage in results]
+    assert sum(item["iterations"] for item in activities) == sum(step["requests"] for step in steps)
+    assert sum(item["prefill_iterations"] for item in activities) == sum(step["requests"] - step["decode_positions"] for step in steps)
+    assert sum(item["mixed_decode_iterations"] for item in activities) == sum(step["decode_positions"] for step in steps if step["prefill_positions"])
+    assert sorted((item["first_sample_batch_requests"], item["first_sample_batch_positions"]) for item in activities) == sorted(
+        (step["requests"], step["positions"]) for step in steps for _ in range(step["scores"] - step["decode_positions"])
+    )
     mixed = 0
     for step in steps:
         assert step["verification_positions"] == 0

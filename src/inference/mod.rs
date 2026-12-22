@@ -415,12 +415,7 @@ impl Engine {
         #[cfg(feature = "inference-profile")]
         let start_time = crate::inference_profile::begin();
 
-        #[cfg(feature = "inference-profile")]
-        let decoding = prompts
-            .iter()
-            .filter(|p| p.history.len() > p.prompt_tokens)
-            .count();
-        let (mut blocks, selected) = {
+        let (mut blocks, selected, decoding) = {
             measure!("schedule");
             speculation::schedule(
                 prompts,
@@ -433,7 +428,6 @@ impl Engine {
                 },
             )?
         };
-        #[cfg(feature = "inference-profile")]
         let batch = blocks.len();
         let mut logits = {
             measure!("forward");
@@ -445,16 +439,16 @@ impl Engine {
             )?
         };
         #[cfg(feature = "inference-profile")]
-        let evaluated = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
-        #[cfg(feature = "inference-profile")]
         let verification = blocks
             .iter()
             .map(|block| (block.tokens.len() - block.score_from).saturating_sub(1))
             .sum();
         let mut offsets = [0; configuration::BATCH_LIMIT];
+        let mut evaluated = 0;
         let mut expected = 0;
         for (block, offset) in blocks.iter().zip(&mut offsets) {
             *offset = expected;
+            evaluated += block.tokens.len();
             expected += block.tokens.len() - block.score_from;
         }
         drop(blocks);
@@ -488,6 +482,9 @@ impl Engine {
             if selected & (1 << index) == 0 {
                 continue;
             }
+            prompt
+                .activity
+                .record_batch(batch, evaluated, decoding, prompt.verification.scores);
             if !prompt.verify(
                 &mut logits,
                 outputs.next().unwrap(),
