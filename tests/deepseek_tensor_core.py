@@ -9,7 +9,7 @@ import torch
 from deepseek_float8 import dimensions, measure
 
 
-def compare(name, rows, columns, groups, calls, library, batches, calibrate):
+def compare(name, rows, columns, groups, calls, library, batches, calibrate, prefill):
     project = library.append_grouped
     project.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 7
     chain = (ctypes.c_void_p * 2)()
@@ -24,10 +24,10 @@ def compare(name, rows, columns, groups, calls, library, batches, calibrate):
         vector = torch.randn(batch, groups, columns, device="cuda").bfloat16().float()
         reference = torch.bmm(vector.transpose(0, 1), matrix.transpose(1, 2))
         reference = reference.transpose(0, 1).reshape(batch, rows).bfloat16().float()
-        minima = [0, 8]
+        minima = [0, 32, 64] if prefill else [0, 8]
         if calibrate and batch in (24, 31):
             minima.append(16)
-        if not calibrate and name == "wo_b_rank":
+        if not (calibrate or prefill) and name == "wo_b_rank":
             minima.extend((16, 32))
         buffers = torch.full((len(minima), batch + 2, partitions, rows), torch.nan, device="cuda")
         outputs = buffers[:, 1:-1, -1]
@@ -50,10 +50,11 @@ def compare(name, rows, columns, groups, calls, library, batches, calibrate):
                                differences=int(difference.count_nonzero())))
             assert relative <= 0.006 and ratio <= 0.01, (name, batch, errors)
             if minimum:
-                split = batch // minimum * minimum
+                tile = min(32, minimum)
+                split = batch // tile * tile if batch >= minimum else 0
                 torch.testing.assert_close(outputs[index][:split], outputs[1][:split], rtol=0, atol=0)
                 torch.testing.assert_close(outputs[index][split:], outputs[0][split:], rtol=0, atol=0)
-        count = len(minima) if calibrate else 2
+        count = len(minima) if calibrate or prefill else 2
         samples = [[] for _ in range(count)]
         for rotation in range(6):
             for offset in range(count):
@@ -105,8 +106,10 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("assertions required")
     parser = argparse.ArgumentParser()
-    parser.add_argument("--narrow", action="store_true")
-    parser.add_argument("--calibrate", nargs="+")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--narrow", action="store_true")
+    modes.add_argument("--calibrate", nargs="+")
+    modes.add_argument("--prefill", action="store_true")
     options = parser.parse_args()
     torch.manual_seed(1320)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -122,8 +125,11 @@ if __name__ == "__main__":
               ("wo_b_rank", 640, 8192, 1, 40)]
     batches = (1, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32)
     primary = dimensions
+    if options.prefill:
+        batches = (32, 63, 64, 95, 100, 128, 256, 512, 1024)
     if options.calibrate:
         assert len(set(targets)) == len(targets) == 8
+    if options.calibrate or options.prefill:
         primary = [shape for shape in dimensions if shape[0] not in {"wq_b", "wo_a", "wo_b"}]
         batches = tuple(batch for batch in batches if batch >= 8)
     for identity in targets:
@@ -136,4 +142,4 @@ if __name__ == "__main__":
             assert torch.cuda.get_device_capability()[0] >= 8
             shapes = primary + shards if identity == targets[0] else shards
             for shape in shapes:
-                compare(*shape, library, batches, options.calibrate)
+                compare(*shape, library, batches, options.calibrate, options.prefill)

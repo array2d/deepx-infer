@@ -26,8 +26,8 @@ fn parse(value: &str) -> Result<Policy> {
     match value {
         "auto" => Ok(Policy::Auto),
         "trial" => Ok(Policy::Trial),
-        "0" | "8" | "16" | "32" => Ok(Policy::Minimum(value.parse()?)),
-        _ => anyhow::bail!("expected auto, trial, 0, 8, 16 or 32"),
+        "0" | "8" | "16" | "32" | "64" => Ok(Policy::Minimum(value.parse()?)),
+        _ => anyhow::bail!("expected auto, trial, 0, 8, 16, 32 or 64"),
     }
 }
 
@@ -467,7 +467,7 @@ pub(crate) fn bind(store: &mut Store, devices: &[i32]) -> Result<Plan> {
     let selected: Vec<u8> = TILES
         .into_iter()
         .filter(|&tile| {
-            (plan.minimum > 0 && i32::from(tile) >= plan.minimum)
+            (plan.minimum > 0 && i32::from(tile) >= plan.minimum.min(32))
                 || plan.selected.iter().any(|sample| {
                     sample.minimum > 0
                         && u32::from(tile) >= sample.minimum
@@ -618,6 +618,11 @@ mod tests {
         configure(&mut store, "0")?;
         assert_eq!(bind(&mut store, &[0])?.minimum, 0);
         assert!(configure(&mut store, "7").is_err());
+        configure(&mut store, "64")?;
+        let prefill = requested(&mut store)?;
+        assert!(select(&mut store, prefill, false, &[]).is_err());
+        assert_eq!(select(&mut store, prefill, true, &[])?.minimum, 64);
+        configure(&mut store, "0")?;
         let devices = identities(&mut store)?;
         let capability = cuda_memory::compute_capability(0)?;
         let data = json!({"devices":devices,"measurements":[
