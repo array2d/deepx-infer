@@ -251,37 +251,33 @@ impl Worker {
 pub(super) enum HistoryExecution {
     Heads,
     Primary,
-    Owners(u8),
+    Rows,
 }
 
-impl HistoryExecution {
-    fn owns(self, source: usize) -> bool {
-        matches!(self, Self::Owners(mask) if mask & (1 << source) != 0)
-    }
+fn row_rank(owner: Option<usize>, row: usize, ranks: usize) -> usize {
+    owner.unwrap_or_else(|| row % ranks)
 }
 
 fn route_samples(
     rows: &mut [i32],
     batch: usize,
     requests: impl Iterator<Item = (Option<usize>, usize)>,
-) -> bool {
+) {
     let stride = batch + 1;
+    let ranks = rows.len() / stride;
     for count in rows.iter_mut().step_by(stride) {
         *count = 0;
     }
     let mut first = 0;
-    for (rank, length) in requests {
-        let Some(rank) = rank else { return false };
-        let list = &mut rows[rank * stride..(rank + 1) * stride];
-        let next = 1 + list[0] as usize;
-        for (sample, index) in list[next..next + length].iter_mut().zip(first..) {
-            *sample = index as i32;
+    for (owner, length) in requests {
+        for row in first..first + length {
+            let start = row_rank(owner, row, ranks) * stride;
+            rows[start] += 1;
+            rows[start + rows[start] as usize] = row as i32;
         }
-        list[0] += length as i32;
         first += length;
     }
     assert_eq!(first, batch);
-    true
 }
 
 pub(super) struct Inputs<'a> {
@@ -378,18 +374,20 @@ impl ParallelAttention {
     ) {
         self.execution = if self.history.devices.owner_routing(batch) {
             let (buffers, orders) = routing.split_at_mut(GROUPS * 2);
-            for (pair, worker) in buffers.chunks_exact_mut(2).zip(&self.workers) {
-                pair[0] = worker.second.address as u64;
-                pair[1] = worker.first.address as u64;
+            let groups = GROUPS / self.workers.len();
+            for (group, pair) in buffers.chunks_exact_mut(2).enumerate() {
+                let worker = &self.workers[group / groups];
+                let start = group % groups * (HEADS / GROUPS) * HEAD;
+                pair[0] = worker.second.address.wrapping_add(start) as u64;
+                pair[1] = worker.first.address.wrapping_add(start) as u64;
             }
-            let mut mask = 0;
             for (source, rows) in bytemuck::cast_slice_mut(orders)
                 .chunks_exact_mut(self.workers.len() * (batch + 1))
                 .enumerate()
             {
-                mask |= u8::from(route_samples(rows, batch, requests(source))) << source;
+                route_samples(rows, batch, requests(source));
             }
-            HistoryExecution::Owners(mask)
+            HistoryExecution::Rows
         } else if self.history.primary_minimum > 0
             && batch >= self.history.primary_minimum
             && self.workers.len() > 1
@@ -417,6 +415,8 @@ impl ParallelAttention {
             crate::rwkernel::direct_attention_alignment()
         };
         let mut rows = 0;
+        let mut distributed = 0;
+        let mut first = 0;
         let mut queries = 0;
         let mut sinks = 0;
         for block in blocks {
@@ -426,45 +426,42 @@ impl ParallelAttention {
                 let source = SOURCES
                     .partition_point(|&start| start <= layer)
                     .checked_sub(1);
-                let owner = match (self.execution, source) {
-                    (HistoryExecution::Primary, _) => Some(0),
-                    (HistoryExecution::Owners(_), Some(index)) if self.execution.owns(index) => {
-                        block.session.history_owner(index, block.positions().end)
-                    }
-                    _ => None,
-                };
-                let readers = match owner {
-                    Some(0) => 0,
-                    Some(_) => HEADS,
-                    None => remote,
-                };
-                sinks += readers * block.tokens.len();
-                queries += usize::from(owner.is_some()) * remote * block.tokens.len();
-                for position in block.positions() {
+                let owner = source
+                    .and_then(|index| block.session.history_owner(index, block.positions().end));
+                for (row, position) in (first..).zip(block.positions()) {
                     let length = position + 1;
-                    let window = (length
-                        - if layer < super::SOURCE_LAYERS {
-                            0
-                        } else {
-                            floor
-                        })
-                    .min(super::index::PAGE_ROWS);
-                    let window = if owner == Some(window_rank) {
+                    let floor = if layer < super::SOURCE_LAYERS {
                         0
                     } else {
-                        window
+                        floor
                     };
-                    let compressed = match source {
-                        Some(index) if owner.is_none() => (length / if index == 3 { 1 } else { 2 })
-                            .min(super::index::SELECTED_ROWS),
-                        _ => 0,
-                    };
-                    let window_readers = if owner.is_some() { HEADS } else { remote };
-                    rows += (window + compressed).next_multiple_of(alignment)
-                        * (window_readers / heads);
+                    let window = (length - floor).min(super::index::PAGE_ROWS);
+                    let compressed = source.map_or(0, |index| {
+                        (length / if index == 3 { 1 } else { 2 }).min(super::index::SELECTED_ROWS)
+                    });
+                    match (self.execution, source) {
+                        (HistoryExecution::Rows, Some(_)) => {
+                            let rank = row_rank(owner, row, ranks);
+                            queries += remote;
+                            sinks += usize::from(rank != 0) * HEADS;
+                            rows += usize::from(rank != window_rank) * window * (HEADS / 16);
+                            distributed += usize::from(owner.is_none()) * compressed * (HEADS / 16);
+                        }
+                        (HistoryExecution::Primary, _) => queries += remote,
+                        _ => {
+                            sinks += remote;
+                            rows += (window + compressed).next_multiple_of(alignment)
+                                * (remote / heads);
+                        }
+                    }
                 }
             }
+            first += block.tokens.len();
         }
+        measure!(
+            "distributed_history_read_limit",
+            distributed * HEAD * size_of::<half::bf16>()
+        );
         measure!(
             "remote_history_query_read",
             queries * HEAD * size_of::<f32>()
@@ -512,7 +509,7 @@ impl ParallelAttention {
     pub fn forward(&mut self, recording: &Recording, input: Inputs<'_>) -> Result<()> {
         let destinations = self.destinations(|worker| worker.combined.address);
         let history_ready = recording.last();
-        if let Some(source) = input.source.filter(|&index| self.execution.owns(index)) {
+        if let (HistoryExecution::Rows, Some(source)) = (self.execution, input.source) {
             self.stage(recording, input.query_ready, |worker, chain| {
                 worker.project(chain, &input, 0, &worker.first, &worker.second)
             })?;
@@ -563,23 +560,33 @@ impl ParallelAttention {
 #[test]
 fn owner_sample_lists_preserve_rows_when_requests_move() {
     let mut rows = [-1; 8 * 18];
-    assert!(route_samples(
+    route_samples(
         &mut rows,
         17,
-        [(Some(7), 3), (Some(2), 9), (Some(7), 5)].into_iter()
-    ));
+        [(Some(7), 3), (Some(2), 9), (Some(7), 5)].into_iter(),
+    );
     assert_eq!(&rows[7 * 18..7 * 18 + 9], &[8, 0, 1, 2, 12, 13, 14, 15, 16]);
     assert_eq!(
         &rows[2 * 18..2 * 18 + 10],
         &[9, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     );
-    assert!(route_samples(&mut rows, 17, [(Some(1), 17)].into_iter()));
+    route_samples(&mut rows, 17, [(Some(1), 17)].into_iter());
     assert_eq!(rows[7 * 18], 0);
     assert_eq!(rows[2 * 18], 0);
     assert_eq!(rows[18], 17);
-    assert!(!route_samples(
-        &mut rows,
-        17,
-        [(Some(1), 16), (None, 1)].into_iter()
-    ));
+    route_samples(&mut rows, 17, [(Some(1), 3), (None, 14)].into_iter());
+    assert_eq!(&rows[18..23], &[4, 0, 1, 2, 9]);
+    assert_eq!(&rows[..3], &[2, 8, 16]);
+    assert_eq!(&rows[7 * 18..7 * 18 + 3], &[2, 7, 15]);
+    for ranks in [2, 4, 8] {
+        for batch in [1, 17, 128, 1024, 1919] {
+            let mut lists = vec![-1; ranks * (batch + 1)];
+            route_samples(&mut lists, batch, [(None, batch)].into_iter());
+            for (rank, list) in lists.chunks_exact(batch + 1).enumerate() {
+                let expected: Vec<i32> =
+                    (rank..batch).step_by(ranks).map(|row| row as i32).collect();
+                assert_eq!(&list[1..1 + list[0] as usize], expected);
+            }
+        }
+    }
 }

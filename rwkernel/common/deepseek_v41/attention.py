@@ -865,12 +865,14 @@ extern "C" int prepare_index_queries(float* queries, float* weights, const float
 extern "C" int index_score_stride(int extent) {
     return extent <= %d ? (extent + 7) / 8 * 8 : %d;
 }
-static constexpr unsigned history_matrix_bytes = (8 + 64) * 512 * 2 + 8 * 64 * 6 + 8 * sizeof(float);
+constexpr unsigned history_matrix_bytes(unsigned heads) {
+    return (heads + 64) * 512 * 2 + heads * 64 * 6 + heads * sizeof(float);
+}
 extern "C" int prepare_history_matrix() {
 #if RWKERNEL_BFLOAT16
-    int status = cudaFuncSetAttribute(project_owned_history_matrix_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, history_matrix_bytes);
+    int status = cudaFuncSetAttribute(project_owned_history_matrix_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, history_matrix_bytes(16));
     if (status) return status;
-    return cudaFuncSetAttribute(project_history_matrix_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, history_matrix_bytes);
+    return cudaFuncSetAttribute(project_history_matrix_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, history_matrix_bytes(8));
 #else
     return cudaErrorNotSupported;
 #endif
@@ -954,7 +956,7 @@ extern "C" int append_owned_history_attention(KernelChain* chain, const uint64_t
                                             const float* sink, int batch, int width) {
 #if RWKERNEL_BFLOAT16
     void* arguments[] = {&buffers, &history, &positions, &rotations, &samples, &sink, &batch, &width};
-    return chain->append(reinterpret_cast<const void*>(project_owned_history_matrix_kernel), dim3(8, batch), 128, arguments, history_matrix_bytes);
+    return chain->append(reinterpret_cast<const void*>(project_owned_history_matrix_kernel), dim3(4, batch), 128, arguments, history_matrix_bytes(16));
 #else
     return cudaErrorNotSupported;
 #endif
@@ -965,7 +967,7 @@ extern "C" int append_history_attention(KernelChain* chain, const float* query, 
     void* arguments[] = {&history, &positions, &query, &result, &rotations, &sink, &batch, &heads, &sources};
 #if RWKERNEL_BFLOAT16
     if (history_matrix)
-        return chain->append(reinterpret_cast<const void*>(project_history_matrix_kernel), dim3(heads / 8, batch), 128, arguments, history_matrix_bytes);
+        return chain->append(reinterpret_cast<const void*>(project_history_matrix_kernel), dim3(heads / 8, batch), 128, arguments, history_matrix_bytes(8));
 #endif
     switch (heads_per_block) {
 %s

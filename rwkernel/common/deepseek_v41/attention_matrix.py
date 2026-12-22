@@ -136,35 +136,38 @@ def score_index_matrix(
 
 
 @language.macro
-def attend_history_rows(query, history, sink, result, rotations, positions, source, sample, offset_head, offset_sink):
+def load_attention_queries(query, source, first, projected, offset, rotations, position):
+    thread = language.get_thread_binding()
+    for index in language.unroll(32):
+        head = index // 4
+        column = index % 4 * 128 + thread
+        value = query[source, first + head, column]
+        if column >= 448:
+            projected[offset + head, column] = language.Cast("bfloat16", rotated_lane(value, rotations, position, column, 1.0))
+        else:
+            projected[offset + head, column] = language.Cast("bfloat16", value)
+
+
+@language.macro
+def attend_history_rows(projected, history, sink, sample, offset_sink, group_heads):
     thread = language.get_thread_binding()
     lane = thread % 32
     length = language.Cast("int32", history[sample, 0])
-    position = language.Cast("int32", positions[sample, 1])
-    projected = language.alloc_shared((8, 512), "bfloat16")
     keys = language.alloc_shared((attention_block_rows, 512), "bfloat16")
-    scores = language.alloc_shared((8, attention_block_rows), "float32")
-    weights = language.alloc_shared((8, attention_block_rows), "bfloat16")
-    factors = language.alloc_shared((8,), "float32")
-    products = language.alloc_fragment((attention_block_rows, 8), "float32")
-    output = language.alloc_fragment((512, 8), "float32")
+    scores = language.alloc_shared((group_heads, attention_block_rows), "float32")
+    weights = language.alloc_shared((group_heads, attention_block_rows), "bfloat16")
+    factors = language.alloc_shared((group_heads,), "float32")
+    products = language.alloc_fragment((attention_block_rows, group_heads), "float32")
+    output = language.alloc_fragment((512, group_heads), "float32")
     pointer = language.alloc_local((1,), "uint64")
     first_row = thread // 64 * 32
     offset = first_row + lane + 1
     pointer[0] = history[sample, language.min(offset, length)]
-    maximum = language.alloc_local((2,), "float32")
-    denominator = language.alloc_local((2,), "float32")
-    for index in language.unroll(2):
+    maximum = language.alloc_local((group_heads // 4,), "float32")
+    denominator = language.alloc_local((group_heads // 4,), "float32")
+    for index in language.unroll(group_heads // 4):
         maximum[index] = -1.0e30
         denominator[index] = 0.0
-    for index in language.unroll(32):
-        head = index // 4
-        column = index % 4 * 128 + thread
-        value = query[source, offset_head + head, column]
-        if column >= 448:
-            projected[head, column] = language.Cast("bfloat16", rotated_lane(value, rotations, position, column, 1.0))
-        else:
-            projected[head, column] = language.Cast("bfloat16", value)
     language.clear(output)
     for block in language.serial(language.ceildiv(length, attention_block_rows)):
         count = language.min(length - block * attention_block_rows, attention_block_rows)
@@ -185,10 +188,10 @@ def attend_history_rows(query, history, sink, result, rotations, positions, sour
         language.ptx_wait_group(0)
         language.sync_threads()
         language.gemm(keys, projected, products, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
-        for row, head in language.Parallel(attention_block_rows, 8):
+        for row, head in language.Parallel(attention_block_rows, group_heads):
             scores[head, row] = language.Select(row < count, products[row, head] * (512 ** -0.5), -language.infinity("float32"))
         language.sync_threads()
-        for index in language.unroll(2):
+        for index in language.unroll(group_heads // 4):
             head = index * 4 + thread // 32
             lower = scores[head, lane]
             upper = scores[head, lane + 32]
@@ -203,25 +206,32 @@ def attend_history_rows(query, history, sink, result, rotations, positions, sour
             if lane == 0:
                 factors[head] = scale
         language.sync_threads()
-        for column, head in language.Parallel(512, 8):
+        for column, head in language.Parallel(512, group_heads):
             output[column, head] *= factors[head]
         language.gemm(keys, weights, output, transpose_A=True, transpose_B=True, policy=language.GemmWarpPolicy.FullRow)
-    for index in language.unroll(2):
+    for index in language.unroll(group_heads // 4):
         head = index * 4 + thread // 32
         if lane == 0:
             factors[head] = denominator[index] + language.exp(sink[offset_sink + head] - maximum[index])
     language.sync_threads()
-    for column, head in language.Parallel(512, 8):
-        projected[head, column] = language.Cast("bfloat16", output[column, head] / factors[head])
+    for column, head in language.Parallel(512, group_heads):
+        output[column, head] /= factors[head]
+    for column, head in language.Parallel(512, group_heads):
+        projected[head, column] = language.Cast("bfloat16", output[column, head])
     language.sync_threads()
+
+
+@language.macro
+def write_attention_results(projected, offset, result, sample, first, rotations, position):
+    thread = language.get_thread_binding()
     for index in language.unroll(32):
         head = index // 4
         column = index % 4 * 128 + thread
         value = language.alloc_local((1,), "float32")
-        value[0] = language.Cast("float32", projected[head, column])
+        value[0] = language.Cast("float32", projected[offset + head, column])
         if column >= 448:
             value[0] = rotated_lane(value[0], rotations, position, column, -1.0)
-        result[sample, offset_head + head, column] = quantized_lane(value[0])
+        result[sample, first + head, column] = quantized_lane(value[0])
 
 
 @language.prim_func
@@ -234,8 +244,11 @@ def project_history_matrix(
     positions: language.Tensor((batch, 2), "uint64"),
 ):
     with language.Kernel(heads // 8, batch, threads=128) as (shard, sample):
-        attend_history_rows(query, history, sink, result, rotations, positions,
-                            language.min(sample, sources - 1), sample, shard * 8, shard * 8)
+        position = language.Cast("int32", positions[sample, 1])
+        projected = language.alloc_shared((8, 512), "bfloat16")
+        load_attention_queries(query, language.min(sample, sources - 1), shard * 8, projected, 0, rotations, position)
+        attend_history_rows(projected, history, sink, sample, shard * 8, 8)
+        write_attention_results(projected, 0, result, sample, shard * 8, rotations, position)
 
 
 @language.prim_func
@@ -248,13 +261,17 @@ def project_owned_history_matrix(
     samples: language.Tensor((batch + 1,), "int32"),
     width: language.int32,
 ):
-    with language.Kernel(8, batch, threads=128) as (group, row):
+    with language.Kernel(4, batch, threads=128) as (group, row):
         language.assume(width >= 8)
         if row < samples[0]:
             sample = samples[row + 1]
             language.assume(sample >= 0 and sample < batch)
-            rank = group * 8 // width
-            query = language.make_tensor_from_addr(buffers[rank, 0], (batch, width, 512), "float32")
-            result = language.make_tensor_from_addr(buffers[rank, 1], (batch, width, 512), "float32")
-            attend_history_rows(query, history, sink, result, rotations, positions,
-                                sample, sample, group * 8 % width, group * 8)
+            position = language.Cast("int32", positions[sample, 1])
+            projected = language.alloc_shared((16, 512), "bfloat16")
+            for half in language.unroll(2):
+                query = language.make_tensor_from_addr(buffers[group * 2 + half, 0], (batch, width, 512), "float32")
+                load_attention_queries(query, sample, 0, projected, half * 8, rotations, position)
+            attend_history_rows(projected, history, sink, sample, group * 16, 16)
+            for half in language.unroll(2):
+                result = language.make_tensor_from_addr(buffers[group * 2 + half, 1], (batch, width, 512), "float32")
+                write_attention_results(projected, half * 8, result, sample, 0, rotations, position)

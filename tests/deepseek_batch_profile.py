@@ -121,6 +121,7 @@ def attention_logical_bytes(positions, partitions, transfers):
     sinks = transfers["remote_history_sink_read"]
     return dict(latent_read=layers * remote * 1280 * 4,
                 history_read=transfers["remote_history_read"],
+                distributed_history_read_limit=transfers["distributed_history_read_limit"],
                 query_read=query, attention_write=query,
                 rotation_read=sinks * 2 * 64,
                 sink_read=sinks,

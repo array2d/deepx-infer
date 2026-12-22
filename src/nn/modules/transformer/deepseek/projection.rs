@@ -493,11 +493,16 @@ mod tests {
                 worker.latent().upload(0, &latent)?;
                 let size = worker.routing_words(batch);
                 let mut routing = DeviceBuffer::<u64>::mapped(size.max(1))?;
-                if matches!(worker.execution, HistoryExecution::Owners(_)) {
+                if worker.execution == HistoryExecution::Rows {
                     worker.plan_history(batch, routing.host_mut(size)?, |source| {
-                        (0..batch).map(move |row| (Some((row + source + step) % devices.len()), 1))
+                        (0..batch).map(move |row| {
+                            (
+                                (step % 2 == 0).then_some((row + source + step) % devices.len()),
+                                1,
+                            )
+                        })
                     });
-                    assert_eq!(worker.execution, HistoryExecution::Owners(15));
+                    assert_eq!(worker.execution, HistoryExecution::Rows);
                 }
                 let graph = crate::storage::cuda_graph::Graph::define(|recording| {
                     let (_, matrix) = worker.history.matrices(batch);
@@ -536,7 +541,7 @@ mod tests {
                 "history placement mismatch for {batch} rows"
             );
             if parallel.history.devices.owner_routing(batch) {
-                parallel.execution = HistoryExecution::Owners(15);
+                parallel.execution = HistoryExecution::Rows;
                 assert!(
                     result == evaluate(&mut parallel)?,
                     "owner routing mismatch for {batch} rows"
