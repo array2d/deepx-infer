@@ -98,11 +98,12 @@ impl CacheDevices {
         (self.index_reader(source, number) + self.private_rank) % self.count
     }
 
-    fn primary_history(self, capacity: usize, end: usize) -> bool {
-        (0..SOURCES.len()).all(|source| {
-            (0..(end / ratio(source)).div_ceil(SEGMENT_ROWS))
-                .all(|number| self.owner(capacity, source, number) == 0)
-        })
+    fn history_owner(self, capacity: usize, source: usize, end: usize) -> Option<usize> {
+        let count = (end / ratio(source)).div_ceil(SEGMENT_ROWS);
+        let first = self.owner(capacity, source, 0);
+        (1..count)
+            .all(|number| self.owner(capacity, source, number) == first)
+            .then_some(first)
     }
 
     pub(super) fn unallocated(
@@ -251,10 +252,11 @@ pub(super) fn window(position: usize, pages: usize) -> impl Iterator<Item = (usi
 }
 
 impl super::Session {
-    pub(crate) fn history_on_primary(&self, end: usize) -> bool {
-        self.indexed
-            .as_ref()
-            .is_none_or(|indexed| indexed.devices.primary_history(indexed.capacity, end))
+    pub(crate) fn history_owner(&self, source: usize, end: usize) -> Option<usize> {
+        match &self.indexed {
+            Some(indexed) => indexed.devices.history_owner(indexed.capacity, source, end),
+            None => Some(0),
+        }
     }
 }
 
@@ -509,10 +511,24 @@ mod tests {
             let mut devices = CacheDevices::new(&[0, 1, 2, 3, 4, 5, 6, 7][..count]);
             for rank in 0..count {
                 devices.private_rank = rank;
+                for source in 0..SOURCES.len() {
+                    assert_eq!(devices.history_owner(10000, source, 10000), Some(rank));
+                    let first = SEGMENT_ROWS * ratio(source);
+                    assert_eq!(
+                        devices.history_owner(1000000, source, first),
+                        Some(source % count)
+                    );
+                    assert_eq!(
+                        devices.history_owner(1000000, source, first + ratio(source)),
+                        None
+                    );
+                }
                 for capacity in [10100, SEGMENT_ROWS - 1, SEGMENT_ROWS, 100100, 1000100] {
                     for end in [1, 512, 10000, capacity] {
                         assert_eq!(
-                            devices.primary_history(capacity, end),
+                            (0..SOURCES.len())
+                                .all(|source| devices.history_owner(capacity, source, end)
+                                    == Some(0)),
                             rank == 0 && capacity < SEGMENT_ROWS
                         );
                     }

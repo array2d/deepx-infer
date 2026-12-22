@@ -115,6 +115,8 @@ impl Attention {
             compressor_gain.upload(index * HEAD, &vector(store, &path, HEAD)?)?;
         }
         let rotations = DeviceBuffer::new((context + dspark::BLOCK) * 128)?;
+        let parallel = ParallelAttention::load(store, devices, LAYERS)?;
+        let requests = DeviceBuffer::mapped(7 + parallel.routing_words(1))?;
         Ok(Self {
             context,
             extent: 0,
@@ -122,9 +124,9 @@ impl Attention {
             indexer: (context > CONTEXT)
                 .then(|| indexer::Indexer::new(1, CONTEXT))
                 .transpose()?,
-            parallel: ParallelAttention::load(store, devices, LAYERS)?,
+            parallel,
             sink,
-            requests: DeviceBuffer::mapped(7)?,
+            requests,
             records: DeviceBuffer::new(2)?,
             query_gain,
             key_gain,
@@ -145,9 +147,11 @@ impl Attention {
         );
         let batch = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
         self.parallel.reserve(batch)?;
-        if batch * HISTORY > self.addresses.size {
+        let expanded = batch * HISTORY > self.addresses.size;
+        if expanded {
             self.addresses = DeviceBuffer::new(batch * HISTORY)?;
-            self.requests = DeviceBuffer::mapped(1 + 6 * batch)?;
+            self.requests =
+                DeviceBuffer::mapped(1 + 6 * batch + self.parallel.routing_words(batch))?;
             self.records = DeviceBuffer::new(batch * 2)?;
             self.keys = DeviceBuffer::new(batch * HEAD)?;
             self.compressed = DeviceBuffer::new(batch * HEAD)?;
@@ -177,23 +181,25 @@ impl Attention {
             }
             self.prepared_positions = stop;
         }
-        self.parallel.primary_history = self.parallel.history.primary_history(batch, blocks);
         measure!(
-            "remote_history_query_read",
-            if self.parallel.primary_history {
-                let ranks = self.parallel.history.devices.ranks().len();
-                batch * layers * (64 - 64 / ranks) * HEAD * size_of::<f32>()
-            } else {
-                0
-            }
+            "position_records",
+            (1 + 6 * blocks.len()) * size_of::<u64>()
         );
-        measure!(
-            "remote_history_read",
-            self.parallel.remote_history_bytes(batch, blocks, layers)
-        );
-        let length = 1 + blocks.len() * 6;
-        measure!("position_records", length * size_of::<u64>());
-        let requests = self.requests.host_mut(length)?;
+        let offset = 1 + 6 * batch;
+        let (requests, routing) = self
+            .requests
+            .host_mut(offset + self.parallel.routing_words(batch))?
+            .split_at_mut(offset);
+        self.parallel.plan_history(batch, routing, |source| {
+            blocks.iter().map(move |block| {
+                (
+                    block.session.history_owner(source, block.positions().end),
+                    block.tokens.len(),
+                )
+            })
+        });
+        #[cfg(feature = "inference-profile")]
+        self.parallel.profile_history(batch, blocks, layers);
         requests[0] = blocks.len() as u64;
         let mut destination = 0;
         for (block, span) in blocks.iter_mut().zip(requests[1..].as_chunks_mut::<6>().0) {
@@ -217,7 +223,7 @@ impl Attention {
             Some(indexer) => indexer.reserve(batch, self.extent)?,
             None => false,
         };
-        Ok((resized, layers))
+        Ok((expanded || resized, layers))
     }
 
     pub(super) fn expand_positions(&self, batch: usize) -> Result<()> {
@@ -365,6 +371,8 @@ impl Attention {
                 rotations,
                 records: self.records.address,
                 history: self.addresses.address,
+                routing: self.requests.address.wrapping_add(1 + 6 * batch),
+                source: sources.checked_sub(1),
                 sink: self.sink.address.wrapping_add(layer * 64),
             },
         )?;

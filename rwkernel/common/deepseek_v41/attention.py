@@ -868,6 +868,8 @@ extern "C" int index_score_stride(int extent) {
 static constexpr unsigned history_matrix_bytes = (8 + 64) * 512 * 2 + 8 * 64 * 6 + 8 * sizeof(float);
 extern "C" int prepare_history_matrix() {
 #if RWKERNEL_BFLOAT16
+    int status = cudaFuncSetAttribute(project_owned_history_matrix_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, history_matrix_bytes);
+    if (status) return status;
     return cudaFuncSetAttribute(project_history_matrix_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, history_matrix_bytes);
 #else
     return cudaErrorNotSupported;
@@ -946,6 +948,16 @@ extern "C" int cache_attention_input(const uint64_t* records, const float* keys,
 static constexpr unsigned shared_attention_bytes = (16 * 512 + 8 * 64) * sizeof(float);
 extern "C" int attend_shared(const float* query, const uint64_t* history, const float* sink, float* result, int batch) {
     return submit(shared_attention_kernel, dim3(8, batch), 512, shared_attention_bytes, history, query, result, sink, batch, 64);
+}
+extern "C" int append_owned_history_attention(KernelChain* chain, const uint64_t* buffers, const uint64_t* history,
+                                            const uint64_t* positions, const float* rotations, const int* samples,
+                                            const float* sink, int batch, int width) {
+#if RWKERNEL_BFLOAT16
+    void* arguments[] = {&buffers, &history, &positions, &rotations, &samples, &sink, &batch, &width};
+    return chain->append(reinterpret_cast<const void*>(project_owned_history_matrix_kernel), dim3(8, batch), 128, arguments, history_matrix_bytes);
+#else
+    return cudaErrorNotSupported;
+#endif
 }
 extern "C" int append_history_attention(KernelChain* chain, const float* query, const uint64_t* history,
                                            const float* sink, const float* rotations, const uint64_t* positions,

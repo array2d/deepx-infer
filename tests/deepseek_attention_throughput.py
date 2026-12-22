@@ -161,6 +161,69 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
     return baseline, candidate
 
 
+def compare_history_owners(library, devices, rotations, batch, owners):
+    ranks = [rank % len(devices) for rank in range(8)]
+    queries = [torch.randn(batch, 8, 512, device=device) for device in ranks]
+    results = [torch.empty(2, batch, 8, 512, device=device) for device in ranks]
+    buffers = torch.tensor([[query.data_ptr(), output[1].data_ptr()] for query, output in zip(queries, results)],
+                           dtype=torch.int64, device="cuda")
+    sink = torch.linspace(-10, 10, 64, device="cuda")
+    positions = torch.zeros(batch, 2, dtype=torch.int64, device="cuda")
+    positions[:, 1] = torch.arange(batch, device="cuda") + 640
+    history = torch.zeros(batch, 641, dtype=torch.int64, device="cuda")
+    window = torch.randn(batch + 127, 512, device="cuda", dtype=torch.bfloat16)
+    history[:, 1:129] = window.data_ptr() + (torch.arange(batch, device="cuda")[:, None] + torch.arange(128, device="cuda")) * 1024
+    keys = [torch.randn((batch + owners - 1) // owners, 512, 512, device=device, dtype=torch.bfloat16)
+            for device in ranks[:owners]]
+    samples = torch.zeros(8, batch + 1, dtype=torch.int32, pin_memory=True)
+
+    def assign(shift):
+        samples[:, 0] = 0
+        columns = torch.arange(512, device="cuda")
+        for row in range(batch):
+            slot, rank = divmod(row, owners)
+            owner = (rank + shift) % owners
+            samples[owner, 0] += 1
+            samples[owner, samples[owner, 0].item()] = row
+            count = 512 if not shift else (row * 79 + 1) % 513
+            history[row, 0] = 128 + count
+            history[row, 129:] = keys[owner][slot].data_ptr() + ((columns * 71 + shift) % 512) * 1024
+        for device in devices:
+            torch.cuda.synchronize(device)
+
+    def build(index, graph):
+        for rank, device in enumerate(ranks):
+            with torch.cuda.device(device):
+                chain = (ctypes.c_void_p * 2)(graph, None)
+                if index:
+                    append = library.append_owned_history_attention
+                    append.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 2
+                    assert append(chain, buffers.data_ptr(), history.data_ptr(), positions.data_ptr(), rotations.data_ptr(),
+                                  samples[rank].data_ptr(), sink.data_ptr(), batch, 8) == 0
+                else:
+                    append = library.append_history_attention
+                    append.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 4
+                    assert append(chain, queries[rank].data_ptr(), history.data_ptr(), sink[rank * 8:].data_ptr(),
+                                  rotations.data_ptr(), positions.data_ptr(), results[rank][0].data_ptr(), batch, 8, batch, 8) == 0
+
+    assign(0)
+    assert library.set_attention_matrices(0, 1) == 0
+    with paired_replay(build) as (graphs, (baseline, candidate)):
+        for shift in (0, 1):
+            for result in results:
+                result.fill_(torch.nan)
+            assign(shift)
+            for replay in graphs:
+                replay()
+                torch.cuda.synchronize()
+            for result in results:
+                assert torch.isfinite(result).all()
+                assert torch.equal(*result.view(torch.int32)), (batch, owners, shift)
+    assert library.set_attention_matrices(0, 0) == 0
+    print(f"workload=matrix_owners devices={len(devices)} batch={batch} owners={owners} "
+          f"baseline_ms={baseline:.6f} candidate_ms={candidate:.6f} speedup={baseline / candidate:.4f}", flush=True)
+
+
 def select_groups(libraries, devices, rotations, output):
     plan = []
     for batch in range(1, 9):
@@ -429,6 +492,7 @@ if __name__ == "__main__":
     modes.add_argument("--projections", action="store_true")
     modes.add_argument("--placement", action="store_true")
     modes.add_argument("--matrix", action="store_true")
+    modes.add_argument("--matrix-owners", action="store_true")
     modes.add_argument("--matrix-baseline", action="store_true")
     modes.add_argument("--history-execution", choices=("scalar", "matrix"))
     modes.add_argument("--history-locality", action="store_true")
@@ -440,7 +504,7 @@ if __name__ == "__main__":
     for device in devices:
         with torch.cuda.device(device):
             for peer in devices:
-                if peer != device and (arguments.destinations or arguments.placement or arguments.head_plan or not device or not peer):
+                if peer != device and (arguments.destinations or arguments.placement or arguments.matrix_owners or arguments.head_plan or not device or not peer):
                     assert torch.cuda.can_device_access_peer(device, peer)
                     assert runtime.cudaDeviceEnablePeerAccess(peer, 0) == 0
     baseline = indexed_library(arguments.baseline) if arguments.inputs else ctypes.CDLL(str(arguments.baseline.resolve()))
@@ -473,12 +537,17 @@ if __name__ == "__main__":
         raise SystemExit
     angles = torch.randn(layout.rotation_rows, 32, device="cuda")
     rotations = torch.stack((angles.sin(), angles.cos()), -1)
-    if arguments.matrix or arguments.matrix_baseline or arguments.history_execution == "matrix":
+    if arguments.matrix or arguments.matrix_baseline or arguments.matrix_owners or arguments.history_execution == "matrix":
         assert arguments.baseline.samefile(kernel_library()) == (not arguments.matrix_baseline)
         for device in devices:
             with torch.cuda.device(device):
                 for library in libraries[int(arguments.matrix):]:
                     assert library.prepare_history_matrix() == 0
+    if arguments.matrix_owners:
+        for count in (3, 17, 128, 256, 512, 1024):
+            for owners in (1, 2, 8):
+                compare_history_owners(libraries[1], devices, rotations, count, owners)
+        raise SystemExit
     if arguments.history_execution:
         assert arguments.baseline.samefile(kernel_library())
         comparison = "matrix_primary_execution" if arguments.history_execution == "matrix" else "primary_execution"

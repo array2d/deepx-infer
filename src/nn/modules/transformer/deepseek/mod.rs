@@ -44,6 +44,8 @@ pub const INDEX_PARALLEL_MINIMUM: &str =
 pub const INDEX_PARALLEL_PLAN: &str = "/execution/graphs/attention/indexer/parallel/minimum_batch";
 pub const INDEX_MATRIX_MINIMUM: &str =
     "/inference/device/attention/indexer/float16/e8m7/tensor_core/minimum_batch";
+pub const OWNER_HISTORY_MINIMUM: &str = "/inference/device/attention/history/owner/minimum_batch";
+pub const OWNER_HISTORY_PLAN: &str = "/execution/graphs/attention/history/owner/minimum_batch";
 pub const PRIMARY_HISTORY_MINIMUM: &str =
     "/inference/device/attention/history/primary/minimum_batch";
 pub const PRIMARY_HISTORY_PLAN: &str = "/execution/graphs/attention/history/primary/minimum_batch";
@@ -121,6 +123,7 @@ struct HistoryPlan {
     index_matrix: usize,
     history_matrix: usize,
     primary_minimum: usize,
+    owner_minimum: usize,
     minimum: usize,
 }
 
@@ -152,13 +155,8 @@ impl HistoryPlan {
         )
     }
 
-    fn primary_history(&self, batch: usize, blocks: &[super::TokenBlock<'_>]) -> bool {
-        self.primary_minimum > 0
-            && batch >= self.primary_minimum
-            && self.devices.ranks().len() > 1
-            && blocks
-                .iter()
-                .all(|block| block.session.history_on_primary(block.positions().end))
+    fn owner_routing(&self, batch: usize) -> bool {
+        self.owner_minimum > 0 && batch >= self.owner_minimum && self.devices.ranks().len() > 1
     }
 
     fn group(&self, batch: usize) -> usize {
@@ -202,8 +200,14 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
         };
         let index_parallel = threshold(INDEX_PARALLEL_MINIMUM)?;
         let index_matrix = threshold(INDEX_MATRIX_MINIMUM)?;
+        let owner_minimum = threshold(OWNER_HISTORY_MINIMUM)?;
         let primary_minimum = threshold(PRIMARY_HISTORY_MINIMUM)?;
         let history_matrix = threshold(HISTORY_MATRIX_MINIMUM)?;
+        anyhow::ensure!(
+            owner_minimum == 0
+                || (primary_minimum == 0 && history_matrix > 0 && owner_minimum >= history_matrix),
+            "owner routing requires float16/e8m7 history matrices and excludes primary placement"
+        );
         if index_parallel > 0 || index_matrix > 0 || history_matrix > 0 || primary_minimum > 0 {
             crate::rwkernel::prepare_attention_kernels(
                 devices,
@@ -215,6 +219,7 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
         placement.index_parallel_minimum = index_parallel as usize;
         plan.put(INDEX_PARALLEL_PLAN, index_parallel)?;
         plan.put(INDEX_MATRIX_PLAN, index_matrix)?;
+        plan.put(OWNER_HISTORY_PLAN, owner_minimum)?;
         plan.put(PRIMARY_HISTORY_PLAN, primary_minimum)?;
         plan.put(HISTORY_MATRIX_PLAN, history_matrix)?;
         plan.put(SHARED_HISTORY_PLAN, minimum)?;
@@ -235,6 +240,7 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
             index_matrix: index_matrix as usize,
             history_matrix: history_matrix as usize,
             primary_minimum: primary_minimum as usize,
+            owner_minimum: owner_minimum as usize,
             heads,
             minimum: minimum as usize,
         })
@@ -267,6 +273,7 @@ pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
         }
         INDEX_PARALLEL_MINIMUM
         | INDEX_MATRIX_MINIMUM
+        | OWNER_HISTORY_MINIMUM
         | PRIMARY_HISTORY_MINIMUM
         | HISTORY_MATRIX_MINIMUM => store.put(path, value.parse::<u32>()?),
         SHARED_HISTORY_MINIMUM => store.put(path, value.parse::<std::num::NonZeroU32>()?.get()),
@@ -391,6 +398,7 @@ fn replay_covers_every_decoder_dependency() {
         index_matrix: 0,
         history_matrix: 0,
         primary_minimum: 0,
+        owner_minimum: 0,
     };
     for prompt in [
         REPLAY_TAIL - 1,
@@ -480,6 +488,11 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     assert_eq!(model.scalar::<u32>(SHARED_HISTORY_PLAN)?, 4);
     assert_eq!(model.read("/execution/devices")?, b"resident");
     assert!(!model.contains(float8::MINIMUM)?);
+    assert_eq!(plan.scalar::<u32>(OWNER_HISTORY_PLAN)?, 0);
+    configure(&mut plan, OWNER_HISTORY_MINIMUM, "128")?;
+    assert!(history_plan(&mut model, &[0]).is_err());
+    configure(&mut plan, PRIMARY_HISTORY_MINIMUM, "0")?;
+    assert!(history_plan(&mut model, &[0]).is_err());
     configure(&mut plan, INDEX_MATRIX_MINIMUM, "2")?;
     configure(&mut plan, HISTORY_MATRIX_MINIMUM, "4")?;
     let matrices = history_plan(&mut model, &[0]);

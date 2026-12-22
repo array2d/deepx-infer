@@ -407,7 +407,7 @@ pub(super) fn quantize(work: &mut Workspace, size: usize) -> Result<()> {
 mod tests {
     use super::*;
     fn verify_parallel_attention(devices: &[i32], plan: Plan, history_matrix: bool) -> Result<()> {
-        use super::parallel::{Inputs, ParallelAttention};
+        use super::parallel::{HistoryExecution, Inputs, ParallelAttention};
         cuda_memory::select(0)?;
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
@@ -476,6 +476,7 @@ mod tests {
         gain.upload(0, &[1.; 1280])?;
         if history_matrix {
             configure(&mut store, super::super::HISTORY_MATRIX_MINIMUM, "8")?;
+            configure(&mut store, super::super::OWNER_HISTORY_MINIMUM, "8")?;
         }
         let mut single = ParallelAttention::load(&mut store, vec![0], 1)?;
         configure(&mut store, SHARED_HISTORY_MINIMUM, "4")?;
@@ -490,6 +491,14 @@ mod tests {
             let evaluate = |worker: &mut ParallelAttention| -> Result<Vec<f32>> {
                 worker.reserve(batch)?;
                 worker.latent().upload(0, &latent)?;
+                let size = worker.routing_words(batch);
+                let mut routing = DeviceBuffer::<u64>::mapped(size.max(1))?;
+                if matches!(worker.execution, HistoryExecution::Owners(_)) {
+                    worker.plan_history(batch, routing.host_mut(size)?, |source| {
+                        (0..batch).map(move |row| (Some((row + source + step) % devices.len()), 1))
+                    });
+                    assert_eq!(worker.execution, HistoryExecution::Owners(15));
+                }
                 let graph = crate::storage::cuda_graph::Graph::define(|recording| {
                     let (_, matrix) = worker.history.matrices(batch);
                     assert_eq!(matrix, history_matrix && batch >= 8);
@@ -509,6 +518,8 @@ mod tests {
                             rotations: rotations.address,
                             records: records.address,
                             history: history.address,
+                            routing: routing.address,
+                            source: Some(step % 4),
                             sink: sink.address,
                         },
                     )
@@ -517,13 +528,20 @@ mod tests {
                 worker.output.download(batch * WIDTH)
             };
             let reference = evaluate(&mut single)?;
-            parallel.primary_history = false;
+            parallel.execution = HistoryExecution::Heads;
             let result = evaluate(&mut parallel)?;
-            parallel.primary_history = true;
+            parallel.execution = HistoryExecution::Primary;
             assert!(
                 result == evaluate(&mut parallel)?,
                 "history placement mismatch for {batch} rows"
             );
+            if parallel.history.owner_routing(batch) {
+                parallel.execution = HistoryExecution::Owners(15);
+                assert!(
+                    result == evaluate(&mut parallel)?,
+                    "owner routing mismatch for {batch} rows"
+                );
+            }
             assert!(reference.iter().all(|x| x.is_finite()) && reference.iter().any(|x| *x != 0.));
             assert!(
                 reference == result,

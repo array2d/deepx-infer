@@ -116,15 +116,14 @@ def fixed_batch_profile(path, normal, shared_minimum):
 
 def attention_logical_bytes(positions, partitions, transfers):
     remote = partitions - 1
-    remote_heads = 64 * remote // partitions
     layers = 40 * positions
     query = transfers["remote_history_query_read"]
-    projected_heads = layers * remote_heads - query // (512 * 4)
+    sinks = transfers["remote_history_sink_read"]
     return dict(latent_read=layers * remote * 1280 * 4,
                 history_read=transfers["remote_history_read"],
                 query_read=query, attention_write=query,
-                rotation_read=projected_heads * 2 * 64 * 4,
-                sink_read=projected_heads * 4,
+                rotation_read=sinks * 2 * 64,
+                sink_read=sinks,
                 gather_write=layers * remote * 8192 * 4,
                 output_write=layers * remote * 5120 * 4 // partitions)
 

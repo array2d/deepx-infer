@@ -43,6 +43,17 @@ bindings! {
         result: *mut f32,
         batch: i32,
     ) -> i32;
+    fn append_owned_history_attention(
+        chain: &mut KernelChain,
+        buffers: *const u64,
+        history: *const u64,
+        positions: *const u64,
+        rotations: *const f32,
+        samples: *const i32,
+        sink: *const f32,
+        batch: i32,
+        width: i32,
+    ) -> i32;
     fn append_history_attention(
         chain: &mut KernelChain,
         query: *const f32,

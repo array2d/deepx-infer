@@ -1,7 +1,7 @@
 use super::{
     attention::{HEAD, LATENT},
     experts::WIDTH,
-    projection::Projections,
+    projection::{Projections, SOURCES},
 };
 use crate::storage::{
     DeviceMapping, Store,
@@ -98,7 +98,8 @@ pub(super) fn publish(store: &mut Store, devices: &[i32], layers: usize) -> Resu
 }
 
 use crate::rwkernel::{
-    append_attention_gather, append_grouped, append_history_attention, distribute_attention_queries,
+    append_attention_gather, append_grouped, append_history_attention,
+    append_owned_history_attention, distribute_attention_queries,
 };
 
 struct Worker {
@@ -192,26 +193,22 @@ impl Worker {
 
     fn heads(
         &self,
-        recording: &Recording,
+        chain: &mut KernelChain,
+        history_ready: Handle,
         input: &Inputs<'_>,
         destinations: &[u64; GROUPS],
         heads_per_block: usize,
         history_device: i32,
-    ) -> Result<Handle> {
-        cuda_memory::select(self.device)?;
-        let mut chain = KernelChain {
-            graph: recording.graph,
-            previous: input.query_ready,
-        };
+    ) -> Result<()> {
         let heads = (HEADS / self.count) as i32;
         let batch = input.batch;
         let first = self.first.address;
         let second = self.second.address;
         unsafe {
-            self.project(&mut chain, input, 0, &self.first, &self.second)?;
+            self.project(chain, input, 0, &self.first, &self.second)?;
             cuda_memory::on_device(history_device, || {
                 check(append_history_attention(
-                    &mut chain,
+                    chain,
                     second,
                     input.history,
                     input.sink.add(self.rank * heads as usize),
@@ -224,20 +221,67 @@ impl Worker {
                     heads_per_block as i32,
                 ))
             })?;
-            chain.depends_on(recording.last())?;
-            self.project(&mut chain, input, 1, &self.first, &self.second)?;
+            chain.depends_on(history_ready)?;
+        }
+        self.gather(chain, input, destinations)
+    }
+
+    fn gather(
+        &self,
+        chain: &mut KernelChain,
+        input: &Inputs<'_>,
+        destinations: &[u64; GROUPS],
+    ) -> Result<()> {
+        self.project(chain, input, 1, &self.first, &self.second)?;
+        unsafe {
             check(append_attention_gather(
-                &mut chain,
-                second,
+                chain,
+                self.second.address,
                 destinations,
-                batch,
+                input.batch,
                 self.count as i32,
                 self.rank as i32,
                 (OUTPUT / self.count) as i32,
-            ))?;
+            ))
         }
-        Ok(chain.previous)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum HistoryExecution {
+    Heads,
+    Primary,
+    Owners(u8),
+}
+
+impl HistoryExecution {
+    fn owns(self, source: usize) -> bool {
+        matches!(self, Self::Owners(mask) if mask & (1 << source) != 0)
+    }
+}
+
+fn route_samples(
+    rows: &mut [i32],
+    batch: usize,
+    requests: impl Iterator<Item = (Option<usize>, usize)>,
+) -> bool {
+    let stride = batch + 1;
+    for count in rows.iter_mut().step_by(stride) {
+        *count = 0;
+    }
+    let mut first = 0;
+    for (rank, length) in requests {
+        let Some(rank) = rank else { return false };
+        let list = &mut rows[rank * stride..(rank + 1) * stride];
+        let next = 1 + list[0] as usize;
+        for (sample, index) in list[next..next + length].iter_mut().zip(first..) {
+            *sample = index as i32;
+        }
+        list[0] += length as i32;
+        first += length;
+    }
+    assert_eq!(first, batch);
+    true
 }
 
 pub(super) struct Inputs<'a> {
@@ -248,12 +292,14 @@ pub(super) struct Inputs<'a> {
     pub rotations: *const f32,
     pub records: *const u64,
     pub history: *const u64,
+    pub routing: *const u64,
+    pub source: Option<usize>,
     pub sink: *const f32,
 }
 
 pub(super) struct ParallelAttention {
     pub(super) history: super::HistoryPlan,
-    pub(super) primary_history: bool,
+    pub(super) execution: HistoryExecution,
     workers: Vec<Worker>,
     pub output: DeviceBuffer,
 }
@@ -283,7 +329,7 @@ impl ParallelAttention {
         cuda_memory::select(devices[0])?;
         Ok(Self {
             history,
-            primary_history: false,
+            execution: HistoryExecution::Heads,
             workers,
             output: DeviceBuffer::new(WIDTH)?,
         })
@@ -316,44 +362,107 @@ impl ParallelAttention {
         Ok(values)
     }
 
+    pub(super) fn routing_words(&self, batch: usize) -> usize {
+        if self.history.owner_routing(batch) {
+            GROUPS * 2 + SOURCES.len() * self.workers.len() * (batch + 1) / 2
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn plan_history<Requests: Iterator<Item = (Option<usize>, usize)>>(
+        &mut self,
+        batch: usize,
+        routing: &mut [u64],
+        requests: impl Fn(usize) -> Requests,
+    ) {
+        self.execution = if self.history.owner_routing(batch) {
+            let (buffers, orders) = routing.split_at_mut(GROUPS * 2);
+            for (pair, worker) in buffers.chunks_exact_mut(2).zip(&self.workers) {
+                pair[0] = worker.second.address as u64;
+                pair[1] = worker.first.address as u64;
+            }
+            let mut mask = 0;
+            for (source, rows) in bytemuck::cast_slice_mut(orders)
+                .chunks_exact_mut(self.workers.len() * (batch + 1))
+                .enumerate()
+            {
+                mask |= u8::from(route_samples(rows, batch, requests(source))) << source;
+            }
+            HistoryExecution::Owners(mask)
+        } else if self.history.primary_minimum > 0
+            && batch >= self.history.primary_minimum
+            && self.workers.len() > 1
+            && (0..SOURCES.len()).all(|source| requests(source).all(|(owner, _)| owner == Some(0)))
+        {
+            HistoryExecution::Primary
+        } else {
+            HistoryExecution::Heads
+        };
+    }
+
     #[cfg(feature = "inference-profile")]
-    pub(super) fn remote_history_bytes(
+    pub(super) fn profile_history(
         &self,
         batch: usize,
         blocks: &[super::super::TokenBlock<'_>],
         layers: usize,
-    ) -> usize {
-        if self.primary_history {
-            return 0;
-        }
-        let partitions = self.workers.len();
-        let remote_heads = HEADS / partitions * (partitions - 1);
-        let heads_per_block = self.history.group(batch);
-        let groups = remote_heads / heads_per_block;
-        let alignment = if heads_per_block == 8 {
+    ) {
+        let ranks = self.workers.len();
+        let remote = HEADS - HEADS / ranks;
+        let heads = self.history.group(batch);
+        let alignment = if heads == 8 {
             1
         } else {
             crate::rwkernel::direct_attention_alignment()
         };
-        let rows = blocks
-            .iter()
-            .flat_map(|block| {
-                let floor = self.history.window_floor(block);
-                block.positions().map(move |position| {
+        let mut rows = 0;
+        let mut queries = 0;
+        let mut sinks = 0;
+        for block in blocks {
+            let floor = self.history.window_floor(block);
+            for layer in 0..layers {
+                let source = SOURCES
+                    .partition_point(|&start| start <= layer)
+                    .checked_sub(1);
+                let owner = match (self.execution, source) {
+                    (HistoryExecution::Primary, _) => Some(0),
+                    (HistoryExecution::Owners(_), Some(index)) if self.execution.owns(index) => {
+                        block.session.history_owner(index, block.positions().end)
+                    }
+                    _ => None,
+                };
+                let readers = match owner {
+                    Some(0) => 0,
+                    Some(_) => HEADS,
+                    None => remote,
+                };
+                sinks += readers * block.tokens.len();
+                queries += usize::from(owner.is_some()) * remote * block.tokens.len();
+                for position in block.positions() {
                     let length = position + 1;
-                    let fetched = |rows: usize, first: usize| {
-                        ((length - first).min(super::index::PAGE_ROWS)
-                            + rows.min(super::index::SELECTED_ROWS))
-                        .next_multiple_of(alignment)
+                    let window = (length
+                        - if layer < super::SOURCE_LAYERS {
+                            0
+                        } else {
+                            floor
+                        })
+                    .min(super::index::PAGE_ROWS);
+                    let compressed = match source {
+                        Some(index) if owner.is_none() => (length / if index == 3 { 1 } else { 2 })
+                            .min(super::index::SELECTED_ROWS),
+                        _ => 0,
                     };
-                    2 * fetched(0, 0)
-                        + 18 * fetched(length / 2, 0)
-                        + fetched(length, 0)
-                        + (layers - super::SOURCE_LAYERS) * fetched(length, floor)
-                })
-            })
-            .sum::<usize>();
-        rows * groups * HEAD * size_of::<half::bf16>()
+                    rows += (window + compressed).next_multiple_of(alignment) * (readers / heads);
+                }
+            }
+        }
+        measure!(
+            "remote_history_query_read",
+            queries * HEAD * size_of::<f32>()
+        );
+        measure!("remote_history_sink_read", sinks * size_of::<f32>());
+        measure!("remote_history_read", rows * HEAD * size_of::<half::bf16>());
     }
 
     pub fn reserve(&mut self, batch: usize) -> Result<()> {
@@ -372,33 +481,97 @@ impl ParallelAttention {
         Ok(())
     }
 
-    pub fn forward(&mut self, recording: &Recording, input: Inputs<'_>) -> Result<()> {
-        let heads_per_block = self.history.group(input.batch as usize);
-        let destinations = self.destinations(|worker| worker.combined.address);
-        let nodes = self
-            .workers
-            .iter()
-            .map(|worker| {
-                let device = if self.primary_history {
-                    self.workers[0].device
-                } else {
-                    worker.device
-                };
-                worker.heads(recording, &input, &destinations, heads_per_block, device)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        recording.join(&nodes)?;
-        let mut outputs = Vec::with_capacity(self.workers.len());
+    fn stage(
+        &self,
+        recording: &Recording,
+        previous: Handle,
+        run: impl Fn(&Worker, &mut KernelChain) -> Result<()>,
+    ) -> Result<()> {
+        let mut completed = [std::ptr::null_mut(); GROUPS];
         for worker in &self.workers {
             cuda_memory::select(worker.device)?;
             let mut chain = KernelChain {
                 graph: recording.graph,
-                previous: recording.last(),
+                previous,
             };
-            worker.project(&mut chain, &input, 2, &worker.combined, &self.output)?;
-            outputs.push(chain.previous);
+            run(worker, &mut chain)?;
+            completed[worker.rank] = chain.previous;
         }
         cuda_memory::select(self.workers[0].device)?;
-        recording.join(&outputs)
+        recording.join(&completed[..self.workers.len()])
     }
+
+    pub fn forward(&mut self, recording: &Recording, input: Inputs<'_>) -> Result<()> {
+        let destinations = self.destinations(|worker| worker.combined.address);
+        let history_ready = recording.last();
+        if let Some(source) = input.source.filter(|&index| self.execution.owns(index)) {
+            self.stage(recording, input.query_ready, |worker, chain| {
+                worker.project(chain, &input, 0, &worker.first, &worker.second)
+            })?;
+            recording.join(&[history_ready, recording.last()])?;
+            self.stage(recording, recording.last(), |worker, chain| {
+                let offset = (source * worker.count + worker.rank) * (input.batch as usize + 1);
+                check(unsafe {
+                    append_owned_history_attention(
+                        chain,
+                        input.routing,
+                        input.history,
+                        input.records,
+                        input.rotations,
+                        input.routing.add(GROUPS * 2).cast::<i32>().add(offset),
+                        input.sink,
+                        input.batch,
+                        (HEADS / worker.count) as i32,
+                    )
+                })
+            })?;
+            self.stage(recording, recording.last(), |worker, chain| {
+                worker.gather(chain, &input, &destinations)
+            })?;
+        } else {
+            let heads_per_block = self.history.group(input.batch as usize);
+            self.stage(recording, input.query_ready, |worker, chain| {
+                let device = if self.execution == HistoryExecution::Primary {
+                    self.workers[0].device
+                } else {
+                    worker.device
+                };
+                worker.heads(
+                    chain,
+                    history_ready,
+                    &input,
+                    &destinations,
+                    heads_per_block,
+                    device,
+                )
+            })?;
+        }
+        self.stage(recording, recording.last(), |worker, chain| {
+            worker.project(chain, &input, 2, &worker.combined, &self.output)
+        })
+    }
+}
+
+#[test]
+fn owner_sample_lists_preserve_rows_when_requests_move() {
+    let mut rows = [-1; 8 * 18];
+    assert!(route_samples(
+        &mut rows,
+        17,
+        [(Some(7), 3), (Some(2), 9), (Some(7), 5)].into_iter()
+    ));
+    assert_eq!(&rows[7 * 18..7 * 18 + 9], &[8, 0, 1, 2, 12, 13, 14, 15, 16]);
+    assert_eq!(
+        &rows[2 * 18..2 * 18 + 10],
+        &[9, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    );
+    assert!(route_samples(&mut rows, 17, [(Some(1), 17)].into_iter()));
+    assert_eq!(rows[7 * 18], 0);
+    assert_eq!(rows[2 * 18], 0);
+    assert_eq!(rows[18], 17);
+    assert!(!route_samples(
+        &mut rows,
+        17,
+        [(Some(1), 16), (None, 1)].into_iter()
+    ));
 }

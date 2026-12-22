@@ -9,6 +9,7 @@ use super::{
     engram,
     experts::{Experts, LAYERS, WIDTH},
     mixing::Streams,
+    parallel::HistoryExecution,
     projection::{Projections, SOURCES, VOCABULARY, decode},
     vocabulary::{ParallelVocabulary, VocabularyOutput},
 };
@@ -90,11 +91,19 @@ enum ForwardStage {
 }
 
 impl ForwardStage {
-    fn graph_key(self, batch: usize, primary_history: bool) -> (usize, Self, bool) {
+    fn graph_key(
+        self,
+        batch: usize,
+        execution: HistoryExecution,
+    ) -> (usize, Self, HistoryExecution) {
         (
             batch,
             self,
-            primary_history && !matches!(self, Self::Output { .. }),
+            if matches!(self, Self::Output { .. }) {
+                HistoryExecution::Heads
+            } else {
+                execution
+            },
         )
     }
 
@@ -132,7 +141,7 @@ struct ForwardGraph {
 
 pub struct Decoder {
     reduction: super::ReductionOrder,
-    graphs: std::collections::BTreeMap<(usize, ForwardStage, bool), ForwardGraph>,
+    graphs: std::collections::BTreeMap<(usize, ForwardStage, HistoryExecution), ForwardGraph>,
     draft: Option<DSpark>,
     workspace: [usize; 2],
     projections: Projections,
@@ -471,8 +480,8 @@ impl TransformerDecoder for Decoder {
             greedy,
             layers,
         );
-        let primary_history = self.attention.parallel.primary_history;
-        let keys = stages.map(|stage| stage.graph_key(batch, primary_history));
+        let execution = self.attention.parallel.execution;
+        let keys = stages.map(|stage| stage.graph_key(batch, execution));
         for key @ (_, stage, _) in keys.clone() {
             if self.graphs.contains_key(&key) {
                 continue;
@@ -559,9 +568,15 @@ mod tests {
             |scored, greedy| ForwardStage::sequence(256, scored, 512, false, greedy, LAYERS);
         let layers = stages(0, false).next().unwrap();
         assert!(matches!(layers, ForwardStage::Prefill { .. }));
-        assert_ne!(layers.graph_key(256, true), layers.graph_key(256, false));
+        assert_ne!(
+            layers.graph_key(256, HistoryExecution::Primary),
+            layers.graph_key(256, HistoryExecution::Heads)
+        );
         let output = stages(2, false).nth(1).unwrap();
-        assert_eq!(output.graph_key(256, true), output.graph_key(256, false));
+        assert_eq!(
+            output.graph_key(256, HistoryExecution::Primary),
+            output.graph_key(256, HistoryExecution::Heads)
+        );
         assert_eq!(stages(0, false).count(), 1);
         let prefix = ForwardStage::sequence(256, 0, 512, false, false, super::super::SOURCE_LAYERS);
         assert!(prefix.clone().next() != Some(layers));
