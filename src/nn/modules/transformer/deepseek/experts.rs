@@ -515,15 +515,15 @@ impl Experts {
         batch: usize,
     ) -> Result<()> {
         let partitions = self.workers.len();
-        measure!(
-            "expert_schedule",
-            layers.len() * partitions * 2 * size_of::<i32>()
-        );
         let statistics = self
             .statistics
             .host_mut(self.statistics.size)?
             .as_chunks::<2>()
             .0;
+        measure!(
+            "expert_schedule",
+            layers.len() * partitions * 2 * size_of::<i32>()
+        );
         for layer in layers {
             let row = &statistics[layer * partitions..(layer + 1) * partitions];
             ensure!(

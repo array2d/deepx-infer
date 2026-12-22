@@ -70,9 +70,15 @@ pub(super) fn vector(store: &mut Store, path: &str, length: usize) -> Result<Vec
 
 use crate::rwkernel::set_reduction_order;
 
+struct ForwardGraph {
+    executable: Graph,
+    #[cfg(feature = "inference-profile")]
+    timeline: crate::inference_profile::Timeline,
+}
+
 pub struct Decoder {
     reduction: super::ReductionOrder,
-    graphs: std::collections::BTreeMap<(usize, usize, bool, usize, bool), Graph>,
+    graphs: std::collections::BTreeMap<(usize, usize, bool, usize, bool), ForwardGraph>,
     draft: Option<DSpark>,
     workspace: [usize; 2],
     projections: Projections,
@@ -164,7 +170,10 @@ impl Decoder {
         scored: usize,
         greedy: bool,
         capture: bool,
+        #[cfg(feature = "inference-profile")] timeline: &mut crate::inference_profile::Timeline,
     ) -> Result<()> {
+        #[cfg(feature = "inference-profile")]
+        timeline.mark(recording, "start")?;
         unsafe {
             set_reduction_order(matches!(self.reduction, super::ReductionOrder::Ordered).into())
         };
@@ -187,6 +196,8 @@ impl Decoder {
                     elements,
                 )?;
                 self.streams.inject(&work.input, &self.gates[index])?;
+                #[cfg(feature = "inference-profile")]
+                timeline.mark(recording, "gpu_engram")?;
             }
             if capture && layer >= DSpark::CAPTURE_START {
                 self.draft.as_mut().unwrap().capture(
@@ -233,6 +244,15 @@ impl Decoder {
                 };
                 recording.join(&[coefficients, recording.last()])?;
                 self.streams.expand(update, next)?;
+                #[cfg(feature = "inference-profile")]
+                timeline.mark(
+                    recording,
+                    if branch == 0 {
+                        "gpu_attention_block"
+                    } else {
+                        "gpu_feed_forward_block"
+                    },
+                )?;
             }
         }
         if scored > 0 {
@@ -390,17 +410,42 @@ impl TransformerDecoder for Decoder {
         let key = (batch, scored, greedy, self.attention.extent, capture);
         if !self.graphs.contains_key(&key) {
             measure!("graph_definition");
-            let graph = Graph::define(|recording| {
-                self.record(recording, work, batch, scored, greedy, capture)
+            #[cfg(feature = "inference-profile")]
+            let mut timeline = crate::inference_profile::Timeline::default();
+            let executable = Graph::define(|recording| {
+                self.record(
+                    recording,
+                    work,
+                    batch,
+                    scored,
+                    greedy,
+                    capture,
+                    #[cfg(feature = "inference-profile")]
+                    &mut timeline,
+                )?;
+                #[cfg(feature = "inference-profile")]
+                if scored > 0 {
+                    timeline.mark(recording, "gpu_output_head")?;
+                }
+                Ok(())
             })?;
-            self.graphs.insert(key, graph);
+            self.graphs.insert(
+                key,
+                ForwardGraph {
+                    executable,
+                    #[cfg(feature = "inference-profile")]
+                    timeline,
+                },
+            );
         }
         {
             measure!("graph_execution");
-            self.graphs[&key].launch()?;
+            self.graphs[&key].executable.launch()?;
             self.experts.verify_schedule(0..LAYERS, batch)?;
             self.experts.observe(store, scored == batch)?;
         }
+        #[cfg(feature = "inference-profile")]
+        self.graphs[&key].timeline.collect()?;
         for block in blocks {
             block.session.advance_device(block.tokens);
         }

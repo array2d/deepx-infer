@@ -56,6 +56,8 @@ def verify_transfers(step, shared_minimum=0):
     assert measurements.keys().isdisjoint({"peer_copy", "upload", "download"})
     assert calls["schedule"] == calls["forward"] == calls["expert_schedule"] == calls["graph_execution"] == 1
     assert calls["graph_definition"] in (0, 1)
+    assert calls["gpu_attention_block"] == calls["gpu_feed_forward_block"] == 40
+    assert calls["gpu_engram"] == 2 and calls["gpu_output_head"] == int(scored > 0)
     for name in ("attention", "cache_batch", "experts"):
         assert calls[name] == 40 * calls["graph_definition"]
     partitions, remainder = divmod(measurements["expert_schedule"]["bytes"], 40 * 2 * 4)
