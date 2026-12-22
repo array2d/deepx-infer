@@ -161,7 +161,7 @@ def compare(libraries, devices, rotations, lengths, grouped, workload, sources=N
     return baseline, candidate
 
 
-def compare_history_owners(library, devices, rotations, batch, owners, distributed=False, partitions=8):
+def compare_history_owners(library, devices, rotations, batch, owners, distributed=False, partitions=8, window_only=False):
     width = 64 // partitions
     ranks = [rank % len(devices) for rank in range(partitions)]
     queries = [torch.randn(batch, width, 512, device=device) for device in ranks]
@@ -175,8 +175,9 @@ def compare_history_owners(library, devices, rotations, batch, owners, distribut
     history = torch.zeros(batch, 641, dtype=torch.int64, device="cuda")
     rows = (batch + owners - 1) // owners
     windows = [torch.randn(rows + 127, 512, device=device, dtype=torch.bfloat16) for device in ranks[:owners]]
-    keys = [torch.randn(rows, 512, 512, device=device, dtype=torch.bfloat16) for device in ranks[:owners]]
-    locations = torch.tensor([key.data_ptr() for key in keys], device="cuda")
+    if not window_only:
+        keys = [torch.randn(rows, 512, 512, device=device, dtype=torch.bfloat16) for device in ranks[:owners]]
+        locations = torch.tensor([key.data_ptr() for key in keys], device="cuda")
     samples = torch.zeros(partitions, batch + 1, dtype=torch.int32, pin_memory=True)
 
     def assign(shift):
@@ -187,10 +188,13 @@ def compare_history_owners(library, devices, rotations, batch, owners, distribut
             owner = (rank + shift) % owners
             samples[owner, 0] += 1
             samples[owner, samples[owner, 0].item()] = row
-            count = 512 if not shift else (row * 79 + 1) % 513
-            history[row, 0] = 128 + count
             window = windows[0 if distributed else owner]
             history[row, 1:129] = window.data_ptr() + (slot + columns[:128]) * 1024
+            if window_only:
+                history[row, 0] = 1 + row % 128 if shift else 128
+                continue
+            count = 512 if not shift else (row * 79 + 1) % 513
+            history[row, 0] = 128 + count
             indices = (columns * 71 + shift) % 512
             base = locations[indices * owners // 512] if distributed else locations[owner]
             history[row, 129:] = base + (slot * 512 + indices) * 1024
@@ -226,7 +230,7 @@ def compare_history_owners(library, devices, rotations, batch, owners, distribut
                 assert torch.isfinite(result).all()
                 assert torch.equal(*result.view(torch.int32)), (batch, owners, shift, distributed, partitions)
     assert library.set_attention_matrices(0, 0) == 0
-    print(f"workload=matrix_owners devices={len(devices)} batch={batch} owners={owners} distributed={int(distributed)} partitions={partitions} "
+    print(f"workload=matrix_owners window_only={int(window_only)} devices={len(devices)} batch={batch} owners={owners} distributed={int(distributed)} partitions={partitions} "
           f"baseline_ms={baseline:.6f} candidate_ms={candidate:.6f} speedup={baseline / candidate:.4f}", flush=True)
 
 
@@ -553,6 +557,8 @@ if __name__ == "__main__":
         for count in (3, 17, 128, 256, 512, 1024):
             for owners in (1, 2, 8):
                 compare_history_owners(libraries[1], devices, rotations, count, owners)
+                if count in (128, 1024):
+                    compare_history_owners(libraries[1], devices, rotations, count, owners, window_only=True)
             compare_history_owners(libraries[1], devices, rotations, count, 8, distributed=True)
         for partitions in (2, 4):
             compare_history_owners(libraries[1], devices, rotations, 129, partitions, distributed=True, partitions=partitions)
