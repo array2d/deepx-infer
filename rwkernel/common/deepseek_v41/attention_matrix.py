@@ -1,7 +1,7 @@
 import tilelang.language as language
 from rwkernel.common.layout import attention_block_rows, index_offset, rotation_rows, segment_rows
 from rwkernel.common.quantization import unpack_float4_e2m1_bfloat16
-from .attention import batch, heads, rotated_lane, score_stride, segment_address, score_index_block
+from .attention import batch, heads, index_product_stride, rotated_lane, score_stride, segment_address, score_index_block
 from .experts import quantized_lane
 from .mixing import rounded
 
@@ -97,7 +97,7 @@ def score_index_matrix(
                         score_index_block(records, candidates, scores, query, factors, sample, thread, block, count,
                                           restricted, visible, source, peaks, True)
                 else:
-                    products = language.alloc_shared((16, 64), "float32")
+                    products = language.alloc_shared((16, index_product_stride), "float32")
                     products_fragment = language.alloc_fragment((64, 32), "float32")
                     for offset in language.unroll(8):
                         row = slot * 8 + offset

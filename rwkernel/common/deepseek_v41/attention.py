@@ -12,6 +12,7 @@ score_stride = language.dynamic("score_stride")
 heads = language.dynamic("heads")
 width = language.dynamic("width")
 index_stripes = 512
+index_product_stride = 64 + 4
 selection_threads = 512
 selection_buckets = 256 + selection_threads // 32
 cache_row_bytes = 512 * 2
@@ -884,7 +885,7 @@ static int score_index(KernelChain* chain, int* candidates, const float* queries
 #if RWKERNEL_BFLOAT16
     if (index_matrix)
         return chain->append(reinterpret_cast<const void*>(score_index_matrix_kernel), dim3(stripes, batch), 128, arguments,
-                             32 * sizeof(float) + (32 + 64) * 128 * 2 + 16 * 64 * sizeof(float) + 4 * sizeof(int));
+                             32 * sizeof(float) + (32 + 64) * 128 * 2 + 16 * %d * sizeof(float) + 4 * sizeof(int));
 #endif
     return chain->append(reinterpret_cast<const void*>(score_index_history_kernel), dim3(stripes, batch), 128, arguments, 32 * (128 + 1) * sizeof(float));
 }
@@ -967,4 +968,4 @@ extern "C" int append_attention_gather(KernelChain* chain, const float* source, 
                          &batch, &partitions, &rank, &vectors};
     return chain->append(reinterpret_cast<const void*>(gather_projection_kernel), dim3(width / 512, batch), 128, arguments);
 }
-""" % (segment_rows, score_rows, score_rows, segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2 + 2 * selection_threads, score_rows, segment_rows // 8, 2 * index_stripes, index_stripes, history_launches)
+""" % (segment_rows, score_rows, index_product_stride, score_rows, segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2 + 2 * selection_threads, score_rows, segment_rows // 8, 2 * index_stripes, index_stripes, history_launches)
