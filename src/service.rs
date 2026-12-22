@@ -22,13 +22,21 @@ const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Completion {
     model: String,
-    messages: Vec<Message>,
+    messages: Option<Vec<Message>>,
+    prompt: Option<Vec<u32>>,
+    stream_options: Option<StreamOptions>,
     max_tokens: Option<usize>,
     stream: Option<bool>,
     temperature: Option<f32>,
-    top_k: Option<usize>,
+    top_k: Option<i64>,
     top_p: Option<f64>,
     min_p: Option<f64>,
     presence_penalty: Option<f32>,
@@ -43,9 +51,15 @@ struct Completion {
 impl Completion {
     fn apply_sampling(&self, settings: &mut Configuration) {
         settings.top_p = self.top_p.unwrap_or(settings.top_p);
-        if settings.reasoning_effort == 0 {
+        if self.prompt.is_some() || settings.reasoning_effort == 0 {
             settings.temperature = self.temperature.unwrap_or(settings.temperature);
-            settings.top_k = self.top_k.unwrap_or(settings.top_k);
+            if let Some(limit) = self.top_k {
+                settings.top_k = if limit == -1 {
+                    usize::MAX
+                } else {
+                    limit as usize
+                };
+            }
             settings.min_p = self.min_p.unwrap_or(settings.min_p);
             settings.repetition_penalty = self
                 .repetition_penalty
@@ -113,7 +127,7 @@ fn serve_request(
         commands.send(Command::Configuration(sender))?;
         Ok(receiver.recv()?)
     };
-    match (request.method(), request.url()) {
+    let raw = match (request.method(), request.url()) {
         (&Method::Get, "/health") => return respond(request, 200, json!({"status":"ok"})),
         (&Method::Get, "/v1/models") => {
             return respond(
@@ -122,7 +136,8 @@ fn serve_request(
                 json!({"object":"list","data":[{"id":configuration()?.model_name,"object":"model","owned_by":"local"}]}),
             );
         }
-        (&Method::Post, "/v1/chat/completions") => (),
+        (&Method::Post, "/v1/chat/completions") => false,
+        (&Method::Post, "/v1/completions") => true,
         _ => {
             return respond(
                 request,
@@ -130,7 +145,7 @@ fn serve_request(
                 json!({"error":{"message":"unknown endpoint"}}),
             );
         }
-    }
+    };
     let mut settings = configuration()?;
     let parsed = (|| -> Result<Completion> {
         let mut bytes = Vec::new();
@@ -144,13 +159,22 @@ fn serve_request(
         );
         let body: Completion = serde_json::from_slice(&bytes)?;
         ensure!(body.model == settings.model_name, "unknown model");
+        ensure!(body.top_k.is_none_or(|k| k == -1 || k > 0), "invalid top_k");
+        ensure!(
+            body.stream_options.is_none() || body.stream.unwrap_or(settings.stream),
+            "stream_options requires stream"
+        );
         Ok(body)
     })();
     let body = match parsed {
         Ok(body) => body,
         Err(error) => return respond(request, 400, json!({"error":{"message":error.to_string()}})),
     };
-    let thinking = settings.reasoning_effort > 0;
+    let thinking = !raw && settings.reasoning_effort > 0;
+    let include_usage = body
+        .stream_options
+        .as_ref()
+        .is_some_and(|options| options.include_usage);
     body.apply_sampling(&mut settings);
     settings.grammar = body.grammar.unwrap_or(settings.grammar);
     settings.seed = body.seed.unwrap_or(settings.seed);
@@ -162,8 +186,13 @@ fn serve_request(
     let started = Instant::now();
     let input = match settings
         .validate()
-        .and_then(|()| encode(&body.messages, &settings))
-    {
+        .and_then(|()| match (raw, body.messages, body.prompt) {
+            (true, None, Some(tokens)) if !tokens.is_empty() => Ok(tokens),
+            (false, Some(messages), None) => encode(&messages, &settings),
+            _ => anyhow::bail!(
+                "expected messages for chat or a nonempty token array for completions"
+            ),
+        }) {
         Ok(input) => input,
         Err(error) => return respond(request, 400, json!({"error":{"message":error.to_string()}})),
     };
@@ -172,7 +201,6 @@ fn serve_request(
             .maximum_new_tokens
             .min(settings.maximum_context_tokens.saturating_sub(input.len()));
     }
-    drop(body.messages);
     let (reply, events) = mpsc::channel();
     commands.send(Command::Generate(Box::new(Submission {
         session: body.session,
@@ -182,10 +210,20 @@ fn serve_request(
         started,
     })))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let identifier = format!("chatcmpl-{}", now.as_nanos());
+    let identifier = format!(
+        "{}-{}",
+        if raw { "cmpl" } else { "chatcmpl" },
+        now.as_nanos()
+    );
     let model = body.model;
+    let envelope = |choices: Value| json!({"id":identifier,"object":if raw {"text_completion"} else {"chat.completion.chunk"},"created":now.as_secs(),"model":model,"choices":choices});
     let chunk = |delta: Value, finish: Option<&str>| {
-        json!({"id":identifier,"object":"chat.completion.chunk","created":now.as_secs(),"model":model,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]}).to_string()
+        let choice = if raw {
+            json!({"index":0,"text":delta["content"].as_str().unwrap_or(""),"logprobs":null,"finish_reason":finish})
+        } else {
+            json!({"index":0,"delta":delta,"finish_reason":finish})
+        };
+        envelope(json!([choice])).to_string()
     };
     match events.recv()? {
         Reply::Error(status, message) => {
@@ -193,6 +231,13 @@ fn serve_request(
         }
         Reply::Finish(generation) => {
             let generated = generation.tokens.len();
+            if raw {
+                let mut response = envelope(
+                    json!([{"index":0,"text":generation.text,"logprobs":null,"finish_reason":generation.finish_reason()}]),
+                );
+                response["usage"] = usage(&generation);
+                return respond(request, 200, response);
+            }
             let message = assistant_message(&generation.text, thinking);
             respond(
                 request,
@@ -209,10 +254,24 @@ fn serve_request(
                 output,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n"
             )?;
-            stream_reply(&mut output, events, ready, thinking, chunk)
+            stream_reply(
+                &mut output,
+                events,
+                ready,
+                thinking,
+                raw,
+                include_usage.then(|| envelope(json!([]))),
+                chunk,
+            )
         }
         Reply::Text(_) => unreachable!(),
     }
+}
+
+fn usage(generation: &Generation) -> Value {
+    let generated = generation.tokens.len();
+    json!({"prompt_tokens":generation.prompt_tokens,"completion_tokens":generated,"total_tokens":generation.prompt_tokens+generated,
+        "prompt_tokens_details":{"cached_tokens":generation.cached}})
 }
 
 fn stream_reply(
@@ -220,9 +279,13 @@ fn stream_reply(
     events: Receiver<Reply>,
     ready: Sender<()>,
     mut thinking: bool,
+    raw: bool,
+    usage_event: Option<Value>,
     chunk: impl Fn(Value, Option<&str>) -> String,
 ) -> Result<()> {
-    event(output, &chunk(json!({"role":"assistant"}), None))?;
+    if !raw {
+        event(output, &chunk(json!({"role":"assistant"}), None))?;
+    }
     let mut pending = String::new();
     let mut send = |output: &mut dyn Write, piece: &str| -> Result<()> {
         if !thinking {
@@ -273,6 +336,10 @@ fn stream_reply(
                     event(output, &chunk(json!({"reasoning_content":pending}), None))?;
                 }
                 event(output, &chunk(json!({}), Some(generation.finish_reason())))?;
+                if let Some(mut report) = usage_event {
+                    report["usage"] = usage(&generation);
+                    event(output, &report.to_string())?;
+                }
                 break;
             }
             Ok(Reply::Error(status, message)) => {
@@ -645,6 +712,20 @@ mod tests {
     }
 
     #[test]
+    fn completion_accepts_token_ids_and_unrestricted_sampling() -> Result<()> {
+        let body: Completion = serde_json::from_str(
+            r#"{"model":"deepseek-v41-flash","prompt":[16,17,18],"max_tokens":128,"temperature":1.0,"top_p":1.0,"top_k":-1,"frequency_penalty":0,"presence_penalty":0,"seed":0,"stream":true,"stream_options":{"include_usage":true}}"#,
+        )?;
+        let mut settings = crate::modelloader::benchmark_defaults(10128)?;
+        settings.top_k = 5;
+        body.apply_sampling(&mut settings);
+        assert!(settings.flash_sampling());
+        assert!(body.stream_options.unwrap().include_usage);
+        assert_eq!(body.prompt.unwrap(), [16, 17, 18]);
+        Ok(())
+    }
+
+    #[test]
     fn flash_thinking_keeps_its_sampling_and_separates_streamed_answers() -> Result<()> {
         let body: Completion = serde_json::from_str(
             r#"{"messages":[],"model":"deepseek-flash","temperature":0,"top_k":1,"top_p":0.5,"frequency_penalty":1,"presence_penalty":1}"#,
@@ -683,7 +764,7 @@ mod tests {
             decode_tokens_per_second: None,
         }))?;
         let mut output = Vec::new();
-        stream_reply(&mut output, events, ready, true, |delta, _| {
+        stream_reply(&mut output, events, ready, true, false, None, |delta, _| {
             delta.to_string()
         })?;
         let output = String::from_utf8(output)?;
@@ -719,9 +800,15 @@ mod tests {
             decode_tokens_per_second: None,
         }))?;
         let mut output = Vec::new();
-        stream_reply(&mut output, events, ready, false, |delta, finish| {
-            json!({"delta":delta,"finish":finish}).to_string()
-        })?;
+        stream_reply(
+            &mut output,
+            events,
+            ready,
+            false,
+            false,
+            None,
+            |delta, finish| json!({"delta":delta,"finish":finish}).to_string(),
+        )?;
         let response = String::from_utf8(output)?;
         let mut frames = response
             .lines()
@@ -755,7 +842,9 @@ mod tests {
         let (ready, _) = mpsc::channel();
         reply.send(Reply::Error(500, "device failed".into()))?;
         let mut output = Vec::new();
-        stream_reply(&mut output, events, ready, false, |_, _| String::new())?;
+        stream_reply(&mut output, events, ready, false, false, None, |_, _| {
+            String::new()
+        })?;
         let response = String::from_utf8(output)?;
         assert!(response.contains(r#"data: {"error":{"code":500,"message":"device failed"}}"#));
         assert!(response.contains("data: [DONE]"));
