@@ -85,6 +85,7 @@ enum ForwardStage {
         greedy: bool,
     },
     Output {
+        sharded: bool,
         scored: usize,
         greedy: bool,
     },
@@ -114,6 +115,7 @@ impl ForwardStage {
         capture: bool,
         greedy: bool,
         layers: usize,
+        sharded: bool,
     ) -> impl Iterator<Item = Self> + Clone {
         let stage = if scored == batch {
             Self::Decode {
@@ -128,8 +130,11 @@ impl ForwardStage {
                 layers,
             }
         };
-        std::iter::once(stage)
-            .chain((0 < scored && scored < batch).then_some(Self::Output { scored, greedy }))
+        std::iter::once(stage).chain((0 < scored && scored < batch).then_some(Self::Output {
+            scored,
+            greedy,
+            sharded,
+        }))
     }
 }
 
@@ -479,10 +484,18 @@ impl Decoder {
         work: &mut Workspace,
         scored: usize,
         greedy: bool,
+        sharded: bool,
     ) -> Result<()> {
         measure!("head");
-        self.streams
-            .prepare_input(recording, &mut work.input, 2 * LAYERS)?;
+        #[cfg(feature = "parallel-residual")]
+        if sharded {
+            self.shards
+                .prepare_output(recording, &self.streams, &work.input)?;
+        }
+        if !sharded {
+            self.streams
+                .prepare_input(recording, &mut work.input, 2 * LAYERS)?;
+        }
         if let Some(vocabulary) = &self.vocabulary {
             return vocabulary.project(
                 recording,
@@ -717,6 +730,7 @@ impl TransformerDecoder for Decoder {
             capture,
             greedy,
             layers,
+            sharded,
         );
         let execution = self.attention.parallel.execution;
         let keys = stages.map(|stage| stage.graph_key(batch, execution));
@@ -751,7 +765,7 @@ impl TransformerDecoder for Decoder {
                     )?;
                 }
                 if !matches!(stage, ForwardStage::Prefill { .. }) {
-                    self.record_output(recording, work, scored, greedy)?;
+                    self.record_output(recording, work, scored, greedy, sharded)?;
                     #[cfg(feature = "inference-profile")]
                     recording.mark("gpu_output_head")?;
                 }
@@ -841,9 +855,20 @@ mod tests {
     }
 
     #[test]
+    fn score_graph_distinguishes_residual_owners() {
+        let output = |sharded| {
+            ForwardStage::sequence(8192, 64, 512, false, false, LAYERS, sharded)
+                .nth(1)
+                .unwrap()
+                .graph_key(8192, HistoryExecution::Replicated)
+        };
+        assert_ne!(output(true), output(false));
+    }
+
+    #[test]
     fn mixed_prefill_reuses_layers_across_score_counts() {
         let stages =
-            |scored, greedy| ForwardStage::sequence(256, scored, 512, false, greedy, LAYERS);
+            |scored, greedy| ForwardStage::sequence(256, scored, 512, false, greedy, LAYERS, false);
         let layers = stages(0, false).next().unwrap();
         assert!(matches!(layers, ForwardStage::Prefill { .. }));
         let graph_count = |stage: ForwardStage| {
@@ -857,14 +882,20 @@ mod tests {
         assert_eq!(graph_count(stages(256, false).next().unwrap()), 4);
         assert_eq!(graph_count(stages(2, false).nth(1).unwrap()), 1);
         assert_eq!(stages(0, false).count(), 1);
-        let prefix = ForwardStage::sequence(256, 0, 512, false, false, super::super::LAST_SOURCE);
+        let prefix =
+            ForwardStage::sequence(256, 0, 512, false, false, super::super::LAST_SOURCE, false);
         assert!(prefix.clone().next() != Some(layers));
         assert_eq!(prefix.count(), 1);
         for greedy in [false, true] {
             for scored in [1, 2, 3, 4, 7, 32] {
-                assert!(
-                    stages(scored, greedy).eq([layers, ForwardStage::Output { scored, greedy }])
-                );
+                assert!(stages(scored, greedy).eq([
+                    layers,
+                    ForwardStage::Output {
+                        scored,
+                        greedy,
+                        sharded: false
+                    }
+                ]));
             }
             assert!(stages(256, greedy).eq([ForwardStage::Decode {
                 extent: 512,
@@ -872,8 +903,13 @@ mod tests {
                 greedy
             }]));
         }
-        assert!(ForwardStage::sequence(256, 0, 1024, false, false, LAYERS).next() != Some(layers));
-        assert!(ForwardStage::sequence(256, 0, 512, true, false, LAYERS).next() != Some(layers));
+        assert!(
+            ForwardStage::sequence(256, 0, 1024, false, false, LAYERS, false).next()
+                != Some(layers)
+        );
+        assert!(
+            ForwardStage::sequence(256, 0, 512, true, false, LAYERS, false).next() != Some(layers)
+        );
     }
 
     #[test]

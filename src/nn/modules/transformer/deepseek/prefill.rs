@@ -8,6 +8,17 @@ use std::{cell::RefCell, collections::BTreeMap, ptr::null_mut};
 
 unsafe extern "C" {
     #[cfg(feature = "parallel-residual")]
+    pub(super) fn append_selected_residuals(
+        graph: Handle,
+        last: *mut Handle,
+        hidden: *const *const f32,
+        coefficients: *const *const f32,
+        indices: *const i32,
+        output: *mut f32,
+        rows: i32,
+        scored: i32,
+    ) -> i32;
+    #[cfg(feature = "parallel-residual")]
     pub(super) fn append_cache_keys(
         graph: Handle,
         last: *mut Handle,
@@ -260,6 +271,69 @@ impl Prefill {
 mod tests {
     use super::*;
     use crate::storage::{cuda_graph::Graph, cuda_memory::DeviceBuffer};
+
+    #[cfg(feature = "parallel-residual")]
+    #[test]
+    fn selected_residuals_match_contiguous_streams_on_graph_replay() -> Result<()> {
+        cuda_memory::select(0)?;
+        if cuda_memory::compute_capability(0)? != 80 {
+            return Ok(());
+        }
+        const ROWS: usize = 3;
+        const WIDTH: usize = 5120;
+        const BATCH: usize = ROWS * 8;
+        const SCORED: usize = 8;
+        let data = |len: usize, step: usize| -> Result<DeviceBuffer> {
+            let mut buffer = DeviceBuffer::new(len)?;
+            let values: Vec<_> = (0..len)
+                .map(|i| ((i * step % 1021) as f32 - 510.) / 231.)
+                .collect();
+            buffer.upload(0, &values)?;
+            Ok(buffer)
+        };
+        let hidden = data(BATCH * 4 * WIDTH, 47)?;
+        let coefficients = data(BATCH * 24, 17)?;
+        let mut indices = DeviceBuffer::<i32>::mapped(BATCH)?;
+        let selected = DeviceBuffer::<f32>::new(SCORED * WIDTH)?;
+        let contiguous = DeviceBuffer::<f32>::new(SCORED * WIDTH)?;
+        let graph = Graph::define(|r| unsafe {
+            check(crate::rwkernel::collapse_streams(
+                hidden.address,
+                hidden.address,
+                coefficients.address,
+                indices.address,
+                contiguous.address,
+                BATCH as i32,
+                SCORED as i32,
+                0,
+                1,
+            ))?;
+            let h: [_; 8] =
+                std::array::from_fn(|i| hidden.address.add(i * ROWS * 4 * WIDTH).cast_const());
+            let c: [_; 8] =
+                std::array::from_fn(|i| coefficients.address.add(i * ROWS * 24).cast_const());
+            let mut last = r.last();
+            check(append_selected_residuals(
+                r.graph,
+                &mut last,
+                h.as_ptr(),
+                c.as_ptr(),
+                indices.address,
+                selected.address,
+                ROWS as i32,
+                SCORED as i32,
+            ))
+        })?;
+        for ids in [[0, 4, 8, 9, 13, 17, 18, 23], [22, 3, 2, 1, 11, 6, 20, 15]] {
+            indices.host_mut(SCORED)?.copy_from_slice(&ids);
+            graph.launch()?;
+            assert_eq!(
+                selected.download(SCORED * WIDTH)?,
+                contiguous.download(SCORED * WIDTH)?
+            );
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "prefill-replicas")]
     #[test]

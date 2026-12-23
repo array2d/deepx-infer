@@ -528,3 +528,44 @@ extern "C" int append_stage_index(cudaGraph_t graph, cudaGraphNode_t* last, cons
     auto prev = *last;
     return cudaGraphAddKernelNode(last, graph, prev ? &prev : nullptr, prev ? 1 : 0, &params);
 }
+
+
+// The output graph only needs the rows selected for scoring. Read those
+// rows in place on their owners, preserving collapse_streams' FP32 order.
+struct ResidualSources {
+    const float* hidden[8];
+    const float* coefficients[8];
+};
+
+__global__ void collapse_selected(ResidualSources sources, const int* indices,
+                                  float* output, int rows) {
+    int sample = indices[blockIdx.y];
+    int rank = sample / rows;
+    int row = sample % rows;
+    int col = blockIdx.x * 256 + threadIdx.x;
+    const float* h = sources.hidden[rank] + row * 4 * 5120 + col;
+    const float* c = sources.coefficients[rank] + row * 24;
+    float sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        sum = __fadd_rn(sum, __fmul_rn(h[i * 5120], c[i]));
+    output[blockIdx.y * 5120 + col] = __bfloat162float(__float2bfloat16(sum));
+}
+
+extern "C" int append_selected_residuals(cudaGraph_t graph, cudaGraphNode_t* last,
+                                         const float* const* hidden, const float* const* coefficients,
+                                         const int* indices, float* output, int rows, int scored) {
+    ResidualSources sources;
+    for (int rank = 0; rank < 8; ++rank) {
+        sources.hidden[rank] = hidden[rank];
+        sources.coefficients[rank] = coefficients[rank];
+    }
+    void* args[] = {&sources, &indices, &output, &rows};
+    cudaKernelNodeParams params{};
+    params.func = reinterpret_cast<void*>(collapse_selected);
+    params.gridDim = dim3(20, scored);
+    params.blockDim = dim3(256);
+    params.kernelParams = args;
+    auto prev = *last;
+    return cudaGraphAddKernelNode(last, graph, prev ? &prev : nullptr, prev ? 1 : 0, &params);
+}

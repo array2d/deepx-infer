@@ -423,6 +423,42 @@ impl Shards {
         Ok(ready)
     }
 
+    pub(in super::super) fn prepare_output(
+        &self,
+        r: &Recording,
+        root: &Streams,
+        output: &DeviceBuffer,
+    ) -> Result<()> {
+        let rows = root.batch / 8;
+        let group = &self.groups[&rows];
+        let hidden: [_; 8] = std::array::from_fn(|i| group[i].streams.hidden.address.cast_const());
+        let coefficients: [_; 8] =
+            std::array::from_fn(|i| group[i].streams.coefficients.address.cast_const());
+        let scored = root.scored.try_into()?;
+        let mut last = r.last();
+        check(unsafe {
+            super::super::prefill::append_selected_residuals(
+                r.graph,
+                &mut last,
+                hidden.as_ptr(),
+                coefficients.as_ptr(),
+                root.indices.address,
+                output.address,
+                rows.try_into()?,
+                scored,
+            )
+        })?;
+        r.resume(last);
+        check(unsafe {
+            normalize_projection(
+                output.address,
+                root.gains.address.add(2 * LAYERS * WIDTH),
+                scored,
+                WIDTH as i32,
+            )
+        })
+    }
+
     pub(in super::super) fn expand(
         &mut self,
         r: &Recording,
@@ -454,29 +490,15 @@ impl Shards {
             } else {
                 check(unsafe { expand_streams(h, c, update, n) })?;
             }
-            if stage + 1 == 2 * layers {
-                if layers == LAYERS {
-                    for (dst, src, width) in [
-                        (root.hidden.address, h, 4 * WIDTH),
-                        (root.coefficients.address, c, COEFFICIENTS),
-                    ] {
-                        check(unsafe {
-                            distribute_vocabulary_input(
-                                src,
-                                dst.add(rank * rows * width),
-                                (rows * width).try_into()?,
-                            )
-                        })?;
-                    }
-                } else {
-                    check(unsafe {
-                        distribute_vocabulary_input(
-                            s.input.address,
-                            output.address.add(rank * rows * WIDTH),
-                            (rows * WIDTH).try_into()?,
-                        )
-                    })?;
-                }
+            // Full-depth outputs stay on their owners until the score graph.
+            if stage + 1 == 2 * layers && layers < LAYERS {
+                check(unsafe {
+                    distribute_vocabulary_input(
+                        s.input.address,
+                        output.address.add(rank * rows * WIDTH),
+                        (rows * WIDTH).try_into()?,
+                    )
+                })?;
             }
             Ok(())
         })
