@@ -26,7 +26,11 @@ impl Session {
         limit: usize,
         position: usize,
         shared: &[PageHash],
-    ) -> Result<(DeviceHistory, CacheActivity)> {
+    ) -> Result<(
+        DeviceHistory,
+        CacheActivity,
+        [Vec<super::indexed::Segment>; 4],
+    )> {
         let mut activity = CacheActivity {
             shared_tokens: shared.len() * PAGE_ROWS,
             ..Default::default()
@@ -34,6 +38,7 @@ impl Session {
         let page_bytes = layout.page_bytes(1);
         let resident = layout.resident_rows(limit);
         let capacity = resident.div_ceil(PAGE_ROWS);
+        let mut sources = Default::default();
         let (initial, pool, mut pages) = match layout.restoration {
             Restoration::CommonPrefix => {
                 let device = crate::storage::cuda_memory::current_device()?;
@@ -49,7 +54,11 @@ impl Session {
                 )
             }
             Restoration::Checkpoint { .. } => (resident, None, Vec::with_capacity(capacity)),
-            Restoration::Indexed { .. } => (0, None, layout.allocate_window(limit, capacity)?),
+            Restoration::Indexed { .. } => (
+                0,
+                None,
+                layout.allocate_window(limit, capacity, &mut sources)?,
+            ),
         };
         for start in (0..initial).step_by(PAGE_ROWS) {
             let page = start / PAGE_ROWS;
@@ -92,6 +101,7 @@ impl Session {
                 shared.len(),
             )?,
             activity,
+            sources,
         ))
     }
 

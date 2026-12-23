@@ -350,7 +350,7 @@ impl Session {
             }
             Restoration::Indexed { .. } => (previous, None),
         };
-        let (mut history, mut activity) = Self::restore_pages(
+        let (mut history, mut activity, sources) = Self::restore_pages(
             store,
             &lock.cache,
             layout,
@@ -383,6 +383,7 @@ impl Session {
                     position,
                     capacity,
                     &mut activity,
+                    sources,
                 )
             })
             .transpose()?;

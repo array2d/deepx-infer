@@ -73,12 +73,46 @@ impl Layout {
         self,
         capacity: usize,
         count: usize,
+        _sources: &mut [Vec<Segment>; 4],
     ) -> Result<Vec<DeviceMapping>> {
         let rank = self.window_rank(capacity);
         let mut devices = self.cache_devices()?;
         let writer = if rank == 0 { -1 } else { devices.devices[0] };
         devices.devices.swap(0, rank);
         cuda_memory::on_device(devices.devices[0], || {
+            // The primary window and private compressed rows have the same
+            // owner and read-only peers. Reserve them together. Never combine
+            // mappings across sessions or across a shareable segment boundary.
+            #[cfg(feature = "parallel-residual")]
+            if devices.placement == HistoryPlacement::Replicated
+                && devices.index_parallel_minimum > 0
+                && (2..SEGMENT_ROWS).contains(&capacity)
+            {
+                debug_assert_eq!(rank, 0);
+                let primary = devices.devices[0];
+                let rows = std::array::from_fn::<_, 4, _>(|i| capacity / ratio(i));
+                let mut sizes = vec![self.page_bytes(1); count];
+                sizes.extend(rows.map(|n| n * COMPRESSED_ROW_BYTES));
+                let key_sizes = rows.map(|n| n * KEY_BYTES);
+                if devices.private_rank == 0 {
+                    sizes.extend(key_sizes);
+                }
+                let mut pages = DeviceMapping::transient_regions(&sizes)?;
+                pages[0].grant_access(&devices.ranks()[1..], primary)?;
+                let keys = if devices.private_rank == 0 {
+                    pages.split_off(count + 4)
+                } else {
+                    cuda_memory::on_device(devices.devices[devices.private_rank], || {
+                        DeviceMapping::transient_regions(&key_sizes)
+                    })?
+                };
+                for (list, (compressed, index)) in
+                    _sources.iter_mut().zip(pages.drain(count..).zip(keys))
+                {
+                    list.push(Segment { compressed, index });
+                }
+                return Ok(pages);
+            }
             #[cfg(feature = "parallel-residual")]
             if devices.placement == HistoryPlacement::Replicated && count > 1 {
                 let pages = DeviceMapping::transient_regions(&vec![self.page_bytes(1); count])?;
@@ -251,7 +285,7 @@ fn objects(rows: usize) -> [(&'static str, usize, String); 2] {
     ]
 }
 
-struct Segment {
+pub(super) struct Segment {
     compressed: DeviceMapping,
     index: DeviceMapping,
 }
@@ -411,6 +445,7 @@ impl IndexedHistory {
         position: usize,
         capacity: usize,
         activity: &mut CacheActivity,
+        sources: [Vec<Segment>; 4],
     ) -> Result<Self> {
         ensure!(
             capacity <= SEGMENTS * SEGMENT_ROWS && history.layers == LAYERS,
@@ -442,7 +477,7 @@ impl IndexedHistory {
             devices,
             replicas,
             capacity,
-            sources: Default::default(),
+            sources,
             mapped_end: 0,
             shared,
         };
@@ -504,33 +539,6 @@ impl IndexedHistory {
             .zip(history.pages.iter().cycle())
         {
             *slot = page.address() as u64;
-        }
-        // Until the first segment boundary, every private source has the
-        // same compressed owner and index owner. Group their allocations
-        // only for fresh, transient histories with identical peer access.
-        #[cfg(feature = "parallel-residual")]
-        if self.mapped_end == 0
-            && self.devices.placement == HistoryPlacement::Replicated
-            && self.devices.index_parallel_minimum > 0
-            && self.capacity < SEGMENT_ROWS
-            && end >= 2
-            && self.sources.iter().all(Vec::is_empty)
-        {
-            let allocate = |rank: usize, stride: usize| {
-                let sizes = std::array::from_fn::<_, 4, _>(|i| self.segment_rows(i, 0) * stride);
-                cuda_memory::on_device(self.devices.devices[rank], || {
-                    DeviceMapping::transient_regions(&sizes)
-                })
-            };
-            let compressed = allocate(0, COMPRESSED_ROW_BYTES)?;
-            let keys = allocate(self.devices.private_rank, KEY_BYTES)?;
-            for (list, (compressed, index)) in self
-                .sources
-                .iter_mut()
-                .zip(compressed.into_iter().zip(keys))
-            {
-                list.push(Segment { compressed, index });
-            }
         }
         let mut covered = self.capacity;
         for source in 0..SOURCES.len() {
@@ -697,6 +705,43 @@ mod tests {
     use super::*;
     use crate::storage::session::{Session, fork, release};
     const LAYOUT: Layout = Layout::DEEPSEEK_INDEXED;
+
+    #[cfg(feature = "parallel-residual")]
+    #[test]
+    fn private_window_and_sources_are_disjoint_and_contiguous() -> Result<()> {
+        if cuda_memory::device_count()? < 2 {
+            return Ok(());
+        }
+        let primary = cuda_memory::current_device()?;
+        let mut devices = CacheDevices::new(&[primary, if primary == 0 { 1 } else { 0 }]);
+        devices.index_parallel_minimum = 128;
+        devices.replicated_history_maximum = SEGMENT_ROWS;
+        for capacity in [1, 2, 257, 2304, SEGMENT_ROWS - 1, SEGMENT_ROWS] {
+            let layout = Layout::indexed_on(devices).for_temporary_request(capacity);
+            let mut sources = Default::default();
+            let pages = layout.allocate_window(capacity, 2, &mut sources)?;
+            assert_eq!(pages.len(), 2);
+            if !(2..SEGMENT_ROWS).contains(&capacity) {
+                assert!(sources.iter().all(Vec::is_empty));
+                continue;
+            }
+            let mut next = pages[0].address() as usize;
+            for page in &pages {
+                assert_eq!(page.address() as usize, next);
+                next += layout.page_bytes(1);
+            }
+            for (i, list) in sources.iter().enumerate() {
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].compressed.address() as usize, next);
+                next += capacity / ratio(i) * COMPRESSED_ROW_BYTES;
+            }
+            for (i, list) in sources.iter().enumerate() {
+                assert_eq!(list[0].index.address() as usize, next);
+                next += capacity / ratio(i) * KEY_BYTES;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn replicated_addresses_fit_reserved_history() -> Result<()> {
