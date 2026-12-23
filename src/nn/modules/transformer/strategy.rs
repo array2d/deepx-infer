@@ -120,6 +120,7 @@ impl Strategy {
                 deepseek::REQUEST_HISTORY_PLAN,
                 deepseek::INDEX_PARALLEL_PLAN,
                 deepseek::REPLAY_ROWS,
+                deepseek::SINGLE_SCORE_ROWS,
             ] {
                 let name = key.strip_prefix("/execution/graphs/").unwrap();
                 let value = plan.scalar::<u32>(key)?;

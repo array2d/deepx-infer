@@ -254,7 +254,7 @@ impl Attention {
                 // layer's offset, in both the native and TileLang kernels.
                 match block.transient_prompt {
                     Some(tokens) if self.parallel.history.bounded_replay => {
-                        (1 << 30) | (tokens.wrapping_sub(super::REPLAY_TAIL) & 0x3fff_ffff)
+                        (1 << 30) | (tokens.wrapping_sub(super::SINGLE_SCORE_TAIL) & 0x3fff_ffff)
                     }
                     _ => floor,
                 }

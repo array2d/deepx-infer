@@ -66,6 +66,7 @@ fn main() -> Result<()> {
             for key in [
                 deepseek::SHARED_HISTORY_PLAN,
                 deepseek::REPLAY_ROWS,
+                deepseek::SINGLE_SCORE_ROWS,
                 deepseek::INDEX_PARALLEL_PLAN,
                 deepseek::INDEX_MATRIX_PLAN,
                 deepseek::OWNER_HISTORY_PLAN,

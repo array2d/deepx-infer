@@ -36,9 +36,16 @@ pub const READY: &str = "/model/deepseek/ready";
 pub const PLACEMENT: &str = "/inference/device/expert_placement";
 pub const BOUNDED_REPLAY: &str = "/inference/device/attention/history/bounded_replay";
 pub const REPLAY_ROWS: &str = "/execution/graphs/attention/history/replay_rows";
+pub const SINGLE_SCORE_ROWS: &str = "/execution/graphs/attention/history/single_score_rows";
 const LAST_SOURCE: usize = SOURCES[SOURCES.len() - 1];
 const DECODER_LAYERS: usize = experts::LAYERS - LAST_SOURCE - 1;
-const REPLAY_TAIL: usize = DECODER_LAYERS * (index::PAGE_ROWS - 1) + index::PAGE_ROWS + 1;
+// A fresh, non-speculative prompt scores its last row. At the top
+// layer it needs that row plus the preceding 127 keys. Each lower
+// layer extends the interval by another 127. Later decode positions
+// start their windows strictly to the right of the first scored row's
+// window, so they cannot introduce an earlier dependency.
+const SINGLE_SCORE_TAIL: usize = 1 + DECODER_LAYERS * (index::PAGE_ROWS - 1);
+const REPLAY_TAIL: usize = SINGLE_SCORE_TAIL + index::PAGE_ROWS;
 pub const INDEX_PARALLEL_MINIMUM: &str =
     "/inference/device/attention/indexer/parallel/minimum_batch";
 pub const INDEX_PARALLEL_PLAN: &str = "/execution/graphs/attention/indexer/parallel/minimum_batch";
@@ -155,8 +162,8 @@ impl HistoryPlan {
         }
     }
 
-    // The final 129 rows are retained for sampling and the next window.
-    // Moving backwards by one decoder layer adds at most 127 predecessors.
+    // Only used with the layer-dependent single-score window floor.
+    // The scheduler and speculative path keep the larger REPLAY_TAIL.
     // Always populate the four compressed sources in full.
     #[cfg(feature = "parallel-residual")]
     fn replay_depth(&self, prompt: Option<usize>, end: usize) -> usize {
@@ -165,7 +172,7 @@ impl HistoryPlan {
         };
         // Count backwards from the final prompt token. Saturating the
         // first layer's start at zero would lose the offset for short prompts.
-        let needed = (end + REPLAY_TAIL).saturating_sub(tokens);
+        let needed = (end + SINGLE_SCORE_TAIL).saturating_sub(tokens);
         if needed == 0 {
             return LAST_SOURCE;
         }
@@ -270,6 +277,14 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
             REPLAY_ROWS,
             if bounded_replay {
                 REPLAY_TAIL as u32
+            } else {
+                0
+            },
+        )?;
+        plan.put(
+            SINGLE_SCORE_ROWS,
+            if bounded_replay && cfg!(feature = "parallel-residual") {
+                SINGLE_SCORE_TAIL as u32
             } else {
                 0
             },
@@ -449,6 +464,9 @@ fn replay_covers_every_decoder_dependency() {
         512,
         1024,
         2048,
+        SINGLE_SCORE_TAIL - 1,
+        SINGLE_SCORE_TAIL,
+        SINGLE_SCORE_TAIL + 1,
         REPLAY_TAIL - 1,
         REPLAY_TAIL,
         REPLAY_TAIL + 1,
@@ -466,17 +484,17 @@ fn replay_covers_every_decoder_dependency() {
         {
             for end in start.max(1)..=prompt {
                 let depth = plan.replay_depth(Some(prompt), end);
-                // For every key row inside the dependency interval, its
-                // producing layer must be present even on a chunk boundary.
-                for layer in LAST_SOURCE + 1..experts::LAYERS {
-                    let first_key = prompt.saturating_sub(
-                        index::PAGE_ROWS + 1 + (experts::LAYERS - layer) * (index::PAGE_ROWS - 1),
-                    );
+                // Walk backwards independently from the last prompt row.
+                // Every layer's keys must cover both this query and all
+                // queries in the first decode window.
+                let mut first_query = prompt - 1;
+                for layer in (LAST_SOURCE + 1..experts::LAYERS).rev() {
+                    let first_key = first_query.saturating_sub(index::PAGE_ROWS - 1);
                     assert_eq!(depth > layer, end > first_key);
+                    assert!(first_key <= prompt.saturating_sub(index::PAGE_ROWS - 1));
+                    first_query = first_key;
                 }
-                if end > start {
-                    assert!(depth > LAST_SOURCE);
-                }
+                assert_eq!(depth > LAST_SOURCE, end > first_query);
             }
             assert_eq!(plan.replay_depth(None, prompt), experts::LAYERS);
         }
@@ -545,6 +563,7 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     assert!(configure(&mut plan, HISTORY_HEADS, "2,4").is_err());
     assert!(configure(&mut plan, HISTORY_HEADS, "1,2,3,4,4,8,8,8").is_err());
     assert_eq!(plan.scalar::<u32>(REPLAY_ROWS)?, 0);
+    assert_eq!(plan.scalar::<u32>(SINGLE_SCORE_ROWS)?, 0);
     assert_eq!(plan.scalar::<u32>(INDEX_PARALLEL_PLAN)?, 0);
     assert_eq!(plan.scalar::<u32>(PRIMARY_HISTORY_PLAN)?, 0);
     configure(&mut plan, PRIMARY_HISTORY_MINIMUM, "256")?;
@@ -560,6 +579,14 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     assert_eq!(plan.scalar::<u32>(INDEX_PARALLEL_PLAN)?, 128);
     assert!(!model.contains(INDEX_PARALLEL_PLAN)?);
     assert_eq!(plan.scalar::<u32>(REPLAY_ROWS)? as usize, REPLAY_TAIL);
+    assert_eq!(
+        plan.scalar::<u32>(SINGLE_SCORE_ROWS)? as usize,
+        if cfg!(feature = "parallel-residual") {
+            SINGLE_SCORE_TAIL
+        } else {
+            0
+        }
+    );
     assert!(!model.contains(BOUNDED_REPLAY)?);
     assert_eq!(selected.group(1), 2);
     assert_eq!(selected.group(2), 4);
