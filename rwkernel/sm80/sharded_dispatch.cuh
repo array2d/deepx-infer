@@ -1,4 +1,4 @@
-// Eight-way, row-sharded prefill. Reuse the dead router score buffer for
+// Eight-way, row-sharded prefill. Reuse the idle primary input buffer for
 // counters and per-route ordinals. No second set of activations is needed.
 namespace sharded_dispatch {
 constexpr int Experts = 384, Ranks = 8, Picks = 6;

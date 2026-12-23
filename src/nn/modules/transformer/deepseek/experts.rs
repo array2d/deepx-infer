@@ -397,19 +397,8 @@ impl Experts {
         )
     }
 
-    // Sharded residuals are the router inputs and receive the final
-    // combined rows. The otherwise idle primary input workspace can hold
-    // the scores, freeing the shared expert's sum buffer during routing.
-    fn score_buffer(&self) -> *mut f32 {
-        #[cfg(feature = "parallel-residual")]
-        if self.residual.is_some() {
-            return self.input.address;
-        }
-        self.workers[0].work.sum.address
-    }
-
-    // Split independent token rows. The local sum buffers are unused until
-    // dispatch, and each peer writes a disjoint range of the primary scores.
+    // Keep each sharded row on its owner through top-k. The routed input
+    // buffer is idle until scatter, even when the shared expert overlaps.
     #[cfg(feature = "parallel-router")]
     fn parallel_scores(
         &self,
@@ -420,7 +409,6 @@ impl Experts {
     ) -> Result<()> {
         use crate::rwkernel::{distribute_vocabulary_input, project_router};
         let primary = &self.workers[0];
-        let scores = self.score_buffer();
         let fork = recording.last();
         let mut completed = [std::ptr::null_mut(); 8];
         for (rank, worker) in self.workers.iter().enumerate() {
@@ -452,14 +440,30 @@ impl Experts {
                     })?;
                     local
                 };
+                let sharded = self.row_input(rank).is_some();
+                let scores = if sharded {
+                    ensure!(
+                        worker.work.input.size >= rows * COUNT * 2,
+                        "local router scores"
+                    );
+                    worker.work.input.address.cast::<f32>()
+                } else {
+                    primary.work.sum.address.wrapping_add(rank * rows * COUNT)
+                };
                 cuda_memory::check(unsafe {
-                    project_router(
-                        weight,
-                        local,
-                        scores.add(rank * rows * COUNT),
-                        rows.try_into()?,
-                    )
+                    project_router(weight, local, scores, rows.try_into()?)
                 })?;
+                if sharded {
+                    cuda_memory::check(unsafe {
+                        route_experts(
+                            scores,
+                            self.biases[&layer].address,
+                            self.routes.address.add(rank * rows * ACTIVE * 2),
+                            rows.try_into()?,
+                            self.scale,
+                        )
+                    })?;
+                }
                 completed[rank] = recording.last();
                 Ok(())
             })?;
@@ -492,13 +496,16 @@ impl Experts {
         #[cfg(feature = "inference-profile")]
         _recording.section("gpu_expert_prepare")?;
         self.router_scores(_recording, layer, batch)?;
-        let bias = &self.biases[&layer];
         #[cfg(feature = "inference-profile")]
         _recording.section("gpu_expert_router_projection")?;
+        #[cfg(feature = "parallel-residual")]
+        if self.residual.is_some() {
+            return Ok(());
+        }
         cuda_memory::check(unsafe {
             route_experts(
-                self.score_buffer(),
-                bias.address,
+                self.workers[0].work.sum.address,
+                self.biases[&layer].address,
                 self.routes.address,
                 batch.try_into()?,
                 self.scale,
@@ -1076,6 +1083,42 @@ mod tests {
                 );
             }
             plan = model.balance.take();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "parallel-residual")]
+    #[test]
+    fn sharded_topk_matches_primary_on_replay() -> Result<()> {
+        cuda_memory::select(0)?;
+        const B: usize = 512;
+        let mut bias = DeviceBuffer::new(COUNT)?;
+        bias.upload(
+            0,
+            &(0..COUNT).map(|i| (i % 7) as f32 / 16.).collect::<Vec<_>>(),
+        )?;
+        let workers = vec![test_partition(0, 0)?, test_partition(1, 0)?];
+        let mut model = Experts::new(workers, BTreeMap::from([(0, bias)]), 1.5, Plan::default())?;
+        model.reserve(B)?;
+        model.balance = Some(Balance::allocate(&model.workers, 0, false, 512, 0, None)?);
+        let reference = Graph::define(|r| model.route(r, 0, B))?;
+        let mut owners = [0; 8];
+        owners[0] = model.input.address as u64;
+        owners[1] = model.input.address.wrapping_add(B / 2 * WIDTH) as u64;
+        model.residual = Some(owners);
+        let local = Graph::define(|r| model.route(r, 0, B))?;
+        for step in [0, 1, 2] {
+            let mut values = vec![0.; B * WIDTH];
+            for (i, row) in values.chunks_mut(WIDTH).enumerate() {
+                row[0] = ((i + step) % 5) as f32 - 2.;
+                row[1] = ((i + step) % 3) as f32;
+            }
+            model.upload_input(&values)?;
+            reference.launch()?;
+            let expected = model.routes.download(B * ACTIVE * 2)?;
+            model.routes.upload(0, &vec![f32::NAN; B * ACTIVE * 2])?;
+            local.launch()?;
+            assert_eq!(model.routes.download(B * ACTIVE * 2)?, expected);
         }
         Ok(())
     }
