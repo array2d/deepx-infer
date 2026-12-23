@@ -63,6 +63,19 @@ pub(super) struct RoutedPlan {
 }
 
 impl RoutedPlan {
+    // Every smaller batch reuses this workspace. Scalar kernels consume
+    // FP32 slots, tiled kernels pack two BF16 activations per slot.
+    pub(super) fn activation_rows(&self, batch: usize) -> usize {
+        let scalar = if self.minimum == 0 {
+            batch
+        } else {
+            batch.min(self.minimum - 1)
+        };
+        batch
+            .max(scalar * super::ACTIVE)
+            .max((batch * super::ACTIVE).div_ceil(2))
+    }
+
     pub(super) fn tile(&self, batch: usize) -> ExpertTile {
         match batch {
             n if self.minimum == 0 || n < self.minimum => ExpertTile::Scalar,
@@ -712,6 +725,27 @@ mod tests {
         assert!(plan.replicas.iter().all(|&id| id == u16::MAX));
         for (i, row) in plan.stripes.iter().enumerate() {
             assert_eq!(*row, [i / 48; STRIPES]);
+        }
+    }
+}
+
+#[test]
+fn activation_storage_covers_shared_scalar_and_tiled_batches() {
+    for minimum in [0, 64, 512, 8192, 16384, 32768] {
+        let plan = RoutedPlan {
+            minimum,
+            wide_minimum: 0,
+        };
+        let mut required = 0;
+        for batch in 1..=16384 {
+            let routes = batch * super::ACTIVE;
+            let routed = if plan.tile(batch) == ExpertTile::Scalar {
+                routes
+            } else {
+                routes.div_ceil(2)
+            };
+            required = required.max(batch).max(routed);
+            assert_eq!(plan.activation_rows(batch), required);
         }
     }
 }

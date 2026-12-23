@@ -539,7 +539,7 @@ fn group_private_keys<T>(blocks: &mut [T], placement: impl Fn(&T) -> Option<(usi
         };
         sizes[owner] += rows;
     }
-    if sizes == [1024; 8] {
+    if sizes == [1024; 8] || sizes == [2048; 8] {
         blocks.sort_unstable_by_key(|block| placement(block).unwrap().0);
     }
 }
@@ -604,7 +604,7 @@ impl TransformerDecoder for Decoder {
         }
         self.experts.reserve(batch)?;
         #[cfg(feature = "parallel-residual")]
-        if batch == 8192
+        if matches!(batch, 8192 | 16384)
             && blocks.len() >= 8
             && std::env::var("DEEPX_INFER_STAGE_INDEX").as_deref() != Ok("1")
             && std::env::var("DEEPX_INFER_LOCAL_INDEX").as_deref() == Ok("1")
@@ -623,7 +623,7 @@ impl TransformerDecoder for Decoder {
         let greedy = scored > 0 && greedy_batch(blocks);
         let capture = self.draft.is_some() && blocks.iter().any(DSpark::captures);
         #[cfg(feature = "parallel-residual")]
-        let sharded = matches!(batch, 4096 | 8192)
+        let sharded = matches!(batch, 4096 | 8192 | 16384)
             && !capture
             && scored != batch
             && matches!(self.reduction, super::ReductionOrder::Ordered)
@@ -636,6 +636,16 @@ impl TransformerDecoder for Decoder {
             };
         #[cfg(not(feature = "parallel-residual"))]
         let sharded = false;
+        let primary_rows = if sharded {
+            crate::inference::configuration::ACTIVE_LIMIT
+        } else {
+            batch
+        };
+        if primary_rows * 4 * WIDTH > self.streams.hidden.size {
+            crate::storage::cuda_memory::synchronize()?;
+            self.graphs.clear();
+            self.streams.reserve_primary(primary_rows)?;
+        }
         let (resized, layers) = self.attention.prepare(blocks, sharded)?;
         if resized {
             self.graphs.clear();
@@ -738,6 +748,20 @@ impl TransformerDecoder for Decoder {
             if self.graphs.contains_key(&key) {
                 continue;
             }
+            // Variable-length generations can create dozens of distinct
+            // decode graphs as the active set shrinks. Under pressure,
+            // retire stale shapes on a cache miss before instantiation.
+            if matches!(stage, ForwardStage::Decode { .. })
+                && self
+                    .graphs
+                    .keys()
+                    .any(|(_, s, _)| matches!(s, ForwardStage::Decode { .. }))
+                && crate::storage::cuda_memory::available_bytes()? < 1024 * 1024 * 1024
+            {
+                crate::storage::cuda_memory::synchronize()?;
+                self.graphs
+                    .retain(|(_, s, _), _| !matches!(s, ForwardStage::Decode { .. }));
+            }
             measure!("graph_definition");
             #[cfg(feature = "inference-profile")]
             let mut timeline = None;
@@ -822,20 +846,22 @@ mod tests {
     #[cfg(feature = "parallel-residual")]
     #[test]
     fn index_groups_require_complete_unscored_shards() {
-        for count in [8, 16, 32, 64] {
-            let mut ids: Vec<_> = (0..count).rev().collect();
-            let original = ids.clone();
-            let placement = |i: &usize| Some((i % 8, 8192 / count));
-            group_private_keys(&mut ids[..count - 1], placement);
-            assert_eq!(ids, original);
-            group_private_keys(&mut ids, |i| if *i == 0 { None } else { placement(i) });
-            assert_eq!(ids, original);
-            group_private_keys(&mut ids, placement);
-            for (rank, group) in ids.chunks_exact(count / 8).enumerate() {
-                assert!(group.iter().all(|i| i % 8 == rank));
+        for total in [8192, 16384] {
+            for count in [8, 16, 32, 64] {
+                let mut ids: Vec<_> = (0..count).rev().collect();
+                let original = ids.clone();
+                let placement = |i: &usize| Some((i % 8, total / count));
+                group_private_keys(&mut ids[..count - 1], placement);
+                assert_eq!(ids, original);
+                group_private_keys(&mut ids, |i| if *i == 0 { None } else { placement(i) });
+                assert_eq!(ids, original);
+                group_private_keys(&mut ids, placement);
+                for (rank, group) in ids.chunks_exact(count / 8).enumerate() {
+                    assert!(group.iter().all(|i| i % 8 == rank));
+                }
+                ids.sort_unstable();
+                assert!(ids.into_iter().eq(0..count));
             }
-            ids.sort_unstable();
-            assert!(ids.into_iter().eq(0..count));
         }
     }
 

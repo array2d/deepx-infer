@@ -38,6 +38,10 @@ pub(super) struct ExpertWorkspace<const ROUTES: usize = ACTIVE> {
 
 impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
     pub(super) fn new(device: i32, batch: usize) -> Result<Self> {
+        Self::allocate(device, batch, batch * ROUTES)
+    }
+
+    fn allocate(device: i32, batch: usize, activation_rows: usize) -> Result<Self> {
         cuda_memory::select(device)?;
         let assignments = batch * ROUTES;
         Ok(Self {
@@ -46,17 +50,17 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
             indices: DeviceBuffer::new(batch * ACTIVE)?,
             endpoints: DeviceBuffer::new(batch * 8 * 2)?,
             input: DeviceBuffer::new(batch * WIDTH)?,
-            gate: DeviceBuffer::new(assignments * INTERMEDIATE)?,
-            up: DeviceBuffer::new(assignments * INTERMEDIATE)?,
-            activated: DeviceBuffer::new(assignments * INTERMEDIATE)?,
+            gate: DeviceBuffer::new(activation_rows * INTERMEDIATE)?,
+            up: DeviceBuffer::new(activation_rows * INTERMEDIATE)?,
+            activated: DeviceBuffer::new(activation_rows * INTERMEDIATE)?,
             partial: DeviceBuffer::new(assignments * WIDTH)?,
             sum: DeviceBuffer::new(batch * WIDTH)?,
         })
     }
 
-    pub(super) fn reserve(&mut self, batch: usize) -> Result<()> {
+    pub(super) fn reserve(&mut self, batch: usize, activation_rows: usize) -> Result<()> {
         if batch * WIDTH > self.input.size {
-            *self = Self::new(self.device, batch)?;
+            *self = Self::allocate(self.device, batch, activation_rows)?;
         }
         Ok(())
     }

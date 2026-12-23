@@ -326,7 +326,9 @@ impl Experts {
             .iter_mut()
             .zip(&mut self.workers)
         {
-            worker.work.reserve(batch)?;
+            worker
+                .work
+                .reserve(batch, self.routing.activation_rows(batch))?;
             for (&layer, mapping) in &worker.weights {
                 row[layer] = mapping.address() as u64;
             }
@@ -638,7 +640,7 @@ impl Experts {
         #[cfg(feature = "parallel-residual")]
         let overlap = local_scatter
             && self.residual.is_some()
-            && shared_rows == 1024
+            && matches!(shared_rows, 1024 | 2048)
             && self.workers[0]
                 .work
                 .packed_shared(&self.plan, shared_rows)?;

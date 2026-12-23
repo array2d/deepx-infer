@@ -20,6 +20,8 @@ fn score_storage_uses_only_the_primary_partition() -> Result<()> {
     devices.index_parallel_minimum = 128;
     for (batch, extent, split, rows) in [
         (8192, 131072, true, 1024),
+        (16384, 131072, true, 2048),
+        (16384, 131073, true, 16384),
         (4096, 131072, true, 512),
         (8192, 131073, true, 8192),
         (7680, 131072, true, 7680),

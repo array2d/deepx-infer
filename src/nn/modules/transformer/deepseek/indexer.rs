@@ -184,7 +184,7 @@ impl Indexer {
         if cfg!(feature = "parallel-residual")
             && sharded
             && placement.ranks().len() == 8
-            && matches!(batch, 4096 | 8192)
+            && matches!(batch, 4096 | 8192 | 16384)
             && extent <= 4 * SEGMENT_ROWS
             && placement.index_parallel_minimum > 0
             && batch >= placement.index_parallel_minimum
@@ -266,7 +266,7 @@ impl Indexer {
         let root = format!("layers/{}/attn/indexer", inputs.layer);
         #[cfg(feature = "parallel-residual")]
         let local = shards.filter(|_| {
-            inputs.batch == 8192
+            matches!(inputs.batch, 8192 | 16384)
                 && inputs.extent <= 4 * SEGMENT_ROWS
                 && placement.index_parallel_minimum > 0
                 && inputs.batch >= placement.index_parallel_minimum
@@ -356,6 +356,9 @@ impl Indexer {
                 recording.resume(previous);
                 cuda_memory::on_device(device, || {
                     let first = rank * rows;
+                    // Size peer buffers for the largest resident graph. Growing the
+                    // root query storage also drops the local map and cached graphs.
+                    let capacity = self.weights.size / HEADS / 8;
                     let query = self.queries.address.wrapping_add(first * HEADS * WIDTH);
                     // Borrow the original index unless the deployment explicitly
                     // opts into a measured NVLink reuse benefit for this shape.
@@ -381,9 +384,9 @@ impl Indexer {
                                 None
                             } else {
                                 Some(PeerSearch {
-                                    queries: DeviceBuffer::new(1024 * HEADS * WIDTH)?,
+                                    queries: DeviceBuffer::new(capacity * HEADS * WIDTH)?,
                                     scores: DeviceBuffer::new(Self::score_count(
-                                        1024,
+                                        capacity,
                                         4 * SEGMENT_ROWS,
                                     ))?,
                                 })
@@ -392,6 +395,11 @@ impl Indexer {
                     }
                     let scratch = &self.local[&device];
                     let (q, scores) = if let Some(peer) = &scratch.peer {
+                        anyhow::ensure!(
+                            peer.queries.size >= rows * HEADS * WIDTH
+                                && peer.scores.size >= Self::score_count(rows, inputs.extent),
+                            "insufficient peer index storage"
+                        );
                         // A peer projection writes directly into its final buffer.
                         // Otherwise the primary already holds the prepared query.
                         (

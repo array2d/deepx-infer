@@ -64,6 +64,18 @@ impl Streams {
         Self::new(1, upload(&parameters)?, upload(&gains)?)
     }
 
+    // Sharded prefill scores directly from its owners. Only reserve the
+    // primary residuals needed by a subsequent decode. A larger unsharded
+    // batch invalidates graph pointers before these buffers can move.
+    pub(super) fn reserve_primary(&mut self, rows: usize) -> Result<()> {
+        if rows * 4 * WIDTH > self.hidden.size {
+            let hidden = DeviceBuffer::new(rows * 4 * WIDTH)?;
+            self.coefficients = DeviceBuffer::new(rows * (COEFFICIENTS + 1))?;
+            self.hidden = hidden;
+        }
+        Ok(())
+    }
+
     pub(super) fn begin(
         &mut self,
         store: &mut Store,
@@ -73,9 +85,7 @@ impl Streams {
         self.batch = blocks.iter().map(|block| block.tokens.len()).sum();
         self.scored = 0;
         if self.batch > self.indices.size {
-            self.hidden = DeviceBuffer::new(self.batch * 4 * WIDTH)?;
             self.embedding = DeviceBuffer::mapped(self.batch * WIDTH)?;
-            self.coefficients = DeviceBuffer::new(self.batch * (COEFFICIENTS + 1))?;
             self.indices = DeviceBuffer::mapped(self.batch)?;
         }
         let indices = self.indices.host_mut(self.batch)?;
@@ -286,6 +296,22 @@ mod tests {
     };
 
     #[test]
+    fn primary_residuals_grow_only_for_unsharded_rows() -> Result<()> {
+        let mut streams = Streams::new(1, DeviceBuffer::new(27)?, DeviceBuffer::new(WIDTH)?)?;
+        let decoded = crate::inference::configuration::ACTIVE_LIMIT;
+        streams.batch = 16384;
+        streams.reserve_primary(decoded)?;
+        let address = streams.hidden.address;
+        assert_eq!(streams.hidden.size, decoded * 4 * WIDTH);
+        streams.reserve_primary(1)?;
+        assert_eq!(address, streams.hidden.address);
+        streams.reserve_primary(320)?;
+        assert_eq!(streams.hidden.size, 320 * 4 * WIDTH);
+        assert_eq!(streams.coefficients.size, 320 * (COEFFICIENTS + 1));
+        Ok(())
+    }
+
+    #[test]
     fn embedding_engram_and_output_require_separate_inputs() {
         let boundaries: Vec<_> = (0..=2 * LAYERS)
             .filter(|&stage| !fused_input(stage))
@@ -333,6 +359,7 @@ mod tests {
             draft_history: &mut history,
         }];
         streams.begin(&mut store, &weights, &blocks)?;
+        streams.reserve_primary(streams.batch)?;
         let graph = Graph::define(|recording| {
             let fork = streams.prepare_input(recording, &mut collapsed, 0)?;
             let normalized = recording.last();
