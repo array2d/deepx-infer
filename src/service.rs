@@ -113,6 +113,11 @@ struct Submission {
     started: Instant,
 }
 
+fn temporary_chunk(value: &str) -> Option<usize> {
+    let chunk = value.parse::<usize>().ok()?;
+    (chunk.is_power_of_two() && (128..=8192).contains(&chunk)).then_some(chunk)
+}
+
 fn serve_request(
     mut request: Request,
     submissions: &Sender<Submission>,
@@ -184,14 +189,13 @@ fn serve_request(
         settings.maximum_batch_tokens = settings.maximum_batch_tokens.max(limit);
     }
     if temporary && let Some(value) = std::env::var_os("DEEPX_INFER_TEMPORARY_CHUNK") {
-        let chunk = value.to_string_lossy().parse::<usize>().unwrap_or(0);
-        if !matches!(chunk, 128 | 256 | 512 | 1024 | 4096 | 8192) {
+        let Some(chunk) = temporary_chunk(&value.to_string_lossy()) else {
             return respond(
                 request,
                 400,
                 json!({"error":{"message":"invalid temporary chunk"}}),
             );
-        }
+        };
         settings.prefill_chunk = chunk;
     }
     let started = Instant::now();
@@ -713,6 +717,17 @@ pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_chunks_cover_power_of_two_batches() {
+        for requests in [1, 2, 4, 8, 16, 32, 64] {
+            let rows = 8192 / requests;
+            assert_eq!(temporary_chunk(&rows.to_string()), Some(rows));
+        }
+        for invalid in ["", "0", "64", "129", "3072", "16384"] {
+            assert_eq!(temporary_chunk(invalid), None);
+        }
+    }
 
     #[test]
     fn concurrent_connections_arrive_before_any_response() -> Result<()> {
