@@ -462,29 +462,34 @@ extern "C" int append_route_counts(cudaGraph_t graph, cudaGraphNode_t* last,
 
 #include "packed_mla.cuh"
 
-// Each run of adjacent query rows usually shares one index segment. Stage
-// its visible prefix once on this device, instead of fetching the same keys
-// over NVLink for every query. Mixed runs keep their original table pointer.
+// At 64 concurrent requests each 8192-row step contains only 128 rows
+// per request. A 256-row group would leave half the queries on peer memory.
+template <int Rows, int Pages>
 __global__ void stage_index(const ulonglong2* records, ulonglong2* local,
                             unsigned* segments, int source, int ratio) {
     int t = threadIdx.x;
     int group = blockIdx.y;
-    int i = group * 256;
-    auto tail = records[i + 255];
-    // Reuse the last group's copy for earlier groups of the same request.
-    // A different table or a later position requires its own staging area.
-    int last = gridDim.y - 1;
-    auto end = records[last * 256 + 255];
-    int owner = tail.x == end.x && int(tail.y) <= int(end.y) ? last : group;
+    int i = group * Rows;
+    auto tail = records[i + Rows - 1];
+    // Use the last group covering this prefix. Its own search necessarily
+    // stops there, so there is exactly one writer for each local table.
+    int owner = group;
+    for (int g = gridDim.y - 1; g > group; --g) {
+        auto end = records[(g + 1) * Rows - 1];
+        if (tail.x == end.x && int(tail.y) <= int(end.y)) {
+            owner = g;
+            break;
+        }
+    }
     if (owner != group && blockIdx.x) return;
     int visible = (int(tail.y) + 1) / ratio;
     auto table = reinterpret_cast<const uint64_t*>(tail.x);
     auto slot = 256 + source * 32;
-    auto address = reinterpret_cast<uint64_t*>(local + gridDim.y * 256) + owner * 384;
-    auto keys = segments + owner * 4 * 32768 * 17;
-    if (!blockIdx.x) {
+    auto address = reinterpret_cast<uint64_t*>(local + gridDim.y * Rows) + owner * 384;
+    auto keys = segments + owner * Pages * 32768 * 17;
+    if (!blockIdx.x && t < Rows) {
         auto row = records[i + t];
-        if (group == owner && t < 4 && t * 32768 < visible)
+        if (group == owner && t < Pages && t * 32768 < visible)
             address[slot + t] = reinterpret_cast<uint64_t>(keys + t * 32768 * 17);
         if (row.x == tail.x && int(row.y) <= int(tail.y) && visible > 512)
             row.x = reinterpret_cast<uint64_t>(address);
@@ -500,11 +505,18 @@ __global__ void stage_index(const ulonglong2* records, ulonglong2* local,
 }
 
 extern "C" int append_stage_index(cudaGraph_t graph, cudaGraphNode_t* last, const uint64_t* records,
-                                  uint64_t* local, unsigned* keys, int source, int ratio, int rows) {
+                                  uint64_t* local, unsigned* keys, int source, int ratio, int rows, int extent) {
     void* args[] = {&records, &local, &keys, &source, &ratio};
     cudaKernelNodeParams params{};
-    params.func = reinterpret_cast<void*>(stage_index);
-    params.gridDim = dim3(128, rows / 256);
+    if (rows != 1024 || extent <= 0 || extent > 4 * 32768)
+        return cudaErrorInvalidValue;
+    if (extent <= 32768) {
+        params.func = reinterpret_cast<void*>(stage_index<128, 1>);
+        params.gridDim = dim3(64, rows / 128);
+    } else {
+        params.func = reinterpret_cast<void*>(stage_index<256, 4>);
+        params.gridDim = dim3(128, rows / 256);
+    }
     params.blockDim = dim3(256);
     params.kernelParams = args;
     auto prev = *last;

@@ -32,6 +32,7 @@ unsafe extern "C" {
         source: i32,
         ratio: i32,
         rows: i32,
+        extent: i32,
     ) -> i32;
     #[cfg(feature = "parallel-residual")]
     pub(super) fn append_sparse_mla(

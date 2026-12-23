@@ -279,6 +279,7 @@ fn staged_index_shares_only_covered_rows_and_copies_segment_tails() -> Result<()
             3,
             1,
             ROWS as i32,
+            (4 * SEGMENT_ROWS) as i32,
         ))
     })?;
     graph.launch()?;
@@ -301,6 +302,69 @@ fn staged_index_shares_only_covered_rows_and_copies_segment_tails() -> Result<()
         let mut actual = vec![0; count];
         keys.download_into(base, &mut actual)?;
         assert_eq!(actual, &data[..count]);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "parallel-residual")]
+#[test]
+fn adjacent_requests_get_independent_short_index_tables() -> Result<()> {
+    cuda_memory::select(0)?;
+    if cuda_memory::compute_capability(0)? != 80 {
+        return Ok(());
+    }
+    const ROWS: usize = 1024;
+    const GROUP: usize = 128;
+    const N: usize = ROWS / GROUP;
+    const VISIBLE: usize = 1024;
+    let mut source = DeviceBuffer::<u32>::new(N * VISIBLE * 17)?;
+    let mut tables = DeviceBuffer::<u64>::new(N * index::TABLE_SIZE)?;
+    let mut records = DeviceBuffer::<u64>::new(2 * ROWS)?;
+    for group in 0..N {
+        let offset = group * VISIBLE * 17;
+        source.upload(offset, &vec![group as u32 + 1; VISIBLE * 17])?;
+        tables.upload(
+            group * index::TABLE_SIZE + index::INDEX_OFFSET,
+            &[source.address.wrapping_add(offset) as u64],
+        )?;
+        let ptr = tables.address.wrapping_add(group * index::TABLE_SIZE) as u64;
+        records.upload(
+            group * GROUP * 2,
+            [[ptr, (VISIBLE * 2 - 1) as u64]; GROUP].as_flattened(),
+        )?;
+    }
+    let local = DeviceBuffer::<u64>::new(2 * ROWS + N * index::TABLE_SIZE)?;
+    let keys = DeviceBuffer::<u32>::new(N * SEGMENT_ROWS * 17)?;
+    let graph = Graph::define(|r| unsafe {
+        let mut last = r.last();
+        check(super::super::prefill::append_stage_index(
+            r.graph,
+            &mut last,
+            records.address,
+            local.address,
+            keys.address,
+            0,
+            2,
+            ROWS as i32,
+            SEGMENT_ROWS as i32,
+        ))
+    })?;
+    graph.launch()?;
+    let result = local.download(local.size)?;
+    for group in 0..N {
+        let table = 2 * ROWS + group * index::TABLE_SIZE;
+        for row in group * GROUP..(group + 1) * GROUP {
+            assert_eq!(result[2 * row], local.address.wrapping_add(table) as u64);
+            assert_eq!(result[2 * row + 1], (VISIBLE * 2 - 1) as u64);
+        }
+        let offset = group * SEGMENT_ROWS * 17;
+        assert_eq!(
+            result[table + index::INDEX_OFFSET],
+            keys.address.wrapping_add(offset) as u64
+        );
+        let mut data = vec![0; VISIBLE * 17];
+        keys.download_into(offset, &mut data)?;
+        assert!(data.iter().all(|&value| value == group as u32 + 1));
     }
     Ok(())
 }

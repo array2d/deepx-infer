@@ -327,7 +327,7 @@ impl Indexer {
                             {
                                 Some(IndexStaging {
                                     records: DeviceBuffer::new(
-                                        2 * 1024 + 4 * super::index::TABLE_SIZE,
+                                        2 * 1024 + 8 * super::index::TABLE_SIZE,
                                     )?,
                                     keys: DeviceBuffer::new(
                                         4 * 4 * SEGMENT_ROWS * (super::index::KEY_BYTES / 4),
@@ -412,6 +412,7 @@ impl Indexer {
                                 inputs.source,
                                 inputs.ratio,
                                 rows.try_into()?,
+                                inputs.extent.try_into()?,
                             )
                         })?;
                         recording.resume(last);
