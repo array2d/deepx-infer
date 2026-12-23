@@ -574,6 +574,32 @@ impl Experts {
             .map_or(batch, |plan| plan.shared_rows(batch, partitions));
         cuda_memory::check(unsafe {
             match &self.balance {
+                // The sharded graph consumes only the token owner's endpoint
+                // rows. Routing has finished with the primary score buffer,
+                // so dispatch can reuse that space until the next layer.
+                #[cfg(feature = "parallel-residual")]
+                Some(plan)
+                    if self.residual.is_some() && !self.decoding && self.can_shard(batch) =>
+                {
+                    let destinations: [_; 8] =
+                        std::array::from_fn(|i| self.workers[i].work.destinations());
+                    let mut last = recording.last();
+                    let status = super::prefill::append_sharded_dispatch(
+                        recording.graph,
+                        &mut last,
+                        self.routes.address,
+                        destinations.as_ptr(),
+                        statistics,
+                        plan.placement(true).add(layer * COUNT * 8),
+                        plan.outputs.address,
+                        self.input.address,
+                        rows,
+                    );
+                    if status == 0 {
+                        recording.resume(last);
+                    }
+                    status
+                }
                 Some(plan) => schedule_balanced(
                     self.routes.address,
                     self.addresses.address,

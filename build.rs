@@ -56,6 +56,7 @@ impl Transfers {
                     | "append_packed_gather"
                     | "append_attention_gather"
                     | "append_router_scatter"
+                    | "append_sharded_dispatch"
                     | "append_cache_keys"
                     | "ncclSend"
                     | "ncclRecv"
@@ -185,6 +186,7 @@ fn build_prefill() {
     let kernel = "rwkernel/sm80/prefill.cu";
     println!("cargo:rerun-if-changed={kernel}");
     println!("cargo:rerun-if-changed=rwkernel/sm80/packed_mla.cuh");
+    println!("cargo:rerun-if-changed=rwkernel/sm80/sharded_dispatch.cuh");
     println!("cargo:rerun-if-env-changed=CUBLAS_HOME");
     assert!(
         Command::new(cuda.join("bin/nvcc"))

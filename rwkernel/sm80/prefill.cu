@@ -569,3 +569,5 @@ extern "C" int append_selected_residuals(cudaGraph_t graph, cudaGraphNode_t* las
     auto prev = *last;
     return cudaGraphAddKernelNode(last, graph, prev ? &prev : nullptr, prev ? 1 : 0, &params);
 }
+
+#include "sharded_dispatch.cuh"

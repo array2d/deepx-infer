@@ -8,6 +8,18 @@ use std::{cell::RefCell, collections::BTreeMap, ptr::null_mut};
 
 unsafe extern "C" {
     #[cfg(feature = "parallel-residual")]
+    pub(super) fn append_sharded_dispatch(
+        graph: Handle,
+        last: *mut Handle,
+        routes: *const f32,
+        destinations: *const [u64; 6],
+        statistics: *mut i32,
+        placement: *const u64,
+        outputs: *mut u64,
+        scratch: *mut f32,
+        rows: i32,
+    ) -> i32;
+    #[cfg(feature = "parallel-residual")]
     pub(super) fn append_selected_residuals(
         graph: Handle,
         last: *mut Handle,
@@ -271,6 +283,141 @@ impl Prefill {
 mod tests {
     use super::*;
     use crate::storage::{cuda_graph::Graph, cuda_memory::DeviceBuffer};
+
+    #[cfg(feature = "parallel-residual")]
+    #[test]
+    fn sharded_dispatch_preserves_routes_on_graph_replay() -> Result<()> {
+        cuda_memory::select(0)?;
+        if cuda_memory::compute_capability(0)? != 80 {
+            return Ok(());
+        }
+        const B: usize = 4096;
+        const SLOTS: usize = B * 6;
+        const WORDS: usize = 3 * (SLOTS + 1);
+        const TILES: usize = 384 + SLOTS / 64;
+        const STRIDE: usize = WORDS + (TILES * 65).div_ceil(2);
+        let records = DeviceBuffer::<u64>::new(8 * STRIDE)?;
+        let endpoints = DeviceBuffer::<u64>::new(8 * B * 16)?;
+        let outputs = DeviceBuffer::<u64>::new(B * 7)?;
+        let statistics = DeviceBuffer::<i32>::new(16)?;
+        let scratch = DeviceBuffer::<f32>::new(B * 384)?;
+        let mut routes = DeviceBuffer::<f32>::new(SLOTS * 2)?;
+        let mut placement = DeviceBuffer::<u64>::new(384 * 8)?;
+        let dst: [[u64; 6]; 8] = std::array::from_fn(|i| {
+            let base = (i as u64 + 1) << 36;
+            [
+                records.address.wrapping_add(i * STRIDE) as u64,
+                0,
+                endpoints.address.wrapping_add(i * B * 16) as u64,
+                base,
+                base + (1 << 31),
+                base + (1 << 32),
+            ]
+        });
+        let graph = Graph::define(|r| unsafe {
+            let mut last = r.last();
+            check(append_sharded_dispatch(
+                r.graph,
+                &mut last,
+                routes.address,
+                dst.as_ptr(),
+                statistics.address,
+                placement.address,
+                outputs.address,
+                scratch.address,
+                B as i32,
+            ))
+        })?;
+        for mode in 0..3 {
+            // Include replicated experts, partial tiles, an empty rank and a
+            // replay where every assignment goes to a single physical rank.
+            let weights: Vec<u64> = (0..384 * 8)
+                .map(|i| {
+                    let rank = if mode == 1 { 5 } else { (i / 8 + i % 8) % 7 };
+                    ((i / 8 + 1) as u64) << 8 | rank as u64
+                })
+                .collect();
+            placement.upload(0, &weights)?;
+            let values: Vec<f32> = (0..SLOTS)
+                .flat_map(|slot| {
+                    let expert = (slot / 6 * 17 + slot % 6 * 53 + mode) % 384;
+                    let coefficient = if mode == 2 && slot == 91 {
+                        f32::NAN
+                    } else {
+                        slot as f32 * 0.125
+                    };
+                    [expert as f32, coefficient]
+                })
+                .collect();
+            routes.upload(0, &values)?;
+            graph.launch()?;
+            let counters = statistics.download(16)?;
+            let addresses = outputs.download(B * 7)?;
+            let scatter = endpoints.download(8 * B * 16)?;
+            let data = records.download(8 * STRIDE)?;
+            let mut seen = vec![false; SLOTS * 8];
+            let mut counts = [0; 8];
+            let mut samples = [0; 8];
+            for row in 0..B {
+                let owner = row / (B / 8);
+                assert_eq!(
+                    addresses[row * 7],
+                    dst[owner][4] + (row % (B / 8)) as u64 * 20480
+                );
+                let mut used = [false; 8];
+                for p in 0..6 {
+                    let slot = row * 6 + p;
+                    let expert = values[slot * 2] as usize;
+                    let weight = weights[expert * 8 + slot / 32 % 8];
+                    let rank = (weight & 7) as usize;
+                    let address = addresses[row * 7 + 1 + p];
+                    assert_eq!(address & 7, (expert / 48) as u64);
+                    let offset = (address & !7) - dst[rank][5];
+                    assert_eq!(offset % 20480, 0);
+                    let item = (offset / 20480) as usize;
+                    assert!(item < SLOTS && !seen[rank * SLOTS + item]);
+                    seen[rank * SLOTS + item] = true;
+                    let at = rank * STRIDE + 3 * (item + 1);
+                    assert_eq!(data[at], weight & !7);
+                    assert_eq!(data[at + 1], row as u64);
+                    assert_eq!(data[at + 2], values[slot * 2 + 1].to_bits() as u64);
+                    counts[rank] += 1;
+                    used[rank] = true;
+                }
+                for rank in 0..8 {
+                    samples[rank] += i32::from(used[rank]);
+                    let target = if used[rank] {
+                        dst[rank][3] + row as u64 * 10240
+                    } else {
+                        0
+                    };
+                    assert_eq!(scatter[(owner * B + row) * 16 + rank * 2], target);
+                }
+            }
+            for rank in 0..8 {
+                let rec = &data[rank * STRIDE..(rank + 1) * STRIDE];
+                assert_eq!(rec[0], counts[rank] as u64);
+                assert_eq!(
+                    counters[2 * rank],
+                    if mode == 2 { -1 } else { counts[rank] }
+                );
+                assert_eq!(counters[2 * rank + 1], samples[rank]);
+                let tiles: &[u32] = bytemuck::cast_slice(&rec[WORDS..]);
+                for tile in tiles[..rec[1] as usize * 65].chunks_exact(65) {
+                    assert!((1..=64).contains(&tile[0]));
+                    for &entry in &tile[1..=tile[0] as usize] {
+                        assert!((1..=rec[0]).contains(&(entry as u64)));
+                        assert_eq!(rec[entry as usize * 3], rec[tile[1] as usize * 3]);
+                        let index = rank * SLOTS + entry as usize - 1;
+                        assert!(seen[index]);
+                        seen[index] = false;
+                    }
+                }
+            }
+            assert!(!seen.contains(&true));
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "parallel-residual")]
     #[test]
