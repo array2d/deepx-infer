@@ -395,6 +395,17 @@ impl Experts {
         )
     }
 
+    // Sharded residuals are the router inputs and receive the final
+    // combined rows. The otherwise idle primary input workspace can hold
+    // the scores, freeing the shared expert's sum buffer during routing.
+    fn score_buffer(&self) -> *mut f32 {
+        #[cfg(feature = "parallel-residual")]
+        if self.residual.is_some() {
+            return self.input.address;
+        }
+        self.workers[0].work.sum.address
+    }
+
     // Split independent token rows. The local sum buffers are unused until
     // dispatch, and each peer writes a disjoint range of the primary scores.
     #[cfg(feature = "parallel-router")]
@@ -407,7 +418,7 @@ impl Experts {
     ) -> Result<()> {
         use crate::rwkernel::{distribute_vocabulary_input, project_router};
         let primary = &self.workers[0];
-        let scores = primary.work.sum.address;
+        let scores = self.score_buffer();
         let fork = recording.last();
         let mut completed = [std::ptr::null_mut(); 8];
         for (rank, worker) in self.workers.iter().enumerate() {
@@ -462,6 +473,11 @@ impl Experts {
                 return self.parallel_scores(_recording, plan, layer, rows);
             }
         }
+        #[cfg(feature = "parallel-residual")]
+        ensure!(
+            self.residual.is_none(),
+            "sharded residuals require parallel router scores"
+        );
         let primary = &mut self.workers[0];
         primary
             .work
@@ -479,7 +495,7 @@ impl Experts {
         _recording.section("gpu_expert_router_projection")?;
         cuda_memory::check(unsafe {
             route_experts(
-                self.workers[0].work.sum.address,
+                self.score_buffer(),
                 bias.address,
                 self.routes.address,
                 batch.try_into()?,
@@ -503,6 +519,7 @@ impl Experts {
         layer: usize,
         batch: usize,
     ) -> Result<&DeviceBuffer> {
+        let start = recording.last();
         self.route(recording, layer, batch)?;
         #[cfg(feature = "inference-profile")]
         recording.section("gpu_expert_selection")?;
@@ -513,7 +530,7 @@ impl Experts {
         {
             plan.count_routes(recording, layer, self.routes.address, batch)?;
         }
-        self.compute(recording, layer, batch, true)?;
+        self.compute(recording, layer, batch, Some(start))?;
         Ok(&self.input)
     }
 
@@ -522,7 +539,7 @@ impl Experts {
         recording: &Recording,
         layer: usize,
         batch: usize,
-        _routed_here: bool,
+        _route_start: Option<crate::storage::cuda_graph::Handle>,
     ) -> Result<()> {
         let partitions = self.workers.len();
         let count = self.workers[0].partition.count;
@@ -553,8 +570,6 @@ impl Experts {
             .balance
             .as_ref()
             .map_or(batch, |plan| plan.shared_rows(batch, partitions));
-        #[cfg(feature = "parallel-residual")]
-        let routed = recording.last();
         cuda_memory::check(unsafe {
             match &self.balance {
                 Some(plan) => schedule_balanced(
@@ -592,7 +607,7 @@ impl Experts {
         // Only the fused route + compute graph owns the local copies left by
         // parallel_scores. A standalone compute may have different inputs.
         #[cfg(all(feature = "prefill-cublas", feature = "parallel-router"))]
-        let local_scatter = _routed_here
+        let local_scatter = _route_start.is_some()
             && partitions == 8
             && shared_rows * partitions == batch
             && shared_rows >= 256
@@ -617,9 +632,9 @@ impl Experts {
         let dispatch = recording.last();
         let mut transfers = Vec::with_capacity(partitions);
         let mut completed = Vec::with_capacity(partitions + 1);
-        // The shared expert does not use routing metadata. Once route
-        // selection has released the score buffer, evaluate it alongside
-        // dispatch and the sparse all-to-all transfer.
+        // Both branches read the same normalized residual. Dispatch and
+        // scatter depend on routing, but the shared expert can start now.
+        // Join both before the routed experts reuse gate/up/activation.
         #[cfg(feature = "parallel-residual")]
         let overlap = local_scatter
             && self.residual.is_some()
@@ -633,7 +648,7 @@ impl Experts {
         if overlap {
             for (rank, worker) in self.workers.iter_mut().enumerate() {
                 cuda_memory::select(worker.partition.device)?;
-                let mut last = routed;
+                let mut last = _route_start.unwrap();
                 cuda_memory::check(unsafe {
                     super::prefill::append_pack_activations(
                         recording.graph,
@@ -825,7 +840,7 @@ impl Experts {
     pub(super) fn forward_device(&mut self, layer: usize, batch: usize) -> Result<&DeviceBuffer> {
         let key = (layer, batch);
         if !self.computations.contains_key(&key) {
-            let graph = Graph::define(|recording| self.compute(recording, layer, batch, false))?;
+            let graph = Graph::define(|recording| self.compute(recording, layer, batch, None))?;
             self.computations.insert(key, graph);
         }
         self.computations[&key].launch()?;

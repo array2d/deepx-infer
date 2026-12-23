@@ -221,7 +221,7 @@ impl<Parameter> Streams<Parameter> {
         let batch = self.batch.try_into()?;
         let norms = unsafe { self.coefficients.address.add(self.batch * COEFFICIENTS) };
         #[cfg(feature = "prefill-cublas")]
-        let direct = self.ordered_rms && batch >= 2048 && batch % 8 == 0;
+        let direct = self.ordered_rms && batch >= 1024 && batch % 8 == 0;
         #[cfg(not(feature = "prefill-cublas"))]
         let direct = false;
         #[cfg(feature = "prefill-cublas")]
