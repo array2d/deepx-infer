@@ -8,7 +8,8 @@ from rwkernel.common.deepseek_v41.experts import (
 # weights as the generic version. Only the two 64-row GEMMs use direct MMA.
 expert_tile_rows = (16, 32)
 expert_launches = (
-    base_launches + a16_launches
+    Path(__file__).with_name("grouped.cuh").read_text()
+    + base_launches(grouped=True) + a16_launches
     + "".join(tile_launches(size) for size in expert_tile_rows)
     + Path(__file__).with_name("routed.cuh").read_text()
     + tile_launches(64, direct_mma=True)

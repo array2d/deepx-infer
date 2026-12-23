@@ -683,7 +683,12 @@ def a16_functions():
             *(routed_projection(down, width, True) for down in (False, True) for width in (1, 2))]
 
 
-base_launches = """
+def base_launches(grouped=False):
+    gate = down = ""
+    if grouped:
+        gate = "    if (assignments == 64 * 6) return submit(grouped_mxfp4::project<false>, dim3(144, 64), 128, 0, records, input, gate, up);\n"
+        down = "    if (assignments == 64 * 6) return submit(grouped_mxfp4::project<true>, dim3(160, 64), 128, 0, records, input, output, static_cast<float*>(nullptr));\n"
+    return """
 struct KernelChain {
     cudaGraph_t graph;
     cudaGraphNode_t previous;
@@ -746,11 +751,11 @@ extern "C" int quantize_vector(const float* source, float* result, int columns) 
     return submit(quantize_activation_kernel, (columns + 127) / 128, 128, 0, result, source, columns);
 }
 """ + f"""extern "C" int project_grouped_gate_up(const uint64_t* records, const void* input, float* gate, float* up, int assignments) {{
-    bool wide = assignments >= {wide_projection_assignments};
+{gate}    bool wide = assignments >= {wide_projection_assignments};
     return submit(wide ? routed_gate_up_2_kernel : routed_gate_up_1_kernel, dim3(wide ? 288 : 576, min(assignments, {routed_blocks})), 128, 0, gate, records, up, static_cast<const bfloat16_t*>(input), assignments);
 }}
 extern "C" int project_grouped_down(const uint64_t* records, const float* input, float* output, int assignments) {{
-    bool wide = assignments >= {wide_projection_assignments};
+{down}    bool wide = assignments >= {wide_projection_assignments};
     return submit(wide ? routed_down_2_kernel : routed_down_1_kernel, dim3(wide ? 320 : 640, min(assignments, {routed_blocks})), 128, 0, records, output, input, assignments);
 }}
 extern "C" int gate_expert(const float* gate, const float* up, const uint64_t* records, float* result, int assignments, int shared) {{
@@ -853,7 +858,7 @@ extern "C" int project_a16_scalar(const uint64_t* records, const uint16_t* input
 """
 
 
-expert_launches = base_launches + a16_launches + "".join(tile_launches(size) for size in expert_tile_rows) + """
+expert_launches = base_launches() + a16_launches + "".join(tile_launches(size) for size in expert_tile_rows) + """
 extern "C" int combine_token_rows(const uint64_t*, float*, int) {
     return cudaErrorNotSupported;
 }

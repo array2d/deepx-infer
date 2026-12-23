@@ -587,3 +587,93 @@ fn routed_a16_preserves_bf16_at_both_projection_inputs() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn grouped_decode_preserves_scalar_reduction_order() -> Result<()> {
+    cuda_memory::select(0)?;
+    if cuda_memory::compute_capability(0)? != 80 {
+        return Ok(());
+    }
+    const BATCH: usize = 64;
+    const CAPACITY: usize = BATCH * ACTIVE;
+    const MATRIX: usize = INTERMEDIATE * WIDTH;
+    const STRIDE: usize = MATRIX * 17 / 32;
+    let mut weights = DeviceBuffer::<u8>::new(3 * STRIDE)?;
+    let mut state = 123u32;
+    let mut next = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 24) as u8
+    };
+    weights.upload(
+        0,
+        &(0..weights.size)
+            .map(|i| {
+                if i % STRIDE < MATRIX / 2 {
+                    next()
+                } else {
+                    116 + next() % 16
+                }
+            })
+            .collect::<Vec<_>>(),
+    )?;
+    let mut workspace = ExpertWorkspace::<ACTIVE>::new(0, BATCH)?;
+    workspace.input.upload(
+        0,
+        &(0..BATCH * WIDTH)
+            .map(|_| half::bf16::from_f32((next() as f32 - 128.) / 128.).to_bits())
+            .collect::<Vec<_>>(),
+    )?;
+
+    // Mix non-adjacent groups of one through four, including a final
+    // partial grid stride. Only the launch capacity changes for the reference.
+    const COUNT: usize = 70;
+    let mut records = vec![0u64; route_words(CAPACITY)];
+    records[0] = COUNT as u64;
+    let mut first = 0;
+    for length in (1usize..=4).cycle().take(28) {
+        let entry = |i| 1 + (first + i) * 13 % COUNT;
+        for i in 0..length {
+            let item = entry(i);
+            let second = if i != 0 {
+                item
+            } else if length > 1 {
+                entry(1)
+            } else {
+                0
+            };
+            let next_pair = if i + 2 < length { entry(i + 2) } else { 0 };
+            records[3 * item] = weights.address as u64;
+            records[3 * item + 1] = ((next_pair as u64) << 32) | (item % BATCH) as u64;
+            records[3 * item + 2] = ((second as u64) << 32) | 0.25f32.to_bits() as u64;
+        }
+        first += length;
+    }
+    workspace.records.upload(0, &records)?;
+    let mut run = |capacity| -> Result<_> {
+        let sentinel = vec![f32::NAN; (COUNT + 1) * WIDTH];
+        workspace.gate.upload(0, &sentinel)?;
+        workspace.up.upload(0, &sentinel)?;
+        workspace.partial.upload(0, &sentinel)?;
+        workspace.project_scalar(capacity)?;
+        let read = |buffer: &DeviceBuffer, width: usize| -> Result<_> {
+            let mut data = buffer.download((COUNT + 1) * width)?;
+            assert!(data[COUNT * width..].iter().all(|v| v.is_nan()));
+            data.truncate(COUNT * width);
+            assert!(data.iter().all(|v| v.is_finite()));
+            Ok(data)
+        };
+        Ok([
+            read(&workspace.gate, INTERMEDIATE)?,
+            read(&workspace.up, INTERMEDIATE)?,
+            read(&workspace.partial, WIDTH)?,
+        ])
+    };
+    let reference = run((CAPACITY - ACTIVE) as i32)?;
+    let actual = run(CAPACITY as i32)?;
+    for (matrix, (expected, result)) in reference.iter().zip(&actual).enumerate() {
+        for (i, (a, b)) in expected.iter().zip(result).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "projection {matrix}, element {i}");
+        }
+    }
+    Ok(())
+}
