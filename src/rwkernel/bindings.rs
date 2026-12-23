@@ -664,6 +664,13 @@ bindings! {
         batch: i32,
         scale: f32,
     ) -> i32;
+    fn sample_prefix(
+        logits: *const f32,
+        vocabulary: i32,
+        uniforms: *const f64,
+        rows: i32,
+        result: *mut u32,
+    ) -> i32;
     fn sample_token(
         logits: *mut f32,
         vocabulary: i32,

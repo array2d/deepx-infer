@@ -3,7 +3,7 @@ use crate::storage::cuda_memory::{DeviceBuffer, check};
 use anyhow::{Result, ensure};
 use rand::Rng;
 
-use crate::rwkernel::{sample_token, sampling_storage};
+use crate::rwkernel::{sample_prefix, sample_token, sampling_storage};
 
 pub struct DeviceSampling {
     occurrences: DeviceBuffer<[u32; 2]>,
@@ -36,7 +36,7 @@ impl DeviceSampling {
         logits: &mut DeviceBuffer,
         row: usize,
     ) -> Result<u32> {
-        self.enqueue(sampler, logits, row, 0)?;
+        self.enqueue(sampler, logits, row, 0, None)?;
         let token = self.results(1)?[0];
         sampler.accept(token);
         Ok(token)
@@ -47,10 +47,61 @@ impl DeviceSampling {
         logits: &mut DeviceBuffer,
         samplers: impl Iterator<Item = &'request mut Sampler>,
     ) -> Result<&[u32]> {
+        use crate::inference::configuration::ACTIVE_LIMIT;
+        // Only borrow the sampler states. Logits and output slots stay in place.
+        let mut batch = [const { None }; ACTIVE_LIMIT];
         let mut rows = 0;
+        let vocabulary = self.keys.size;
+        let mut unrestricted = (512..=1 << 20).contains(&vocabulary);
         for sampler in samplers {
-            self.enqueue(sampler, logits, rows, rows)?;
+            ensure!(rows < ACTIVE_LIMIT, "sampling batch exceeds active limit");
+            unrestricted &= sampler.grammar.is_none()
+                && sampler.counts.is_empty()
+                && sampler.temperature == 1.0
+                && sampler.limit >= vocabulary
+                && sampler.mass == 1.0
+                && sampler.minimum == 0.0;
+            batch[rows] = Some(sampler);
             rows += 1;
+        }
+        ensure!(rows <= logits.size / vocabulary, "invalid sampling rows");
+        let mut draws = [0.0; 64];
+        let mut retry = 0u64;
+        if unrestricted && rows >= 8 {
+            const { assert!(ACTIVE_LIMIT == 64) }
+            for (row, sampler) in batch[..rows].iter_mut().enumerate() {
+                draws[row] = sampler.as_mut().unwrap().random.random();
+            }
+            // CUDA reads all 64 uniforms as one by-value kernel argument.
+            check(unsafe {
+                sample_prefix(
+                    logits.address,
+                    vocabulary.try_into()?,
+                    draws.as_ptr(),
+                    rows.try_into()?,
+                    self.result.address,
+                )
+            })?;
+            let tokens = self.result.host_mut(rows)?;
+            for (row, &token) in tokens.iter().enumerate() {
+                if token as usize >= vocabulary {
+                    retry |= 1u64 << row;
+                }
+            }
+            if retry == 0 {
+                return self.results(rows);
+            }
+        }
+        for (row, sampler) in batch[..rows].iter_mut().enumerate() {
+            if retry == 0 || retry & (1u64 << row) != 0 {
+                self.enqueue(
+                    sampler.as_mut().unwrap(),
+                    logits,
+                    row,
+                    row,
+                    (retry != 0).then_some(draws[row]),
+                )?;
+            }
         }
         self.results(rows)
     }
@@ -73,6 +124,7 @@ impl DeviceSampling {
         logits: &mut DeviceBuffer,
         row: usize,
         slot: usize,
+        draw: Option<f64>,
     ) -> Result<()> {
         let vocabulary = self.keys.size;
         assert!(slot < self.result.size);
@@ -102,7 +154,7 @@ impl DeviceSampling {
             (
                 count.min(sampler.limit),
                 sampler.temperature,
-                sampler.random.random::<f64>(),
+                draw.unwrap_or_else(|| sampler.random.random::<f64>()),
             )
         };
         check(unsafe {
@@ -147,6 +199,84 @@ mod tests {
             .map(|index| ((index * 313) % 997) as f32 / 113. - 4.)
             .collect();
         Ok((device, logits, scores))
+    }
+
+    #[test]
+    fn unrestricted_prefix_matches_seeded_full_sort() -> Result<()> {
+        let (mut device, mut logits, mut scores) = independent_rows()?;
+        let vocabulary = device.keys.size;
+        let requests = || {
+            (0..ACTIVE_LIMIT)
+                .map(|row| {
+                    Sampler::new(
+                        &Configuration {
+                            seed: 91 + row as u64,
+                            temperature: 1.0,
+                            ..Configuration::default()
+                        },
+                        &[],
+                        None,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut serial = requests();
+        let mut batch = requests();
+        for (row, values) in scores.chunks_exact_mut(vocabulary).enumerate() {
+            match row % 4 {
+                0 => values.fill(0.),  // Most draws are beyond the prefix.
+                1 => values[7] = 100., // One winner.
+                2 => {
+                    // Two contenders in the same thread force a retry.
+                    values[5] = 40.;
+                    values[517] = 40.;
+                }
+                _ => {
+                    for score in values {
+                        *score *= 32.;
+                    }
+                }
+            }
+        }
+        logits.upload(0, &scores)?;
+        let mut draws = [0.75f64; 64];
+        draws[4] = 0.0;
+        draws[6] = 0.5;
+        check(unsafe {
+            sample_prefix(
+                logits.address,
+                vocabulary as i32,
+                draws.as_ptr(),
+                8,
+                device.result.address,
+            )
+        })?;
+        let tokens = device.result.host_mut(8)?;
+        assert_eq!(tokens[0], vocabulary as u32);
+        assert_eq!(tokens[1], 7);
+        assert_eq!(tokens[2], vocabulary as u32);
+        assert_eq!(tokens[4], vocabulary as u32);
+        assert_eq!(tokens[6], vocabulary as u32);
+        for rows in [8, 64, 17, 63, 7, 32, 64] {
+            let expected = serial[..rows]
+                .iter_mut()
+                .enumerate()
+                .map(|(i, s)| device.draw(s, &mut logits, i))
+                .collect::<Result<Vec<_>>>()?;
+            let actual = device.draw_batch(&mut logits, batch[..rows].iter_mut())?;
+            assert_eq!(actual, &expected);
+            for (sampler, &token) in batch.iter_mut().zip(actual) {
+                sampler.accept(token);
+            }
+        }
+        // Non-finite values must propagate the existing full-sort error.
+        logits.upload(3 * vocabulary, &[f32::NAN])?;
+        assert!(
+            device
+                .draw_batch(&mut logits, batch[..8].iter_mut())
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

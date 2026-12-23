@@ -1,3 +1,4 @@
+from pathlib import Path
 import tilelang.language as language
 
 vocabulary = language.dynamic("vocabulary")
@@ -97,7 +98,7 @@ sampling_headers = """
 #include <cub/device/device_scan.cuh>
 """
 
-sampling_launches = """
+sampling_launches = Path(__file__).with_name("sample_prefix.cuh").read_text() + """
 extern "C" int sampling_storage(int vocabulary, size_t* bytes) {
     uint64_t* keys = nullptr;
     double* weights = nullptr;
