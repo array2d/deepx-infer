@@ -25,7 +25,7 @@ impl DeviceSampling {
             keys: DeviceBuffer::new(vocabulary)?,
             sorted: DeviceBuffer::new(vocabulary)?,
             cumulative: DeviceBuffer::new(vocabulary)?,
-            result: DeviceBuffer::mapped(crate::inference::configuration::BATCH_LIMIT)?,
+            result: DeviceBuffer::mapped(crate::inference::configuration::ACTIVE_LIMIT)?,
             storage: DeviceBuffer::new(bytes)?,
         })
     }
@@ -136,13 +136,13 @@ impl DeviceSampling {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inference::configuration::{BATCH_LIMIT, Configuration};
+    use crate::inference::configuration::{ACTIVE_LIMIT, Configuration};
     use crate::nn::modules::transformer::Logits;
 
     fn independent_rows() -> Result<(DeviceSampling, DeviceBuffer, Vec<f32>)> {
         let vocabulary = 129_280;
         let device = DeviceSampling::new(vocabulary)?;
-        let logits = DeviceBuffer::new(BATCH_LIMIT * vocabulary)?;
+        let logits = DeviceBuffer::new(ACTIVE_LIMIT * vocabulary)?;
         let scores: Vec<_> = (0..logits.size)
             .map(|index| ((index * 313) % 997) as f32 / 113. - 4.)
             .collect();
@@ -154,7 +154,7 @@ mod tests {
         let (mut device, mut logits, scores) = independent_rows()?;
         let vocabulary = device.keys.size;
         let requests = || {
-            (0..BATCH_LIMIT as u64)
+            (0..ACTIVE_LIMIT as u64)
                 .map(|seed| {
                     let configuration = Configuration {
                         seed,
@@ -168,7 +168,7 @@ mod tests {
         };
         let mut serial = requests();
         let mut batched = requests();
-        for rows in [32, 8, 2, 32] {
+        for rows in [32, 8, 2, 33, 63, 64, 32] {
             logits.upload(0, &scores)?;
             let expected = serial[..rows]
                 .iter_mut()
@@ -194,7 +194,7 @@ mod tests {
         let vocabulary = device.keys.size;
         logits.upload(0, &scores)?;
         for rows in [2, 8, 32] {
-            let mut tokens = [[[0; BATCH_LIMIT]; 32]; 2];
+            let mut tokens = [[[0; ACTIVE_LIMIT]; 32]; 2];
             for trial in 0..14 {
                 for mode in [trial % 2, 1 - trial % 2] {
                     let mut requests: Vec<_> = (0..rows)

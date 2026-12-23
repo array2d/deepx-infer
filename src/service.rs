@@ -18,7 +18,7 @@ use std::{
 };
 use tiny_http_dh::{Header, Method, Request, Response, Server};
 
-const CONNECTIONS: usize = crate::inference::configuration::BATCH_LIMIT + 2;
+const CONNECTIONS: usize = crate::inference::configuration::ACTIVE_LIMIT + 2;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 
 #[derive(Deserialize)]
@@ -117,6 +117,7 @@ fn serve_request(
     mut request: Request,
     submissions: &Sender<Submission>,
     configuration: impl Fn() -> Result<Configuration>,
+    temporary_batch: Option<usize>,
     encode: &impl Fn(&[Message], &Configuration) -> Result<Vec<u32>>,
 ) -> Result<()> {
     let raw = match (request.method(), request.url()) {
@@ -175,13 +176,16 @@ fn serve_request(
         .speculative_tokens
         .unwrap_or(settings.speculative_tokens);
     settings.stream = body.stream.unwrap_or(settings.stream);
-    if body.session.is_none()
-        && !settings.reuse_prompt
-        && settings.speculative_tokens == 0
-        && let Some(value) = std::env::var_os("DEEPX_INFER_TEMPORARY_CHUNK")
-    {
+    let temporary =
+        body.session.is_none() && !settings.reuse_prompt && settings.speculative_tokens == 0;
+    if temporary && let Some(limit) = temporary_batch {
+        settings.maximum_requests = limit;
+        settings.decode_rows = settings.decode_rows.max(limit);
+        settings.maximum_batch_tokens = settings.maximum_batch_tokens.max(limit);
+    }
+    if temporary && let Some(value) = std::env::var_os("DEEPX_INFER_TEMPORARY_CHUNK") {
         let chunk = value.to_string_lossy().parse::<usize>().unwrap_or(0);
-        if !matches!(chunk, 1024 | 4096 | 8192) {
+        if !matches!(chunk, 128 | 256 | 512 | 1024 | 4096 | 8192) {
             return respond(
                 request,
                 400,
@@ -566,6 +570,14 @@ fn step_submissions(
     })
 }
 
+fn listener(port: u16, connections: usize) -> Result<Server> {
+    // tiny_http_dh defaults to 64 workers. Keep two slots available while
+    // a full group of 64 streaming requests is holding the connections.
+    let mut pool = tiny_http_dh::PoolConfig::default();
+    pool.max_threads = pool.max_threads.max(connections);
+    Server::http_with_pool(("127.0.0.1", port), pool).map_err(anyhow::Error::from_boxed)
+}
+
 pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
     let mut engine = Engine::load(Store::open(directory)?)?;
     let directory = directory.to_owned();
@@ -588,16 +600,20 @@ pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
     let port = port.unwrap_or(configuration()?.port);
     let cache_budget = engine.cache_budget()?;
     let encoder = Arc::new(engine.chat_encoder());
-    let server = Arc::new(Server::http(("127.0.0.1", port)).map_err(anyhow::Error::from_boxed)?);
     let (sender, submissions) = mpsc::channel();
-    for _ in 0..CONNECTIONS {
+    let temporary_batch = engine.temporary_batch_limit();
+    let connections = temporary_batch.unwrap_or(crate::inference::configuration::BATCH_LIMIT) + 2;
+    let server = Arc::new(listener(port, connections)?);
+    for _ in 0..connections {
         let server = server.clone();
         let sender = sender.clone();
         let encoder = encoder.clone();
         let configuration = configuration.clone();
         std::thread::spawn(move || {
             for request in server.incoming_requests() {
-                if let Err(error) = serve_request(request, &sender, &configuration, &*encoder) {
+                if let Err(error) =
+                    serve_request(request, &sender, &configuration, temporary_batch, &*encoder)
+                {
                     eprintln!("{error:#}");
                 }
             }
@@ -700,7 +716,7 @@ mod tests {
 
     #[test]
     fn concurrent_connections_arrive_before_any_response() -> Result<()> {
-        let server = Server::http("127.0.0.1:0").map_err(anyhow::Error::from_boxed)?;
+        let server = listener(0, CONNECTIONS)?;
         let address = server.server_addr().to_ip().unwrap();
         let barrier = std::sync::Barrier::new(CONNECTIONS);
         let mut connections = std::thread::scope(|scope| {

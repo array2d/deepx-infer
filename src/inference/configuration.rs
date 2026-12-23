@@ -10,7 +10,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::ptr::NonNull;
 
+// Persisted draft-limit tables have 32 entries. The scheduler can also
+// service a wider group of independent requests without draft tokens.
 pub(crate) const BATCH_LIMIT: usize = 32;
+pub(crate) const ACTIVE_LIMIT: usize = u64::BITS as usize;
 pub(super) const PROPOSAL_LIMIT: usize = 8;
 pub const DRAFT_LIMITS: &str = "/inference/decoding/draft_limit_by_batch";
 pub const REJECT_DOWNLOADS: &str = "/inference/device/transfers/reject_inference_downloads";
@@ -258,7 +261,7 @@ impl PrefillPlan {
         ensure!(
             maximum_tokens >= BATCH_LIMIT
                 && (1..=maximum_tokens).contains(&rows)
-                && (1..=BATCH_LIMIT).contains(&group_requests),
+                && (1..=ACTIVE_LIMIT.min(maximum_tokens)).contains(&group_requests),
             "invalid prefill plan"
         );
         Ok(Self {
@@ -425,6 +428,12 @@ impl InferenceStore {
 
     fn validate_limits(&self, configuration: &Configuration) -> Result<()> {
         configuration.validate()?;
+        // Wide batches require a private indexed prefill plan. Keep the
+        // published service limits and draft table compatible with old readers.
+        ensure!(
+            configuration.maximum_requests <= BATCH_LIMIT,
+            "wide batches require an isolated plan"
+        );
         ensure!(
             self.limits.is_some() || configuration.prefill_chunk <= PAGE_ROWS,
             "prefill exceeds page"
@@ -622,7 +631,9 @@ impl Configuration {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            (1..=BATCH_LIMIT).contains(&self.maximum_requests)
+            (1..=ACTIVE_LIMIT).contains(&self.maximum_requests)
+                && (self.maximum_requests <= BATCH_LIMIT
+                    || (self.speculative_tokens == 0 && !self.reuse_prompt))
                 && self.maximum_batch_tokens >= self.maximum_requests
                 && self.prefill_rows > 0
                 && self.decode_rows >= self.maximum_requests
@@ -676,6 +687,30 @@ impl Configuration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_plans_require_capacity_and_independent_sampling() -> Result<()> {
+        assert!(PrefillPlan::new(63, 63, 64).is_err());
+        assert!(PrefillPlan::new(8192, 8192, 65).is_err());
+        assert_eq!(PrefillPlan::new(8192, 8192, 64)?.group_requests, 64);
+        let mut config = Configuration {
+            maximum_requests: 64,
+            maximum_batch_tokens: 64,
+            decode_rows: 64,
+            reuse_prompt: false,
+            ..Configuration::default()
+        };
+        config.validate()?;
+        config.speculative_tokens = 1;
+        assert!(config.validate().is_err());
+        config.speculative_tokens = 0;
+        config.reuse_prompt = true;
+        assert!(config.validate().is_err());
+        config.reuse_prompt = false;
+        config.decode_rows = 63;
+        assert!(config.validate().is_err());
+        Ok(())
+    }
 
     #[test]
     fn prefill_plan_is_typed_isolated_and_bound_at_load() -> Result<()> {

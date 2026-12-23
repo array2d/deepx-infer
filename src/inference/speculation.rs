@@ -195,7 +195,7 @@ fn align_prefill(
     budget: usize,
     remaining: impl Iterator<Item = Option<usize>>,
 ) {
-    let mut prefix = [0; super::configuration::BATCH_LIMIT];
+    let mut prefix = [0; super::configuration::ACTIVE_LIMIT];
     let share = budget / rows.len();
     let mut total = 0;
     for (index, distance) in remaining.enumerate() {
@@ -217,18 +217,22 @@ pub(super) fn schedule<'a>(
     draft_limits: &[u8; super::configuration::BATCH_LIMIT],
     calibration: &calibration::Calibration,
     propose: impl FnOnce(&mut [DraftRequest<'_>]) -> Result<()>,
-) -> Result<(Vec<TokenBlock<'a>>, u32, usize)> {
+) -> Result<(Vec<TokenBlock<'a>>, u64, usize)> {
     let batch = prompts.len();
-    let mut limits = [0; super::configuration::BATCH_LIMIT];
+    ensure!(
+        (1..=super::configuration::ACTIVE_LIMIT).contains(&batch),
+        "invalid scheduler batch"
+    );
+    let mut limits = [0; super::configuration::ACTIVE_LIMIT];
     let rows = &mut limits[..batch];
     let mut budget = usize::MAX;
     let mut prefill_rows = usize::MAX;
     let mut decode_rows = usize::MAX;
-    let mut decoding = 0u32;
-    let mut arrivals = [prompts[0].started; super::configuration::BATCH_LIMIT];
+    let mut decoding = 0u64;
+    let mut arrivals = [prompts[0].started; super::configuration::ACTIVE_LIMIT];
     for (index, (prompt, limit)) in prompts.iter().zip(rows.iter_mut()).enumerate() {
         arrivals[index] = prompt.started;
-        decoding |= u32::from(prompt.first_sample.is_some()) << index;
+        decoding |= u64::from(prompt.first_sample.is_some()) << index;
         prefill_rows = prefill_rows.min(prompt.configuration.prefill_rows);
         decode_rows = decode_rows.min(prompt.configuration.decode_rows);
         *limit = prefill_demand(
@@ -243,6 +247,10 @@ pub(super) fn schedule<'a>(
     if let Some(plan) = prefill
         && decoding.count_ones() as usize != batch
     {
+        ensure!(
+            batch <= plan.maximum_tokens,
+            "prefill plan too small for active batch"
+        );
         budget = plan.maximum_tokens;
         prefill_rows = plan.rows;
         if prompts
@@ -279,9 +287,11 @@ pub(super) fn schedule<'a>(
         (budget - rows.iter().sum::<usize>()).min(decode_rows - decoding.count_ones() as usize);
     let calibrated = calibration.choice(prompts, budget.min(decode_rows));
     let draft_limit = available
-        .min(usize::from(draft_limits[batch - 1]))
+        .min(usize::from(
+            draft_limits.get(batch - 1).copied().unwrap_or(0),
+        ))
         .min(calibrated.unwrap_or(PROPOSAL_LIMIT));
-    let mut outputs = [(0, [1.; PROPOSAL_LIMIT]); super::configuration::BATCH_LIMIT];
+    let mut outputs = [(0, [1.; PROPOSAL_LIMIT]); super::configuration::ACTIVE_LIMIT];
     let mut requests = Vec::new();
     for ((prompt, &count), (proposed, conditional)) in
         prompts.iter_mut().zip(rows.iter()).zip(&mut outputs)
@@ -321,7 +331,7 @@ pub(super) fn schedule<'a>(
             );
         }
     }
-    let mut selected = 0u32;
+    let mut selected = 0u64;
     let mut candidates = Budget::default();
     for (index, (prompt, (count, conditional))) in prompts.iter_mut().zip(&outputs).enumerate() {
         if rows[index] == 0 {

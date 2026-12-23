@@ -158,7 +158,7 @@ impl Prompt {
 fn distribute(
     rows: &mut [usize],
     arrivals: &[Instant],
-    decoding: u32,
+    decoding: u64,
     budget: usize,
     prefill_rows: usize,
     group_requests: usize,
@@ -169,7 +169,7 @@ fn distribute(
     if rows.iter().sum::<usize>() <= available + decode_count {
         return;
     }
-    let mut indices = [0; configuration::BATCH_LIMIT];
+    let mut indices = [0; configuration::ACTIVE_LIMIT];
     let order = &mut indices[..rows.len() - decode_count];
     for (slot, index) in order
         .iter_mut()
@@ -230,6 +230,15 @@ impl Engine {
             weights,
             store,
         })
+    }
+
+    pub(crate) fn temporary_batch_limit(&self) -> Option<usize> {
+        let plan = self.prefill?;
+        (matches!(
+            self.plan.layout.restoration,
+            crate::storage::session::Restoration::Indexed { .. }
+        ) && plan.group_requests > configuration::BATCH_LIMIT)
+            .then_some(plan.group_requests)
     }
 
     pub(crate) fn release(&mut self, name: &str) -> Result<()> {
@@ -443,7 +452,7 @@ impl Engine {
             .iter()
             .map(|block| (block.tokens.len() - block.score_from).saturating_sub(1))
             .sum();
-        let mut offsets = [0; configuration::BATCH_LIMIT];
+        let mut offsets = [0; configuration::ACTIVE_LIMIT];
         let mut evaluated = 0;
         let mut expected = 0;
         for (block, offset) in blocks.iter().zip(&mut offsets) {
@@ -867,7 +876,7 @@ mod tests {
         let arrivals = [Instant::now(); 32];
         for budget in [256, 512, 1024, 2048, 4096] {
             for decoding in 0..=32u32 {
-                let mask = ((1u64 << decoding) - 1) as u32;
+                let mask = (1u64 << decoding) - 1;
                 let mut rows = [configuration.prefill_chunk; 32];
                 rows[..decoding as usize].fill(1);
                 distribute(&mut rows, &arrivals, mask, budget, budget, 32);
@@ -887,9 +896,27 @@ mod tests {
     }
 
     #[test]
+    fn high_decode_bits_do_not_alias_low_prefill_rows() {
+        let mut rows = [128; 64];
+        rows[32] = 1;
+        rows[63] = 1;
+        distribute(
+            &mut rows,
+            &[Instant::now(); 64],
+            (1 << 32) | (1 << 63),
+            126,
+            124,
+            64,
+        );
+        for (slot, count) in rows.into_iter().enumerate() {
+            assert_eq!(count, if matches!(slot, 32 | 63) { 1 } else { 2 });
+        }
+    }
+
+    #[test]
     fn mixed_batches_reserve_decode_and_share_prefill_capacity() {
         let start = Instant::now();
-        let arrivals = [start; 32];
+        let arrivals = [start; configuration::ACTIVE_LIMIT];
         let configuration = crate::modelloader::deepseek_defaults();
         for (batch, expected) in [(1, 128), (2, 128), (8, 32), (32, 8)] {
             let mut rows = vec![configuration.prefill_chunk; batch];
@@ -911,11 +938,11 @@ mod tests {
         let mut rows = [8, 1, 8, 1];
         distribute(&mut rows, &order, 0b1010, 8, 1, 32);
         assert_eq!(rows, [0, 1, 1, 1]);
-        for count in 1..=configuration::BATCH_LIMIT {
+        for count in 1..=configuration::ACTIVE_LIMIT {
             for budget in count..=count * 32 {
-                let mut requests = [1; 32];
+                let mut requests = [1; configuration::ACTIVE_LIMIT];
                 let rows = &mut requests[..count];
-                let mut decoding = 0u32;
+                let mut decoding = 0u64;
                 for (i, row) in rows.iter_mut().enumerate() {
                     if i % 3 == 0 {
                         decoding |= 1 << i;
