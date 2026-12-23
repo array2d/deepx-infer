@@ -234,7 +234,7 @@ extern "C" int append_packed_gather(cudaGraph_t graph, cudaGraphNode_t* last,
 
 // Send the row from the device that already has it for router scoring.
 // Non-primary ranks quantize their own local input in place.
-template<bool packed_shared>
+template<bool packed_shared, bool A16>
 __global__ void router_scatter(const float4* input, float4* shared_rows,
                                const uint64_t* endpoints) {
     int row = blockIdx.y;
@@ -242,10 +242,18 @@ __global__ void router_scatter(const float4* input, float4* shared_rows,
     int index = row * 1280 + col;
     float4 x = input[index];
     float values[4] = {x.x, x.y, x.z, x.w};
-    uint2 packed = quantize_four(values);
+    // Only the shared expert retains the checkpoint's dynamic FP8 rounding.
+    uint2 packed;
+    if (shared_rows || !A16) packed = quantize_four(values);
     if (shared_rows) {
         if constexpr (packed_shared) reinterpret_cast<uint2*>(shared_rows)[index] = packed;
         else shared_rows[index] = make_float4(values[0], values[1], values[2], values[3]);
+    }
+    if constexpr (A16) {
+        packed.x = __bfloat16_as_ushort(__float2bfloat16(x.x)) |
+                   (unsigned(__bfloat16_as_ushort(__float2bfloat16(x.y))) << 16);
+        packed.y = __bfloat16_as_ushort(__float2bfloat16(x.z)) |
+                   (unsigned(__bfloat16_as_ushort(__float2bfloat16(x.w))) << 16);
     }
     #pragma unroll
     for (int peer = 0; peer < 8; ++peer) {
@@ -256,10 +264,12 @@ __global__ void router_scatter(const float4* input, float4* shared_rows,
 
 extern "C" int append_router_scatter(cudaGraph_t graph, cudaGraphNode_t* last,
                                       const float* input, float* shared_rows,
-                                      const uint64_t* endpoints, int rows, int packed) {
+                                      const uint64_t* endpoints, int rows, int packed, int a16) {
     void* args[] = {&input, &shared_rows, &endpoints};
     cudaKernelNodeParams params{};
-    params.func = reinterpret_cast<void*>(packed ? router_scatter<true> : router_scatter<false>);
+    params.func = reinterpret_cast<void*>(a16
+        ? (packed ? router_scatter<true, true> : router_scatter<false, true>)
+        : (packed ? router_scatter<true, false> : router_scatter<false, false>));
     params.gridDim = dim3(5, rows);
     params.blockDim = dim3(256);
     params.kernelParams = args;

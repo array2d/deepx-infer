@@ -5,7 +5,10 @@ import signal
 from .modelloader import publication, publish
 
 
-def load(store, directory, complete=True, *, maximum_context_tokens=None, maximum_output_tokens=None):
+def load(store, directory, complete=True, *, maximum_context_tokens=None, maximum_output_tokens=None,
+         weightbit=None, activitebit=None):
+    if (weightbit, activitebit) not in ((None, None), (4, 16)):
+        raise ValueError("routed experts require --weightbit=4 and --activitebit=16 together")
     limits = None
     configuration = json.loads((directory / "config.json").read_text())
     if configuration["model_type"] != "deepseek_v41" or configuration["quantization_config"]["expert_dtype"] != "fp4":
@@ -30,16 +33,22 @@ def load(store, directory, complete=True, *, maximum_context_tokens=None, maximu
             if actual != value:
                 raise ValueError(f"unsupported DeepSeek text configuration {key}")
         limits = dict(maximum_context_tokens=maximum_context_tokens, maximum_output_tokens=maximum_output_tokens)
-    return publish("deepseek_v41", store=store, directory=directory, parameters=parameters, limits=limits)
+    precision = {} if weightbit is None else dict(weightbit=weightbit, activitebit=activitebit)
+    return publish("deepseek_v41", store=store, directory=directory, parameters=parameters, limits=limits, **precision)
 
 
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("text", "experts", "engram", "dspark"):
-        model = commands.add_parser(name)
+        model = commands.add_parser(name, allow_abbrev=False)
         model.add_argument("store", type=Path)
         model.add_argument("directory", type=Path)
+        if name in ("text", "experts"):
+            model.add_argument("--weightbit", "--w", type=int, choices=[4],
+                               help="use native FP4 routed weights with --activitebit=16")
+            model.add_argument("--activitebit", "--a", type=int, choices=[16],
+                               help="keep routed activations in BF16 with --weightbit=4")
         if name == "text":
             model.add_argument("--maximum-context-tokens", type=int)
             model.add_argument("--maximum-output-tokens", type=int)
@@ -78,6 +87,8 @@ def main():
         case "text" | "experts":
             fields = vars(arguments).copy()
             complete = fields.pop("command") == "text"
+            if (arguments.weightbit is None) != (arguments.activitebit is None):
+                parser.error("--weightbit=4 and --activitebit=16 must be set together")
             result = load(**fields, complete=complete)
     print(json.dumps(result))
 

@@ -1,5 +1,5 @@
 mod balance;
-use super::{PLACEMENT, READY, computation::ExpertWorkspace};
+use super::{PLACEMENT, READY, computation::ExpertWorkspace, structure::RoutedPrecision};
 use crate::{
     nn::linear::float8::Plan,
     storage::cuda_graph::{Graph, Recording},
@@ -181,6 +181,7 @@ pub struct Experts {
     statistics: DeviceBuffer<i32>,
     balance: Option<Balance>,
     routing: RoutedPlan,
+    precision: RoutedPrecision,
     pub(super) decoding: bool,
     #[cfg(feature = "parallel-residual")]
     pub(super) residual: Option<[u64; 8]>,
@@ -234,6 +235,11 @@ impl Experts {
         let (devices, layers) = partition_layers(store, only, placement)?;
         let (plan, supports_bfloat16) =
             crate::nn::linear::float8::bind(store, placement, projection_minimum)?;
+        let precision = RoutedPrecision::read(store)?;
+        ensure!(
+            precision != RoutedPrecision::W4A16 || supports_bfloat16,
+            "W4A16 routed experts require BF16 support on every device"
+        );
         let primary = devices[0].device;
         let scale = store.scalar::<f64>("/model/deepseek/parameters/routed_scaling_factor")? as f32;
         let _guard = store.lock("device-weights")?;
@@ -268,6 +274,7 @@ impl Experts {
         }
         drop(_guard);
         let mut experts = Self::new(workers, biases, scale, plan)?;
+        experts.precision = precision;
         if only.is_none() {
             (experts.balance, experts.routing) =
                 Balance::load(store, &experts.workers, supports_bfloat16)?;
@@ -289,6 +296,7 @@ impl Experts {
             plan,
             balance: None,
             routing: RoutedPlan::default(),
+            precision: RoutedPrecision::default(),
             decoding: false,
             #[cfg(feature = "parallel-residual")]
             residual: None,
@@ -523,6 +531,10 @@ impl Experts {
         let devices = partitions.try_into()?;
         let statistics = self.statistics.address.wrapping_add(layer * partitions * 2);
         let tile = self.routing.tile(batch);
+        let distribute = match self.precision {
+            RoutedPrecision::Checkpoint => distribute_channels,
+            RoutedPrecision::W4A16 => crate::rwkernel::distribute_channels_a16,
+        };
         let schedule_balanced = match tile {
             ExpertTile::Scalar => dispatch_balanced,
             ExpertTile::Rows16 => dispatch_balanced_tiled_16,
@@ -682,13 +694,14 @@ impl Experts {
                             .add(rank * shared_rows * partitions * 2),
                         shared_rows.try_into()?,
                         packed_shared[rank].into(),
+                        (self.precision == RoutedPrecision::W4A16).into(),
                     )
                 })?;
                 transfers.push(last);
                 continue;
             }
             cuda_memory::check(unsafe {
-                distribute_channels(
+                distribute(
                     self.input.address,
                     worker.work.endpoints.address,
                     rows,
@@ -705,8 +718,12 @@ impl Experts {
                     &self.plan,
                 )?;
                 match self.balance {
-                    Some(_) => worker.work.project_routes(batch, tile, packed_rows)?,
-                    None => worker.work.reduce(batch, true, tile)?,
+                    Some(_) => {
+                        worker
+                            .work
+                            .project_routes(batch, tile, packed_rows, self.precision)?
+                    }
+                    None => worker.work.reduce(batch, true, tile, self.precision)?,
                 }
                 completed.push(recording.last());
             }
@@ -740,8 +757,10 @@ impl Experts {
                 )?;
             }
             match self.balance {
-                Some(_) => worker.work.project_routes(batch, tile, packed_rows)?,
-                None => worker.work.reduce(batch, false, tile)?,
+                Some(_) => worker
+                    .work
+                    .project_routes(batch, tile, packed_rows, self.precision)?,
+                None => worker.work.reduce(batch, false, tile, self.precision)?,
             }
             completed.push(recording.last());
         }

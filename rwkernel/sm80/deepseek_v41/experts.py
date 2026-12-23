@@ -1,14 +1,14 @@
 from pathlib import Path
 
 from rwkernel.common.deepseek_v41.experts import (
-    base_launches, expert_functions, expert_matrix, routed_activation, tile_launches,
+    a16_functions, a16_launches, base_launches, expert_functions, expert_matrix, routed_activation, tile_launches,
 )
 
 # The SM80 implementation consumes the same records, padded groups and MXFP4
 # weights as the generic version. Only the two 64-row GEMMs use direct MMA.
 expert_tile_rows = (16, 32)
 expert_launches = (
-    base_launches
+    base_launches + a16_launches
     + "".join(tile_launches(size) for size in expert_tile_rows)
     + Path(__file__).with_name("routed.cuh").read_text()
     + tile_launches(64, direct_mma=True)

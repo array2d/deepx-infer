@@ -81,6 +81,8 @@ enum Request {
         directory: PathBuf,
         parameters: Value,
         limits: Option<crate::inference::configuration::Deployment>,
+        weightbit: Option<u8>,
+        activitebit: Option<u8>,
     },
     Engram {
         store: PathBuf,
@@ -179,12 +181,16 @@ impl Request {
                 directory,
                 parameters,
                 limits,
+                weightbit,
+                activitebit,
             } => {
+                let precision = deepseek::structure::RoutedPrecision::new(weightbit, activitebit)?;
                 let count = deepseek::structure::publish(
                     &mut Store::open(&store)?,
                     &directory,
                     &parameters,
                     limits,
+                    precision,
                 )?;
                 return Ok((json!({"tensors":count}), None));
             }
@@ -253,4 +259,33 @@ unsafe extern "C" fn deepx_infer_model_load(
 #[unsafe(no_mangle)]
 unsafe extern "C" fn deepx_infer_model_close(publication: *mut Publication) {
     drop(unsafe { Box::from_raw(publication) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deepseek_loader_accepts_legacy_and_paired_bit_widths() -> Result<()> {
+        let mut request =
+            json!({"operation":"deepseek_v41","store":"s","directory":"d","parameters":{}});
+        for expected in [None, Some((4, 16))] {
+            if let Some((weight, activation)) = expected {
+                request["weightbit"] = weight.into();
+                request["activitebit"] = activation.into();
+            }
+            let Request::DeepSeekV41 {
+                weightbit,
+                activitebit,
+                ..
+            } = serde_json::from_value(request.clone())?
+            else {
+                unreachable!()
+            };
+            assert_eq!((weightbit, activitebit), expected.unzip());
+        }
+        request["weightbit"] = 256.into();
+        assert!(serde_json::from_value::<Request>(request).is_err());
+        Ok(())
+    }
 }

@@ -112,7 +112,10 @@ def expert_matrix(down, tile_rows):
     return multiply.with_attr("global_symbol", f"{name}_{tile_rows}")
 
 
-def routed_projection(down, width):
+def routed_projection(down, width, a16=False):
+    precision = "bfloat16" if a16 else "float32"
+    output_type = "float32" if down else precision
+    suffix = "_a16" if a16 else ""
     inputs, outputs = (2304, 5120) if down else (5120, 2304)
     stride = inputs * outputs * 17 // 32
     scale_offset = inputs * outputs // 2
@@ -158,8 +161,8 @@ def routed_projection(down, width):
                 if lane == 0:
                     destination = items[index] - 1
                     language.assume(0 <= destination and destination < assignments)
-                    first_output[destination, row + channel] = language.Cast("float32", language.Cast("bfloat16", first_total))
-                    second_output[destination, other_row + channel] = language.Cast("float32", language.Cast("bfloat16", second_total))
+                    first_output[destination, row + channel] = language.Cast(output_type, language.Cast("bfloat16", first_total))
+                    second_output[destination, other_row + channel] = language.Cast(output_type, language.Cast("bfloat16", second_total))
 
     @language.macro
     def project(records, vector, first_output, second_output, block, first):
@@ -191,30 +194,30 @@ def routed_projection(down, width):
         @language.prim_func
         def routed_down(
             records: language.Tensor((assignments + 1, 3), "uint64"),
-            vector: language.Tensor((assignments, inputs), "float32"),
+            vector: language.Tensor((assignments, inputs), precision),
             result: language.Tensor((assignments, outputs), "float32"),
         ):
             with language.Kernel(outputs // (4 * channels), language.min(assignments, routed_blocks), threads=128) as (block, first):
                 project(records, vector, result, result, block, first)
-        return routed_down.with_attr("global_symbol", f"routed_down_{width}")
+        return routed_down.with_attr("global_symbol", f"routed_down_{width}{suffix}")
 
     @language.prim_func
     def routed_gate_up(
         records: language.Tensor((assignments + 1, 3), "uint64"),
         vector: language.Tensor((batch, inputs), "bfloat16"),
-        gate: language.Tensor((assignments, outputs), "float32"),
-        up: language.Tensor((assignments, outputs), "float32"),
+        gate: language.Tensor((assignments, outputs), precision),
+        up: language.Tensor((assignments, outputs), precision),
     ):
         with language.Kernel(outputs // (4 * channels), language.min(assignments, routed_blocks), threads=128) as (block, first):
             project(records, vector, gate, up, block, first)
-    return routed_gate_up.with_attr("global_symbol", f"routed_gate_up_{width}")
+    return routed_gate_up.with_attr("global_symbol", f"routed_gate_up_{width}{suffix}")
 
 
 @language.macro
 def gated_activation(gate: language.float32, up: language.float32, coefficient: language.float32) -> language.float32:
     value = language.min(gate, 10.0)
     activation = coefficient * (value / (1.0 + language.exp(-value))) * language.min(10.0, language.max(-10.0, up))
-    return quantized_lane(activation)
+    return activation
 
 
 @language.prim_func
@@ -225,10 +228,10 @@ def shared_activation(
 ):
     with language.Kernel(9, assignments, threads=256) as (group, item):
         column = group * 256 + language.get_thread_binding()
-        result[item, column] = gated_activation(gate[item, column], up[item, column], 1.0)
+        result[item, column] = quantized_lane(gated_activation(gate[item, column], up[item, column], 1.0))
 
 
-def routed_activation(precision):
+def routed_activation(precision, a16=False):
     @language.prim_func
     def apply(
         gate: language.Tensor((assignments, 2304), precision),
@@ -243,9 +246,12 @@ def routed_activation(precision):
                 language.assume(0 <= item and item < assignments)
                 coefficient = language.reinterpret("float32", language.Cast("uint32", records[item + 1, 2]))
                 value = gated_activation(language.Cast("float32", gate[item, column]), language.Cast("float32", up[item, column]), coefficient)
-                result[item, column] = language.Cast(precision, value)
+                if a16:
+                    result[item, column] = language.Cast(precision, value)
+                else:
+                    result[item, column] = language.Cast(precision, quantized_lane(value))
 
-    return apply.with_attr("global_symbol", f"routed_activation_{precision}")
+    return apply.with_attr("global_symbol", "routed_activation_a16" if a16 else f"routed_activation_{precision}")
 
 
 @language.prim_func
@@ -337,27 +343,36 @@ def routing(count_experts, active_experts, symbol):
 partitions = language.dynamic("partitions")
 
 
-@language.prim_func
-def distribute_experts(
-    inputs: language.Tensor((batch, 5120), "float32"),
-    endpoints: language.Tensor((batch, partitions, 2), "uint64"),
-    rank: language.int32,
-):
-    with language.Kernel(160, batch, threads=32) as (group, sample):
-        width = 160 // partitions
-        channel = (rank * width + group) * 32 + language.get_thread_binding()
-        value = quantized_lane(inputs[sample, channel])
-        if rank == 0:
-            shared = language.make_tensor_from_addr(endpoints[sample, 0, 1], (5120,), "float32")
-            local = language.make_tensor_from_addr(endpoints[sample, 0, 0], (5120,), "bfloat16")
-            local[channel] = language.Cast("bfloat16", value)
-            shared[channel] = value
-        if group < width:
-            for target in language.serial(1, partitions):
-                address = endpoints[sample, target, 0]
-                if address != 0:
-                    destination = language.make_tensor_from_addr(address, (5120,), "bfloat16")
-                    destination[channel] = language.Cast("bfloat16", value)
+def distribute(a16):
+    @language.prim_func
+    def distribute_experts(
+        inputs: language.Tensor((batch, 5120), "float32"),
+        endpoints: language.Tensor((batch, partitions, 2), "uint64"),
+        rank: language.int32,
+    ):
+        with language.Kernel(160, batch, threads=32) as (group, sample):
+            width = 160 // partitions
+            channel = (rank * width + group) * 32 + language.get_thread_binding()
+            source = inputs[sample, channel]
+            if a16:
+                value = source
+            else:
+                value = quantized_lane(source)
+            if rank == 0:
+                shared = language.make_tensor_from_addr(endpoints[sample, 0, 1], (5120,), "float32")
+                local = language.make_tensor_from_addr(endpoints[sample, 0, 0], (5120,), "bfloat16")
+                local[channel] = language.Cast("bfloat16", value)
+                if a16:
+                    shared[channel] = quantized_lane(source)
+                else:
+                    shared[channel] = value
+            if group < width:
+                for target in language.serial(1, partitions):
+                    address = endpoints[sample, target, 0]
+                    if address != 0:
+                        destination = language.make_tensor_from_addr(address, (5120,), "bfloat16")
+                        destination[channel] = language.Cast("bfloat16", value)
+    return distribute_experts.with_attr("global_symbol", "distribute_experts_a16" if a16 else "distribute_experts")
 
 
 def dispatch(balanced, tile_rows):
@@ -660,7 +675,12 @@ def combine_experts(width, balanced):
     return combine.with_attr("global_symbol", f"combine_experts_{width}")
 
 
-expert_functions = [*(routed_projection(down, width) for down in (False, True) for width in (1, 2)), reduce_experts, quantize_activation("float32"), quantize_activation("bfloat16"), shared_activation, routed_activation("float32"), routing(384, 6, "route_experts"), *(dispatch(balanced, size) for balanced in (False, True) for size in (0, *expert_tile_rows)), distribute_experts, *(combine_experts(width, balanced) for width in (1, 4) for balanced in (False, True))]
+expert_functions = [*(routed_projection(down, width) for down in (False, True) for width in (1, 2)), reduce_experts, quantize_activation("float32"), quantize_activation("bfloat16"), shared_activation, routed_activation("float32"), routing(384, 6, "route_experts"), *(dispatch(balanced, size) for balanced in (False, True) for size in (0, *expert_tile_rows)), distribute(False), *(combine_experts(width, balanced) for width in (1, 4) for balanced in (False, True))]
+
+
+def a16_functions():
+    return [distribute(True), routed_activation("bfloat16", True),
+            *(routed_projection(down, width, True) for down in (False, True) for width in (1, 2))]
 
 
 base_launches = """
@@ -770,7 +790,8 @@ extern "C" int dispatch_balanced_tiled_{tile_rows}(const float* routes, const ui
 """
     channels = 128 if direct_mma else 64
     grid_rows = 192 if direct_mma else 64
-    def project(name, down):
+    def project(name, down, a16=False):
+        activation = "routed_activation_a16_kernel" if a16 else "routed_activation_bfloat16_kernel"
         return f"""
 extern "C" int {name}(const uint64_t* records, const uint16_t* input, uint16_t* gate,
                                               uint16_t* up, uint16_t* activated, float* output, int assignments) {{
@@ -786,7 +807,7 @@ extern "C" int {name}(const uint64_t* records, const uint16_t* input, uint16_t* 
     if (status) return status;
     status = project(up, 2 * stride);
     if (status) return status;
-    status = submit(routed_activation_bfloat16_kernel, dim3(9, min(assignments, {routed_activation_rows})), 256, 0,
+    status = submit({activation}, dim3(9, min(assignments, {routed_activation_rows})), 256, 0,
                     gate, records, activated, up, assignments);
     if (status) return status;
     return submit({down}, dim3(5120 / {channels}, {grid_rows}), 128, shared, output, records, tiles, activated, stride);
@@ -797,13 +818,46 @@ extern "C" int {name}(const uint64_t* records, const uint16_t* input, uint16_t* 
 """
 
     code = dispatch_code + project(f"project_tiled_experts_bfloat16_{tile_rows}", down)
+    code += project(f"project_a16_{tile_rows}", down, True)
     if direct_mma:
         code += project("project_packed_64", "expert_mma64<true, true>")
+        code += project("project_packed_a16_64", "expert_mma64<true, true>", True)
     return code
 
 
-expert_launches = base_launches + "".join(tile_launches(size) for size in expert_tile_rows) + """
+a16_launches = f"""
+extern "C" int distribute_channels_a16(const float* inputs, const uint64_t* endpoints, int batch, int partitions, int rank) {{
+#if RWKERNEL_BFLOAT16
+    return submit(distribute_experts_a16_kernel, dim3(rank == 0 ? 160 : 160 / partitions, batch), 32, 0, endpoints, inputs, batch, partitions, rank);
+#else
+    return cudaErrorNotSupported;
+#endif
+}}
+extern "C" int project_a16_scalar(const uint64_t* records, const uint16_t* input, uint16_t* gate,
+                                  uint16_t* up, uint16_t* activated, float* output, int assignments) {{
+#if RWKERNEL_BFLOAT16
+    bool wide = assignments >= {wide_projection_assignments};
+    int blocks = min(assignments, {routed_blocks});
+    int status = submit(wide ? routed_gate_up_2_a16_kernel : routed_gate_up_1_a16_kernel,
+                        dim3(wide ? 288 : 576, blocks), 128, 0, gate, records, up, input, assignments);
+    if (status) return status;
+    status = submit(routed_activation_a16_kernel, dim3(9, min(assignments, {routed_activation_rows})), 256, 0,
+                    gate, records, activated, up, assignments);
+    if (status) return status;
+    return submit(wide ? routed_down_2_a16_kernel : routed_down_1_a16_kernel,
+                  dim3(wide ? 320 : 640, blocks), 128, 0, records, output, activated, assignments);
+#else
+    return cudaErrorNotSupported;
+#endif
+}}
+"""
+
+
+expert_launches = base_launches + a16_launches + "".join(tile_launches(size) for size in expert_tile_rows) + """
 extern "C" int combine_token_rows(const uint64_t*, float*, int) {
+    return cudaErrorNotSupported;
+}
+extern "C" int project_packed_a16_64(const uint64_t*, const uint16_t*, uint16_t*, uint16_t*, uint16_t*, float*, int) {
     return cudaErrorNotSupported;
 }
 extern "C" int project_packed_64(const uint64_t*, const uint16_t*, uint16_t*, uint16_t*, uint16_t*, float*, int) {

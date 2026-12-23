@@ -290,7 +290,12 @@ impl Batch {
             rows,
             &parameters.plan,
         )?;
-        experts.reduce(rows, true, ExpertTile::Scalar)?;
+        experts.reduce(
+            rows,
+            true,
+            ExpertTile::Scalar,
+            super::structure::RoutedPrecision::Checkpoint,
+        )?;
         Ok(())
     }
 

@@ -66,6 +66,7 @@ if capability >= 80:
     matrices = resolve(architecture, deepseek, "deepseek_v41/attention_matrix")
     functions.extend([matrices.score_index_matrix, matrices.project_history_matrix, matrices.project_packed_history, matrices.project_owned_history_matrix])
     functions.extend([mixing.expand_and_collapse_streams(True, "bfloat16"), mixing.inject_engram("bfloat16")])
+    functions.extend(experts.a16_functions())
     functions.append(experts.routed_activation("bfloat16"))
     functions.extend(experts.expert_matrix(down, size) for size in experts.expert_tile_rows for down in (False, True))
     functions.extend(float8.tensor_core_projection(tile, partial) for partial in (False, True) for tile in (8, 16, 32, 64, 128))

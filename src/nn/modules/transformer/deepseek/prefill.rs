@@ -136,6 +136,7 @@ unsafe extern "C" {
         endpoints: *const u64,
         rows: i32,
         packed: i32,
+        a16: i32,
     ) -> i32;
     pub(super) fn append_packed_gather(
         graph: Handle,
@@ -737,36 +738,45 @@ mod tests {
                 }
             }
         }
-        input.upload(0, &activations(N))?;
-        endpoints.upload(0, &table)?;
-        packed.upload(0, &vec![0xffff; packed.size])?;
-        let graph = Graph::define(|r| unsafe {
-            check(crate::rwkernel::quantize_vector(
-                input.address,
-                expected.address,
-                N as i32,
-            ))?;
-            let mut last = r.last();
-            check(append_router_scatter(
-                r.graph,
-                &mut last,
-                input.address,
-                input.address,
-                endpoints.address,
-                3,
-                0,
-            ))
-        })?;
-        graph.launch()?;
-        let wanted = expected.download(N)?;
-        for (a, b) in input.download(N)?.iter().zip(&wanted) {
-            assert_eq!(a, b);
-        }
-        for (i, a) in packed.download(packed.size)?.into_iter().enumerate() {
-            if i / N == (i % N) / 5120 {
-                assert_eq!(a, 0xffff);
-            } else {
-                assert_eq!(half::bf16::from_bits(a).to_f32(), wanted[i % N]);
+        let original = activations(N);
+        for a16 in [false, true] {
+            input.upload(0, &original)?;
+            endpoints.upload(0, &table)?;
+            packed.upload(0, &vec![0xffff; packed.size])?;
+            let graph = Graph::define(|r| unsafe {
+                check(crate::rwkernel::quantize_vector(
+                    input.address,
+                    expected.address,
+                    N as i32,
+                ))?;
+                let mut last = r.last();
+                check(append_router_scatter(
+                    r.graph,
+                    &mut last,
+                    input.address,
+                    input.address,
+                    endpoints.address,
+                    3,
+                    0,
+                    a16.into(),
+                ))
+            })?;
+            graph.launch()?;
+            let wanted = expected.download(N)?;
+            for (a, b) in input.download(N)?.iter().zip(&wanted) {
+                assert_eq!(a, b);
+            }
+            for (i, a) in packed.download(packed.size)?.into_iter().enumerate() {
+                if i / N == (i % N) / 5120 {
+                    assert_eq!(a, 0xffff);
+                } else {
+                    let value = if a16 {
+                        half::bf16::from_f32(original[i % N]).to_f32()
+                    } else {
+                        wanted[i % N]
+                    };
+                    assert_eq!(half::bf16::from_bits(a).to_f32(), value);
+                }
             }
         }
         Ok(())

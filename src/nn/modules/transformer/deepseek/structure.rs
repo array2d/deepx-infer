@@ -85,11 +85,55 @@ impl Tensor {
     }
 }
 
+const WEIGHT_BIT: &str = "/loader/deepseek/experts/routed/weightbit";
+const ACTIVATION_BIT: &str = "/loader/deepseek/experts/routed/activitebit";
+
+#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
+pub(crate) enum RoutedPrecision {
+    #[default]
+    Checkpoint,
+    W4A16,
+}
+
+impl RoutedPrecision {
+    pub(crate) fn new(weight: Option<u8>, activation: Option<u8>) -> Result<Self> {
+        match (weight, activation) {
+            (None, None) => Ok(Self::Checkpoint),
+            (Some(4), Some(16)) => Ok(Self::W4A16),
+            _ => anyhow::bail!("routed experts require weightbit=4 and activitebit=16 together"),
+        }
+    }
+
+    pub(super) fn read(store: &mut Store) -> Result<Self> {
+        let mut read = |key| -> Result<Option<u8>> {
+            Ok(if store.contains(key)? {
+                Some(store.scalar(key)?)
+            } else {
+                None
+            })
+        };
+        Self::new(read(WEIGHT_BIT)?, read(ACTIVATION_BIT)?)
+    }
+
+    fn publish(self, store: &mut Store) -> Result<()> {
+        ensure!(
+            !store.contains(WEIGHT_BIT)? && !store.contains(ACTIVATION_BIT)?,
+            "store already contains routed precision settings"
+        );
+        if self == Self::W4A16 {
+            store.put(WEIGHT_BIT, 4u8)?;
+            store.put(ACTIVATION_BIT, 16u8)?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn publish(
     store: &mut Store,
     directory: &Path,
     parameters: &Value,
     deployment: Option<crate::inference::configuration::Deployment>,
+    precision: RoutedPrecision,
 ) -> Result<usize> {
     let limits = deployment
         .map(|deployment| {
@@ -128,6 +172,8 @@ pub(crate) fn publish(
     for layer in 0..experts::LAYERS {
         loader::publish_bias(store, &directory, layer)?;
     }
+    // publish_bias validated every routed matrix and scale against the native FP4 layout.
+    precision.publish(store)?;
     if let Some(limits) = limits {
         super::publish_tables(store, &directory)?;
         let tensor = Tensor::read(store, "/model/deepseek/embed/weight")?;
@@ -226,6 +272,10 @@ pub(super) fn index_tensors(
 
 pub fn inspect(store: &mut Store, path: &str) -> Result<Value> {
     let _guard = store.lock("catalog")?;
+    if matches!(path, WEIGHT_BIT | ACTIVATION_BIT) {
+        ensure!(store.contains(READY)?, "missing DeepSeek model tree");
+        return Ok(store.scalar::<u8>(path)?.into());
+    }
     ensure!(
         store.contains(READY)? && path.starts_with("/model/deepseek/"),
         "missing DeepSeek model tree"
@@ -242,6 +292,37 @@ pub fn inspect(store: &mut Store, path: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routed_precision_is_optional_typed_and_paired() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        RoutedPrecision::Checkpoint.publish(&mut store)?;
+        assert_eq!(
+            RoutedPrecision::read(&mut store)?,
+            RoutedPrecision::Checkpoint
+        );
+        RoutedPrecision::new(Some(4), Some(16))?.publish(&mut store)?;
+        drop(store);
+        let mut store = Store::open(directory.path())?;
+        assert_eq!(store.scalar::<u8>(WEIGHT_BIT)?, 4);
+        assert_eq!(store.scalar::<u8>(ACTIVATION_BIT)?, 16);
+        assert_eq!(RoutedPrecision::read(&mut store)?, RoutedPrecision::W4A16);
+        assert!(RoutedPrecision::Checkpoint.publish(&mut store).is_err());
+        assert!(inspect(&mut store, WEIGHT_BIT).is_err());
+        store.put_text(READY, "experts")?;
+        assert_eq!(inspect(&mut store, WEIGHT_BIT)?, 4);
+        assert_eq!(inspect(&mut store, ACTIVATION_BIT)?, 16);
+        assert!(inspect(&mut store, loader::SOURCE).is_err());
+        store.put(WEIGHT_BIT, 8u8)?;
+        assert!(RoutedPrecision::read(&mut store).is_err());
+        store.put(WEIGHT_BIT, 4u32)?;
+        assert!(RoutedPrecision::read(&mut store).is_err());
+        assert!(RoutedPrecision::new(Some(4), None).is_err());
+        assert!(RoutedPrecision::new(None, Some(16)).is_err());
+        assert!(RoutedPrecision::new(Some(4), Some(8)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn scale_pages_preserve_exponent_encoding() -> Result<()> {

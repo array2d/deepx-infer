@@ -275,6 +275,13 @@ bindings! {
         partitions: i32,
         rank: i32,
     ) -> i32;
+    fn distribute_channels_a16(
+        inputs: *const f32,
+        endpoints: *const u64,
+        batch: i32,
+        partitions: i32,
+        rank: i32,
+    ) -> i32;
     fn distribute_attention_queries(
         values: *mut f32,
         gain: *const f32,
@@ -530,6 +537,53 @@ bindings! {
     ) -> i32;
     #[cfg(feature = "experts-64")]
     fn project_packed_64(
+        records: *const u64,
+        input: *const u16,
+        gate: *mut u16,
+        up: *mut u16,
+        activated: *mut u16,
+        output: *mut f32,
+        assignments: i32,
+    ) -> i32;
+    fn project_a16_scalar(
+        records: *const u64,
+        input: *const u16,
+        gate: *mut u16,
+        up: *mut u16,
+        activated: *mut u16,
+        output: *mut f32,
+        assignments: i32,
+    ) -> i32;
+    fn project_a16_16(
+        records: *const u64,
+        input: *const u16,
+        gate: *mut u16,
+        up: *mut u16,
+        activated: *mut u16,
+        output: *mut f32,
+        assignments: i32,
+    ) -> i32;
+    fn project_a16_32(
+        records: *const u64,
+        input: *const u16,
+        gate: *mut u16,
+        up: *mut u16,
+        activated: *mut u16,
+        output: *mut f32,
+        assignments: i32,
+    ) -> i32;
+    #[cfg(feature = "experts-64")]
+    fn project_a16_64(
+        records: *const u64,
+        input: *const u16,
+        gate: *mut u16,
+        up: *mut u16,
+        activated: *mut u16,
+        output: *mut f32,
+        assignments: i32,
+    ) -> i32;
+    #[cfg(feature = "experts-64")]
+    fn project_packed_a16_64(
         records: *const u64,
         input: *const u16,
         gate: *mut u16,

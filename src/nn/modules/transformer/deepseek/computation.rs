@@ -1,5 +1,5 @@
-use super::dspark;
 use super::experts::{ACTIVE, COUNT, ExpertTile, INTERMEDIATE, WIDTH};
+use super::{dspark, structure::RoutedPrecision};
 use crate::{
     nn::modules::linear::float8::{Plan, project_grouped_float8},
     storage::{
@@ -238,19 +238,33 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         batch: usize,
         tile: ExpertTile,
         _packed_rows: bool,
+        precision: RoutedPrecision,
     ) -> Result<()> {
         measure!("routed_experts");
         const { assert!(ROUTES == dspark::ROUTES || ROUTES == ACTIVE) }
         let assignments = batch * ROUTES;
         let count = assignments.try_into()?;
-        let project = match tile {
-            ExpertTile::Scalar => return self.project_scalar(count),
-            ExpertTile::Rows16 => project_tiled_experts_bfloat16_16,
-            ExpertTile::Rows32 => project_tiled_experts_bfloat16_32,
+        let project = match (precision, tile) {
+            (RoutedPrecision::W4A16, ExpertTile::Scalar) => crate::rwkernel::project_a16_scalar,
+            (RoutedPrecision::W4A16, ExpertTile::Rows16) => crate::rwkernel::project_a16_16,
+            (RoutedPrecision::W4A16, ExpertTile::Rows32) => crate::rwkernel::project_a16_32,
             #[cfg(feature = "experts-64")]
-            ExpertTile::Rows64 if _packed_rows => crate::rwkernel::project_packed_64,
+            (RoutedPrecision::W4A16, ExpertTile::Rows64) if _packed_rows => {
+                crate::rwkernel::project_packed_a16_64
+            }
             #[cfg(feature = "experts-64")]
-            ExpertTile::Rows64 => crate::rwkernel::project_tiled_experts_bfloat16_64,
+            (RoutedPrecision::W4A16, ExpertTile::Rows64) => crate::rwkernel::project_a16_64,
+            (RoutedPrecision::Checkpoint, ExpertTile::Scalar) => return self.project_scalar(count),
+            (RoutedPrecision::Checkpoint, ExpertTile::Rows16) => project_tiled_experts_bfloat16_16,
+            (RoutedPrecision::Checkpoint, ExpertTile::Rows32) => project_tiled_experts_bfloat16_32,
+            #[cfg(feature = "experts-64")]
+            (RoutedPrecision::Checkpoint, ExpertTile::Rows64) if _packed_rows => {
+                crate::rwkernel::project_packed_64
+            }
+            #[cfg(feature = "experts-64")]
+            (RoutedPrecision::Checkpoint, ExpertTile::Rows64) => {
+                crate::rwkernel::project_tiled_experts_bfloat16_64
+            }
         };
         check(unsafe {
             project(
@@ -286,8 +300,14 @@ impl<const ROUTES: usize> ExpertWorkspace<ROUTES> {
         })
     }
 
-    pub(super) fn reduce(&mut self, batch: usize, shared: bool, tile: ExpertTile) -> Result<()> {
-        self.project_routes(batch, tile, false)?;
+    pub(super) fn reduce(
+        &mut self,
+        batch: usize,
+        shared: bool,
+        tile: ExpertTile,
+        precision: RoutedPrecision,
+    ) -> Result<()> {
+        self.project_routes(batch, tile, false, precision)?;
         check(unsafe {
             sum_experts(
                 self.partial.address,
@@ -477,6 +497,93 @@ fn routed_tile64_matches_tile32_with_partial_group() -> Result<()> {
     }
     for (i, (x, y)) in expected.3.iter().zip(actual.3.iter()).enumerate() {
         assert_eq!(x, y, "down index {i}");
+    }
+    Ok(())
+}
+
+#[test]
+fn routed_a16_preserves_bf16_at_both_projection_inputs() -> Result<()> {
+    use crate::rwkernel::{distribute_channels, distribute_channels_a16};
+    use half::bf16;
+    cuda_memory::select(0)?;
+    if cuda_memory::compute_capability(0)? != 80 {
+        return Ok(());
+    }
+
+    // A single nonzero FP4 weight (1.0) per output reads channel zero.
+    // 137/128 survives BF16 but would be rounded on the dynamic FP8 path.
+    const X: f32 = 137. / 128.;
+    const STRIDE: usize = INTERMEDIATE * WIDTH * 17 / 32;
+    let mut bytes = vec![0u8; STRIDE * 3];
+    for (w, columns) in bytes
+        .chunks_exact_mut(STRIDE)
+        .zip([WIDTH, INTERMEDIATE, WIDTH])
+    {
+        let (codes, scales) = w.split_at_mut(WIDTH * INTERMEDIATE / 2);
+        scales.fill(127);
+        for row in codes.chunks_exact_mut(columns / 2) {
+            row[0] = 2;
+        }
+    }
+    let mut weights = DeviceBuffer::new(bytes.len())?;
+    weights.upload(0, &bytes)?;
+    let mut input = DeviceBuffer::new(WIDTH)?;
+    input.upload(0, &[X; WIDTH])?;
+    let mut work = ExpertWorkspace::<ACTIVE>::new(0, 1)?;
+    work.endpoints
+        .upload(0, &[work.input.address as u64, work.sum.address as u64])?;
+    let distribute = |a16| {
+        let kernel = if a16 {
+            distribute_channels_a16
+        } else {
+            distribute_channels
+        };
+        check(unsafe { kernel(input.address, work.endpoints.address, 1, 1, 0) })
+    };
+    distribute(false)?;
+    let shared = work.sum.download(WIDTH)?;
+    assert_ne!(shared[0], X);
+    distribute(true)?;
+    assert_eq!(work.sum.download(WIDTH)?, shared);
+    assert!(
+        work.input
+            .download(WIDTH)?
+            .iter()
+            .all(|&x| bf16::from_bits(x).to_f32() == X)
+    );
+
+    let expected = bf16::from_f32(0.5 * (X / (1. + (-X).exp())) * X);
+    let mut table = vec![0u64; route_words(ACTIVE)];
+    table[..6].copy_from_slice(&[1, 1, 0, weights.address as u64, 0, 0.5f32.to_bits() as u64]);
+    let tile: &mut [i32] = bytemuck::cast_slice_mut(&mut table[(ACTIVE + 1) * 3..]);
+    tile[..2].copy_from_slice(&[1, 1]);
+    work.records.upload(0, &table)?;
+    for (tile, packed) in [
+        (ExpertTile::Scalar, false),
+        (ExpertTile::Rows16, false),
+        (ExpertTile::Rows32, false),
+        #[cfg(feature = "experts-64")]
+        (ExpertTile::Rows64, false),
+        #[cfg(feature = "experts-64")]
+        (ExpertTile::Rows64, true),
+    ] {
+        work.partial.upload(0, &[f32::NAN; WIDTH])?;
+        work.activated.upload(0, &[f32::NAN; INTERMEDIATE / 2])?;
+        work.project_routes(1, tile, packed, RoutedPrecision::W4A16)?;
+        let activated = work.activated.download(INTERMEDIATE / 2)?;
+        for &value in bytemuck::cast_slice::<_, u16>(&activated) {
+            assert_eq!(value, expected.to_bits(), "{tile:?} gated input");
+        }
+        let result = work.partial.download(WIDTH)?;
+        if packed {
+            for &value in bytemuck::cast_slice::<_, u16>(&result)[..WIDTH].iter() {
+                assert_eq!(value, expected.to_bits(), "{tile:?} packed output");
+            }
+        } else {
+            for value in result {
+                assert_eq!(value, expected.to_f32(), "{tile:?} output");
+            }
+        }
     }
     Ok(())
 }
