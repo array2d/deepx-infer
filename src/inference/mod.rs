@@ -9,6 +9,7 @@ mod context;
 mod grammar;
 #[cfg(feature = "nccl")]
 pub mod handoff;
+mod iteration;
 mod sampling;
 pub use sampling::DeviceSampling;
 mod speculation;
@@ -37,6 +38,7 @@ use std::time::Instant;
 use tokenizers::Tokenizer;
 
 pub struct Engine {
+    prefill_timer: Option<iteration::Timer>,
     prefill: Option<configuration::PrefillPlan>,
     draft_limits: [u8; configuration::BATCH_LIMIT],
     calibration: speculation::calibration::Calibration,
@@ -214,6 +216,9 @@ impl Engine {
         let plan = decoder.plan();
         let work = Workspace::new(plan.maximum)?;
         Ok(Self {
+            prefill_timer: (std::env::var("DEEPX_INFER_PREFILL_TIMING").as_deref() == Ok("1"))
+                .then(iteration::Timer::new)
+                .transpose()?,
             prefill: configuration::PrefillPlan::load(store.storage())?,
             draft_limits: InferenceStore::draft_limits(store.storage())?,
             calibration: speculation::calibration::Calibration::load(store.storage())?,
@@ -438,6 +443,17 @@ impl Engine {
             )?
         };
         let batch = blocks.len();
+        let timing = if batch > decoding
+            && let Some(timer) = &self.prefill_timer
+        {
+            let verification = blocks
+                .iter()
+                .map(|block| (block.tokens.len() - block.score_from).saturating_sub(1))
+                .sum::<usize>();
+            Some((timer, verification, timer.start()?))
+        } else {
+            None
+        };
         let mut logits = {
             measure!("forward");
             self.decoder.forward(
@@ -507,6 +523,9 @@ impl Engine {
             }
             measure!("publish_cache");
             prompt.session.publish_completed(self.store.storage())?;
+        }
+        if let Some((timer, verification, start)) = timing {
+            timer.report(start, batch, evaluated, decoding, verification)?;
         }
         #[cfg(feature = "inference-profile")]
         crate::inference_profile::finish(
