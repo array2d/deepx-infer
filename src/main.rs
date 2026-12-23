@@ -135,6 +135,7 @@ fn main() -> Result<()> {
                 key.as_str(),
                 float8::MINIMUM
                     | deepseek::BOUNDED_REPLAY
+                    | deepseek::SINGLE_WINDOW_REPLAY
                     | deepseek::INDEX_PARALLEL_MINIMUM
                     | deepseek::INDEX_MATRIX_MINIMUM
                     | deepseek::OWNER_HISTORY_MINIMUM

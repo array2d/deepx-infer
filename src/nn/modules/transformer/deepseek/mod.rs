@@ -34,6 +34,7 @@ use std::path::Path;
 
 pub const READY: &str = "/model/deepseek/ready";
 pub const PLACEMENT: &str = "/inference/device/expert_placement";
+pub const SINGLE_WINDOW_REPLAY: &str = "/inference/device/attention/history/single_window_replay";
 pub const BOUNDED_REPLAY: &str = "/inference/device/attention/history/bounded_replay";
 pub const REPLAY_ROWS: &str = "/execution/graphs/attention/history/replay_rows";
 const LAST_SOURCE: usize = SOURCES[SOURCES.len() - 1];
@@ -128,6 +129,7 @@ struct HistoryPlan {
     devices: CacheDevices,
     heads: [u8; 8],
     bounded_replay: bool,
+    single_window: bool,
     index_matrix: usize,
     history_matrix: usize,
     primary_minimum: usize,
@@ -137,6 +139,7 @@ struct HistoryPlan {
 impl HistoryPlan {
     fn replay_start(&self, transient_prompt: Option<usize>) -> usize {
         match transient_prompt {
+            Some(tokens) if self.single_window => tokens.saturating_sub(index::PAGE_ROWS),
             Some(tokens) if self.bounded_replay => tokens.saturating_sub(REPLAY_TAIL),
             _ => 0,
         }
@@ -160,6 +163,9 @@ impl HistoryPlan {
     // Always populate the four compressed sources in full.
     #[cfg(feature = "parallel-residual")]
     fn replay_depth(&self, prompt: Option<usize>, end: usize) -> usize {
+        if self.single_window {
+            return self.layers([(prompt, end)].into_iter());
+        }
         let Some(tokens) = prompt.filter(|_| self.bounded_replay) else {
             return experts::LAYERS;
         };
@@ -266,9 +272,17 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
         plan.put_slice(HISTORY_HEADS_PLAN, &heads)?;
         let bounded_replay =
             plan.contains(BOUNDED_REPLAY)? && plan.scalar::<bool>(BOUNDED_REPLAY)?;
+        let single_window =
+            plan.contains(SINGLE_WINDOW_REPLAY)? && plan.scalar::<bool>(SINGLE_WINDOW_REPLAY)?;
+        anyhow::ensure!(
+            !single_window || bounded_replay,
+            "single-window replay requires bounded replay"
+        );
         plan.put(
             REPLAY_ROWS,
-            if bounded_replay {
+            if single_window {
+                index::PAGE_ROWS as u32
+            } else if bounded_replay {
                 REPLAY_TAIL as u32
             } else {
                 0
@@ -277,6 +291,7 @@ fn history_plan(store: &mut Store, devices: &[i32]) -> Result<HistoryPlan> {
         Ok(HistoryPlan {
             devices: placement,
             bounded_replay,
+            single_window,
             index_matrix: index_matrix as usize,
             history_matrix: history_matrix as usize,
             primary_minimum: primary_minimum as usize,
@@ -296,7 +311,7 @@ pub(super) fn parallel_vocabulary(store: &mut Store) -> Result<bool> {
 pub fn configure(store: &mut Store, path: &str, value: &str) -> Result<()> {
     let _guard = store.lock("inference")?;
     match path {
-        BOUNDED_REPLAY | PARALLEL_VOCABULARY | experts::RELOCATE => {
+        BOUNDED_REPLAY | SINGLE_WINDOW_REPLAY | PARALLEL_VOCABULARY | experts::RELOCATE => {
             store.put(path, value.parse::<bool>()?)
         }
         experts::REPLICAS
@@ -437,6 +452,7 @@ fn replay_covers_every_decoder_dependency() {
         heads: [8; 8],
         minimum: 4,
         bounded_replay: true,
+        single_window: false,
         index_matrix: 0,
         history_matrix: 0,
         primary_minimum: 0,
@@ -561,6 +577,17 @@ fn benchmark_keeps_device_and_graph_plans_private() -> Result<()> {
     assert!(!model.contains(INDEX_PARALLEL_PLAN)?);
     assert_eq!(plan.scalar::<u32>(REPLAY_ROWS)? as usize, REPLAY_TAIL);
     assert!(!model.contains(BOUNDED_REPLAY)?);
+    configure(&mut plan, SINGLE_WINDOW_REPLAY, "true")?;
+    let tail = history_plan(&mut model, &[0])?;
+    assert_eq!(plan.scalar::<u32>(REPLAY_ROWS)? as usize, index::PAGE_ROWS);
+    assert_eq!(tail.replay_start(Some(2048)), 1920);
+    assert_eq!(tail.replay_start(None), 0);
+    assert_eq!(tail.layers([(Some(2048), 1920)].into_iter()), LAST_SOURCE);
+    assert_eq!(
+        tail.layers([(Some(2048), 1921)].into_iter()),
+        experts::LAYERS
+    );
+    assert!(!model.contains(SINGLE_WINDOW_REPLAY)?);
     assert_eq!(selected.group(1), 2);
     assert_eq!(selected.group(2), 4);
     assert_eq!(selected.group(16), 8);

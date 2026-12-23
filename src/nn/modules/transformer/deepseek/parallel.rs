@@ -985,6 +985,7 @@ fn history_placement_follows_every_request_and_source() {
         devices: super::CacheDevices::new(&[3, 5]),
         heads: [8; 8],
         bounded_replay: false,
+        single_window: false,
         index_matrix: 0,
         history_matrix: 128,
         primary_minimum: 256,

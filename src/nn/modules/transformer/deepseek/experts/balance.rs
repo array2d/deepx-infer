@@ -129,6 +129,7 @@ pub fn settings(store: &mut Store) -> Result<serde_json::Map<String, Value>> {
     }
     for key in [
         super::super::BOUNDED_REPLAY,
+        super::super::SINGLE_WINDOW_REPLAY,
         super::super::PARALLEL_VOCABULARY,
         RELOCATE,
     ] {
