@@ -6,6 +6,14 @@ use crate::storage::{
 use anyhow::{Result, ensure};
 use serde_json::Value;
 
+// The primary stores each router immediately after its shared expert.
+const REPLICA_BYTES: usize = SHARED_BYTES
+    + if cfg!(feature = "parallel-router") {
+        COUNT * super::WIDTH * size_of::<f32>()
+    } else {
+        0
+    };
+
 pub const REPLICAS: &str = "/inference/device/experts/replicas_per_device";
 pub const RELOCATE: &str = "/inference/device/experts/relocate";
 pub const INTERVAL: &str = "/inference/device/experts/rebalance_steps";
@@ -58,6 +66,18 @@ impl RoutedPlan {
     pub(super) fn tile(&self, batch: usize) -> ExpertTile {
         match batch {
             n if self.minimum == 0 || n < self.minimum => ExpertTile::Scalar,
+            #[cfg(feature = "experts-64")]
+            n if self.wide_minimum != 0
+                && n >= self
+                    .wide_minimum
+                    .max(if cfg!(feature = "parallel-residual") {
+                        4096
+                    } else {
+                        8192
+                    }) =>
+            {
+                ExpertTile::Rows64
+            }
             n if self.wide_minimum != 0 && n >= self.wide_minimum => ExpertTile::Rows32,
             _ => ExpertTile::Rows16,
         }
@@ -220,7 +240,18 @@ fn distribute(load: &[u32], devices: usize, slots: usize, relocate: bool) -> Pla
     Placement { replicas, stripes }
 }
 
+#[cfg(feature = "prefill-replicas")]
+struct Calibration {
+    counters: DeviceBuffer<i32>,
+    report: DeviceBuffer<i32>,
+    positions: usize,
+    installed: bool,
+    decode: DeviceBuffer<u64>,
+}
+
 pub(super) struct Balance {
+    #[cfg(feature = "prefill-replicas")]
+    calibration: Option<Calibration>,
     slots: usize,
     relocate: bool,
     shared_minimum: usize,
@@ -242,6 +273,7 @@ impl Balance {
         supports_bfloat16: bool,
     ) -> Result<(Option<Self>, RoutedPlan)> {
         let mut private = store.private_plan()?;
+        let isolated = private.is_some();
         let settings = private.as_mut().unwrap_or(store);
         let _guard = settings.lock("inference")?;
         let routing = routed_plan(settings, supports_bfloat16)?;
@@ -261,8 +293,16 @@ impl Balance {
             devices > 1 && workers.iter().all(|w| w.weights.len() == LAYERS),
             "parallel experts require all layers and multiple devices"
         );
+        let calibrate = cfg!(feature = "prefill-replicas")
+            && isolated
+            && slots != 0
+            && interval == 0
+            && !settings.contains(LOAD)?
+            && supports_bfloat16
+            && workers.len() == 8
+            && shared_minimum != 0;
         ensure!(
-            slots <= 8 && (slots == 0 || interval > 0 || settings.contains(LOAD)?),
+            slots <= 8 && (slots == 0 || interval > 0 || calibrate || settings.contains(LOAD)?),
             "provide expert counts or configure an observation interval"
         );
         let load = if slots != 0 && settings.contains(LOAD)? {
@@ -275,6 +315,32 @@ impl Balance {
         drop(_guard);
         let mut plan = Self::allocate(workers, slots, relocate, shared_minimum, interval, private)?;
         plan.install(store, workers, &load)?;
+        #[cfg(feature = "prefill-replicas")]
+        if calibrate {
+            let mut counters = DeviceBuffer::<i32>::new(LAYERS * (COUNT + 1))?;
+            let mut initial = vec![0; counters.size];
+            for row in initial.chunks_exact_mut(COUNT + 1) {
+                row[COUNT] = 1;
+            }
+            counters.upload(0, &initial)?;
+            // Keep the original addresses for decode so graph reuse and
+            // small batches are independent of the large-row placement.
+            let decode = DeviceBuffer::<u64>::new(plan.addresses.size)?;
+            unsafe {
+                cuda_memory::copy_device(
+                    decode.address.cast(),
+                    plan.addresses.address.cast(),
+                    plan.addresses.size * size_of::<u64>(),
+                )?;
+            }
+            plan.calibration = Some(Calibration {
+                counters,
+                report: DeviceBuffer::mapped(LAYERS * COUNT)?,
+                positions: 0,
+                installed: false,
+                decode,
+            });
+        }
         Ok((Some(plan), routing))
     }
 
@@ -306,19 +372,23 @@ impl Balance {
             cuda_memory::select(worker.partition.device)?;
             let shared = shared_minimum != 0 && worker.partition.start != 0;
             let bytes = workers[0].weights.len()
-                * (slots * ROUTED_BYTES + usize::from(shared) * SHARED_BYTES);
+                * (slots * ROUTED_BYTES + usize::from(shared) * REPLICA_BYTES);
             let allocation = (bytes != 0)
                 .then(|| DeviceMapping::allocate_bytes(bytes))
                 .transpose()?;
             if shared {
                 for (&layer, source) in &primary.weights {
                     let offset = primary.partition.count * ROUTED_BYTES;
+                    ensure!(
+                        offset + REPLICA_BYTES <= source.bytes(),
+                        "shared expert and router range"
+                    );
                     cuda_memory::copy_shard(
                         allocation.as_ref().unwrap(),
-                        layer * SHARED_BYTES,
+                        layer * REPLICA_BYTES,
                         &[(
                             source.address().cast::<u8>().wrapping_add(offset),
-                            SHARED_BYTES,
+                            REPLICA_BYTES,
                         )],
                     )?;
                 }
@@ -328,6 +398,8 @@ impl Balance {
         cuda_memory::select(primary.partition.device)?;
         let layers = primary.weights.len();
         Ok(Self {
+            #[cfg(feature = "prefill-replicas")]
+            calibration: None,
             slots,
             relocate,
             shared_minimum,
@@ -343,6 +415,79 @@ impl Balance {
                 .transpose()?,
             outputs: DeviceBuffer::new(7)?,
         })
+    }
+
+    pub(super) fn placement(&self, _large: bool) -> *const u64 {
+        #[cfg(feature = "prefill-replicas")]
+        if !_large && let Some(c) = &self.calibration {
+            return c.decode.address;
+        }
+        self.addresses.address
+    }
+
+    #[cfg(feature = "prefill-replicas")]
+    pub(super) fn count_routes(
+        &self,
+        recording: &crate::storage::cuda_graph::Recording,
+        layer: usize,
+        routes: *const f32,
+        batch: usize,
+    ) -> Result<()> {
+        if let Some(c) = &self.calibration
+            && !c.installed
+        {
+            let mut last = recording.last();
+            cuda_memory::check(unsafe {
+                super::super::prefill::append_route_counts(
+                    recording.graph,
+                    &mut last,
+                    routes,
+                    c.counters.address.add(layer * (COUNT + 1)),
+                    c.report.address.add(layer * COUNT),
+                    (batch * super::ACTIVE).try_into()?,
+                )
+            })?;
+            recording.resume(last);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "prefill-replicas")]
+    pub(super) fn calibrate(
+        &mut self,
+        store: &mut Store,
+        workers: &[Worker],
+        batch: usize,
+        scored: usize,
+    ) -> Result<()> {
+        let Some(c) = &mut self.calibration else {
+            return Ok(());
+        };
+        if c.installed || batch == scored || batch < 4096 {
+            return Ok(());
+        }
+        c.positions += batch;
+        if c.positions < 32768 || (scored == 0 && c.positions < 1048576) {
+            return Ok(());
+        }
+        let counts: Vec<u32> = c
+            .report
+            .host_mut(LAYERS * COUNT)?
+            .iter()
+            .map(|&x| x as u32)
+            .collect();
+        ensure!(
+            counts[..COUNT].iter().map(|&x| x as usize).sum::<usize>()
+                == c.positions * super::ACTIVE,
+            "prefill histogram size mismatch"
+        );
+        c.counters.upload(0, &vec![0; c.counters.size])?;
+        c.installed = true;
+        eprintln!(
+            "prefill expert placement using {} positions and {} slots per rank",
+            c.positions, self.slots
+        );
+        self.install(store, workers, &counts)
     }
 
     pub(super) fn reserve(&mut self, batch: usize) -> Result<()> {
@@ -362,7 +507,7 @@ impl Balance {
     }
 
     pub(super) fn shared(&self, rank: usize, layer: usize) -> (&DeviceMapping, usize) {
-        (self.weights[rank].as_ref().unwrap(), layer * SHARED_BYTES)
+        (self.weights[rank].as_ref().unwrap(), layer * REPLICA_BYTES)
     }
 
     pub(super) fn install(
@@ -449,7 +594,7 @@ impl Balance {
     }
 
     fn offset(&self, rank: usize, layer: usize, slot: usize, layers: usize) -> usize {
-        let shared = usize::from(rank != 0 && self.shared_minimum != 0) * layers * SHARED_BYTES;
+        let shared = usize::from(rank != 0 && self.shared_minimum != 0) * layers * REPLICA_BYTES;
         shared + (layer * self.slots + slot) * ROUTED_BYTES
     }
 
@@ -512,7 +657,12 @@ mod tests {
         assert_eq!(routing.tile(128), ExpertTile::Rows16);
         assert_eq!(routing.tile(1023), ExpertTile::Rows16);
         assert_eq!(routing.tile(1024), ExpertTile::Rows32);
+        #[cfg(not(feature = "parallel-residual"))]
         assert_eq!(routing.tile(4096), ExpertTile::Rows32);
+        #[cfg(feature = "parallel-residual")]
+        assert_eq!(routing.tile(4096), ExpertTile::Rows64);
+        #[cfg(feature = "experts-64")]
+        assert_eq!(routing.tile(8192), ExpertTile::Rows64);
         assert_eq!(store.langtype(ROUTED_WIDE_PLAN)?, "uint32");
         snapshot(&mut store, &mut plan)?;
         assert_eq!(plan[ROUTED_WIDE_PLAN], 1024);

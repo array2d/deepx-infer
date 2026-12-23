@@ -106,6 +106,8 @@ fn verify(store: &mut Store, device: i32) -> Result<()> {
                 &inputs,
                 &hidden,
                 &latent,
+                #[cfg(feature = "parallel-residual")]
+                None,
             )
         })?;
         let scales = store

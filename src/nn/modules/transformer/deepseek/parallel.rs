@@ -110,6 +110,10 @@ struct Worker {
     first: DeviceBuffer,
     second: DeviceBuffer,
     combined: DeviceBuffer,
+    #[cfg(feature = "prefill-cublas")]
+    packed: bool,
+    #[cfg(feature = "parallel-compressor")]
+    compression: [Option<DeviceMapping>; SOURCES.len()],
 }
 
 impl Drop for Worker {
@@ -130,7 +134,58 @@ impl Worker {
             first: DeviceBuffer::new(width)?,
             second: DeviceBuffer::new(width)?,
             combined: DeviceBuffer::new(OUTPUT)?,
+            #[cfg(feature = "prefill-cublas")]
+            packed: false,
+            #[cfg(feature = "parallel-compressor")]
+            compression: Default::default(),
         })
+    }
+
+    #[cfg(feature = "prefill-cublas")]
+    fn local_history(&self, batch: i32) -> *mut u64 {
+        // Only the lower half of combined is addressed by packed BF16 wo_a.
+        self.combined
+            .address
+            .wrapping_add(batch as usize * OUTPUT / 2)
+            .cast()
+    }
+
+    #[cfg(feature = "prefill-cublas")]
+    fn packed_latent(&self, projections: &Projections, batch: i32) -> bool {
+        if !self.packed || batch < 1024 || batch % 128 != 0 {
+            return false;
+        }
+        let (min, narrow) =
+            projections
+                .plan
+                .kernel(HEADS * HEAD / GROUPS, LATENT, 1, batch as usize);
+        min > 0 && narrow == 0
+    }
+
+    #[cfg(feature = "prefill-cublas")]
+    fn packed_gather(&self, input: &Inputs<'_>, chain: &KernelChain) -> bool {
+        if !self.packed || input.batch < 1024 || input.batch % 128 != 0 || chain.graph.is_null() {
+            return false;
+        }
+        let (minimum, narrow) =
+            input
+                .projections
+                .plan
+                .kernel(WIDTH / GROUPS, OUTPUT, 1, input.batch as usize);
+        minimum > 0 && narrow == 0
+    }
+
+    #[cfg(feature = "prefill-cublas")]
+    fn packed_heads(input: &Inputs<'_>) -> bool {
+        #[cfg(feature = "parallel-residual")]
+        {
+            input.packed_heads
+        }
+        #[cfg(not(feature = "parallel-residual"))]
+        {
+            let _ = input;
+            false
+        }
     }
 
     fn project(
@@ -173,6 +228,44 @@ impl Worker {
                 .projections
                 .plan
                 .kernel(rows, columns, groups, input.batch as usize);
+        #[cfg(feature = "prefill-cublas")]
+        let packed_output = if matrix == 2 {
+            self.packed_gather(input, chain)
+        } else {
+            Self::packed_heads(input)
+        };
+        #[cfg(feature = "prefill-cublas")]
+        if groups == 1
+            && minimum > 0
+            && narrow_tile == 0
+            && input.projections.prefill.append(
+                chain,
+                name,
+                weight,
+                scale,
+                vector.address,
+                result
+                    .address
+                    .wrapping_add(if packed_output { offset / 2 } else { offset }),
+                rows.try_into()?,
+                columns.try_into()?,
+                input.batch,
+                partitions.try_into()?,
+                (matrix == 2 && self.packed_gather(input, chain))
+                    || (matrix == 1 && Self::packed_heads(input))
+                    || (matrix == 0
+                        && self.rank != 0
+                        && self.packed_latent(input.projections, input.batch)),
+                packed_output,
+            )?
+        {
+            return Ok(());
+        }
+        #[cfg(feature = "prefill-cublas")]
+        ensure!(
+            !Self::packed_heads(input),
+            "BF16 attention requires packed projections"
+        );
         check(unsafe {
             append_grouped(
                 chain,
@@ -212,13 +305,54 @@ impl Worker {
                 HistoryExecution::Replicated => (self.device, self.rank),
                 _ => (self.device, 0),
             };
+            let history = input
+                .history
+                .add(rank * batch as usize * super::attention::HISTORY);
+            #[cfg(feature = "parallel-residual")]
+            let history = if execution == HistoryExecution::Replicated
+                && input.projections.prefill.residual.get().is_some()
+            {
+                ensure!(
+                    self.packed_gather(input, chain),
+                    "local history requires packed gather"
+                );
+                self.local_history(batch).cast_const()
+            } else {
+                history
+            };
             cuda_memory::on_device(history_device, || {
+                #[cfg(feature = "parallel-residual")]
+                if input.packed_heads && heads == 8 {
+                    return check(super::prefill::append_sparse_mla(
+                        chain.graph,
+                        &mut chain.previous,
+                        second.cast(),
+                        history,
+                        input.sink.add(self.rank * heads as usize),
+                        input.rotations,
+                        input.records,
+                        first.cast(),
+                        batch,
+                    ));
+                }
+                #[cfg(feature = "parallel-residual")]
+                if input.packed_heads {
+                    return check(crate::rwkernel::append_packed_history(
+                        chain,
+                        second.cast(),
+                        history,
+                        input.sink.add(self.rank * heads as usize),
+                        input.rotations,
+                        input.records,
+                        first.cast(),
+                        batch,
+                        heads,
+                    ));
+                }
                 check(append_history_attention(
                     chain,
                     second,
-                    input
-                        .history
-                        .add(rank * batch as usize * super::attention::HISTORY),
+                    history,
                     input.sink.add(self.rank * heads as usize),
                     input.rotations,
                     input.records,
@@ -241,6 +375,25 @@ impl Worker {
         destinations: &[u64; GROUPS],
     ) -> Result<()> {
         self.project(chain, input, 1, &self.first, &self.second)?;
+        #[cfg(feature = "prefill-cublas")]
+        if self.packed_gather(input, chain) {
+            return check(unsafe {
+                super::prefill::append_packed_gather(
+                    chain.graph,
+                    &mut chain.previous,
+                    self.second.address,
+                    destinations.as_ptr(),
+                    input.batch,
+                    self.rank as i32,
+                    Self::packed_heads(input).into(),
+                    if input.projections.prefill.residual.get().is_some() {
+                        input.batch / 8
+                    } else {
+                        0
+                    },
+                )
+            });
+        }
         unsafe {
             check(append_attention_gather(
                 chain,
@@ -310,6 +463,8 @@ fn route_samples(
 }
 
 pub(super) struct Inputs<'a> {
+    #[cfg(feature = "parallel-residual")]
+    pub packed_heads: bool,
     pub query_ready: Handle,
     pub projections: &'a Projections,
     pub layer: usize,
@@ -351,6 +506,16 @@ impl ParallelAttention {
             };
             workers.push(Worker::new(device, rank, count, weights)?);
         }
+        #[cfg(feature = "prefill-cublas")]
+        if count == GROUPS
+            && devices
+                .iter()
+                .all(|&d| matches!(cuda_memory::compute_capability(d), Ok(80)))
+        {
+            for worker in &mut workers {
+                worker.packed = true;
+            }
+        }
         cuda_memory::select(devices[0])?;
         Ok(Self {
             history,
@@ -358,6 +523,97 @@ impl ParallelAttention {
             workers,
             output: DeviceBuffer::new(WIDTH)?,
         })
+    }
+
+    // The first buffer can already hold the sharded latent. The second
+    // is unused until wq_b, after the compressor has finished.
+    #[cfg(feature = "parallel-compressor")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project_pairs(
+        &mut self,
+        recording: &Recording,
+        weights: &DeviceMapping,
+        gates: Option<&DeviceMapping>,
+        compressed: &DeviceBuffer,
+        input: &DeviceBuffer,
+        pairs: &DeviceBuffer<u64>,
+        records: &DeviceBuffer<u64>,
+        batch: usize,
+        index: usize,
+    ) -> Result<()> {
+        let devices = self.history.devices.ranks();
+        let rows = batch / devices.len();
+        let elements = rows * WIDTH;
+        let size = HEAD * WIDTH;
+        let fork = recording.last();
+        let mut completed = [std::ptr::null_mut(); GROUPS];
+        let peers = &devices[1..];
+        weights.share(peers)?;
+        if let Some(g) = gates {
+            g.share(peers)?;
+        }
+        for worker in &mut self.workers {
+            let rank = worker.rank;
+            let start = rank * rows;
+            recording.resume(fork);
+            cuda_memory::on_device(worker.device, || {
+                let src = input.address.wrapping_add(start * WIDTH);
+                let (data, w, g) = if rank == 0 {
+                    (
+                        src,
+                        weights.address(),
+                        gates.map_or(std::ptr::null_mut(), |g| g.address()),
+                    )
+                } else {
+                    if worker.compression[index].is_none() {
+                        let mut parts = vec![(weights.address().cast_const().cast(), size * 4)];
+                        if let Some(g) = gates {
+                            parts.push((g.address().cast_const().cast(), size * 4));
+                        }
+                        let local = DeviceMapping::allocate(parts.len() * size)?;
+                        cuda_memory::copy_shard(&local, 0, &parts)?;
+                        worker.compression[index] = Some(local);
+                    }
+                    let w = worker.compression[index].as_ref().unwrap().address();
+                    ensure!(elements <= worker.second.size, "paired projection input");
+                    check(unsafe {
+                        crate::rwkernel::distribute_vocabulary_input(
+                            src,
+                            worker.second.address,
+                            elements.try_into()?,
+                        )
+                    })?;
+                    (worker.second.address, w, w.wrapping_add(size))
+                };
+                if gates.is_none() {
+                    check(unsafe {
+                        crate::rwkernel::project(
+                            w,
+                            data,
+                            compressed.address.add(start * HEAD),
+                            HEAD as i32,
+                            WIDTH as i32,
+                            rows.try_into()?,
+                        )
+                    })?;
+                } else {
+                    check(unsafe {
+                        crate::rwkernel::project_pair(
+                            data,
+                            w,
+                            g,
+                            pairs.address.add(start),
+                            records.address.add(2 * start),
+                            rows.try_into()?,
+                            index as i32,
+                        )
+                    })?;
+                }
+                completed[rank] = recording.last();
+                Ok(())
+            })?;
+        }
+        recording.join(&completed[..devices.len()])
     }
 
     fn destinations(&self, buffer: impl Fn(&Worker) -> *mut f32) -> [u64; GROUPS] {
@@ -368,12 +624,31 @@ impl ParallelAttention {
         addresses
     }
 
+    #[cfg(feature = "parallel-residual")]
+    pub(super) fn latent_destinations(&self, start: usize) -> [u64; 8] {
+        self.destinations(|w| {
+            w.first
+                .address
+                .wrapping_add(start * LATENT / if w.rank == 0 { 1 } else { 2 })
+        })
+    }
+
     pub(super) fn latent(&mut self) -> &mut DeviceBuffer {
         &mut self.workers[0].first
     }
 
-    pub(super) fn prepare_queries(&self, gain: *const f32, batch: i32) -> Result<&DeviceBuffer> {
-        let count = self.workers.len();
+    pub(super) fn prepare_queries(
+        &self,
+        _recording: &Recording,
+        _projections: &Projections,
+        gain: *const f32,
+        batch: i32,
+    ) -> Result<&DeviceBuffer> {
+        #[cfg(feature = "prefill-cublas")]
+        let packed = self.workers[0].packed_latent(_projections, batch);
+        #[cfg(not(feature = "prefill-cublas"))]
+        let packed = false;
+        let count = if packed { 1 } else { self.workers.len() };
         let values = &self.workers[0].first;
         check(unsafe {
             distribute_attention_queries(
@@ -384,6 +659,21 @@ impl ParallelAttention {
                 count.try_into()?,
             )
         })?;
+        #[cfg(feature = "prefill-cublas")]
+        if packed {
+            let mut last = _recording.last();
+            check(unsafe {
+                super::prefill::append_latent(
+                    _recording.graph,
+                    &mut last,
+                    values.address,
+                    self.destinations(|worker| worker.first.address).as_ptr(),
+                    batch,
+                    0,
+                )
+            })?;
+            _recording.resume(last);
+        }
         Ok(values)
     }
 
@@ -530,6 +820,48 @@ impl ParallelAttention {
         recording.join(&completed[..self.workers.len()])
     }
 
+    #[cfg(feature = "parallel-residual")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn local_history(
+        &self,
+        r: &Recording,
+        records: *const u64,
+        selected: *const i32,
+        layer: usize,
+        ratio: i32,
+        source: Option<usize>,
+        rows: i32,
+    ) -> Result<()> {
+        const {
+            assert!(
+                super::index::TABLE_SIZE == 272
+                    && super::index::PAGE_ROWS == 128
+                    && super::index::SEGMENT_ROWS == 32768
+                    && super::index::WINDOW_PAGES == 16
+                    && super::index::SEGMENTS == 32
+                    && super::attention::HISTORY == 641
+            )
+        }
+        let refresh = super::index::LAYERS.contains(&layer) || layer > super::LAST_SOURCE;
+        self.stage(r, r.last(), |w, c| {
+            check(unsafe {
+                super::prefill::append_local_history(
+                    c.graph,
+                    &mut c.previous,
+                    records,
+                    selected,
+                    w.local_history(rows),
+                    w.rank as i32,
+                    layer as i32,
+                    ratio,
+                    source.map_or(-1, |s| s as i32),
+                    rows,
+                    refresh.into(),
+                )
+            })
+        })
+    }
+
     pub fn forward(&mut self, recording: &Recording, input: Inputs<'_>) -> Result<()> {
         let destinations = self.destinations(|worker| worker.combined.address);
         let history_ready = recording.last();
@@ -575,6 +907,66 @@ impl ParallelAttention {
         }
         #[cfg(feature = "inference-profile")]
         recording.section("gpu_attention_heads_and_gather")?;
+        #[cfg(feature = "prefill-cublas")]
+        if self.workers[0].packed_gather(
+            &input,
+            &KernelChain {
+                graph: recording.graph,
+                previous: recording.last(),
+            },
+        ) {
+            #[cfg(feature = "parallel-residual")]
+            if let Some(owners) = input.projections.prefill.residual.get() {
+                // Each wo_a slice was sent only to the GPU owning its row.
+                // This preserves the entire K reduction on one device.
+                let w = input.projections.shard_weight(
+                    &format!("layers/{}/attn/wo_b", input.layer),
+                    &self.history.devices.ranks()[1..],
+                )?;
+                return self.stage(recording, recording.last(), |worker, chain| {
+                    ensure!(
+                        input.projections.prefill.append(
+                            chain,
+                            "local_output",
+                            w,
+                            w.wrapping_add(WIDTH * OUTPUT),
+                            worker.combined.address,
+                            owners[worker.rank] as *mut f32,
+                            WIDTH as i32,
+                            OUTPUT as i32,
+                            input.batch / 8,
+                            1,
+                            true,
+                            false,
+                        )?,
+                        "row-sharded output projection"
+                    );
+                    Ok(())
+                });
+            }
+            // The attention query buffers are dead after all wo_a gathers.
+            // Rank zero has room for 4096 floats or 8192 BF16 values per row.
+            let buffer = &self.workers[0].first;
+            ensure!(
+                buffer.size * 2 >= input.batch as usize * WIDTH,
+                "packed wo_b capacity"
+            );
+            self.stage(recording, recording.last(), |worker, chain| {
+                worker.project(chain, &input, 2, &worker.combined, buffer)
+            })?;
+            let mut last = recording.last();
+            check(unsafe {
+                super::prefill::append_unpack_rows(
+                    recording.graph,
+                    &mut last,
+                    buffer.address.cast(),
+                    self.output.address,
+                    input.batch,
+                )
+            })?;
+            recording.resume(last);
+            return Ok(());
+        }
         self.stage(recording, recording.last(), |worker, chain| {
             worker.project(chain, &input, 2, &worker.combined, &self.output)
         })

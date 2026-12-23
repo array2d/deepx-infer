@@ -84,9 +84,9 @@ pub(super) struct Attention {
     sink: DeviceBuffer,
     requests: DeviceBuffer<u64>,
     records: DeviceBuffer<u64>,
-    query_gain: DeviceBuffer,
+    pub(super) query_gain: DeviceBuffer,
     key_gain: DeviceBuffer,
-    keys: DeviceBuffer,
+    pub(super) keys: DeviceBuffer,
     compressed: DeviceBuffer,
     pairs: DeviceBuffer<u64>,
     compressor_gain: DeviceBuffer,
@@ -149,6 +149,25 @@ impl Attention {
                 .iter()
                 .map(|block| (block.transient_prompt, block.positions().end)),
         );
+        #[cfg(feature = "parallel-residual")]
+        let layers = if layers == LAYERS
+            && self.indexer.is_some()
+            && blocks
+                .iter()
+                .all(|b| b.score_from == b.tokens.len() && b.configuration.speculative_tokens == 0)
+        {
+            blocks
+                .iter()
+                .map(|b| {
+                    self.parallel
+                        .history
+                        .replay_depth(b.transient_prompt, b.positions().end)
+                })
+                .max()
+                .unwrap_or(LAYERS)
+        } else {
+            layers
+        };
         let batch = blocks.iter().map(|block| block.tokens.len()).sum::<usize>();
         self.parallel.reserve(batch)?;
         let replicated = blocks
@@ -223,6 +242,13 @@ impl Attention {
                 .attention_table(positions.end, &self.parallel.history.devices.ranks()[1..])?;
             let (base, capacity) = block.session.pair_storage();
             let floor = self.parallel.history.window_floor(block);
+            #[cfg(feature = "parallel-residual")]
+            let floor = if self.indexer.is_some() && block.configuration.speculative_tokens == 0 {
+                let start = self.parallel.history.replay_start(block.transient_prompt);
+                if start > 0 { start | (1 << 30) } else { floor }
+            } else {
+                floor
+            };
             *span = [
                 table,
                 positions.start as u64 | (floor as u64) << 32,
@@ -253,6 +279,7 @@ impl Attention {
 
     fn prepare_history<'a>(
         &mut self,
+        _recording: Option<&crate::storage::cuda_graph::Recording>,
         work: &Workspace,
         projections: &'a Projections,
         layer: usize,
@@ -280,24 +307,74 @@ impl Attention {
             let path = format!("layers/{layer}/attn/compressor");
             let index = sources - 1;
             if ratio == 2 {
-                check(unsafe {
-                    project_pair(
-                        work.input.address,
-                        projections.compressor_weight(&format!("{path}/wkv")),
-                        projections.compressor_weight(&format!("{path}/wgate")),
-                        self.pairs.address,
-                        self.records.address,
-                        count,
-                        index as i32,
-                    )
-                })?;
+                let weights = projections.compressor_weight(&format!("{path}/wkv"));
+                let gates = projections.compressor_weight(&format!("{path}/wgate"));
+                #[cfg(feature = "parallel-compressor")]
+                let distributed = _recording.filter(|_| {
+                    batch >= 2048
+                        && batch.is_multiple_of(8)
+                        && self.parallel.history.devices.ranks().len() == 8
+                });
+                #[cfg(not(feature = "parallel-compressor"))]
+                let distributed: Option<&crate::storage::cuda_graph::Recording> = None;
+                if distributed.is_none() {
+                    check(unsafe {
+                        project_pair(
+                            work.input.address,
+                            weights.address(),
+                            gates.address(),
+                            self.pairs.address,
+                            self.records.address,
+                            count,
+                            index as i32,
+                        )
+                    })?;
+                }
+                #[cfg(feature = "parallel-compressor")]
+                if let Some(recording) = distributed {
+                    self.parallel.project_pairs(
+                        recording,
+                        weights,
+                        Some(gates),
+                        &self.compressed,
+                        &work.input,
+                        &self.pairs,
+                        &self.records,
+                        batch,
+                        index,
+                    )?;
+                }
             } else {
-                projections.project(
-                    &format!("{path}/wkv"),
-                    &work.input,
-                    &mut self.compressed,
-                    elements,
-                )?;
+                #[cfg(feature = "parallel-compressor")]
+                let distributed = _recording.filter(|_| {
+                    batch >= 2048
+                        && batch % 8 == 0
+                        && self.parallel.history.devices.ranks().len() == 8
+                });
+                #[cfg(not(feature = "parallel-compressor"))]
+                let distributed: Option<&crate::storage::cuda_graph::Recording> = None;
+                #[cfg(feature = "parallel-compressor")]
+                if let Some(r) = distributed {
+                    self.parallel.project_pairs(
+                        r,
+                        projections.compressor_weight(&format!("{path}/wkv")),
+                        None,
+                        &self.compressed,
+                        &work.input,
+                        &self.pairs,
+                        &self.records,
+                        batch,
+                        index,
+                    )?;
+                }
+                if distributed.is_none() {
+                    projections.project(
+                        &format!("{path}/wkv"),
+                        &work.input,
+                        &mut self.compressed,
+                        elements,
+                    )?;
+                }
             }
             check(unsafe {
                 normalize_compressed_projection(
@@ -318,14 +395,17 @@ impl Attention {
 
     pub(super) fn store_replay_source(
         &mut self,
+        recording: &crate::storage::cuda_graph::Recording,
         work: &mut Workspace,
         projections: &Projections,
         batch: usize,
     ) -> Result<()> {
         let layer = super::LAST_SOURCE;
-        let inputs = self.prepare_history(work, projections, layer, batch)?;
+        let inputs = self.prepare_history(Some(recording), work, projections, layer, batch)?;
         let (quantized_input, _) = quantize(work, batch * WIDTH)?;
-        projections.project(
+        projections.project_batch(
+            recording,
+            "wkv",
             &format!("layers/{layer}/attn/wkv"),
             quantized_input,
             &mut self.keys,
@@ -356,85 +436,157 @@ impl Attention {
         projections: &Projections,
         layer: usize,
         batch: usize,
+        #[cfg(feature = "parallel-residual")] shards: Option<&super::mixing::Shards>,
     ) -> Result<&DeviceBuffer> {
         measure!("attention");
         let root = format!("layers/{layer}/attn");
         let elements = batch * WIDTH;
         let count = batch.try_into()?;
-        let inputs = self.prepare_history(work, projections, layer, batch)?;
+        let inputs = self.prepare_history(Some(recording), work, projections, layer, batch)?;
         let rotations = inputs.rotations;
         let ratio = inputs.ratio;
         let source = usize::try_from(inputs.source).ok();
-        let (quantized_input, hidden) = quantize(work, elements)?;
-        #[cfg(feature = "inference-profile")]
-        recording.section("gpu_attention_prepare")?;
-        let quantized = recording.last();
-        projections.project(
-            &format!("{root}/wq_a"),
-            quantized_input,
-            self.parallel.latent(),
-            elements,
-        )?;
-        let latent = self
-            .parallel
-            .prepare_queries(self.query_gain.address.wrapping_add(layer * LATENT), count)?;
-        let query_ready = recording.last();
-        recording.resume(quantized);
-        projections.project(
-            &format!("{root}/wkv"),
-            quantized_input,
-            &mut self.keys,
-            elements,
-        )?;
+        #[cfg(feature = "parallel-residual")]
+        let sharded = projections.prefill.residual.get().is_some();
+        #[cfg(not(feature = "parallel-residual"))]
+        let sharded = false;
+        let local = sharded && self.parallel.execution == HistoryExecution::Replicated;
+        let placement = self.parallel.history.devices;
+        let (query_ready, latent, hidden) = if sharded {
+            #[cfg(feature = "inference-profile")]
+            recording.section("gpu_attention_prepare")?;
+            (recording.last(), &*self.parallel.latent(), &work.input)
+        } else {
+            let (quantized_input, hidden) = quantize(work, elements)?;
+            #[cfg(feature = "inference-profile")]
+            recording.section("gpu_attention_prepare")?;
+            let quantized = recording.last();
+            projections.project_batch(
+                recording,
+                "wq_a",
+                &format!("{root}/wq_a"),
+                quantized_input,
+                self.parallel.latent(),
+                elements,
+            )?;
+            let latent = self.parallel.prepare_queries(
+                recording,
+                projections,
+                self.query_gain.address.wrapping_add(layer * LATENT),
+                count,
+            )?;
+            let query_ready = recording.last();
+            recording.resume(quantized);
+            projections.project_batch(
+                recording,
+                "wkv",
+                &format!("{root}/wkv"),
+                quantized_input,
+                &mut self.keys,
+                elements,
+            )?;
+            (query_ready, latent, &*hidden)
+        };
         #[cfg(feature = "inference-profile")]
         recording.section("gpu_attention_projections")?;
+        // Cache writes only depend on the projected keys and compressed
+        // values. Index scoring can run concurrently on separate buffers.
+        #[cfg(feature = "parallel-residual")]
+        let stored = if local {
+            let mut ready = recording.last();
+            check(unsafe {
+                super::prefill::append_cache_keys(
+                    recording.graph,
+                    &mut ready,
+                    self.records.address,
+                    self.keys.address,
+                    self.key_gain.address.add(layer * HEAD),
+                    rotations,
+                    self.compressed.address,
+                    count,
+                    layer as i32,
+                    ratio,
+                    inputs.source,
+                    SOURCES.contains(&layer).into(),
+                )
+            })?;
+            Some(ready)
+        } else {
+            None
+        };
         if let Some(indexer) = &mut self.indexer
             && self.extent / ratio as usize > index::SELECTED_ROWS
             && index::LAYERS.contains(&layer)
         {
-            recording.join(&[query_ready, recording.last()])?;
+            // With row-sharded Q/KV both projections finish at the same
+            // barrier. CUDA rejects duplicate edges into the join node.
+            if query_ready != recording.last() {
+                recording.join(&[query_ready, recording.last()])?;
+            }
             indexer.query(
                 recording,
-                self.parallel.history.devices,
+                placement,
                 &inputs,
                 hidden,
                 latent,
+                #[cfg(feature = "parallel-residual")]
+                shards,
             )?;
             #[cfg(feature = "inference-profile")]
             recording.section("gpu_attention_index_selection")?;
         }
         {
             measure!("cache_batch");
-            check(unsafe {
-                let cache = match self.parallel.execution {
-                    HistoryExecution::Replicated => {
-                        crate::rwkernel::cache_replicated_attention_input
-                    }
-                    _ => cache_attention_input,
-                };
-                cache(
+            #[cfg(feature = "parallel-residual")]
+            if let Some(stored) = stored {
+                self.parallel.local_history(
+                    recording,
                     self.records.address,
-                    self.keys.address,
-                    self.key_gain.address.add(layer * HEAD),
-                    rotations,
-                    self.compressed.address,
-                    self.addresses.address,
-                    self.indexer
-                        .as_ref()
-                        .map_or(std::ptr::null(), |indexer| indexer.selected.address),
-                    count,
-                    layer as i32,
+                    self.indexer.as_ref().unwrap().selected.address,
+                    layer,
                     ratio,
-                    source.map_or(0, |index| (LAYERS + index) as i32),
-                    SOURCES.contains(&layer).into(),
-                )
-            })?;
+                    source,
+                    count,
+                )?;
+                recording.join(&[stored, recording.last()])?;
+            }
+            if !local {
+                check(unsafe {
+                    let cache = match self.parallel.execution {
+                        HistoryExecution::Replicated => {
+                            crate::rwkernel::cache_replicated_attention_input
+                        }
+                        _ => cache_attention_input,
+                    };
+                    cache(
+                        self.records.address,
+                        self.keys.address,
+                        self.key_gain.address.add(layer * HEAD),
+                        rotations,
+                        self.compressed.address,
+                        self.addresses.address,
+                        self.indexer
+                            .as_ref()
+                            .map_or(std::ptr::null(), |indexer| indexer.selected.address),
+                        count,
+                        layer as i32,
+                        ratio,
+                        source.map_or(0, |index| (LAYERS + index) as i32),
+                        SOURCES.contains(&layer).into(),
+                    )
+                })?;
+            }
         }
         #[cfg(feature = "inference-profile")]
         recording.section("gpu_attention_cache_path")?;
         self.parallel.forward(
             recording,
             Inputs {
+                #[cfg(feature = "parallel-residual")]
+                packed_heads: sharded
+                    && self.parallel.execution == HistoryExecution::Replicated
+                    && self.parallel.history.matrices(batch).1
+                    && matches!(projections.plan.kernel(1024, 4096, 1, batch), (1.., 0)),
                 query_ready,
                 projections,
                 layer,

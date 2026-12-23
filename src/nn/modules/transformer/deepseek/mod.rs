@@ -16,6 +16,8 @@ pub(crate) use {
 pub mod loader;
 mod mixing;
 mod parallel;
+#[cfg(feature = "prefill-cublas")]
+mod prefill;
 mod projection;
 pub mod structure;
 pub(super) mod text;
@@ -151,6 +153,21 @@ impl HistoryPlan {
         } else {
             experts::LAYERS
         }
+    }
+
+    // The final 129 rows are retained for sampling and the next window.
+    // Moving backwards by one decoder layer adds at most 127 predecessors.
+    // Always populate the four compressed sources in full.
+    #[cfg(feature = "parallel-residual")]
+    fn replay_depth(&self, prompt: Option<usize>, end: usize) -> usize {
+        let start = self.replay_start(prompt);
+        if start == 0 {
+            return experts::LAYERS;
+        }
+        if end <= start {
+            return LAST_SOURCE;
+        }
+        (LAST_SOURCE + 1 + (end - start).div_ceil(index::PAGE_ROWS - 1)).min(experts::LAYERS)
     }
 
     fn matrices(&self, batch: usize) -> (bool, bool) {
@@ -436,6 +453,25 @@ fn replay_covers_every_decoder_dependency() {
             earliest = earliest.saturating_sub(index::PAGE_ROWS - 1);
         }
         assert_eq!(earliest, start);
+        #[cfg(feature = "parallel-residual")]
+        if start > 0 {
+            for end in start..=prompt {
+                let depth = plan.replay_depth(Some(prompt), end);
+                // For every key row inside the dependency interval, its
+                // producing layer must be present even on a chunk boundary.
+                for layer in LAST_SOURCE + 1..experts::LAYERS {
+                    let first_key = prompt
+                        - index::PAGE_ROWS
+                        - 1
+                        - (experts::LAYERS - layer) * (index::PAGE_ROWS - 1);
+                    assert_eq!(depth > layer, end > first_key);
+                }
+                if end > start {
+                    assert!(depth > LAST_SOURCE);
+                }
+            }
+            assert_eq!(plan.replay_depth(None, prompt), experts::LAYERS);
+        }
         for chunk in [1, 127, 128, 129, 256, 1024, 1920] {
             let skipped = start / chunk * chunk;
             let request = |end| (Some(prompt), end);

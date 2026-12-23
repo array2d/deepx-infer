@@ -28,6 +28,8 @@ pub(super) struct Streams<Parameter = DeviceBuffer> {
     indices: DeviceBuffer<i32>,
     pub(super) batch: usize,
     scored: usize,
+    #[cfg(feature = "prefill-cublas")]
+    pub(super) ordered_rms: bool,
 }
 
 pub(super) fn fused_input(stage: usize) -> bool {
@@ -78,11 +80,23 @@ impl Streams {
         }
         let indices = self.indices.host_mut(self.batch)?;
         let embedding = self.embedding.host_mut(self.batch * WIDTH)?;
+        let parallel = cfg!(feature = "prefill-cublas") && self.batch >= 2048;
+        #[cfg(feature = "prefill-cublas")]
+        if parallel {
+            weights.embedding_rows(
+                store,
+                "deepseek/embed/weight",
+                blocks.iter().flat_map(|x| x.tokens.iter().copied()),
+                embedding,
+            )?;
+        }
         let mut rows = embedding.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate();
         for block in blocks {
             for (index, &token) in block.tokens.iter().enumerate() {
                 let (sample, row) = rows.next().unwrap();
-                weights.embedding_into(store, "deepseek/embed/weight", token as usize, row)?;
+                if !parallel {
+                    weights.embedding_into(store, "deepseek/embed/weight", token as usize, row)?;
+                }
                 if index >= block.score_from {
                     indices[self.scored] = sample.try_into()?;
                     self.scored += 1;
@@ -192,6 +206,8 @@ impl<Parameter> Streams<Parameter> {
             indices: DeviceBuffer::mapped(batch)?,
             batch,
             scored: 0,
+            #[cfg(feature = "prefill-cublas")]
+            ordered_rms: false,
         })
     }
 
@@ -204,7 +220,27 @@ impl<Parameter> Streams<Parameter> {
         let fork = recording.last();
         let batch = self.batch.try_into()?;
         let norms = unsafe { self.coefficients.address.add(self.batch * COEFFICIENTS) };
-        check(unsafe { mixing_squared_norm(self.hidden.address, norms, batch) })?;
+        #[cfg(feature = "prefill-cublas")]
+        let direct = self.ordered_rms && batch >= 2048 && batch % 8 == 0;
+        #[cfg(not(feature = "prefill-cublas"))]
+        let direct = false;
+        #[cfg(feature = "prefill-cublas")]
+        if direct {
+            let mut last = fork;
+            check(unsafe {
+                super::prefill::append_ordered_rms(
+                    recording.graph,
+                    &mut last,
+                    self.hidden.address,
+                    norms,
+                    batch,
+                )
+            })?;
+            recording.resume(last);
+        }
+        if !direct {
+            check(unsafe { mixing_squared_norm(self.hidden.address, norms, batch) })?;
+        }
         let reduced = recording.last();
         recording.resume(fork);
         project(&self.hidden, &mut self.coefficients)?;
@@ -342,3 +378,8 @@ mod tests {
         verify(&mut streams, 1.)
     }
 }
+
+#[cfg(feature = "parallel-residual")]
+mod sharded;
+#[cfg(feature = "parallel-residual")]
+pub(super) use sharded::Shards;

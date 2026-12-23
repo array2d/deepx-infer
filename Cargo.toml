@@ -12,6 +12,12 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 inference-profile = []
+parallel-router = []
+experts-64 = []
+parallel-compressor = []
+prefill-cublas = []
+prefill-replicas = ["parallel-residual"]
+parallel-residual = ["prefill-cublas", "parallel-router", "experts-64"]
 nccl = []
 
 [dependencies]

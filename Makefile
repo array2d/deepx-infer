@@ -9,7 +9,7 @@ HEAP_LIBRARY := $(HEAP_SOURCE)/build-library
 STORAGE_LIBRARIES := $(KVSPACE_LIBRARY)/libkvspace.so.4 $(HEAP_LIBRARY)/libdeepx_heap_cuda.a
 ARCHITECTURES ?= sm75 sm80 sm90 sm100
 KERNEL_LIBRARIES := $(foreach architecture,$(ARCHITECTURES),target/rwkernel/$(architecture)/libinference.so)
-KERNEL_SOURCES := $(shell find rwkernel -name '*.py')
+KERNEL_SOURCES := $(shell find rwkernel -name '*.py' -o -name '*.cuh')
 export CUDA_HOME KVSPACE_LIBRARY HEAP_LIBRARY
 
 kernels: $(KERNEL_LIBRARIES)

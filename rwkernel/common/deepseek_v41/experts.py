@@ -46,7 +46,7 @@ batch = language.dynamic("batch")
 groups = language.dynamic("groups")
 
 
-expert_tile_rows = (16, 32)
+expert_tile_rows = (16, 32, 64)
 
 
 def expert_matrix(down, tile_rows):
@@ -663,7 +663,7 @@ def combine_experts(width, balanced):
 expert_functions = [*(routed_projection(down, width) for down in (False, True) for width in (1, 2)), reduce_experts, quantize_activation("float32"), quantize_activation("bfloat16"), shared_activation, routed_activation("float32"), routing(384, 6, "route_experts"), *(dispatch(balanced, size) for balanced in (False, True) for size in (0, *expert_tile_rows)), distribute_experts, *(combine_experts(width, balanced) for width in (1, 4) for balanced in (False, True))]
 
 
-expert_launches = """
+base_launches = """
 struct KernelChain {
     cudaGraph_t graph;
     cudaGraphNode_t previous;
@@ -748,8 +748,16 @@ extern "C" int combine_channels(const uint64_t* endpoints, float* result, int ba
 }
 """
 
-for tile_rows in expert_tile_rows:
-    expert_launches += f"""
+
+def tile_launches(tile_rows, direct_mma=False):
+    gate = f"routed_matrix_input_{tile_rows}_kernel"
+    down = f"routed_matrix_down_{tile_rows}_kernel"
+    shared = f"(64 + {tile_rows}) * 64 * sizeof(bfloat16_t)"
+    if direct_mma:
+        assert tile_rows == 64
+        gate, down = "expert_mma64<false>", "expert_mma64<true>"
+        shared = "2 * (8192 + 4096)"
+    dispatch_code = f"""
 extern "C" int dispatch_experts_tiled_{tile_rows}(const float* routes, const uint64_t* addresses, int* statistics,
                                  int batch, int partitions, int layer, int experts, int stride) {{
     return submit(dispatch_experts_tiled_{tile_rows}_kernel, dim3(partitions, 2), 384, (13 * 384 + 24) * sizeof(int), addresses, routes, statistics, batch, experts, layer, partitions, stride);
@@ -759,14 +767,19 @@ extern "C" int dispatch_balanced_tiled_{tile_rows}(const float* routes, const ui
                                  int* histogram, uint64_t* outputs, int shared_rows) {{
     return submit(dispatch_balanced_tiled_{tile_rows}_kernel, dim3(partitions, 2), 384, (13 * 384 + 24) * sizeof(int), addresses, histogram, outputs, placement, routes, statistics, batch, int(histogram != nullptr), experts, partitions, shared_rows);
 }}
-extern "C" int project_tiled_experts_bfloat16_{tile_rows}(const uint64_t* records, const uint16_t* input, uint16_t* gate,
+"""
+    channels = 128 if direct_mma else 64
+    grid_rows = 192 if direct_mma else 64
+    def project(name, down):
+        return f"""
+extern "C" int {name}(const uint64_t* records, const uint16_t* input, uint16_t* gate,
                                               uint16_t* up, uint16_t* activated, float* output, int assignments) {{
 #if RWKERNEL_BFLOAT16
     constexpr int stride = 5120 * 2304 * 17 / 32;
-    constexpr int shared = (64 + {tile_rows}) * 64 * sizeof(bfloat16_t);
+    constexpr int shared = {shared};
     const int* tiles = reinterpret_cast<const int*>(records + (assignments + 1) * 3);
     auto project = [&](uint16_t* destination, int offset) {{
-        return submit(routed_matrix_input_{tile_rows}_kernel, dim3(2304 / 64, 64), 128, shared,
+        return submit({gate}, dim3(2304 / {channels}, {grid_rows}), 128, shared,
                       destination, records, tiles, input, offset);
     }};
     int status = project(gate, 0);
@@ -776,9 +789,27 @@ extern "C" int project_tiled_experts_bfloat16_{tile_rows}(const uint64_t* record
     status = submit(routed_activation_bfloat16_kernel, dim3(9, min(assignments, {routed_activation_rows})), 256, 0,
                     gate, records, activated, up, assignments);
     if (status) return status;
-    return submit(routed_matrix_down_{tile_rows}_kernel, dim3(5120 / 64, 64), 128, shared, output, records, tiles, activated, stride);
+    return submit({down}, dim3(5120 / {channels}, {grid_rows}), 128, shared, output, records, tiles, activated, stride);
 #else
     return cudaErrorNotSupported;
 #endif
 }}
+"""
+
+    code = dispatch_code + project(f"project_tiled_experts_bfloat16_{tile_rows}", down)
+    if direct_mma:
+        code += project("project_packed_64", "expert_mma64<true, true>")
+    return code
+
+
+expert_launches = base_launches + "".join(tile_launches(size) for size in expert_tile_rows) + """
+extern "C" int combine_token_rows(const uint64_t*, float*, int) {
+    return cudaErrorNotSupported;
+}
+extern "C" int project_packed_64(const uint64_t*, const uint16_t*, uint16_t*, uint16_t*, uint16_t*, float*, int) {
+    return cudaErrorNotSupported;
+}
+extern "C" int combine_packed_64(const uint64_t*, float*, int, int) {
+    return cudaErrorNotSupported;
+}
 """

@@ -141,7 +141,7 @@ def load_attention_queries(query, source, first, projected, offset, rotations, p
     for index in language.unroll(32):
         head = index // 4
         column = index % 4 * 128 + thread
-        value = query[source, first + head, column]
+        value = language.Cast("float32", query[source, first + head, column])
         if column >= 448:
             projected[offset + head, column] = language.Cast("bfloat16", rotated_lane(value, rotations, position, column, 1.0))
         else:
@@ -240,6 +240,23 @@ def project_history_matrix(
     history: language.Tensor((batch, 641), "uint64"),
     sink: language.Tensor((heads,), "float32"),
     result: language.Tensor((batch, heads, 512), "float32"),
+    rotations: language.Tensor((rotation_rows, 32, 2), "float32"),
+    positions: language.Tensor((batch, 2), "uint64"),
+):
+    with language.Kernel(heads // 8, batch, threads=128) as (shard, sample):
+        position = language.Cast("int32", positions[sample, 1])
+        projected = language.alloc_shared((8, 512), "bfloat16")
+        load_attention_queries(query, language.min(sample, sources - 1), shard * 8, projected, 0, rotations, position)
+        attend_history_rows(projected, history, sink, sample, shard * 8, 8)
+        write_attention_results(projected, 0, result, sample, shard * 8, rotations, position)
+
+
+@language.prim_func
+def project_packed_history(
+    query: language.Tensor((sources, heads, 512), "bfloat16"),
+    history: language.Tensor((batch, 641), "uint64"),
+    sink: language.Tensor((heads,), "float32"),
+    result: language.Tensor((batch, heads, 512), "bfloat16"),
     rotations: language.Tensor((rotation_rows, 32, 2), "float32"),
     positions: language.Tensor((batch, 2), "uint64"),
 ):

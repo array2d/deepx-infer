@@ -54,6 +54,18 @@ bindings! {
         batch: i32,
         width: i32,
     ) -> i32;
+    #[cfg(feature = "parallel-residual")]
+    fn append_packed_history(
+        chain: &mut KernelChain,
+        query: *const u16,
+        history: *const u64,
+        sink: *const f32,
+        rotations: *const f32,
+        positions: *const u64,
+        result: *mut u16,
+        batch: i32,
+        heads: i32,
+    ) -> i32;
     fn append_history_attention(
         chain: &mut KernelChain,
         query: *const f32,
@@ -198,6 +210,11 @@ bindings! {
         routes: *const f32, addresses: *const u64, statistics: *mut i32, batch: i32, partitions: i32, experts: i32,
         placement: *const u64, histogram: *mut i32, outputs: *mut u64, shared_rows: i32,
     ) -> i32;
+    #[cfg(feature = "experts-64")]
+    fn dispatch_balanced_tiled_64(
+        routes: *const f32, addresses: *const u64, statistics: *mut i32, batch: i32, partitions: i32, experts: i32,
+        placement: *const u64, histogram: *mut i32, outputs: *mut u64, shared_rows: i32,
+    ) -> i32;
     fn dispatch_draft_groups(
         inputs: *const f32,
         logits: *const f32,
@@ -231,6 +248,17 @@ bindings! {
         stride: i32,
     ) -> i32;
     fn dispatch_experts_tiled_32(
+        routes: *const f32,
+        addresses: *const u64,
+        statistics: *mut i32,
+        batch: i32,
+        partitions: i32,
+        layer: i32,
+        experts: i32,
+        stride: i32,
+    ) -> i32;
+    #[cfg(feature = "experts-64")]
+    fn dispatch_experts_tiled_64(
         routes: *const f32,
         addresses: *const u64,
         statistics: *mut i32,
@@ -475,6 +503,33 @@ bindings! {
         output: *mut f32,
         assignments: i32,
     ) -> i32;
+    #[cfg(feature = "experts-64")]
+    fn project_tiled_experts_bfloat16_64(
+        records: *const u64,
+        input: *const u16,
+        gate: *mut u16,
+        up: *mut u16,
+        activated: *mut u16,
+        output: *mut f32,
+        assignments: i32,
+    ) -> i32;
+    #[cfg(feature = "experts-64")]
+    fn project_packed_64(
+        records: *const u64,
+        input: *const u16,
+        gate: *mut u16,
+        up: *mut u16,
+        activated: *mut u16,
+        output: *mut f32,
+        assignments: i32,
+    ) -> i32;
+    #[cfg(feature = "experts-64")]
+    fn combine_packed_64(outputs:*const u64, result:*mut f32, batch:i32, rank:i32) -> i32;
+    #[cfg(feature="parallel-residual")]
+    fn combine_token_rows(outputs:*const u64,result:*mut f32,batch:i32) -> i32;
+    #[cfg(all(test, feature="parallel-residual"))]
+    fn store_replicated_keys(records:*const u64,keys:*const f32,gain:*const f32,rotations:*const f32,compressed:*const f32,
+        batch:i32,layer:i32,ratio:i32,source:i32,write_compressed:i32) -> i32;
     fn project_router(
         weight: *const f32,
         input: *const f32,

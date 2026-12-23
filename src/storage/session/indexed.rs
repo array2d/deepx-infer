@@ -79,6 +79,12 @@ impl Layout {
         let writer = if rank == 0 { -1 } else { devices.devices[0] };
         devices.devices.swap(0, rank);
         cuda_memory::on_device(devices.devices[0], || {
+            #[cfg(feature = "parallel-residual")]
+            if devices.placement == HistoryPlacement::Replicated && count > 1 {
+                let pages = DeviceMapping::transient_regions(&vec![self.page_bytes(1); count])?;
+                pages[0].grant_access(&devices.ranks()[1..], writer)?;
+                return Ok(pages);
+            }
             (0..count)
                 .map(|_| {
                     let page = DeviceMapping::allocate_bytes(self.page_bytes(1))?;
@@ -487,6 +493,33 @@ impl IndexedHistory {
             .zip(history.pages.iter().cycle())
         {
             *slot = page.address() as u64;
+        }
+        // Until the first segment boundary, every private source has the
+        // same compressed owner and index owner. Group their allocations
+        // only for fresh, transient histories with identical peer access.
+        #[cfg(feature = "parallel-residual")]
+        if self.mapped_end == 0
+            && self.devices.placement == HistoryPlacement::Replicated
+            && self.devices.index_parallel_minimum > 0
+            && self.capacity < SEGMENT_ROWS
+            && end >= 2
+            && self.sources.iter().all(Vec::is_empty)
+        {
+            let allocate = |rank: usize, stride: usize| {
+                let sizes = std::array::from_fn::<_, 4, _>(|i| self.segment_rows(i, 0) * stride);
+                cuda_memory::on_device(self.devices.devices[rank], || {
+                    DeviceMapping::transient_regions(&sizes)
+                })
+            };
+            let compressed = allocate(0, COMPRESSED_ROW_BYTES)?;
+            let keys = allocate(self.devices.private_rank, KEY_BYTES)?;
+            for (list, (compressed, index)) in self
+                .sources
+                .iter_mut()
+                .zip(compressed.into_iter().zip(keys))
+            {
+                list.push(Segment { compressed, index });
+            }
         }
         let mut covered = self.capacity;
         for source in 0..SOURCES.len() {

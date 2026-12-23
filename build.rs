@@ -111,7 +111,50 @@ impl<'tree> Visit<'tree> for Transfers {
     }
 }
 
+fn build_prefill() {
+    let cuda = PathBuf::from(env::var_os("CUDA_HOME").unwrap());
+    let blas = env::var_os("CUBLAS_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cuda.clone());
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let lib = if blas.join("lib64").exists() {
+        blas.join("lib64")
+    } else {
+        blas.join("lib")
+    };
+    let kernel = "rwkernel/sm80/prefill.cu";
+    println!("cargo:rerun-if-changed={kernel}");
+    println!("cargo:rerun-if-changed=rwkernel/sm80/packed_mla.cuh");
+    println!("cargo:rerun-if-env-changed=CUBLAS_HOME");
+    assert!(
+        Command::new(cuda.join("bin/nvcc"))
+            .args([
+                "-O3",
+                "-std=c++17",
+                "-Xcompiler",
+                "-fPIC",
+                "-arch=sm_80",
+                "-I"
+            ])
+            .arg(blas.join("include"))
+            .args(["--lib", kernel, "-o"])
+            .arg(out.join("libprefill.a"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=prefill");
+    println!("cargo:rustc-link-search=native={}", lib.display());
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
+    println!("cargo:rustc-link-lib=dylib:+verbatim=libcublas.so.12");
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+}
+
 fn main() {
+    if env::var_os("CARGO_FEATURE_PREFILL_CUBLAS").is_some() {
+        build_prefill();
+    }
     let layout = "rwkernel/common/layout.py";
     println!("cargo:rerun-if-changed={layout}");
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("indexed_layout.rs");

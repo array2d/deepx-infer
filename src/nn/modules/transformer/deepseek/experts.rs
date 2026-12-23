@@ -22,6 +22,8 @@ pub(super) enum ExpertTile {
     Scalar,
     Rows16,
     Rows32,
+    #[cfg(feature = "experts-64")]
+    Rows64,
 }
 
 pub const LAYERS: usize = 40;
@@ -166,6 +168,8 @@ fn read_routes(output: &DeviceBuffer, batch: usize) -> Result<Vec<Route>> {
 }
 
 pub struct Experts {
+    #[cfg(feature = "prefill-cublas")]
+    shared_cache: super::prefill::Prefill,
     pub(super) plan: Plan,
     schedules: BTreeMap<(usize, usize), Graph>,
     computations: BTreeMap<(usize, usize), Graph>,
@@ -178,6 +182,8 @@ pub struct Experts {
     balance: Option<Balance>,
     routing: RoutedPlan,
     pub(super) decoding: bool,
+    #[cfg(feature = "parallel-residual")]
+    pub(super) residual: Option<[u64; 8]>,
     scale: f32,
 }
 
@@ -187,6 +193,31 @@ impl Experts {
             .iter()
             .map(|worker| worker.partition.device)
             .collect()
+    }
+
+    #[cfg(feature = "parallel-residual")]
+    pub(super) fn can_shard(&self, batch: usize) -> bool {
+        self.workers.len() == 8
+            && batch >= 4096
+            && batch % 128 == 0
+            && self.routing.tile(batch) == ExpertTile::Rows64
+            && self
+                .balance
+                .as_ref()
+                .is_some_and(|b| b.shared_rows(batch, 8) == batch / 8)
+            && self
+                .workers
+                .iter()
+                .all(|w| matches!(cuda_memory::compute_capability(w.partition.device), Ok(80)))
+    }
+
+    #[cfg(feature = "parallel-router")]
+    fn row_input(&self, _rank: usize) -> Option<*mut f32> {
+        #[cfg(feature = "parallel-residual")]
+        if let Some(owners) = self.residual {
+            return Some(owners[_rank] as *mut f32);
+        }
+        None
     }
 
     pub(super) fn primary(&self) -> i32 {
@@ -253,10 +284,14 @@ impl Experts {
         cuda_memory::select(workers[0].partition.device)?;
         let partitions = workers.len();
         let mut experts = Self {
+            #[cfg(feature = "prefill-cublas")]
+            shared_cache: Default::default(),
             plan,
             balance: None,
             routing: RoutedPlan::default(),
             decoding: false,
+            #[cfg(feature = "parallel-residual")]
+            residual: None,
             schedules: BTreeMap::new(),
             computations: BTreeMap::new(),
             input: DeviceBuffer::new(WIDTH)?,
@@ -309,7 +344,12 @@ impl Experts {
         serde_json::json!({"devices":devices})
     }
 
-    pub(super) fn observe(&mut self, store: &mut Store, decoding: bool) -> Result<()> {
+    pub(super) fn observe(&mut self, store: &mut Store, scored: usize, batch: usize) -> Result<()> {
+        #[cfg(feature = "prefill-replicas")]
+        if let Some(plan) = &mut self.balance {
+            plan.calibrate(store, &self.workers, batch, scored)?;
+        }
+        let decoding = scored == batch;
         if let Some(plan) = &mut self.balance
             && decoding
         {
@@ -347,19 +387,91 @@ impl Experts {
         )
     }
 
-    fn route(&mut self, _recording: &Recording, layer: usize, batch: usize) -> Result<()> {
+    // Split independent token rows. The local sum buffers are unused until
+    // dispatch, and each peer writes a disjoint range of the primary scores.
+    #[cfg(feature = "parallel-router")]
+    fn parallel_scores(
+        &self,
+        recording: &Recording,
+        plan: &Balance,
+        layer: usize,
+        rows: usize,
+    ) -> Result<()> {
+        use crate::rwkernel::{distribute_vocabulary_input, project_router};
+        let primary = &self.workers[0];
+        let scores = primary.work.sum.address;
+        let fork = recording.last();
+        let mut completed = [std::ptr::null_mut(); 8];
+        for (rank, worker) in self.workers.iter().enumerate() {
+            recording.resume(fork);
+            cuda_memory::on_device(worker.partition.device, || {
+                let (mapping, offset) = if rank == 0 {
+                    (
+                        &primary.weights[&layer],
+                        primary.partition.count * ROUTED_BYTES,
+                    )
+                } else {
+                    plan.shared(rank, layer)
+                };
+                let weight = mapping
+                    .address()
+                    .cast::<u8>()
+                    .wrapping_add(offset + SHARED_BYTES)
+                    .cast::<f32>();
+                let elements = rows * WIDTH;
+                let source = self.input.address.wrapping_add(rank * elements);
+                let local = if let Some(local) = self.row_input(rank) {
+                    local
+                } else if rank == 0 {
+                    source
+                } else {
+                    let local = worker.work.sum.address;
+                    cuda_memory::check(unsafe {
+                        distribute_vocabulary_input(source, local, elements.try_into()?)
+                    })?;
+                    local
+                };
+                cuda_memory::check(unsafe {
+                    project_router(
+                        weight,
+                        local,
+                        scores.add(rank * rows * COUNT),
+                        rows.try_into()?,
+                    )
+                })?;
+                completed[rank] = recording.last();
+                Ok(())
+            })?;
+        }
+        recording.join(&completed[..self.workers.len()])
+    }
+
+    fn router_scores(&mut self, _recording: &Recording, layer: usize, batch: usize) -> Result<()> {
+        #[cfg(feature = "parallel-router")]
+        if let Some(plan) = &self.balance {
+            let rows = plan.shared_rows(batch, self.workers.len());
+            if rows < batch && rows >= 256 {
+                return self.parallel_scores(_recording, plan, layer, rows);
+            }
+        }
         let primary = &mut self.workers[0];
-        let bias = self.biases.get(&layer).context("unloaded layer")?;
-        #[cfg(feature = "inference-profile")]
-        _recording.section("gpu_expert_prepare")?;
-        let scores = primary
+        primary
             .work
             .scores(&primary.weights[&layer], &self.input, batch)?;
+        Ok(())
+    }
+
+    fn route(&mut self, _recording: &Recording, layer: usize, batch: usize) -> Result<()> {
+        ensure!(self.biases.contains_key(&layer), "unloaded layer");
+        #[cfg(feature = "inference-profile")]
+        _recording.section("gpu_expert_prepare")?;
+        self.router_scores(_recording, layer, batch)?;
+        let bias = &self.biases[&layer];
         #[cfg(feature = "inference-profile")]
         _recording.section("gpu_expert_router_projection")?;
         cuda_memory::check(unsafe {
             route_experts(
-                scores.address,
+                self.workers[0].work.sum.address,
                 bias.address,
                 self.routes.address,
                 batch.try_into()?,
@@ -386,11 +498,24 @@ impl Experts {
         self.route(recording, layer, batch)?;
         #[cfg(feature = "inference-profile")]
         recording.section("gpu_expert_selection")?;
-        self.compute(recording, layer, batch)?;
+        #[cfg(feature = "prefill-replicas")]
+        if batch >= 4096
+            && !self.decoding
+            && let Some(plan) = &self.balance
+        {
+            plan.count_routes(recording, layer, self.routes.address, batch)?;
+        }
+        self.compute(recording, layer, batch, true)?;
         Ok(&self.input)
     }
 
-    fn compute(&mut self, recording: &Recording, layer: usize, batch: usize) -> Result<()> {
+    fn compute(
+        &mut self,
+        recording: &Recording,
+        layer: usize,
+        batch: usize,
+        _routed_here: bool,
+    ) -> Result<()> {
         let partitions = self.workers.len();
         let count = self.workers[0].partition.count;
         let primary = self.primary();
@@ -402,16 +527,22 @@ impl Experts {
             ExpertTile::Scalar => dispatch_balanced,
             ExpertTile::Rows16 => dispatch_balanced_tiled_16,
             ExpertTile::Rows32 => dispatch_balanced_tiled_32,
+            #[cfg(feature = "experts-64")]
+            ExpertTile::Rows64 => crate::rwkernel::dispatch_balanced_tiled_64,
         };
         let schedule = match tile {
             ExpertTile::Scalar => dispatch_experts,
             ExpertTile::Rows16 => dispatch_experts_tiled_16,
             ExpertTile::Rows32 => dispatch_experts_tiled_32,
+            #[cfg(feature = "experts-64")]
+            ExpertTile::Rows64 => crate::rwkernel::dispatch_experts_tiled_64,
         };
         let shared_rows = self
             .balance
             .as_ref()
             .map_or(batch, |plan| plan.shared_rows(batch, partitions));
+        #[cfg(feature = "parallel-residual")]
+        let routed = recording.last();
         cuda_memory::check(unsafe {
             match &self.balance {
                 Some(plan) => schedule_balanced(
@@ -421,7 +552,8 @@ impl Experts {
                     rows,
                     devices,
                     count.try_into()?,
-                    plan.addresses.address.add(layer * COUNT * 8),
+                    plan.placement(!self.decoding && batch >= 4096)
+                        .add(layer * COUNT * 8),
                     plan.histogram
                         .as_ref()
                         .filter(|_| self.decoding)
@@ -445,12 +577,116 @@ impl Experts {
         })?;
         #[cfg(feature = "inference-profile")]
         recording.section("gpu_expert_dispatch")?;
+        // Only the fused route + compute graph owns the local copies left by
+        // parallel_scores. A standalone compute may have different inputs.
+        #[cfg(all(feature = "prefill-cublas", feature = "parallel-router"))]
+        let local_scatter = _routed_here
+            && partitions == 8
+            && shared_rows * partitions == batch
+            && shared_rows >= 256
+            && self
+                .workers
+                .iter()
+                .all(|w| matches!(cuda_memory::compute_capability(w.partition.device), Ok(80)));
+        #[cfg(feature = "experts-64")]
+        let packed_rows = tile == ExpertTile::Rows64
+            && partitions == 8
+            && self.balance.is_some()
+            && self
+                .workers
+                .iter()
+                .all(|w| matches!(cuda_memory::compute_capability(w.partition.device), Ok(80)));
+        #[cfg(not(feature = "experts-64"))]
+        let packed_rows = false;
+        #[cfg(all(feature = "prefill-cublas", feature = "parallel-router"))]
+        let row_inputs: [_; 8] = std::array::from_fn(|i| self.row_input(i));
+        #[cfg(feature = "prefill-cublas")]
+        let mut packed_shared = [false; 8];
         let dispatch = recording.last();
         let mut transfers = Vec::with_capacity(partitions);
         let mut completed = Vec::with_capacity(partitions + 1);
+        // The shared expert does not use routing metadata. Once route
+        // selection has released the score buffer, evaluate it alongside
+        // dispatch and the sparse all-to-all transfer.
+        #[cfg(feature = "parallel-residual")]
+        let overlap = local_scatter
+            && self.residual.is_some()
+            && shared_rows == 1024
+            && self.workers[0]
+                .work
+                .packed_shared(&self.plan, shared_rows)?;
+        #[cfg(not(feature = "parallel-residual"))]
+        let overlap = false;
+        #[cfg(feature = "parallel-residual")]
+        if overlap {
+            for (rank, worker) in self.workers.iter_mut().enumerate() {
+                cuda_memory::select(worker.partition.device)?;
+                let mut last = routed;
+                cuda_memory::check(unsafe {
+                    super::prefill::append_pack_activations(
+                        recording.graph,
+                        &mut last,
+                        row_inputs[rank].unwrap().cast(),
+                        std::ptr::null(),
+                        worker.work.sum.address.cast(),
+                        (shared_rows * WIDTH).try_into()?,
+                    )
+                })?;
+                recording.resume(last);
+                let (weights, offset) = if rank == 0 {
+                    (&worker.weights[&layer], count * ROUTED_BYTES)
+                } else {
+                    self.balance.as_ref().unwrap().shared(rank, layer)
+                };
+                worker.work.shared_inner(
+                    weights,
+                    offset,
+                    shared_rows,
+                    &self.plan,
+                    Some((recording, &self.shared_cache, true)),
+                )?;
+                transfers.push(recording.last());
+            }
+        }
         for (rank, worker) in self.workers.iter_mut().enumerate() {
             recording.resume(dispatch);
             cuda_memory::select(worker.partition.device)?;
+            #[cfg(all(feature = "prefill-cublas", feature = "parallel-router"))]
+            if local_scatter {
+                let shared = worker.work.sum.address;
+                let local = if let Some(local) = row_inputs[rank] {
+                    local
+                } else if rank == 0 {
+                    self.input.address
+                } else {
+                    shared
+                };
+                // Never overwrite an in-place FP32 source with shorter BF16 rows.
+                packed_shared[rank] =
+                    local != shared && worker.work.packed_shared(&self.plan, shared_rows)?;
+                let mut last = dispatch;
+                cuda_memory::check(unsafe {
+                    super::prefill::append_router_scatter(
+                        recording.graph,
+                        &mut last,
+                        local,
+                        if overlap {
+                            std::ptr::null_mut()
+                        } else {
+                            shared
+                        },
+                        worker
+                            .work
+                            .endpoints
+                            .address
+                            .add(rank * shared_rows * partitions * 2),
+                        shared_rows.try_into()?,
+                        packed_shared[rank].into(),
+                    )
+                })?;
+                transfers.push(last);
+                continue;
+            }
             cuda_memory::check(unsafe {
                 distribute_channels(
                     self.input.address,
@@ -469,7 +705,7 @@ impl Experts {
                     &self.plan,
                 )?;
                 match self.balance {
-                    Some(_) => worker.work.project_routes(batch, tile)?,
+                    Some(_) => worker.work.project_routes(batch, tile, packed_rows)?,
                     None => worker.work.reduce(batch, true, tile)?,
                 }
                 completed.push(recording.last());
@@ -488,18 +724,23 @@ impl Experts {
         {
             recording.resume(distributed);
             cuda_memory::select(worker.partition.device)?;
-            if shared_rows != batch {
+            if shared_rows != batch && !overlap {
                 let (weights, offset) = if rank == 0 {
                     (&worker.weights[&layer], count * ROUTED_BYTES)
                 } else {
                     self.balance.as_ref().unwrap().shared(rank, layer)
                 };
-                worker
-                    .work
-                    .shared(weights, offset, shared_rows, &self.plan)?;
+                worker.work.shared_inner(
+                    weights,
+                    offset,
+                    shared_rows,
+                    &self.plan,
+                    #[cfg(feature = "prefill-cublas")]
+                    Some((recording, &self.shared_cache, packed_shared[rank])),
+                )?;
             }
             match self.balance {
-                Some(_) => worker.work.project_routes(batch, tile)?,
+                Some(_) => worker.work.project_routes(batch, tile, packed_rows)?,
                 None => worker.work.reduce(batch, false, tile)?,
             }
             completed.push(recording.last());
@@ -512,8 +753,31 @@ impl Experts {
         for (rank, worker) in self.workers.iter().enumerate() {
             recording.resume(ready);
             cuda_memory::select(worker.partition.device)?;
+            #[cfg(feature = "parallel-residual")]
+            if let Some(dst) = row_inputs[rank] {
+                ensure!(packed_rows && local_scatter, "residual expert plan");
+                let table = self
+                    .balance
+                    .as_ref()
+                    .unwrap()
+                    .outputs
+                    .address
+                    .wrapping_add(rank * shared_rows * 7);
+                cuda_memory::check(unsafe {
+                    crate::rwkernel::combine_token_rows(table, dst, rows / 8)
+                })?;
+                results.push(recording.last());
+                continue;
+            }
             cuda_memory::check(unsafe {
                 match &self.balance {
+                    #[cfg(feature = "experts-64")]
+                    Some(plan) if packed_rows => crate::rwkernel::combine_packed_64(
+                        plan.outputs.address,
+                        self.input.address,
+                        rows,
+                        rank.try_into()?,
+                    ),
                     Some(plan) => combine_balanced(
                         plan.outputs.address,
                         self.input.address,
@@ -542,7 +806,7 @@ impl Experts {
     pub(super) fn forward_device(&mut self, layer: usize, batch: usize) -> Result<&DeviceBuffer> {
         let key = (layer, batch);
         if !self.computations.contains_key(&key) {
-            let graph = Graph::define(|recording| self.compute(recording, layer, batch))?;
+            let graph = Graph::define(|recording| self.compute(recording, layer, batch, false))?;
             self.computations.insert(key, graph);
         }
         self.computations[&key].launch()?;
@@ -718,6 +982,42 @@ mod tests {
         Ok(expected)
     }
 
+    #[cfg(feature = "parallel-router")]
+    #[test]
+    fn parallel_router_matches_all_scores_and_uneven_fallback() -> Result<()> {
+        cuda_memory::select(0)?;
+        let workers = vec![test_partition(0, 0)?, test_partition(1, 0)?];
+        let mut model = Experts::new(workers, BTreeMap::new(), 1., Plan::default())?;
+        let mut plan = Some(Balance::allocate(&model.workers, 0, false, 512, 0, None)?);
+        for batch in [512, 513, 510, 514] {
+            let inputs: Vec<_> = (0..batch * WIDTH)
+                .map(|i| ((i * 7) % 127) as f32 - 63.)
+                .collect();
+            model.upload_input(&inputs)?;
+            let reference = Graph::define(|r| model.router_scores(r, 0, batch))?;
+            reference.launch()?;
+            let expected = model.workers[0].work.sum.download(batch * COUNT)?;
+            model.balance = plan.take();
+            let graph = Graph::define(|r| model.router_scores(r, 0, batch))?;
+            for _ in 0..2 {
+                model.workers[0]
+                    .work
+                    .sum
+                    .upload(0, &vec![f32::NAN; batch * COUNT])?;
+                graph.launch()?;
+                let actual = model.workers[0].work.sum.download(batch * COUNT)?;
+                assert!(
+                    actual
+                        .iter()
+                        .zip(&expected)
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                );
+            }
+            plan = model.balance.take();
+        }
+        Ok(())
+    }
+
     #[test]
     fn batched_experts_match_individual_positions_across_partitions() -> Result<()> {
         expert_outputs(0)?;
@@ -855,7 +1155,7 @@ mod tests {
                     .max()
                     .unwrap(),
             );
-            experts.observe(&mut store, true)?;
+            experts.observe(&mut store, batch, batch)?;
         }
         assert!(peak[1] < peak[0], "{peak:?}");
         let mut plan = serde_json::json!({});

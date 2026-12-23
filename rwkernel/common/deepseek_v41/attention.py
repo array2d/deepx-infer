@@ -592,7 +592,14 @@ def history_cache(indexed, *, store_only=False, replicated=False):
                     else:
                         page[source, position % page_rows, index] = compressed_lane(compressed, sample, index, rotations, position, ratio)
                 if not store_only:
-                    floor = language.if_then_else(layer > 20, language.Cast("int32", records[sample, 1] >> 32), 0)
+                    limit = language.Cast("int32", records[sample, 1] >> 32)
+                    # A transient prompt may omit entire decoder layers on early
+                    # chunks. Do not address window rows that were never stored.
+                    floor = language.if_then_else(
+                        layer <= 20, 0, language.if_then_else(
+                            (limit & 1073741824) != 0,
+                            language.min(position, (limit & 1073741823) + (layer - 21) * (page_rows - 1)),
+                            limit))
                     window = language.min(length - floor, page_rows)
                     visible = language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
                     count = window + language.min(visible, 512)
@@ -888,6 +895,8 @@ extern "C" int prepare_history_matrix() {
 #if RWKERNEL_BFLOAT16
     int status = cudaFuncSetAttribute(project_owned_history_matrix_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, history_matrix_bytes(16));
     if (status) return status;
+    status = cudaFuncSetAttribute(project_packed_history_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, history_matrix_bytes(8));
+    if (status) return status;
     return cudaFuncSetAttribute(project_history_matrix_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, history_matrix_bytes(8));
 #else
     return cudaErrorNotSupported;
@@ -967,6 +976,10 @@ extern "C" int cache_attention_input(const uint64_t* records, const float* keys,
     if (selected) return submit(cache_indexed_kernel, dim3(6, batch), 128, reduction_storage(512), compressed, gain, history, keys, records, rotations, selected, batch, layer, ordered_reduction, ratio, source, write_compressed);
     return submit(cache_shared_kernel, dim3(6, batch), 128, reduction_storage(512), compressed, gain, history, keys, records, rotations, batch, layer, ordered_reduction, ratio, source, write_compressed);
 }
+extern "C" int store_replicated_keys(const uint64_t* records, const float* keys, const float* gain, const float* rotations,
+                                   const float* compressed, int batch, int layer, int ratio, int source, int write_compressed) {
+    return submit(store_replicated_replay_source_kernel, dim3(5 * 8, batch), 128, reduction_storage(512), compressed, gain, keys, records, rotations, batch, layer, ordered_reduction, ratio, source, write_compressed);
+}
 extern "C" int store_replicated_replay_source(const uint64_t* records, const float* keys, const float* gain, const float* rotations,
                                     const float* compressed, int batch, int layer, int source) {
     return submit(store_replicated_replay_source_kernel, dim3(5 * 8, batch), 128, reduction_storage(512), compressed, gain, keys, records, rotations, batch, layer, ordered_reduction, 1, source, 1);
@@ -986,6 +999,16 @@ extern "C" int append_owned_history_attention(KernelChain* chain, const uint64_t
 #if RWKERNEL_BFLOAT16
     void* arguments[] = {&buffers, &history, &positions, &rotations, &samples, &sink, &batch, &width};
     return chain->append(reinterpret_cast<const void*>(project_owned_history_matrix_kernel), dim3(4, batch), 128, arguments, history_matrix_bytes(16));
+#else
+    return cudaErrorNotSupported;
+#endif
+}
+extern "C" int append_packed_history(KernelChain* chain, const uint16_t* query, const uint64_t* history,
+                                     const float* sink, const float* rotations, const uint64_t* positions,
+                                     uint16_t* result, int batch, int heads) {
+#if RWKERNEL_BFLOAT16
+    void* arguments[] = {&history, &positions, &query, &result, &rotations, &sink, &batch, &heads, &batch};
+    return chain->append(reinterpret_cast<const void*>(project_packed_history_kernel), dim3(heads / 8, batch), 128, arguments, history_matrix_bytes(8));
 #else
     return cudaErrorNotSupported;
 #endif

@@ -119,17 +119,20 @@ pub(super) struct DeviceAllocation {
     access: OnceCell<(Vec<i32>, i32)>,
 }
 
-pub struct DeviceMapping(Rc<DeviceAllocation>);
+pub struct DeviceMapping(Rc<DeviceAllocation>, Option<std::ops::Range<usize>>);
 
 pub(crate) type PagePool = Rc<std::cell::RefCell<Vec<DeviceMapping>>>;
 
 impl DeviceMapping {
     fn new(mapping: *mut Mapping, device: i32) -> Self {
-        Self(Rc::new(DeviceAllocation {
-            handle: NonNull::new(mapping).unwrap(),
-            device,
-            access: OnceCell::new(),
-        }))
+        Self(
+            Rc::new(DeviceAllocation {
+                handle: NonNull::new(mapping).unwrap(),
+                device,
+                access: OnceCell::new(),
+            }),
+            None,
+        )
     }
 
     pub(crate) fn cache_page(pool: Option<&PagePool>, bytes: usize) -> Result<Self> {
@@ -154,8 +157,34 @@ impl DeviceMapping {
         Ok(Self::new(mapping, device))
     }
 
+    // A transient allocation can cover multiple independently addressed
+    // cache pages. All views share lifetime and peer permissions. They are
+    // never exported to the persistent weight or prefix stores.
+    #[cfg(feature = "parallel-residual")]
+    pub(super) fn transient_regions(sizes: &[usize]) -> Result<Vec<Self>> {
+        ensure!(
+            !sizes.is_empty() && sizes.iter().all(|&n| n != 0 && n.is_multiple_of(4)),
+            "invalid region size"
+        );
+        let bytes = sizes
+            .iter()
+            .try_fold(0usize, |sum, n| sum.checked_add(*n))
+            .ok_or_else(|| anyhow::anyhow!("cache allocation size overflow"))?;
+        let allocation = Self::allocate_bytes(bytes)?;
+        let mut start = 0;
+        Ok(sizes
+            .iter()
+            .map(|&size| {
+                let range = start..start + size;
+                start += size;
+                Self(allocation.0.clone(), Some(range))
+            })
+            .collect())
+    }
+
     pub fn address(&self) -> *mut f32 {
-        unsafe { self.0.handle.as_ref().address }
+        let base = unsafe { self.0.handle.as_ref().address };
+        base.wrapping_add(self.1.as_ref().map_or(0, |r| r.start / 4))
     }
 
     pub fn elements(&self) -> usize {
@@ -167,7 +196,10 @@ impl DeviceMapping {
     }
 
     pub fn bytes(&self) -> usize {
-        unsafe { self.0.handle.as_ref().length as usize }
+        self.1.as_ref().map_or_else(
+            || unsafe { self.0.handle.as_ref().length as usize },
+            |r| r.len(),
+        )
     }
 
     pub(crate) fn share(&self, peers: &[i32]) -> Result<()> {
@@ -187,8 +219,8 @@ impl DeviceMapping {
         synchronize()?;
         let status = unsafe {
             share_device_mapping(
-                self.address(),
-                self.bytes(),
+                self.0.handle.as_ref().address,
+                self.0.handle.as_ref().length as usize,
                 peers.as_ptr(),
                 peers.len().try_into()?,
                 writer,
@@ -246,6 +278,7 @@ impl DeviceMapping {
     }
 
     fn publish_locked(&self, store: &mut Store, key: &str, langtype: &str) -> Result<Handle> {
+        ensure!(self.1.is_none(), "cannot publish a temporary cache region");
         ensure!(Store::device_key(key), "invalid publication path {key}");
         let mut tensor = super::kvspace::langtype_attribute(langtype, self.bytes())?;
         tensor[0] = TENSOR_TYPE;
@@ -339,7 +372,7 @@ impl Store {
         if let Some(expected) = prefix_type {
             ensure!(langtype == expected, "invalid prefix type at {key}");
             if let Some(allocation) = self.prefix_mappings.get(&identity).and_then(Weak::upgrade) {
-                let mapping = DeviceMapping(allocation);
+                let mapping = DeviceMapping(allocation, None);
                 ensure!(mapping.bytes() == bytes, "invalid device length for {key}");
                 return Ok(Some(mapping));
             }

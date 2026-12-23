@@ -76,6 +76,35 @@ impl Weights {
         Ok(())
     }
 
+    #[cfg(feature = "prefill-cublas")]
+    pub(crate) fn embedding_rows(
+        &self,
+        store: &Store,
+        name: &str,
+        tokens: impl Iterator<Item = u32>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let width = self.shape(name)?.0;
+        ensure!(
+            width > 0 && self.tensors[name].format == Encoding::Float16E8M7,
+            "embedding layout {name}"
+        );
+        let mut read = self.tensors[name].bind_rows(store, name);
+        let selected = tokens
+            .map(|token| read(token as usize))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(out.len() == selected.len() * width, "embedding row count");
+        out.par_chunks_exact_mut(width)
+            .zip(selected.par_iter())
+            .with_min_len(16)
+            .for_each(|(target, src)| {
+                for (value, &bytes) in target.iter_mut().zip(src.as_chunks::<2>().0) {
+                    *value = Float16E8M7::from_le_bytes(bytes).to_f32();
+                }
+            });
+        Ok(())
+    }
+
     pub(crate) fn scaled_embedding(&self, name: &str) -> Result<ScaledEmbedding> {
         let weight = format!("{name}/weight");
         let scale = format!("{name}/scale");
@@ -101,6 +130,48 @@ impl ScaledEmbedding {
         let mut values = vec![Float16E8M7::ZERO; rows.len() * self.codes.columns];
         self.gather_into(store, rows.iter().copied(), &mut values)?;
         Ok(values)
+    }
+
+    #[cfg(feature = "prefill-cublas")]
+    pub(crate) fn gather_codes(
+        &self,
+        store: &Store,
+        rows: impl Iterator<Item = usize>,
+        output: &mut [u8],
+    ) -> Result<()> {
+        let width = self.codes.columns;
+        // Bind page slices once under Store's borrow before splitting the
+        // reads. Keep only row indices on the serial path.
+        let rows: Vec<_> = rows.collect();
+        let n = rows.len() * width;
+        ensure!(
+            width > 0 && output.len() == n + n / 32,
+            "engram packed output size"
+        );
+        let (codes, scales) = output.split_at_mut(n);
+        let pages = |tensor: &Tensor, name: &str| {
+            (0..tensor.rows.div_ceil(tensor.page_rows()))
+                .map(|i| store.weight_page(name, i))
+                .collect::<Result<Vec<_>>>()
+        };
+        let weights = pages(&self.codes, &self.weight)?;
+        let factors = pages(&self.exponents, &self.scale)?;
+        let cap = self.codes.page_rows();
+        let block = self.exponents.page_rows();
+        codes
+            .par_chunks_exact_mut(width)
+            .zip(scales.par_chunks_exact_mut(width / 32))
+            .zip(rows.par_iter())
+            .with_min_len(256)
+            .try_for_each(|((a, b), &row)| -> Result<()> {
+                ensure!(row < self.codes.rows, "engram row outside table");
+                let x = row % cap * width;
+                let y = row % block * (width / 32);
+                a.copy_from_slice(&weights[row / cap][x..x + width]);
+                b.copy_from_slice(&factors[row / block][y..y + width / 32]);
+                Ok(())
+            })?;
+        Ok(())
     }
 
     pub(crate) fn gather_into(
@@ -190,6 +261,24 @@ mod tests {
             format!("[{count},8]float8/e8m0")
         );
         let embedding = weights.scaled_embedding("table")?;
+        #[cfg(feature = "prefill-cublas")]
+        {
+            let mut bytes = vec![0; 3 * 264];
+            embedding.gather_codes(
+                &reader,
+                [boundary, boundary - 1, boundary].into_iter(),
+                &mut bytes,
+            )?;
+            assert_eq!(bytes[..256], [0xc0; 256]);
+            assert_eq!(bytes[256..512], [0x38; 256]);
+            assert_eq!(bytes[768], 128);
+            assert_eq!(bytes[775], 126);
+            assert!(
+                embedding
+                    .gather_codes(&reader, [count].into_iter(), &mut bytes)
+                    .is_err()
+            );
+        }
         let values = embedding.gather(&reader, &[boundary, boundary - 1, boundary])?;
         assert_eq!(values.len(), 3 * 256);
         assert_eq!(values[..32], [Float16E8M7::from_f32(-4.0); 32]);

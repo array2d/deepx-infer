@@ -153,6 +153,8 @@ pub struct Decoder {
     tokens: DeviceBuffer<u32>,
     gates: Vec<DeviceBuffer>,
     streams: Streams,
+    #[cfg(feature = "parallel-residual")]
+    shards: super::mixing::Shards,
     experts: Experts,
 }
 
@@ -220,6 +222,8 @@ impl Decoder {
             vocabulary,
             attention: Attention::new(store, experts.devices(), context.max(CONTEXT))?,
             streams: Streams::load(store)?,
+            #[cfg(feature = "parallel-residual")]
+            shards: Default::default(),
             memory,
             engram_inputs: DeviceBuffer::mapped(6144 * engram::LAYERS.len())?,
             sampling: None,
@@ -229,6 +233,12 @@ impl Decoder {
         })
     }
 
+    fn packed_engram(&self, batch: usize) -> Result<bool> {
+        Ok(cfg!(feature = "prefill-cublas")
+            && batch >= 1024
+            && crate::storage::cuda_memory::compute_capability(self.experts.primary())? == 80)
+    }
+
     fn record_layers(
         &mut self,
         recording: &Recording,
@@ -236,26 +246,79 @@ impl Decoder {
         batch: usize,
         layers: usize,
         capture: bool,
+        #[cfg(feature = "parallel-residual")] sharded: bool,
     ) -> Result<()> {
+        #[cfg(feature = "prefill-cublas")]
+        {
+            self.streams.ordered_rms = matches!(self.reduction, super::ReductionOrder::Ordered)
+                && crate::storage::cuda_memory::compute_capability(self.experts.primary())? == 80;
+        }
+        #[cfg(feature = "parallel-residual")]
+        if sharded {
+            self.shards.reserve(
+                &self.experts.devices(),
+                &self.projections,
+                &self.streams,
+                batch / 8,
+            )?;
+        }
         self.attention.expand_positions(batch)?;
         let elements = batch * 6144;
         for layer in 0..layers {
             if let Ok(index) = engram::LAYERS.binary_search(&layer) {
                 measure!("engram");
-                check(unsafe {
-                    crate::rwkernel::quantize_engram(
-                        self.engram_inputs.address.add(index * elements),
-                        work.output.address,
-                        elements.try_into()?,
-                    )
-                })?;
-                self.projections.project(
-                    &format!("layers/{layer}/engram/wkv"),
-                    &work.output,
-                    &mut work.input,
-                    elements,
-                )?;
-                self.streams.inject(&work.input, &self.gates[index])?;
+                #[cfg(feature = "parallel-residual")]
+                if sharded {
+                    self.shards.inject(
+                        recording,
+                        batch / 8,
+                        &self.projections,
+                        index,
+                        self.engram_inputs
+                            .address
+                            .wrapping_add(index * elements)
+                            .cast(),
+                        &self.gates[index],
+                    )?;
+                }
+                #[cfg(not(feature = "parallel-residual"))]
+                let sharded = false;
+                if !sharded {
+                    if self.packed_engram(batch)? {
+                        #[cfg(feature = "prefill-cublas")]
+                        {
+                            let mut last = recording.last();
+                            check(unsafe {
+                                super::prefill::append_mapped_engram(
+                                    recording.graph,
+                                    &mut last,
+                                    self.engram_inputs.address.add(index * elements).cast(),
+                                    work.output.address,
+                                    elements.try_into()?,
+                                    elements.try_into()?,
+                                )
+                            })?;
+                            recording.resume(last);
+                        }
+                    } else {
+                        check(unsafe {
+                            crate::rwkernel::quantize_engram(
+                                self.engram_inputs.address.add(index * elements),
+                                work.output.address,
+                                elements.try_into()?,
+                            )
+                        })?;
+                    }
+                    self.projections.project_batch(
+                        recording,
+                        "engram",
+                        &format!("layers/{layer}/engram/wkv"),
+                        &work.output,
+                        &mut work.input,
+                        elements,
+                    )?;
+                    self.streams.inject(&work.input, &self.gates[index])?;
+                }
                 #[cfg(feature = "inference-profile")]
                 recording.mark("gpu_engram")?;
             }
@@ -270,6 +333,50 @@ impl Decoder {
             }
             for (branch, name) in ["attn", "ffn"].into_iter().enumerate() {
                 let stage = layer * 2 + branch;
+                #[cfg(feature = "parallel-residual")]
+                if sharded {
+                    let mixing =
+                        self.shards
+                            .prepare(recording, &self.streams, stage, &work.input)?;
+                    if branch == 0 {
+                        self.shards.queries(
+                            recording,
+                            batch / 8,
+                            &self.projections,
+                            layer,
+                            &self.attention,
+                        )?;
+                    }
+                    let owners = self.shards.destinations(batch / 8, branch == 0);
+                    if branch == 0 {
+                        self.projections.prefill.residual.set(Some(owners));
+                        let result = self.attention.forward(
+                            recording,
+                            work,
+                            &self.projections,
+                            layer,
+                            batch,
+                            Some(&self.shards),
+                        );
+                        self.projections.prefill.residual.set(None);
+                        result?;
+                    } else {
+                        self.experts.residual = Some(owners);
+                        let result = self.experts.append(recording, layer, batch).map(|_| ());
+                        self.experts.residual = None;
+                        result?;
+                    }
+                    recording.join(&[mixing, recording.last()])?;
+                    self.shards
+                        .expand(recording, &self.streams, stage, layers, &work.input)?;
+                    #[cfg(feature = "inference-profile")]
+                    recording.mark(if branch == 0 {
+                        "gpu_attention_block"
+                    } else {
+                        "gpu_feed_forward_block"
+                    })?;
+                    continue;
+                }
                 let collapsed = {
                     measure!("mix_input");
                     let input = if branch == 0 {
@@ -290,9 +397,15 @@ impl Decoder {
                 let coefficients = recording.last();
                 recording.resume(normalized);
                 let (update, next) = if branch == 0 {
-                    let output =
-                        self.attention
-                            .forward(recording, work, &self.projections, layer, batch)?;
+                    let output = self.attention.forward(
+                        recording,
+                        work,
+                        &self.projections,
+                        layer,
+                        batch,
+                        #[cfg(feature = "parallel-residual")]
+                        None,
+                    )?;
                     (output, Some(&mut self.experts.input))
                 } else {
                     measure!("experts");
@@ -316,7 +429,7 @@ impl Decoder {
             self.streams
                 .prepare_input(recording, &mut work.input, 2 * layers)?;
             self.attention
-                .store_replay_source(work, &self.projections, batch)?;
+                .store_replay_source(recording, work, &self.projections, batch)?;
             #[cfg(feature = "inference-profile")]
             recording.mark("gpu_replay_source")?;
         }
@@ -416,6 +529,12 @@ impl TransformerDecoder for Decoder {
         blocks: &mut [TokenBlock<'_>],
     ) -> Result<Logits<'a>> {
         let batch: usize = blocks.iter().map(|block| block.tokens.len()).sum();
+        // Invalidate executable graphs before growing any expert or
+        // attention storage. Their kernel nodes hold raw allocation addresses.
+        if batch * WIDTH > self.experts.input.size {
+            crate::storage::cuda_memory::synchronize()?;
+            self.graphs.clear();
+        }
         self.experts.reserve(batch)?;
         let (resized, layers) = self.attention.prepare(blocks)?;
         if resized {
@@ -423,7 +542,24 @@ impl TransformerDecoder for Decoder {
         }
         let scored = self.streams.begin(store, weights, blocks)?;
         let greedy = scored > 0 && greedy_batch(blocks);
-        let extent = batch * 5 * WIDTH;
+        let capture = self.draft.is_some() && blocks.iter().any(DSpark::captures);
+        #[cfg(feature = "parallel-residual")]
+        let sharded = matches!(batch, 4096 | 8192)
+            && !capture
+            && scored != batch
+            && matches!(self.reduction, super::ReductionOrder::Ordered)
+            && self.experts.can_shard(batch)
+            && {
+                let (min, narrow) = self.projections.plan.kernel(WIDTH / 8, 8192, 1, batch);
+                min > 0
+                    && narrow == 0
+                    && matches!(self.projections.plan.kernel(4096, 1280, 1, batch), (1.., 0))
+            };
+        #[cfg(not(feature = "parallel-residual"))]
+        let sharded = false;
+        // Sharded Engram projections use each rank's own buffer. The root
+        // only needs the collapsed rows and the vocabulary workspace.
+        let extent = batch * WIDTH * if sharded { 1 } else { 5 };
         if scored > self.tokens.size {
             self.graphs
                 .retain(|(_, stage, _), _| matches!(stage, ForwardStage::Prefill { .. }));
@@ -448,7 +584,15 @@ impl TransformerDecoder for Decoder {
             self.engram_inputs = DeviceBuffer::mapped(length)?;
         }
         {
-            measure!("engram_input", length * size_of::<u16>());
+            let _packed = self.packed_engram(batch)?;
+            measure!(
+                "engram_input",
+                if _packed {
+                    length + length / 32
+                } else {
+                    length * size_of::<u16>()
+                }
+            );
             let inputs = self.engram_inputs.host_mut(length)?;
             let mut rows = Vec::with_capacity(batch);
             for block in blocks.iter() {
@@ -461,6 +605,18 @@ impl TransformerDecoder for Decoder {
                 }
             }
             for (index, embedding) in self.memory.embeddings.iter().enumerate() {
+                #[cfg(feature = "prefill-cublas")]
+                if _packed {
+                    let bytes: &mut [u8] = bytemuck::cast_slice_mut(
+                        &mut inputs[index * elements..(index + 1) * elements],
+                    );
+                    embedding.gather_codes(
+                        store,
+                        rows.iter().flat_map(|token| token[index].iter().copied()),
+                        &mut bytes[..elements + elements / 32],
+                    )?;
+                    continue;
+                }
                 embedding.gather_into(
                     store,
                     rows.iter().flat_map(|token| token[index].iter().copied()),
@@ -473,7 +629,7 @@ impl TransformerDecoder for Decoder {
             self.graphs.clear();
             self.workspace = workspace;
         }
-        let capture = self.draft.is_some() && blocks.iter().any(DSpark::captures);
+
         if capture
             && self
                 .draft
@@ -514,7 +670,15 @@ impl TransformerDecoder for Decoder {
                     let (index, history) = self.attention.parallel.history.matrices(batch);
                     check(unsafe { set_attention_matrices(index.into(), history.into()) })?;
                     self.experts.decoding = scored == batch;
-                    self.record_layers(recording, work, batch, layers, capture)?;
+                    self.record_layers(
+                        recording,
+                        work,
+                        batch,
+                        layers,
+                        capture,
+                        #[cfg(feature = "parallel-residual")]
+                        sharded,
+                    )?;
                 }
                 if !matches!(stage, ForwardStage::Prefill { .. }) {
                     self.record_output(recording, work, scored, greedy)?;
@@ -542,7 +706,7 @@ impl TransformerDecoder for Decoder {
                 self.graphs[&key].executable.launch()?;
             }
             self.experts.verify_schedule(0..layers, batch)?;
-            self.experts.observe(store, scored == batch)?;
+            self.experts.observe(store, scored, batch)?;
         }
         #[cfg(feature = "inference-profile")]
         for key in keys {

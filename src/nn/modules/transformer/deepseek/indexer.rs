@@ -129,7 +129,16 @@ impl IndexSearch<'_> {
     }
 }
 
+#[cfg(feature = "parallel-residual")]
+struct LocalSearch {
+    records: DeviceBuffer<u64>,
+    keys: DeviceBuffer<u32>,
+    queries: DeviceBuffer,
+    scores: DeviceBuffer,
+}
 pub(super) struct Indexer {
+    #[cfg(feature = "parallel-residual")]
+    local: std::collections::BTreeMap<i32, LocalSearch>,
     queries: DeviceBuffer,
     weights: DeviceBuffer,
     candidates: DeviceBuffer<i32>,
@@ -168,6 +177,8 @@ impl Indexer {
 
     pub(super) fn new(batch: usize, extent: usize) -> Result<Self> {
         Ok(Self {
+            #[cfg(feature = "parallel-residual")]
+            local: Default::default(),
             queries: DeviceBuffer::new(batch * HEADS * WIDTH)?,
             weights: DeviceBuffer::new(batch * HEADS)?,
             candidates: DeviceBuffer::new(batch * CANDIDATE_GROUPS)?,
@@ -204,29 +215,195 @@ impl Indexer {
         inputs: &Inputs<'_>,
         hidden: &DeviceBuffer,
         latent: &DeviceBuffer,
+        #[cfg(feature = "parallel-residual")] shards: Option<&super::mixing::Shards>,
     ) -> Result<()> {
         let root = format!("layers/{}/attn/indexer", inputs.layer);
-        let elements = inputs.batch * LATENT;
-        inputs
-            .projections
-            .project(&format!("{root}/wq_b"), latent, &mut self.queries, elements)?;
-        inputs.projections.project(
-            &format!("{root}/weights_proj"),
-            hidden,
-            &mut self.weights,
-            inputs.batch * experts::WIDTH,
-        )?;
-        check(unsafe {
-            prepare_index_queries(
-                self.queries.address,
+        #[cfg(feature = "parallel-residual")]
+        let local = shards.filter(|_| {
+            inputs.batch == 8192
+                && inputs.extent <= SEGMENT_ROWS
+                && placement.index_parallel_minimum > 0
+                && inputs.batch >= placement.index_parallel_minimum
+                && matches!(
+                    inputs
+                        .projections
+                        .plan
+                        .kernel(HEADS * WIDTH, LATENT, 1, inputs.batch / 8),
+                    (1.., 0)
+                )
+        });
+        #[cfg(feature = "parallel-residual")]
+        let distributed = local.is_some();
+        #[cfg(not(feature = "parallel-residual"))]
+        let distributed = false;
+        if !distributed {
+            let elements = inputs.batch * LATENT;
+            inputs.projections.project_batch(
+                recording,
+                "index_q",
+                &format!("{root}/wq_b"),
+                latent,
+                &mut self.queries,
+                elements,
+            )?;
+        }
+        #[cfg(feature = "parallel-residual")]
+        if let Some(shards) = shards {
+            shards.index_scores(
+                recording,
+                inputs.batch / 8,
+                inputs.projections,
+                inputs.layer,
                 self.weights.address,
-                inputs.rotations,
-                inputs.records,
-                inputs.batch as i32,
-            )
-        })?;
+            )?;
+        }
+        #[cfg(feature = "parallel-residual")]
+        let primary = shards.is_none();
+        #[cfg(not(feature = "parallel-residual"))]
+        let primary = true;
+        if primary {
+            inputs.projections.project(
+                &format!("{root}/weights_proj"),
+                hidden,
+                &mut self.weights,
+                inputs.batch * experts::WIDTH,
+            )?;
+        }
+        if !distributed {
+            check(unsafe {
+                prepare_index_queries(
+                    self.queries.address,
+                    self.weights.address,
+                    inputs.rotations,
+                    inputs.records,
+                    inputs.batch as i32,
+                )
+            })?;
+        }
         #[cfg(feature = "inference-profile")]
         recording.section("gpu_attention_index_query_and_wait")?;
+        // The score matrix is private scratch. Reuse local memory for
+        // every scoring pass, keeping only persistent candidates on rank 0.
+        #[cfg(feature = "parallel-residual")]
+        if inputs.projections.prefill.residual.get().is_some()
+            && inputs.extent <= SEGMENT_ROWS
+            && placement.index_parallel_minimum > 0
+            && inputs.batch >= placement.index_parallel_minimum
+        {
+            let rows = inputs.batch / 8;
+            let weight = local
+                .map(|_| {
+                    inputs
+                        .projections
+                        .shard_weight(&format!("{root}/wq_b"), &placement.ranks()[1..])
+                })
+                .transpose()?;
+            let previous = recording.last();
+            let mut done = [previous; 8];
+            for (rank, &device) in placement.ranks().iter().enumerate() {
+                recording.resume(previous);
+                cuda_memory::on_device(device, || {
+                    let first = rank * rows;
+                    let len = rows * HEADS * WIDTH;
+                    let query = self.queries.address.wrapping_add(first * HEADS * WIDTH);
+                    let (q, scores) = if rank == 0 {
+                        (query, self.scores.address)
+                    } else {
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            self.local.entry(device)
+                        {
+                            slot.insert(LocalSearch {
+                                records: DeviceBuffer::new(2 * 1024 + 4 * 272)?,
+                                keys: DeviceBuffer::new(4 * SEGMENT_ROWS * 17)?,
+                                queries: DeviceBuffer::new(1024 * HEADS * WIDTH)?,
+                                scores: DeviceBuffer::new(Self::score_count(1024, SEGMENT_ROWS))?,
+                            });
+                        }
+                        let scratch = &self.local[&device];
+                        if !distributed {
+                            check(unsafe {
+                                crate::rwkernel::distribute_vocabulary_input(
+                                    query,
+                                    scratch.queries.address,
+                                    len.try_into()?,
+                                )
+                            })?;
+                        }
+                        (scratch.queries.address, scratch.scores.address)
+                    };
+                    if let (Some(shards), Some(w)) = (local, weight) {
+                        let mut chain = KernelChain {
+                            graph: recording.graph,
+                            previous: recording.last(),
+                        };
+                        anyhow::ensure!(
+                            inputs.projections.prefill.append(
+                                &mut chain,
+                                "local_index",
+                                w,
+                                w.wrapping_add(HEADS * WIDTH * LATENT),
+                                shards.index_latent(rank, rows).address,
+                                q,
+                                (HEADS * WIDTH).try_into()?,
+                                LATENT.try_into()?,
+                                rows.try_into()?,
+                                1,
+                                false,
+                                false,
+                            )?,
+                            "local index projection"
+                        );
+                        recording.resume(chain.previous);
+                        check(unsafe {
+                            prepare_index_queries(
+                                q,
+                                self.weights.address.add(first * HEADS),
+                                inputs.rotations,
+                                inputs.records.add(2 * first),
+                                rows.try_into()?,
+                            )
+                        })?;
+                    }
+                    let mut records = inputs.records.wrapping_add(2 * first);
+                    if rank != 0 && rows.is_multiple_of(256) && inputs.extent <= SEGMENT_ROWS {
+                        let scratch = &self.local[&device];
+                        let mut last = recording.last();
+                        check(unsafe {
+                            super::prefill::append_stage_index(
+                                recording.graph,
+                                &mut last,
+                                records,
+                                scratch.records.address,
+                                scratch.keys.address,
+                                inputs.source,
+                                inputs.ratio,
+                                rows.try_into()?,
+                            )
+                        })?;
+                        recording.resume(last);
+                        records = scratch.records.address;
+                    }
+                    check(unsafe {
+                        select_index_history(
+                            records,
+                            q,
+                            self.weights.address.add(first * HEADS),
+                            scores,
+                            self.candidates.address.add(first * CANDIDATE_GROUPS),
+                            self.selected.address.add(first * SELECTED_ROWS),
+                            rows.try_into()?,
+                            inputs.ratio,
+                            inputs.source,
+                            SOURCES.contains(&inputs.layer).into(),
+                            inputs.extent.try_into()?,
+                        )
+                    })?;
+                    done[rank] = recording.last();
+                    Ok(())
+                })?;
+            }
+            return recording.join(&done);
+        }
         IndexSearch {
             records: inputs.records,
             queries: &self.queries,

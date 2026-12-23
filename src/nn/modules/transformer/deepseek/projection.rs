@@ -203,6 +203,8 @@ impl Matrix {
 
 #[derive(Default)]
 pub(super) struct Projections {
+    #[cfg(feature = "prefill-cublas")]
+    pub(super) prefill: super::prefill::Prefill,
     matrices: BTreeMap<String, (Matrix, DeviceMapping)>,
     pub(super) plan: Plan,
 }
@@ -243,6 +245,8 @@ impl Projections {
         let identity = cuda_memory::identity(device)?;
         let _guard = store.lock("device-weights")?;
         let mut projections = Self {
+            #[cfg(feature = "prefill-cublas")]
+            prefill: Default::default(),
             matrices: BTreeMap::new(),
             plan,
         };
@@ -307,13 +311,79 @@ impl Projections {
         &self.matrices["head"].1
     }
 
-    pub(super) fn compressor_weight(&self, name: &str) -> *const f32 {
+    #[cfg(feature = "parallel-residual")]
+    pub(super) fn shard_weight(&self, name: &str, peers: &[i32]) -> Result<*const u8> {
+        let (m, weight) = &self.matrices[name];
+        ensure!(m.dtype == Dtype::F8_E4M3, "expected MXFP8 weight");
+        weight.share(peers)?;
+        Ok(weight.address().cast())
+    }
+
+    #[cfg(feature = "parallel-residual")]
+    pub(super) fn index_score_weight(&self, layer: usize) -> &DeviceMapping {
+        &self.matrices[&format!("layers/{layer}/attn/indexer/weights_proj")].1
+    }
+
+    #[cfg(feature = "parallel-residual")]
+    pub(super) fn mixing_weight(&self, stage: usize) -> &DeviceMapping {
+        let part = if stage % 2 == 0 { "attn" } else { "ffn" };
+        &self.matrices[&format!("layers/{}/hc_{part}_fn", stage / 2)].1
+    }
+
+    pub(super) fn compressor_weight(&self, name: &str) -> &DeviceMapping {
         let (matrix, weights) = &self.matrices[name];
         assert_eq!(
             (matrix.dtype, matrix.rows, matrix.columns),
             (Dtype::BF16, 512, WIDTH)
         );
-        weights.address()
+        weights
+    }
+
+    pub(super) fn project_batch(
+        &self,
+        _recording: &crate::storage::cuda_graph::Recording,
+        _branch: &'static str,
+        name: &str,
+        input: &DeviceBuffer,
+        output: &mut DeviceBuffer,
+        elements: usize,
+    ) -> Result<usize> {
+        #[cfg(feature = "prefill-cublas")]
+        {
+            let (m, mapping) = &self.matrices[name];
+            let batch = elements / m.columns;
+            if m.dtype == Dtype::F8_E4M3
+                && m.groups == 1
+                && elements == batch * m.columns
+                && elements <= input.size
+                && batch * m.rows <= output.size
+                && self.plan.kernel(m.rows, m.columns, 1, batch).0 > 0
+            {
+                let mut chain = crate::storage::cuda_graph::KernelChain {
+                    graph: _recording.graph,
+                    previous: _recording.last(),
+                };
+                let w = mapping.address().cast::<u8>();
+                if self.prefill.append(
+                    &mut chain,
+                    _branch,
+                    w,
+                    w.wrapping_add(m.columns * m.rows),
+                    input.address,
+                    output.address,
+                    m.rows.try_into()?,
+                    m.columns.try_into()?,
+                    batch.try_into()?,
+                    1,
+                    false,
+                    false,
+                )? {
+                    _recording.resume(chain.previous);
+                    return Ok(batch * m.rows);
+                }
+            }
+        }
+        self.project(name, input, output, elements)
     }
 
     pub(super) fn project(
@@ -417,6 +487,8 @@ mod tests {
         let mut store = Store::open(directory.path())?;
         let identity = cuda_memory::identity(0)?;
         let mut projections = Projections {
+            #[cfg(feature = "prefill-cublas")]
+            prefill: Default::default(),
             matrices: BTreeMap::new(),
             plan,
         };
@@ -518,12 +590,14 @@ mod tests {
                     crate::storage::cuda_memory::check(unsafe {
                         crate::rwkernel::set_attention_matrices(0, matrix.into())
                     })?;
-                    worker.prepare_queries(gain.address, batch as i32)?;
+                    worker.prepare_queries(recording, &projections, gain.address, batch as i32)?;
                     let query_ready = recording.last();
                     recording.join(&[query_ready])?;
                     worker.forward(
                         recording,
                         Inputs {
+                            #[cfg(feature = "parallel-residual")]
+                            packed_heads: false,
                             query_ready,
                             projections: &projections,
                             layer: 0,
@@ -633,6 +707,8 @@ mod tests {
         let mut mapping = DeviceMapping::allocate_bytes(matrix.bytes())?;
         matrix.upload(&mut store, name, &mut mapping)?;
         let projections = Projections {
+            #[cfg(feature = "prefill-cublas")]
+            prefill: Default::default(),
             matrices: BTreeMap::from([(name.to_string(), (matrix, mapping))]),
             plan: Plan::default(),
         };
