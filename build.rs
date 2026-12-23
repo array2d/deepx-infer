@@ -1,19 +1,35 @@
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::{Span, TokenStream, TokenTree};
 use std::{env, fs, path::PathBuf, process::Command};
 use syn::{
-    Ident,
+    Expr, Ident,
+    spanned::Spanned,
     visit::{self, Visit},
 };
 
 struct Transfers {
     file: PathBuf,
-    modules: PathBuf,
 }
 
 impl Transfers {
-    fn inspect(file: PathBuf, modules: PathBuf) {
+    fn inspect(file: PathBuf) {
+        if file.is_dir() {
+            let mut entries: Vec<_> = fs::read_dir(file)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if !path.is_symlink() {
+                    Self::inspect(path);
+                }
+            }
+            return;
+        }
+        if file.extension().is_none_or(|extension| extension != "rs") {
+            return;
+        }
         let tree = syn::parse_file(&fs::read_to_string(&file).unwrap()).unwrap();
-        Self { file, modules }.visit_file(&tree);
+        Self { file }.visit_file(&tree);
     }
 
     fn check(&self, name: &Ident) {
@@ -24,33 +40,82 @@ impl Transfers {
                 && symbol.contains("Memcpy"))
         {
             "CUDA memcpy"
+        } else if symbol == "upload"
+            || symbol.starts_with("upload_")
+            || matches!(symbol.as_str(), "write_device" | "HostToDevice" | "h2d")
+        {
+            "possible CUDA H2D"
+        } else if matches!(symbol.as_str(), "copy_device" | "copy_shard")
+            || symbol.starts_with("distribute_")
+            || symbol.starts_with("append_stage_")
+            || symbol.contains("replicated_") && !symbol.starts_with("is_")
+            || matches!(
+                symbol.as_str(),
+                "DeviceToDevice"
+                    | "d2d"
+                    | "append_packed_gather"
+                    | "append_attention_gather"
+                    | "append_router_scatter"
+                    | "append_cache_keys"
+                    | "ncclSend"
+                    | "ncclRecv"
+                    | "ncclBroadcast"
+                    | "ncclAllGather"
+            )
+        {
+            "possible device transfer"
         } else if symbol == "download"
             || symbol.starts_with("download_")
             || matches!(symbol.as_str(), "read_device" | "DeviceToHost" | "d2h")
         {
             "possible CUDA D2H"
+        } else if symbol.starts_with("copy_")
+            || matches!(
+                symbol.as_str(),
+                "memcpy"
+                    | "__builtin_memcpy"
+                    | "__builtin_memmove"
+                    | "memmove"
+                    | "copy"
+                    | "bcopy"
+                    | "clone_from_slice"
+                    | "extend_from_slice"
+                    | "extend_from_within"
+                    | "write_all"
+                    | "read_exact"
+            )
+        {
+            "memory copy"
         } else if matches!(
             symbol.as_str(),
-            "memcpy"
-                | "__builtin_memcpy"
-                | "__builtin_memmove"
-                | "memmove"
-                | "copy"
-                | "copy_from"
-                | "copy_to"
-                | "copy_nonoverlapping"
-                | "copy_from_slice"
-                | "copy_within"
-                | "copy_to_nonoverlapping"
-                | "copy_from_nonoverlapping"
+            "clone"
+                | "clone_from"
+                | "cloned"
+                | "copied"
+                | "to_vec"
+                | "into_owned"
+                | "to_owned"
+                | "to_vec_in"
+                | "extend"
+                | "collect"
+                | "concat"
+                | "repeat"
+                | "from_slice"
+                | "from_iter"
+                | "to_bytes"
+                | "to_string"
         ) {
-            "memory copy"
+            "possible materialization"
         } else {
             return;
         };
-        let location = name.span().start();
+        self.warn(name.span(), operation, &symbol);
+    }
+
+    fn warn(&self, span: Span, operation: &str, name: &str) {
+        let location = span.start();
         println!(
-            "cargo:warning={}:{}:{} {operation} via {name}",
+            "cargo:warning={}:{}:{} [copy] {operation} via {name}",
             self.file.display(),
             location.line,
             location.column + 1
@@ -68,28 +133,23 @@ impl Transfers {
     }
 }
 
+fn memory_access(expr: &Expr) -> bool {
+    match expr {
+        Expr::Index(_) => true,
+        Expr::Unary(unary) => matches!(unary.op, syn::UnOp::Deref(_)),
+        Expr::Cast(cast) => memory_access(&cast.expr),
+        Expr::Paren(paren) => memory_access(&paren.expr),
+        Expr::Field(field) => memory_access(&field.base),
+        _ => false,
+    }
+}
+
 impl<'tree> Visit<'tree> for Transfers {
-    fn visit_item_mod(&mut self, module: &'tree syn::ItemMod) {
-        let modules = self.modules.join(module.ident.to_string());
-        if let Some((_, items)) = &module.content {
-            let mut nested = Self {
-                file: self.file.clone(),
-                modules,
-            };
-            for item in items {
-                nested.visit_item(item);
-            }
-        } else {
-            let file = modules.with_extension("rs");
-            Self::inspect(
-                if file.is_file() {
-                    file
-                } else {
-                    modules.join("mod.rs")
-                },
-                modules,
-            );
+    fn visit_expr_assign(&mut self, assign: &'tree syn::ExprAssign) {
+        if memory_access(&assign.left) && memory_access(&assign.right) {
+            self.warn(assign.span(), "possible element copy", "assignment");
         }
+        visit::visit_expr_assign(self, assign);
     }
 
     fn visit_expr_method_call(&mut self, expression: &'tree syn::ExprMethodCall) {
@@ -166,9 +226,23 @@ fn main() {
             .unwrap()
             .success()
     );
-    println!("cargo:rerun-if-changed=src");
-    for entry in ["src/lib.rs", "src/main.rs"] {
-        Transfers::inspect(entry.into(), "src".into());
+    println!("cargo:rerun-if-changed=rwkernel");
+    assert!(
+        Command::new("python3")
+            .args(["rwkernel/copy_audit.py", "--cargo"])
+            .status()
+            .expect("run GPU copy diagnostics")
+            .success(),
+        "GPU copy diagnostics failed"
+    );
+    // Include disabled features, integration tests and files reached via
+    // include! or #[path], independently of the current module graph.
+    for entry in ["src", "tests", "benches", "examples", "build.rs"] {
+        let path = PathBuf::from(entry);
+        if path.exists() {
+            println!("cargo:rerun-if-changed={entry}");
+            Transfers::inspect(path);
+        }
     }
     let cuda = PathBuf::from(env::var("CUDA_HOME").unwrap()).join("lib64");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");

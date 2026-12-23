@@ -1,12 +1,13 @@
 from pathlib import Path
-import re
 import sys
+from rwkernel.copy_audit import audit, native_sites
 import tilelang
 from rwkernel.resolve import resolve
 from rwkernel.common.layout import attention_block_rows, indexed_layout, page_rows
 
 
 architecture, destination = sys.argv[1:]
+audit(Path("rwkernel"))
 capability = int(architecture.removeprefix("sm"))
 target = tilelang.tvm.target.Target({"kind": "cuda", "arch": f"sm_{capability}"})
 dense = "dense_qwen"
@@ -159,7 +160,6 @@ extern "C" int silu_multiply(void* gate, const void* up, int columns, int half_p
 """)
 
 source = "\n".join(sources)
-for match in re.finditer(r"\b(?:(?:cuda|cu)(?:Graph\w*)?Memcpy\w*|(?:__builtin_)?mem(?:cpy|move)\w*)\s*\(", source):
-    line = source.count("\n", 0, match.start()) + 1
-    print(f"{destination}:{line}: warning: memory copy via {match[0][:-1]}", file=sys.stderr)
+for line, col, op in native_sites(source, stores=False):
+    print(f"{destination}:{line}:{col}: warning: [copy] generated CUDA via {op}", file=sys.stderr)
 Path(destination).write_text(source)
