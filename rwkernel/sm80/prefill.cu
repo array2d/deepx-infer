@@ -403,7 +403,8 @@ __global__ void local_history(const uint64_t* records, const int* selected,
     const int length = int(position) + 1;
     const int limit = int(position >> 32);
     const int floor = layer <= 20 ? 0 : (limit & (1 << 30)) ?
-        min(length - 1, (limit & 0x3fffffff) + (layer - 21) * 127) : limit;
+        min(length - 1, max(0, ((limit & 0x3fffffff) ^ 0x20000000) - 0x20000000
+                                  + (layer - 21) * 127)) : limit;
     const int window = min(128,length-floor);
     const int visible = source < 0 ? 0 : length/ratio;
     const int count = window + min(512,visible);

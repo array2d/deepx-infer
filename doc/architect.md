@@ -28,3 +28,9 @@ target/release/deepx-infer model-tree "$TEXT_STORE" /loader/deepseek/experts/rou
 启动推理进程前设置 `DEEPX_INFER_PREFILL_TIMING=1`。每个引擎复用两枚 CUDA event，默认关闭。计时从调度完成、调用 forward 前开始，到采样、校验及必要的缓存发布后结束。只记录含输入 token 的迭代，使用主设备默认流，同步尾部 event，计时标记在 CUDA Graph 外。该同步会影响调度，测量时应保持开关一致。
 
 stderr 中每条 `prefill-iteration` 后接一个 JSON 对象。对一次独立实验核对 `context_tokens` 之和等于未缓存的输入总量，再累加 `gpu_ms`。同一步的生成和验证耗时也在内，需报告 `generation_requests` 和 `verification_tokens`。只测 prefill 时将每路输出限制为一个 token，并核对没有混排。另记客户端整批首 token 延迟。字段 `wall_ns` 是主机从开始标记提交后到尾部标记提交前的时间，不含等待尾部 event 的时间。
+
+## 短输入的滑动窗口依赖
+
+独立计划开启 `attention/history/bounded_replay` 并启用 `parallel-residual` 后，短于 2,542 个 token 的临时提示也能按层裁剪计算。每次向前追溯一层，128 个位置的滑动窗口至多再需要 127 个前驱。保留最后 129 个位置并向前追溯 19 层，先按层计算边界，再将各层位置限制在有效范围内。每个输入位置仍写入所有压缩源。含评分、投机或持久会话的批次不应用这项短输入裁剪。
+
+在注意力描述符高 32 位中，位 30 表示按层计算窗口起点，低 30 位按有符号数解释。短输入的初始偏移可能为负。**同步重建 Rust、SM80 原生核和 TileLang 动态库**，避免旧内核将负偏移解读成过大的正数。

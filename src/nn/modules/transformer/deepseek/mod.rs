@@ -160,14 +160,16 @@ impl HistoryPlan {
     // Always populate the four compressed sources in full.
     #[cfg(feature = "parallel-residual")]
     fn replay_depth(&self, prompt: Option<usize>, end: usize) -> usize {
-        let start = self.replay_start(prompt);
-        if start == 0 {
+        let Some(tokens) = prompt.filter(|_| self.bounded_replay) else {
             return experts::LAYERS;
-        }
-        if end <= start {
+        };
+        // Count backwards from the final prompt token. Saturating the
+        // first layer's start at zero would lose the offset for short prompts.
+        let needed = (end + REPLAY_TAIL).saturating_sub(tokens);
+        if needed == 0 {
             return LAST_SOURCE;
         }
-        (LAST_SOURCE + 1 + (end - start).div_ceil(index::PAGE_ROWS - 1)).min(experts::LAYERS)
+        (LAST_SOURCE + 1 + needed.div_ceil(index::PAGE_ROWS - 1)).min(experts::LAYERS)
     }
 
     fn matrices(&self, batch: usize) -> (bool, bool) {
@@ -440,6 +442,13 @@ fn replay_covers_every_decoder_dependency() {
         primary_minimum: 0,
     };
     for prompt in [
+        1,
+        128,
+        129,
+        256,
+        512,
+        1024,
+        2048,
         REPLAY_TAIL - 1,
         REPLAY_TAIL,
         REPLAY_TAIL + 1,
@@ -448,22 +457,21 @@ fn replay_covers_every_decoder_dependency() {
         1_000_000,
     ] {
         let start = plan.replay_start(Some(prompt));
-        let mut earliest = prompt - index::PAGE_ROWS - 1;
+        let mut earliest = prompt.saturating_sub(index::PAGE_ROWS + 1);
         for _ in LAST_SOURCE + 1..experts::LAYERS {
             earliest = earliest.saturating_sub(index::PAGE_ROWS - 1);
         }
         assert_eq!(earliest, start);
         #[cfg(feature = "parallel-residual")]
-        if start > 0 {
-            for end in start..=prompt {
+        {
+            for end in start.max(1)..=prompt {
                 let depth = plan.replay_depth(Some(prompt), end);
                 // For every key row inside the dependency interval, its
                 // producing layer must be present even on a chunk boundary.
                 for layer in LAST_SOURCE + 1..experts::LAYERS {
-                    let first_key = prompt
-                        - index::PAGE_ROWS
-                        - 1
-                        - (experts::LAYERS - layer) * (index::PAGE_ROWS - 1);
+                    let first_key = prompt.saturating_sub(
+                        index::PAGE_ROWS + 1 + (experts::LAYERS - layer) * (index::PAGE_ROWS - 1),
+                    );
                     assert_eq!(depth > layer, end > first_key);
                 }
                 if end > start {
@@ -495,6 +503,8 @@ fn replay_covers_every_decoder_dependency() {
     }
     assert_eq!(plan.replay_start(None), 0);
     plan.bounded_replay = false;
+    #[cfg(feature = "parallel-residual")]
+    assert_eq!(plan.replay_depth(Some(2048), 128), experts::LAYERS);
     assert_eq!(
         plan.layers([(Some(1_000_000), 1024)].into_iter()),
         experts::LAYERS

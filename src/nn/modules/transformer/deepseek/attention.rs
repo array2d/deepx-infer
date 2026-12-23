@@ -244,8 +244,16 @@ impl Attention {
             let floor = self.parallel.history.window_floor(block);
             #[cfg(feature = "parallel-residual")]
             let floor = if self.indexer.is_some() && block.configuration.speculative_tokens == 0 {
-                let start = self.parallel.history.replay_start(block.transient_prompt);
-                if start > 0 { start | (1 << 30) } else { floor }
+                // Bit 30 selects a layer-dependent floor. The low 30 bits
+                // encode a signed offset, negative for prompts shorter than
+                // the decoder dependency span. Clamp only after adding each
+                // layer's offset, in both the native and TileLang kernels.
+                match block.transient_prompt {
+                    Some(tokens) if self.parallel.history.bounded_replay => {
+                        (1 << 30) | (tokens.wrapping_sub(super::REPLAY_TAIL) & 0x3fff_ffff)
+                    }
+                    _ => floor,
+                }
             } else {
                 floor
             };

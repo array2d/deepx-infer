@@ -598,7 +598,9 @@ def history_cache(indexed, *, store_only=False, replicated=False):
                     floor = language.if_then_else(
                         layer <= 20, 0, language.if_then_else(
                             (limit & 1073741824) != 0,
-                            language.min(position, (limit & 1073741823) + (layer - 21) * (page_rows - 1)),
+                            language.min(position, language.max(
+                                0, ((limit & 1073741823) ^ 536870912) - 536870912
+                                + (layer - 21) * (page_rows - 1))),
                             limit))
                     window = language.min(length - floor, page_rows)
                     visible = language.if_then_else(source == 0, 0, language.truncdiv(length, ratio))
