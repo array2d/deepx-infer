@@ -379,8 +379,9 @@ impl Decoder {
                     let mixing =
                         self.shards
                             .prepare(recording, &self.streams, stage, &work.input)?;
+                    let owners = self.shards.destinations(batch / 8, branch == 0);
                     if branch == 0 {
-                        self.shards.queries(
+                        let keys_ready = self.shards.queries(
                             recording,
                             batch / 8,
                             &self.projections,
@@ -388,9 +389,6 @@ impl Decoder {
                             &self.attention,
                             false,
                         )?;
-                    }
-                    let owners = self.shards.destinations(batch / 8, branch == 0);
-                    if branch == 0 {
                         self.projections.prefill.residual.set(Some(owners));
                         let result = self.attention.forward(
                             recording,
@@ -398,7 +396,10 @@ impl Decoder {
                             &self.projections,
                             layer,
                             batch,
-                            Some(&self.shards),
+                            Some(super::attention::ShardedQueries {
+                                owners: &self.shards,
+                                keys_ready,
+                            }),
                         );
                         self.projections.prefill.residual.set(None);
                         result?;

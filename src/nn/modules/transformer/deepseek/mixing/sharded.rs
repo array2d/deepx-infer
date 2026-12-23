@@ -231,7 +231,8 @@ impl Shards {
         layer: usize,
         a: &Attention,
         window_only: bool,
-    ) -> Result<()> {
+    ) -> Result<[Handle; 8]> {
+        let mut keys_ready = [std::ptr::null_mut(); 8];
         let q = (!window_only)
             .then(|| p.shard_weight(&format!("layers/{layer}/attn/wq_a"), &self.peers))
             .transpose()?;
@@ -292,9 +293,8 @@ impl Shards {
                 })?;
             }
             let keys = (k, 512, a.keys.address.wrapping_add(start * 512));
-            for (w, channels, dst) in
-                std::iter::once(keys).chain(q.map(|w| (w, 1280, s.projected.address)))
-            {
+            let query = q.map(|w| (w, 1280, s.projected.address));
+            for (i, (w, channels, dst)) in std::iter::once(keys).chain(query).enumerate() {
                 // Keep small local projections on the native tensor-core
                 // path to avoid a shape-dependent cuBLAS reduction.
                 if !packed {
@@ -314,25 +314,30 @@ impl Shards {
                             0,
                         )
                     })?;
-                    continue;
+                } else {
+                    anyhow::ensure!(
+                        p.prefill.append(
+                            &mut chain,
+                            "local_attention",
+                            w,
+                            w.wrapping_add(channels * WIDTH),
+                            s.tmp.address,
+                            dst,
+                            channels.try_into()?,
+                            5120,
+                            n,
+                            1,
+                            packed,
+                            false,
+                        )?,
+                        "sharded Q/KV"
+                    );
                 }
-                anyhow::ensure!(
-                    p.prefill.append(
-                        &mut chain,
-                        "local_attention",
-                        w,
-                        w.wrapping_add(channels * WIDTH),
-                        s.tmp.address,
-                        dst,
-                        channels.try_into()?,
-                        5120,
-                        n,
-                        1,
-                        packed,
-                        false,
-                    )?,
-                    "sharded Q/KV"
-                );
+                // Wkv is first on both paths. Its destination is independent
+                // of the latent query and the two projections only read tmp.
+                if i == 0 {
+                    keys_ready[rank] = chain.previous;
+                }
             }
             r.resume(chain.previous);
             if window_only {
@@ -361,7 +366,8 @@ impl Shards {
             })?;
             r.resume(chain.previous);
             Ok(())
-        })
+        })?;
+        Ok(keys_ready)
     }
 
     pub(in super::super) fn prepare(

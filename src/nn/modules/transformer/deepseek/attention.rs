@@ -75,6 +75,12 @@ pub(super) fn rotate(row: &mut [f32], pairs: &[f32; 64]) {
     }
 }
 
+#[cfg(feature = "parallel-residual")]
+pub(super) struct ShardedQueries<'a> {
+    pub(super) owners: &'a super::mixing::Shards,
+    pub(super) keys_ready: [crate::storage::cuda_graph::Handle; 8],
+}
+
 pub(super) struct Attention {
     pub(super) indexer: Option<indexer::Indexer>,
     pub(super) context: usize,
@@ -507,7 +513,7 @@ impl Attention {
         projections: &Projections,
         layer: usize,
         batch: usize,
-        #[cfg(feature = "parallel-residual")] shards: Option<&super::mixing::Shards>,
+        #[cfg(feature = "parallel-residual")] queries: Option<ShardedQueries<'_>>,
     ) -> Result<&DeviceBuffer> {
         measure!("attention");
         let root = format!("layers/{layer}/attn");
@@ -564,13 +570,23 @@ impl Attention {
         // values. Index scoring can run concurrently on separate buffers.
         #[cfg(feature = "parallel-residual")]
         let stored = if local {
-            Some(Self::append_local_keys(
+            // On non-source layers the window only consumes Wkv. Keep the
+            // query path independent, then join both before reading history.
+            let ready = recording.last();
+            if let Some(inputs) = &queries
+                && !SOURCES.contains(&layer)
+            {
+                recording.join(&inputs.keys_ready)?;
+            }
+            let written = Self::append_local_keys(
                 &self.keys,
                 &self.key_gain,
                 &self.compressed,
                 recording,
                 &inputs,
-            )?)
+            )?;
+            recording.resume(ready);
+            Some(written)
         } else {
             None
         };
@@ -590,7 +606,7 @@ impl Attention {
                 hidden,
                 latent,
                 #[cfg(feature = "parallel-residual")]
-                shards,
+                queries.map(|q| q.owners),
             )?;
             #[cfg(feature = "inference-profile")]
             recording.section("gpu_attention_index_selection")?;
