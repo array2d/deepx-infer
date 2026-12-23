@@ -343,7 +343,10 @@ impl Shards {
             if window_only {
                 return Ok(());
             }
-            let dest = a.parallel.latent_destinations(start);
+            let packed_primary = a
+                .parallel
+                .packed_primary_latent(p, layer, (rows * 8).try_into()?);
+            let dest = a.parallel.latent_destinations(start, packed_primary);
             check(unsafe {
                 distribute_attention_queries(
                     s.projected.address,
@@ -361,7 +364,7 @@ impl Shards {
                     s.projected.address,
                     dest.as_ptr(),
                     n,
-                    1,
+                    if packed_primary { 2 } else { 4 },
                 )
             })?;
             r.resume(chain.previous);

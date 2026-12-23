@@ -598,6 +598,8 @@ mod tests {
                         Inputs {
                             #[cfg(feature = "parallel-residual")]
                             packed_heads: false,
+                            #[cfg(feature = "prefill-cublas")]
+                            packed_primary_latent: false,
                             query_ready,
                             projections: &projections,
                             layer: 0,

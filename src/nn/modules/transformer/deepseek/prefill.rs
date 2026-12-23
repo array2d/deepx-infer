@@ -106,7 +106,7 @@ unsafe extern "C" {
         input: *const f32,
         dest: *const u64,
         rows: i32,
-        write_primary: i32,
+        primary_bytes: i32,
     ) -> i32;
     pub(super) fn append_ordered_rms(
         graph: Handle,
@@ -843,10 +843,11 @@ mod tests {
         let mut input = DeviceBuffer::<f32>::new(B * 20480)?;
         let expected = DeviceBuffer::<f32>::new(B)?;
         let actual = DeviceBuffer::<f32>::new(B)?;
-        let packed = DeviceBuffer::<u16>::new(B * 1280 * 7)?;
+        let packed = DeviceBuffer::<u16>::new(B * 1280 * 8)?;
+        let wide = DeviceBuffer::<f32>::new(B * 1280)?;
         let mut dest = [0u64; 8];
         for i in 0..7 {
-            dest[i + 1] = packed.address.wrapping_add(i * B * 1280) as u64;
+            dest[i + 1] = packed.address.wrapping_add((i + 1) * B * 1280) as u64;
         }
         let values = activations(input.size);
         input.upload(0, &values)?;
@@ -872,9 +873,28 @@ mod tests {
                 dest.as_ptr(),
                 B as i32,
                 0,
+            ))?;
+            dest[0] = wide.address as u64;
+            check(append_latent(
+                r.graph,
+                &mut last,
+                input.address,
+                dest.as_ptr(),
+                B as i32,
+                4,
+            ))?;
+            dest[0] = packed.address as u64;
+            check(append_latent(
+                r.graph,
+                &mut last,
+                input.address,
+                dest.as_ptr(),
+                B as i32,
+                2,
             ))
         })?;
         graph.launch()?;
+        assert_eq!(wide.download(B * 1280)?, &values[..B * 1280]);
         assert_eq!(expected.download(B)?, actual.download(B)?);
         for (i, v) in packed.download(packed.size)?.into_iter().enumerate() {
             assert_eq!(v, half::bf16::from_f32(values[i % (B * 1280)]).to_bits());

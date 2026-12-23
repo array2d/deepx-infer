@@ -277,29 +277,31 @@ extern "C" int append_router_scatter(cudaGraph_t graph, cudaGraphNode_t* last,
     return cudaGraphAddKernelNode(last, graph, prev ? &prev : nullptr, prev ? 1 : 0, &params);
 }
 
-// The indexer consumes FP32 latent values locally. Peer wq_b GEMMs can
-// consume BF16 directly after the existing quantization on rank zero.
+// All wq_b GEMMs consume BF16. Only the unsharded path and indexer
+// require a full-width latent on the primary device.
+template<bool packed_primary>
 __global__ void broadcast_latent(const float4* x, Peers peers) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     float4 v = x[i];
-    if (peers.dst[0]) reinterpret_cast<float4*>(peers.dst[0])[i] = v;
+    if (!packed_primary && peers.dst[0]) reinterpret_cast<float4*>(peers.dst[0])[i] = v;
     __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
     __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
     uint2 pair = make_uint2(*reinterpret_cast<unsigned*>(&a), *reinterpret_cast<unsigned*>(&b));
     #pragma unroll
-    for (int rank = 1; rank < 8; ++rank)
+    for (int rank = packed_primary ? 0 : 1; rank < 8; ++rank)
         reinterpret_cast<uint2*>(peers.dst[rank])[i] = pair;
 }
 
 extern "C" int append_latent(cudaGraph_t graph, cudaGraphNode_t* last,
-                             const float* input, const uint64_t* dest, int rows, int write_primary) {
+                             const float* input, const uint64_t* dest, int rows, int primary_bytes) {
     Peers peers;
     for (int i = 0; i < 8; ++i)
         peers.dst[i] = reinterpret_cast<__nv_bfloat16*>(dest[i]);
-    if (!write_primary) peers.dst[0] = nullptr;
+    if (primary_bytes != 0 && primary_bytes != 2 && primary_bytes != 4) return cudaErrorInvalidValue;
+    if (!primary_bytes) peers.dst[0] = nullptr;
     void* args[] = {&input, &peers};
     cudaKernelNodeParams params{};
-    params.func = reinterpret_cast<void*>(broadcast_latent);
+    params.func = reinterpret_cast<void*>(primary_bytes == 2 ? broadcast_latent<true> : broadcast_latent<false>);
     params.gridDim = dim3(rows * 320 / 256);
     params.blockDim = dim3(256);
     params.kernelParams = args;

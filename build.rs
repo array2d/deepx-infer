@@ -55,6 +55,7 @@ impl Transfers {
                     | "d2d"
                     | "append_packed_gather"
                     | "append_attention_gather"
+                    | "append_latent"
                     | "route_experts"
                     | "append_router_scatter"
                     | "append_sharded_dispatch"

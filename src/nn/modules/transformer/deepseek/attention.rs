@@ -659,6 +659,13 @@ impl Attention {
             recording,
             Inputs {
                 #[cfg(feature = "parallel-residual")]
+                packed_primary_latent: sharded
+                    && self
+                        .parallel
+                        .packed_primary_latent(projections, layer, count),
+                #[cfg(all(feature = "prefill-cublas", not(feature = "parallel-residual")))]
+                packed_primary_latent: false,
+                #[cfg(feature = "parallel-residual")]
                 packed_heads: sharded
                     && self.parallel.execution == HistoryExecution::Replicated
                     && self.parallel.history.matrices(batch).1

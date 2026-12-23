@@ -254,7 +254,7 @@ impl Worker {
                 (matrix == 2 && self.packed_gather(input, chain))
                     || (matrix == 1 && Self::packed_heads(input))
                     || (matrix == 0
-                        && self.rank != 0
+                        && (self.rank != 0 || input.packed_primary_latent)
                         && self.packed_latent(input.projections, input.batch)),
                 packed_output,
             )?
@@ -465,6 +465,8 @@ fn route_samples(
 pub(super) struct Inputs<'a> {
     #[cfg(feature = "parallel-residual")]
     pub packed_heads: bool,
+    #[cfg(feature = "prefill-cublas")]
+    pub packed_primary_latent: bool,
     pub query_ready: Handle,
     pub projections: &'a Projections,
     pub layer: usize,
@@ -625,11 +627,21 @@ impl ParallelAttention {
     }
 
     #[cfg(feature = "parallel-residual")]
-    pub(super) fn latent_destinations(&self, start: usize) -> [u64; 8] {
+    pub(super) fn packed_primary_latent(
+        &self,
+        projections: &Projections,
+        layer: usize,
+        batch: i32,
+    ) -> bool {
+        !super::index::LAYERS.contains(&layer) && self.workers[0].packed_latent(projections, batch)
+    }
+
+    #[cfg(feature = "parallel-residual")]
+    pub(super) fn latent_destinations(&self, start: usize, packed_primary: bool) -> [u64; 8] {
         self.destinations(|w| {
             w.first
                 .address
-                .wrapping_add(start * LATENT / if w.rank == 0 { 1 } else { 2 })
+                .wrapping_add(start * LATENT / if w.rank == 0 && !packed_primary { 1 } else { 2 })
         })
     }
 
