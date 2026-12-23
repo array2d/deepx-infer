@@ -294,11 +294,11 @@ __global__ void cache_keys(const uint64_t *records, const float4 *keys, const fl
         }
     }
     int segment = position / ratio;
-    int slot = compress ? 16 + source * 32 + segment / 32768 : (position / 128) % 16;
+    int slot = compress ? 128 + source * 32 + segment / 32768 : (position / 128) % 128;
     int offset = compress ? segment % 32768 : layer * 128 + position % 128;
 #pragma unroll
     for (int r = 0; r < 8; r++) {
-        auto table = base + r * 272;
+        auto table = base + r * 384;
         if (table[0]) reinterpret_cast<uint2 *>(table[slot])[offset * 128 + t] = packed;
     }
 }

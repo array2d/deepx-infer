@@ -403,16 +403,16 @@ __global__ void local_history(const uint64_t* records, const int* selected,
     const int visible = source < 0 ? 0 : length/ratio;
     const int count = window + min(512,visible);
     const auto base = reinterpret_cast<const uint64_t*>(records[2*token]);
-    const auto table = base + (base[rank*272] ? rank*272 : 0);
+    const auto table = base + (base[rank*384] ? rank*384 : 0);
     auto out = history + token*641;
     if (i == 0) out[0] = count;
     if (i < window) {
         int row = length-window+i;
-        out[1+i] = table[(row/128)%16] + (layer*128 + row%128)*1024;
+        out[1+i] = table[(row/128)%128] + (layer*128 + row%128)*1024;
     } else if (i < count && gridDim.x == 5) {
         int slot = i-window;
         int row = visible > 512 ? selected[token*512+slot] : slot;
-        out[1+i] = table[16+source*32+row/32768] + (row%32768)*1024;
+        out[1+i] = table[128+source*32+row/32768] + (row%32768)*1024;
     }
 }
 
@@ -473,8 +473,8 @@ __global__ void stage_index(const ulonglong2* records, ulonglong2* local,
     auto tail = records[i + 255];
     int visible = (int(tail.y) + 1) / ratio;
     auto table = reinterpret_cast<const uint64_t*>(tail.x);
-    auto slot = 144 + source * 32;
-    auto address = reinterpret_cast<uint64_t*>(local + gridDim.y * 256) + group * 272;
+    auto slot = 256 + source * 32;
+    auto address = reinterpret_cast<uint64_t*>(local + gridDim.y * 256) + group * 384;
     auto keys = segments + group * 32768 * 17;
     if (!blockIdx.x) {
         auto row = records[i + t];

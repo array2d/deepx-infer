@@ -313,7 +313,7 @@ impl Indexer {
                             self.local.entry(device)
                         {
                             slot.insert(LocalSearch {
-                                records: DeviceBuffer::new(2 * 1024 + 4 * 272)?,
+                                records: DeviceBuffer::new(2 * 1024 + 4 * 384)?,
                                 keys: DeviceBuffer::new(4 * SEGMENT_ROWS * 17)?,
                                 queries: DeviceBuffer::new(1024 * HEADS * WIDTH)?,
                                 scores: DeviceBuffer::new(Self::score_count(1024, SEGMENT_ROWS))?,

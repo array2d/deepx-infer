@@ -175,6 +175,21 @@ fn serve_request(
         .speculative_tokens
         .unwrap_or(settings.speculative_tokens);
     settings.stream = body.stream.unwrap_or(settings.stream);
+    if body.session.is_none()
+        && !settings.reuse_prompt
+        && settings.speculative_tokens == 0
+        && let Some(value) = std::env::var_os("DEEPX_INFER_TEMPORARY_CHUNK")
+    {
+        let chunk = value.to_string_lossy().parse::<usize>().unwrap_or(0);
+        if !matches!(chunk, 1024 | 4096 | 8192) {
+            return respond(
+                request,
+                400,
+                json!({"error":{"message":"invalid temporary chunk"}}),
+            );
+        }
+        settings.prefill_chunk = chunk;
+    }
     let started = Instant::now();
     let input = match settings
         .validate()

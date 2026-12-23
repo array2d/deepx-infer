@@ -400,11 +400,11 @@ mod tests {
             let mut outputs = Vec::new();
             for reference in [true, false] {
                 let data = DeviceBuffer::<u16>::new(8 * size)?;
-                let mut table = DeviceBuffer::new(8 * 272)?;
+                let mut table = DeviceBuffer::new(8 * 384)?;
                 for rank in 0..8 {
-                    table.upload(rank * 272, &[data.address.wrapping_add(rank * size) as u64])?;
+                    table.upload(rank * 384, &[data.address.wrapping_add(rank * size) as u64])?;
                     table.upload(
-                        rank * 272 + 16,
+                        rank * 384 + 128,
                         &[data.address.wrapping_add(rank * size + B * 512) as u64],
                     )?;
                 }

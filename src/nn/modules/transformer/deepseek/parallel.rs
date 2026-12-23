@@ -834,10 +834,10 @@ impl ParallelAttention {
     ) -> Result<()> {
         const {
             assert!(
-                super::index::TABLE_SIZE == 272
+                super::index::TABLE_SIZE == 384
                     && super::index::PAGE_ROWS == 128
                     && super::index::SEGMENT_ROWS == 32768
-                    && super::index::WINDOW_PAGES == 16
+                    && super::index::WINDOW_PAGES == 128
                     && super::index::SEGMENTS == 32
                     && super::attention::HISTORY == 641
             )

@@ -1,7 +1,7 @@
 page_rows = 128
 attention_block_rows = 64
 segment_rows = 32_768
-window_pages = 16
+window_pages = 128
 context_tokens = 1_048_576
 maximum_output_tokens = 384 * 1024
 segments = context_tokens // segment_rows
