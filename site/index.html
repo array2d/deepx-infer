@@ -37,6 +37,12 @@
       <span data-zh="下载 SQLite">Download SQLite</span>
     </a>
   </div>
+  <details id="kvspace">
+    <summary data-zh="KVSpace 目录树">KVSpace directory tree</summary>
+    <p data-zh="花括号表示运行时填入的值。分支随模型和执行策略而变。">Braces mark runtime values. Paths vary by model and execution strategy.</p>
+    <p data-zh="模型目录描述张量，权重目录保存数据页。会话通过摘要引用共享前缀，已发布的显存对象通过句柄跨进程共享。">The model catalog describes tensors. Weight pages hold their data. Sessions reference shared prefixes by hash, and processes share GPU memory through handles.</p>
+    <pre tabindex="0">{{kvspaceTree}}</pre>
+  </details>
   <p id="status" role="status">Reading benchmark data…</p>
   <noscript>Enable JavaScript to read the SQLite database in your browser.</noscript>
   <div id="dashboard" hidden>

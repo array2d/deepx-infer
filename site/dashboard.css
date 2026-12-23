@@ -6,6 +6,10 @@ select:hover, .search:focus-within { border-color: var(--accent); }
 :is(.action, .search) svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .legend, .legend span, #detail-title { display: flex; align-items: center; }
 #summary { font-size: 13px; margin-top: 6px; color: var(--fg-dim); }
+#kvspace { margin: -8px 0 20px; }
+#kvspace summary { width: fit-content; cursor: pointer; color: var(--accent); font-weight: 600; }
+#kvspace p { margin-top: 8px; }
+#kvspace pre { margin: 12px 0 0; padding: 16px; max-height: 55vh; overflow: auto; font: 13px/1.55 ui-monospace, monospace; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; }
 .filters { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px 18px; }
 #coverage { color: var(--fg-dim); font-size: 13px; margin-top: 16px; overflow-wrap: anywhere; }
 .filters > * { min-width: 0; color: var(--fg-dim); font-size: 12px; font-weight: 570; }
@@ -110,6 +114,7 @@ dd { font-size: 13px; color: var(--fg); white-space: pre-wrap; overflow-wrap: an
   select { font-size: 13px; }
 }
 @media (max-width: 620px) {
+  #kvspace pre { padding: 10px; font-size: 12px; }
   .sibling { display: none; }
   #database span { display: none; }
   .filters { gap: 10px; }
