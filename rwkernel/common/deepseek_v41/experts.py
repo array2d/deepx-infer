@@ -775,13 +775,8 @@ extern "C" int combine_channels(const uint64_t* endpoints, float* result, int ba
 
 
 def tile_launches(tile_rows, direct_mma=False):
-    gate = f"routed_matrix_input_{tile_rows}_kernel"
-    down = f"routed_matrix_down_{tile_rows}_kernel"
-    shared = f"(64 + {tile_rows}) * 64 * sizeof(bfloat16_t)"
     if direct_mma:
         assert tile_rows == 64
-        gate, down = "expert_mma64<false>", "expert_mma64<true>"
-        shared = "2 * (8192 + 4096)"
     dispatch_code = f"""
 extern "C" int dispatch_experts_tiled_{tile_rows}(const float* routes, const uint64_t* addresses, int* statistics,
                                  int batch, int partitions, int layer, int experts, int stride) {{
@@ -793,20 +788,26 @@ extern "C" int dispatch_balanced_tiled_{tile_rows}(const float* routes, const ui
     return submit(dispatch_balanced_tiled_{tile_rows}_kernel, dim3(partitions, 2), 384, (13 * 384 + 24) * sizeof(int), addresses, histogram, outputs, placement, routes, statistics, batch, int(histogram != nullptr), experts, partitions, shared_rows);
 }}
 """
-    channels = 128 if direct_mma else 64
-    grid_rows = 192 if direct_mma else 64
-    def project(name, down, a16=False):
+    def projection(down, packed=False):
+        args = "output, records, tiles, activated, stride" if down else "destination, records, tiles, input, offset"
+        if direct_mma:
+            flags = ("true, true" if packed else "true") if down else "false"
+            return f"project_mma_tiles<{flags}>({args}, assignments)"
+        stage, channels = ("down", 5120) if down else ("input", 2304)
+        kernel = f"routed_matrix_{stage}_{tile_rows}_kernel"
+        shared = f"(64 + {tile_rows}) * 64 * sizeof(bfloat16_t)"
+        return f"submit({kernel}, dim3({channels} / 64, 64), 128, {shared}, {args})"
+
+    def project(name, a16=False, packed=False):
         activation = "routed_activation_a16_kernel" if a16 else "routed_activation_bfloat16_kernel"
         return f"""
 extern "C" int {name}(const uint64_t* records, const uint16_t* input, uint16_t* gate,
                                               uint16_t* up, uint16_t* activated, float* output, int assignments) {{
 #if RWKERNEL_BFLOAT16
     constexpr int stride = 5120 * 2304 * 17 / 32;
-    constexpr int shared = {shared};
     const int* tiles = reinterpret_cast<const int*>(records + (assignments + 1) * 3);
     auto project = [&](uint16_t* destination, int offset) {{
-        return submit({gate}, dim3(2304 / {channels}, {grid_rows}), 128, shared,
-                      destination, records, tiles, input, offset);
+        return {projection(False)};
     }};
     int status = project(gate, 0);
     if (status) return status;
@@ -815,18 +816,18 @@ extern "C" int {name}(const uint64_t* records, const uint16_t* input, uint16_t* 
     status = submit({activation}, dim3(9, min(assignments, {routed_activation_rows})), 256, 0,
                     gate, records, activated, up, assignments);
     if (status) return status;
-    return submit({down}, dim3(5120 / {channels}, {grid_rows}), 128, shared, output, records, tiles, activated, stride);
+    return {projection(True, packed)};
 #else
     return cudaErrorNotSupported;
 #endif
 }}
 """
 
-    code = dispatch_code + project(f"project_tiled_experts_bfloat16_{tile_rows}", down)
-    code += project(f"project_a16_{tile_rows}", down, True)
+    code = dispatch_code + project(f"project_tiled_experts_bfloat16_{tile_rows}")
+    code += project(f"project_a16_{tile_rows}", a16=True)
     if direct_mma:
-        code += project("project_packed_64", "expert_mma64<true, true>")
-        code += project("project_packed_a16_64", "expert_mma64<true, true>", True)
+        code += project("project_packed_64", packed=True)
+        code += project("project_packed_a16_64", a16=True, packed=True)
     return code
 
 

@@ -351,10 +351,12 @@ fn routed_tile64_matches_tile32_with_partial_group() -> Result<()> {
     if cuda_memory::compute_capability(0)? != 80 {
         return Ok(());
     }
-    const M: usize = 137;
+    // In tile order: one full pair, two full tiles with different weights,
+    // and an unpaired tail. Reverse the record order to test both index lists.
+    const M: usize = 4 * 64 + 9;
     const MATRIX: usize = INTERMEDIATE * WIDTH;
     const STRIDE: usize = MATRIX * 17 / 32;
-    let mut w = DeviceBuffer::<u8>::new(3 * STRIDE)?;
+    let mut w = DeviceBuffer::<u8>::new(6 * STRIDE)?;
     let mut x = DeviceBuffer::<u16>::new(M * WIDTH)?;
     let mut state = 21u32;
     let mut next = || {
@@ -379,16 +381,17 @@ fn routed_tile64_matches_tile32_with_partial_group() -> Result<()> {
             .map(|_| half::bf16::from_f32((next() as f32 - 128.) / 128.).to_bits())
             .collect::<Vec<_>>(),
     )?;
-    let run = |tile: usize| -> Result<_> {
-        let mut table = vec![0u64; route_words(M)];
+    let run = |tile: usize, capacity: usize| -> Result<_> {
+        let mut table = vec![0u64; route_words(capacity)];
         table[0] = M as u64;
         table[1] = M.div_ceil(tile) as u64;
         for i in 0..M {
-            table[3 * i + 3] = w.address as u64;
+            let expert = usize::from(M - 1 - i >= 3 * 64);
+            table[3 * i + 3] = w.address.wrapping_add(expert * 3 * STRIDE) as u64;
             table[3 * i + 4] = ((i * 37) % M) as u64;
             table[3 * i + 5] = (0.25f32 + (i % 4) as f32 / 16.).to_bits() as u64;
         }
-        let slots: &mut [i32] = bytemuck::cast_slice_mut(&mut table[(M + 1) * 3..]);
+        let slots: &mut [i32] = bytemuck::cast_slice_mut(&mut table[(capacity + 1) * 3..]);
         for i in 0..M {
             let base = i / tile * (tile + 1);
             slots[base] += 1;
@@ -413,7 +416,7 @@ fn routed_tile64_matches_tile32_with_partial_group() -> Result<()> {
                 up.address,
                 activated.address,
                 result.address,
-                M as i32,
+                capacity as i32,
             )
         })?;
         if tile == 64 {
@@ -426,7 +429,7 @@ fn routed_tile64_matches_tile32_with_partial_group() -> Result<()> {
                     up.address,
                     activated.address,
                     packed.address,
-                    M as i32,
+                    capacity as i32,
                 )
             })?;
             let bytes = packed.download(packed.size)?;
@@ -488,8 +491,11 @@ fn routed_tile64_matches_tile32_with_partial_group() -> Result<()> {
             result.download(result.size)?,
         ))
     };
-    let expected = run(32)?;
-    let actual = run(64)?;
+    let expected = run(32, M)?;
+    let single = run(64, M)?;
+    // The graph is sized for the full batch, with only M assignments on this rank.
+    let actual = run(64, 16384 * ACTIVE)?;
+    assert!(single == actual, "paired and single tile results differ");
     for (label, a, b) in [
         ("gate", &expected.0, &actual.0),
         ("up", &expected.1, &actual.1),
