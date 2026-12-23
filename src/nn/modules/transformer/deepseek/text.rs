@@ -570,10 +570,6 @@ impl TransformerDecoder for Decoder {
                 Some((block.session.private_index_rank()?, block.tokens.len()))
             });
         }
-        let (resized, layers) = self.attention.prepare(blocks)?;
-        if resized {
-            self.graphs.clear();
-        }
         let scored = self.streams.begin(store, weights, blocks)?;
         let greedy = scored > 0 && greedy_batch(blocks);
         let capture = self.draft.is_some() && blocks.iter().any(DSpark::captures);
@@ -591,6 +587,10 @@ impl TransformerDecoder for Decoder {
             };
         #[cfg(not(feature = "parallel-residual"))]
         let sharded = false;
+        let (resized, layers) = self.attention.prepare(blocks, sharded)?;
+        if resized {
+            self.graphs.clear();
+        }
         // Sharded Engram projections use each rank's own buffer. The root
         // only needs the collapsed rows and the vocabulary workspace.
         let extent = batch * WIDTH * if sharded { 1 } else { 5 };

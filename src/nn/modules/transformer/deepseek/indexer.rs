@@ -173,10 +173,42 @@ impl Indexer {
         batch * unsafe { index_score_stride(extent as i32) as usize }
     }
 
-    pub(super) fn reserve(&mut self, batch: usize, extent: usize) -> Result<bool> {
-        let scores = Self::score_count(batch, extent);
+    // Use the same partition rule when reserving storage and recording
+    // the graph. Only rank zero's rows belong in the primary score buffer.
+    pub(super) fn primary_rows(
+        placement: CacheDevices,
+        batch: usize,
+        extent: usize,
+        sharded: bool,
+    ) -> usize {
+        if cfg!(feature = "parallel-residual")
+            && sharded
+            && placement.ranks().len() == 8
+            && matches!(batch, 4096 | 8192)
+            && extent <= 4 * SEGMENT_ROWS
+            && placement.index_parallel_minimum > 0
+            && batch >= placement.index_parallel_minimum
+        {
+            batch / 8
+        } else {
+            batch
+        }
+    }
+
+    #[cfg(test)]
+    fn reserve(&mut self, batch: usize, extent: usize) -> Result<bool> {
+        self.reserve_rows(batch, extent, batch)
+    }
+
+    pub(super) fn reserve_rows(
+        &mut self,
+        batch: usize,
+        extent: usize,
+        rows: usize,
+    ) -> Result<bool> {
+        let scores = Self::score_count(rows, extent);
         if batch * HEADS > self.weights.size {
-            *self = Self::new(batch, extent)?;
+            *self = Self::with_scores(batch, scores)?;
         } else if scores > self.scores.size {
             self.scores = DeviceBuffer::new(scores)?;
         } else {
@@ -186,6 +218,10 @@ impl Indexer {
     }
 
     pub(super) fn new(batch: usize, extent: usize) -> Result<Self> {
+        Self::with_scores(batch, Self::score_count(batch, extent))
+    }
+
+    fn with_scores(batch: usize, scores: usize) -> Result<Self> {
         Ok(Self {
             #[cfg(feature = "parallel-residual")]
             local: Default::default(),
@@ -193,7 +229,7 @@ impl Indexer {
             weights: DeviceBuffer::new(batch * HEADS)?,
             candidates: DeviceBuffer::new(batch * CANDIDATE_GROUPS)?,
             selected: DeviceBuffer::new(batch * SELECTED_ROWS)?,
-            scores: DeviceBuffer::new(Self::score_count(batch, extent))?,
+            scores: DeviceBuffer::new(scores)?,
             projected: DeviceBuffer::new(batch * WIDTH)?,
         })
     }
@@ -295,13 +331,18 @@ impl Indexer {
         // The score matrix is private scratch. Reuse local memory for
         // every scoring pass, keeping only persistent candidates on rank 0.
         #[cfg(feature = "parallel-residual")]
-        if inputs.projections.prefill.residual.get().is_some()
-            && matches!(inputs.batch, 4096 | 8192)
-            && inputs.extent <= 4 * SEGMENT_ROWS
-            && placement.index_parallel_minimum > 0
-            && inputs.batch >= placement.index_parallel_minimum
-        {
-            let rows = inputs.batch / 8;
+        let rows = Self::primary_rows(
+            placement,
+            inputs.batch,
+            inputs.extent,
+            inputs.projections.prefill.residual.get().is_some(),
+        );
+        #[cfg(feature = "parallel-residual")]
+        if rows < inputs.batch {
+            anyhow::ensure!(
+                self.scores.size >= Self::score_count(rows, inputs.extent),
+                "insufficient sharded index score storage"
+            );
             let weight = local
                 .map(|_| {
                     inputs
@@ -439,6 +480,10 @@ impl Indexer {
             }
             return recording.join(&done);
         }
+        anyhow::ensure!(
+            self.scores.size >= Self::score_count(inputs.batch, inputs.extent),
+            "insufficient index score storage"
+        );
         IndexSearch {
             records: inputs.records,
             queries: &self.queries,

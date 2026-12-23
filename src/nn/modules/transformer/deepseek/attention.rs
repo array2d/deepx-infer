@@ -143,7 +143,11 @@ impl Attention {
         })
     }
 
-    pub(super) fn prepare(&mut self, blocks: &mut [TokenBlock<'_>]) -> Result<(bool, usize)> {
+    pub(super) fn prepare(
+        &mut self,
+        blocks: &mut [TokenBlock<'_>],
+        sharded: bool,
+    ) -> Result<(bool, usize)> {
         let layers = self.parallel.history.layers(
             blocks
                 .iter()
@@ -268,7 +272,16 @@ impl Attention {
             destination += positions.len() as u64;
         }
         let resized = match &mut self.indexer {
-            Some(indexer) => indexer.reserve(batch, search_extent(score_extent, self.context))?,
+            Some(indexer) => {
+                let extent = search_extent(score_extent, self.context);
+                let rows = indexer::Indexer::primary_rows(
+                    self.parallel.history.devices,
+                    batch,
+                    extent,
+                    sharded,
+                );
+                indexer.reserve_rows(batch, extent, rows)?
+            }
             None => false,
         };
         Ok((expanded || resized, layers))

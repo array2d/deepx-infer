@@ -13,6 +13,32 @@ use crate::storage::{Store, cuda_graph::Graph};
 use anyhow::{Result, ensure};
 use safetensors::Dtype;
 
+#[cfg(feature = "parallel-residual")]
+#[test]
+fn score_storage_uses_only_the_primary_partition() -> Result<()> {
+    let mut devices = super::super::CacheDevices::new(&[0, 1, 2, 3, 4, 5, 6, 7]);
+    devices.index_parallel_minimum = 128;
+    for (batch, extent, split, rows) in [
+        (8192, 131072, true, 1024),
+        (4096, 131072, true, 512),
+        (8192, 131073, true, 8192),
+        (7680, 131072, true, 7680),
+        (8192, 131072, false, 8192),
+        (64, 131072, true, 64),
+    ] {
+        assert_eq!(Indexer::primary_rows(devices, batch, extent, split), rows);
+    }
+    devices.index_parallel_minimum = 0;
+    assert_eq!(Indexer::primary_rows(devices, 8192, 131072, true), 8192);
+    let mut indexer = Indexer::new(1, 512)?;
+    assert!(indexer.reserve_rows(64, 1024, 8)?);
+    assert_eq!(indexer.scores.size, 8 * 1024);
+    assert_eq!(indexer.weights.size, 64 * HEADS);
+    assert!(indexer.reserve_rows(64, 1024, 64)?);
+    assert!(!indexer.reserve_rows(64, 1024, 8)?);
+    Ok(())
+}
+
 #[test]
 fn score_storage_tracks_the_largest_active_search() -> Result<()> {
     let mut indexer = Indexer::new(32, 512)?;
