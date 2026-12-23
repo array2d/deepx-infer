@@ -1,5 +1,6 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include <type_traits>
 
 namespace grouped_mxfp4 {
 
@@ -41,37 +42,41 @@ __device__ __forceinline__ void project_group(const uint64_t* records, const voi
                        + (Down ? stride : (is_up ? 2 * stride : 0));
     const auto* weights = reinterpret_cast<const uint32_t*>(matrix + row * (K / 2));
     const auto* scales = reinterpret_cast<const uint32_t*>(matrix + N * K / 2 + row * (K / 32));
-    int offsets[Rows];
+    // Index eight activations at a time. This is one uint4 for BF16 or
+    // two float4 loads for the down projection. On SM80 unsigned indexing
+    // for the four-row case reduces spills without slowing smaller groups.
+    using Offset = std::conditional_t<Rows == 4, unsigned, int>;
+    Offset offsets[Rows];
     float sums[Rows][8] = {};
     #pragma unroll
     for (int i = 0; i < Rows; ++i) {
         int sample = Down ? items[i] - 1 : int(records[3 * items[i] + 1]);
-        offsets[i] = sample * K + lane * 8;
+        offsets[i] = sample * (K / 8) + lane;
     }
     // Each thread keeps eight of the original 32 accumulators in registers.
     // Reuse each decoded weight across all assignments in the group.
     #pragma unroll 1
     for (int packet = 0; packet < K / 128; ++packet) {
         unsigned exponents = scales[packet];
-        #pragma unroll
+        #pragma unroll (Rows == 4 ? 2 : 4)
         for (int j = 0; j < 4; ++j) {
             int group = packet * 4 + j;
             float values[8];
             decode(weights[4 * group + lane], (exponents >> (8 * j)) & 255, values);
             #pragma unroll
             for (int i = 0; i < Rows; ++i) {
-                int start = offsets[i] + group * 32;
+                Offset start = offsets[i] + group * 4;
                 if constexpr (Down) {
                     #pragma unroll
                     for (int k = 0; k < 8; k += 4) {
-                        float4 v = reinterpret_cast<const float4*>(input)[(start + k) / 4];
+                        float4 v = reinterpret_cast<const float4*>(input)[2 * start + k / 4];
                         sums[i][k]     += values[k]     * v.x;
                         sums[i][k + 1] += values[k + 1] * v.y;
                         sums[i][k + 2] += values[k + 2] * v.z;
                         sums[i][k + 3] += values[k + 3] * v.w;
                     }
                 } else {
-                    uint4 v = reinterpret_cast<const uint4*>(input)[start / 8];
+                    uint4 v = reinterpret_cast<const uint4*>(input)[start];
                     unsigned pairs[4] = {v.x, v.y, v.z, v.w};
                     #pragma unroll
                     for (int k = 0; k < 4; ++k) {
