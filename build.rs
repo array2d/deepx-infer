@@ -187,6 +187,7 @@ fn build_prefill() {
     };
     let kernel = "rwkernel/sm80/prefill.cu";
     println!("cargo:rerun-if-changed={kernel}");
+    println!("cargo:rerun-if-changed=rwkernel/sm80/residual.cuh");
     println!("cargo:rerun-if-changed=rwkernel/sm80/packed_mla.cuh");
     println!("cargo:rerun-if-changed=rwkernel/sm80/sharded_dispatch.cuh");
     println!("cargo:rerun-if-env-changed=CUBLAS_HOME");

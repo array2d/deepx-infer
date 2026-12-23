@@ -25,6 +25,17 @@ struct Shard {
     projected: DeviceBuffer,
 }
 
+impl Shard {
+    fn packed_hidden(&self) -> *mut u16 {
+        // Engram owns the entire buffer only at an unfused boundary.
+        // Otherwise the first 1280 FP32 columns per row hold query latents.
+        let rows = self.streams.batch;
+        let offset = rows * super::super::attention::LATENT;
+        debug_assert!(offset + rows * 4 * WIDTH / 2 <= self.projected.size);
+        self.projected.address.wrapping_add(offset).cast()
+    }
+}
+
 #[derive(Default)]
 pub(in super::super) struct Shards {
     peers: Vec<i32>,
@@ -83,7 +94,7 @@ impl Shards {
                     weights,
                     gain,
                     tmp: DeviceBuffer::new(rows * 6144)?,
-                    // Shared between five BF16 Engram channels and the smaller FP32 latent.
+                    // Engram and the latent plus packed residuals have disjoint lifetimes.
                     projected: DeviceBuffer::new(rows * 5 * WIDTH / 2)?,
                     input: DeviceBuffer::new(rows * WIDTH)?,
                     attention: DeviceBuffer::new(rows * WIDTH)?,
@@ -404,11 +415,27 @@ impl Shards {
             }
             let fork = r.last();
             let weights = s.weights[stage].address();
-            s.streams.update(
-                r,
-                root.parameters.address.wrapping_add(stage * 27),
-                |h, c| check(unsafe { project_mixing(weights, h.address, c.address, n) }),
-            )?;
+            let parameters = root.parameters.address.wrapping_add(stage * 27);
+            if n >= 1024 && fused_input(stage) {
+                let mut last = fork;
+                let c = s.streams.coefficients.address;
+                check(unsafe {
+                    super::super::prefill::append_residual_mixing(
+                        r.graph,
+                        &mut last,
+                        weights,
+                        s.packed_hidden(),
+                        c,
+                        n,
+                    )
+                })?;
+                r.resume(last);
+                check(unsafe { mix_coefficients(c.add(rows * COEFFICIENTS), c, parameters, n) })?;
+            } else {
+                s.streams.update(r, parameters, |h, c| {
+                    check(unsafe { project_mixing(weights, h.address, c.address, n) })
+                })?;
+            }
             mixing[rank] = r.last();
             r.resume(fork);
             check(unsafe {
@@ -486,7 +513,28 @@ impl Shards {
             } else {
                 (s.input.address, s.attention.address)
             };
-            if stage % 2 == 0 {
+            if n >= 1024 {
+                let fused = fused_input(stage + 1);
+                let mut last = r.last();
+                check(unsafe {
+                    super::super::prefill::append_residual_expand(
+                        r.graph,
+                        &mut last,
+                        h,
+                        s.packed_hidden(),
+                        c,
+                        update.cast(),
+                        if fused { next } else { std::ptr::null_mut() },
+                        n,
+                        fused_input(stage).into(),
+                        (stage % 2 == 0).into(),
+                    )
+                })?;
+                r.resume(last);
+                if fused && stage % 2 == 1 {
+                    std::mem::swap(&mut s.input, &mut s.attention);
+                }
+            } else if stage % 2 == 0 {
                 // The row-local wo_b GEMM produced BF16 directly. Its following
                 // expert input always uses the fused expand and collapse.
                 debug_assert!(fused_input(stage + 1));

@@ -8,6 +8,28 @@ use std::{cell::RefCell, collections::BTreeMap, ptr::null_mut};
 
 unsafe extern "C" {
     #[cfg(feature = "parallel-residual")]
+    pub(super) fn append_residual_mixing(
+        graph: Handle,
+        last: *mut Handle,
+        w: *const f32,
+        packed: *const u16,
+        coeff: *mut f32,
+        rows: i32,
+    ) -> i32;
+    #[cfg(feature = "parallel-residual")]
+    pub(super) fn append_residual_expand(
+        graph: Handle,
+        last: *mut Handle,
+        wide: *mut f32,
+        packed: *mut u16,
+        coeff: *const f32,
+        update: *const std::ffi::c_void,
+        next: *mut f32,
+        rows: i32,
+        from_packed: i32,
+        attention: i32,
+    ) -> i32;
+    #[cfg(feature = "parallel-residual")]
     pub(super) fn append_sharded_dispatch(
         graph: Handle,
         last: *mut Handle,
@@ -1017,6 +1039,145 @@ mod tests {
                         wanted[i % N]
                     };
                     assert_eq!(half::bf16::from_bits(a).to_f32(), value);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "parallel-residual")]
+    #[test]
+    fn packed_residuals_preserve_every_stage_on_replay() -> Result<()> {
+        use crate::rwkernel;
+        cuda_memory::select(0)?;
+        if cuda_memory::compute_capability(0)? != 80 {
+            return Ok(());
+        }
+        const B: usize = 16;
+        const N: usize = B * 5120;
+        let values = |n: usize, seed: usize| {
+            (0..n)
+                .map(|i| ((i * seed % 1009) as f32 - 504.) / 511.)
+                .collect::<Vec<_>>()
+        };
+        let data = |input: &[f32]| -> Result<DeviceBuffer<f32>> {
+            let mut v = DeviceBuffer::new(input.len())?;
+            v.upload(0, input)?;
+            Ok(v)
+        };
+        let mut native = DeviceBuffer::new(4 * N)?;
+        let mut wide = DeviceBuffer::new(4 * N)?;
+        let packed = DeviceBuffer::<u16>::new(4 * N)?;
+        let delta = values(N, 37);
+        let update = data(&delta)?;
+        let mut attn = DeviceBuffer::<u16>::new(N)?;
+        attn.upload(
+            0,
+            &delta
+                .iter()
+                .map(|&v| half::bf16::from_f32(v).to_bits())
+                .collect::<Vec<_>>(),
+        )?;
+        let w = data(&values(24 * 20480, 113))?;
+        let c = data(&values(B * 24, 57))?;
+        let ref_mix = DeviceBuffer::<f32>::new(B * 25)?;
+        let test_mix = DeviceBuffer::new(B * 25)?;
+        let expected = DeviceBuffer::new(N)?;
+        let actual = DeviceBuffer::new(N)?;
+        let stages = [
+            (false, true, true),
+            (true, true, false),
+            (true, true, true),
+            (true, false, false),
+        ];
+        let graphs = stages
+            .map(|(from, to, attention)| {
+                Graph::define(|r| unsafe {
+                    rwkernel::set_reduction_order(1);
+                    if attention {
+                        check(rwkernel::expand_and_collapse_streams_bf16(
+                            native.address,
+                            c.address,
+                            attn.address,
+                            expected.address,
+                            B as i32,
+                        ))?;
+                    } else if to {
+                        check(rwkernel::expand_and_collapse_streams(
+                            native.address,
+                            c.address,
+                            update.address,
+                            expected.address,
+                            B as i32,
+                        ))?;
+                    } else {
+                        check(rwkernel::expand_streams(
+                            native.address,
+                            c.address,
+                            update.address,
+                            B as i32,
+                        ))?;
+                    }
+                    let mut last = r.last();
+                    check(append_residual_expand(
+                        r.graph,
+                        &mut last,
+                        wide.address,
+                        packed.address,
+                        c.address,
+                        if attention {
+                            attn.address.cast()
+                        } else {
+                            update.address.cast()
+                        },
+                        if to { actual.address } else { null_mut() },
+                        B as i32,
+                        from.into(),
+                        attention.into(),
+                    ))?;
+                    if to {
+                        r.resume(last);
+                        check(rwkernel::mixing_squared_norm(
+                            native.address,
+                            ref_mix.address.add(B * 24),
+                            B as i32,
+                        ))?;
+                        check(rwkernel::project_mixing(
+                            w.address,
+                            native.address,
+                            ref_mix.address,
+                            B as i32,
+                        ))?;
+                        last = r.last();
+                        check(append_residual_mixing(
+                            r.graph,
+                            &mut last,
+                            w.address,
+                            packed.address,
+                            test_mix.address,
+                            B as i32,
+                        ))?;
+                    }
+                    Ok(())
+                })
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        for step in [11, 59] {
+            let input = values(4 * N, step);
+            native.upload(0, &input)?;
+            wide.upload(0, &input)?;
+            for ((_, to, _), graph) in stages.iter().zip(&graphs) {
+                graph.launch()?;
+                let target = native.download(4 * N)?;
+                if *to {
+                    for (i, (a, b)) in packed.download(4 * N)?.into_iter().zip(target).enumerate() {
+                        assert_eq!(half::bf16::from_bits(a).to_f32(), b, "column {i}");
+                    }
+                    assert_eq!(expected.download(N)?, actual.download(N)?);
+                    assert_eq!(ref_mix.download(B * 25)?, test_mix.download(B * 25)?);
+                } else {
+                    assert_eq!(target, wide.download(4 * N)?);
                 }
             }
         }

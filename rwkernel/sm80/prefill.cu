@@ -311,16 +311,26 @@ extern "C" int append_latent(cudaGraph_t graph, cudaGraphNode_t* last,
 
 // Four adjacent lanes cooperate on one row. Every lane adds products
 // in the original left-to-right order, including the FP32 product rounding.
-__global__ void ordered_rms(const float4* data, float* sums) {
+template<bool Packed>
+__global__ void ordered_rms(const void* data, float* sums) {
     constexpr int Width = 20480;
     int thread = blockIdx.x * blockDim.x + threadIdx.x;
     int row = thread / 4;
     int lane = thread & 3;
-    auto values = data + row * (Width/4);
+    int start = row * (Width/4);
     float total = 0.f;
     #pragma unroll 8
     for (int j = 0; j < Width/4; j += 4) {
-        float4 v = values[j + lane];
+        int at = start + j + lane;
+        float4 v;
+        if constexpr (Packed) {
+            auto pair = static_cast<const uint2*>(data)[at];
+            auto a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&pair.x));
+            auto b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&pair.y));
+            v = make_float4(a.x, a.y, b.x, b.y);
+        } else {
+            v = static_cast<const float4*>(data)[at];
+        }
         float x = __fmul_rn(v.x,v.x), y = __fmul_rn(v.y,v.y);
         float z = __fmul_rn(v.z,v.z), w = __fmul_rn(v.w,v.w);
         #pragma unroll
@@ -338,7 +348,7 @@ extern "C" int append_ordered_rms(cudaGraph_t graph, cudaGraphNode_t* last,
                                   const float* input, float* sums, int rows) {
     void* args[] = {&input, &sums};
     cudaKernelNodeParams params{};
-    params.func = reinterpret_cast<void*>(ordered_rms);
+    params.func = reinterpret_cast<void*>(ordered_rms<false>);
     params.gridDim = dim3(rows / 8);
     params.blockDim = dim3(32);
     params.kernelParams = args;
@@ -573,3 +583,5 @@ extern "C" int append_selected_residuals(cudaGraph_t graph, cudaGraphNode_t* las
 }
 
 #include "sharded_dispatch.cuh"
+
+#include "residual.cuh"
