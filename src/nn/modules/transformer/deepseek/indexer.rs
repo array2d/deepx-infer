@@ -131,8 +131,18 @@ impl IndexSearch<'_> {
 
 #[cfg(feature = "parallel-residual")]
 struct LocalSearch {
+    staging: Option<IndexStaging>,
+    peer: Option<PeerSearch>,
+}
+
+#[cfg(feature = "parallel-residual")]
+struct IndexStaging {
     records: DeviceBuffer<u64>,
     keys: DeviceBuffer<u32>,
+}
+
+#[cfg(feature = "parallel-residual")]
+struct PeerSearch {
     queries: DeviceBuffer,
     scores: DeviceBuffer,
 }
@@ -221,7 +231,7 @@ impl Indexer {
         #[cfg(feature = "parallel-residual")]
         let local = shards.filter(|_| {
             inputs.batch == 8192
-                && inputs.extent <= SEGMENT_ROWS
+                && inputs.extent <= 4 * SEGMENT_ROWS
                 && placement.index_parallel_minimum > 0
                 && inputs.batch >= placement.index_parallel_minimum
                 && matches!(
@@ -286,7 +296,8 @@ impl Indexer {
         // every scoring pass, keeping only persistent candidates on rank 0.
         #[cfg(feature = "parallel-residual")]
         if inputs.projections.prefill.residual.get().is_some()
-            && inputs.extent <= SEGMENT_ROWS
+            && matches!(inputs.batch, 4096 | 8192)
+            && inputs.extent <= 4 * SEGMENT_ROWS
             && placement.index_parallel_minimum > 0
             && inputs.batch >= placement.index_parallel_minimum
         {
@@ -304,32 +315,54 @@ impl Indexer {
                 recording.resume(previous);
                 cuda_memory::on_device(device, || {
                     let first = rank * rows;
-                    let len = rows * HEADS * WIDTH;
                     let query = self.queries.address.wrapping_add(first * HEADS * WIDTH);
-                    let (q, scores) = if rank == 0 {
-                        (query, self.scores.address)
+                    // Borrow the original index unless the deployment explicitly
+                    // opts into a measured NVLink reuse benefit for this shape.
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        self.local.entry(device)
+                    {
+                        slot.insert(LocalSearch {
+                            staging: if std::env::var("DEEPX_INFER_STAGE_INDEX").as_deref()
+                                == Ok("1")
+                            {
+                                Some(IndexStaging {
+                                    records: DeviceBuffer::new(
+                                        2 * 1024 + 4 * super::index::TABLE_SIZE,
+                                    )?,
+                                    keys: DeviceBuffer::new(
+                                        4 * 4 * SEGMENT_ROWS * (super::index::KEY_BYTES / 4),
+                                    )?,
+                                })
+                            } else {
+                                None
+                            },
+                            peer: if rank == 0 {
+                                None
+                            } else {
+                                Some(PeerSearch {
+                                    queries: DeviceBuffer::new(1024 * HEADS * WIDTH)?,
+                                    scores: DeviceBuffer::new(Self::score_count(
+                                        1024,
+                                        4 * SEGMENT_ROWS,
+                                    ))?,
+                                })
+                            },
+                        });
+                    }
+                    let scratch = &self.local[&device];
+                    let (q, scores) = if let Some(peer) = &scratch.peer {
+                        // A peer projection writes directly into its final buffer.
+                        // Otherwise the primary already holds the prepared query.
+                        (
+                            if distributed {
+                                peer.queries.address
+                            } else {
+                                query
+                            },
+                            peer.scores.address,
+                        )
                     } else {
-                        if let std::collections::btree_map::Entry::Vacant(slot) =
-                            self.local.entry(device)
-                        {
-                            slot.insert(LocalSearch {
-                                records: DeviceBuffer::new(2 * 1024 + 4 * 384)?,
-                                keys: DeviceBuffer::new(4 * SEGMENT_ROWS * 17)?,
-                                queries: DeviceBuffer::new(1024 * HEADS * WIDTH)?,
-                                scores: DeviceBuffer::new(Self::score_count(1024, SEGMENT_ROWS))?,
-                            });
-                        }
-                        let scratch = &self.local[&device];
-                        if !distributed {
-                            check(unsafe {
-                                crate::rwkernel::distribute_vocabulary_input(
-                                    query,
-                                    scratch.queries.address,
-                                    len.try_into()?,
-                                )
-                            })?;
-                        }
-                        (scratch.queries.address, scratch.scores.address)
+                        (query, self.scores.address)
                     };
                     if let (Some(shards), Some(w)) = (local, weight) {
                         let mut chain = KernelChain {
@@ -365,23 +398,24 @@ impl Indexer {
                         })?;
                     }
                     let mut records = inputs.records.wrapping_add(2 * first);
-                    if rank != 0 && rows.is_multiple_of(256) && inputs.extent <= SEGMENT_ROWS {
-                        let scratch = &self.local[&device];
+                    if let Some(stage) = &scratch.staging
+                        && rows == 1024
+                    {
                         let mut last = recording.last();
                         check(unsafe {
                             super::prefill::append_stage_index(
                                 recording.graph,
                                 &mut last,
                                 records,
-                                scratch.records.address,
-                                scratch.keys.address,
+                                stage.records.address,
+                                stage.keys.address,
                                 inputs.source,
                                 inputs.ratio,
                                 rows.try_into()?,
                             )
                         })?;
                         recording.resume(last);
-                        records = scratch.records.address;
+                        records = stage.records.address;
                     }
                     check(unsafe {
                         select_index_history(

@@ -234,3 +234,73 @@ fn published_projection_graph() -> Result<()> {
     );
     verify(&mut store, 0)
 }
+
+#[cfg(feature = "parallel-residual")]
+#[test]
+fn staged_index_shares_only_covered_rows_and_copies_segment_tails() -> Result<()> {
+    cuda_memory::select(0)?;
+    if cuda_memory::compute_capability(0)? != 80 {
+        return Ok(());
+    }
+    const ROWS: usize = 1024;
+    const WORDS: usize = SEGMENT_ROWS * 17;
+    let mut source = DeviceBuffer::<u32>::new(4 * WORDS)?;
+    let data: Vec<u32> = (0..source.size as u32).collect();
+    source.upload(0, &data)?;
+    let mut table = DeviceBuffer::<u64>::new(index::TABLE_SIZE)?;
+    let slot = index::INDEX_OFFSET + 3 * index::SEGMENTS;
+    for page in 0..4 {
+        table.upload(
+            slot + page,
+            &[source.address.wrapping_add(page * WORDS) as u64],
+        )?;
+    }
+    let ptr = table.address as u64;
+    let mut records = DeviceBuffer::<u64>::new(2 * ROWS)?;
+    let mut rows = vec![[ptr, 512]; ROWS];
+    // An unrelated request, a group too long to share the last prefix,
+    // a short group, and a group extending nine keys into segment four.
+    rows[0][0] = 0;
+    rows[1][1] = 1024;
+    rows[511][1] = (4 * SEGMENT_ROWS - 1) as u64;
+    rows[767][1] = 511;
+    rows[1023][1] = (3 * SEGMENT_ROWS + 8) as u64;
+    records.upload(0, rows.as_flattened())?;
+    let local = DeviceBuffer::<u64>::new(2 * ROWS + 4 * index::TABLE_SIZE)?;
+    let keys = DeviceBuffer::<u32>::new(16 * WORDS)?;
+    let graph = Graph::define(|r| unsafe {
+        let mut last = r.last();
+        check(super::super::prefill::append_stage_index(
+            r.graph,
+            &mut last,
+            records.address,
+            local.address,
+            keys.address,
+            3,
+            1,
+            ROWS as i32,
+        ))
+    })?;
+    graph.launch()?;
+    let result = local.download(local.size)?;
+    let address = |g| local.address.wrapping_add(2 * ROWS + g * index::TABLE_SIZE) as u64;
+    assert_eq!(result[0], 0);
+    assert_eq!(result[2], ptr);
+    assert_eq!(result[4], address(3));
+    assert_eq!(result[512], address(1));
+    assert_eq!(result[1534], ptr);
+    assert_eq!(result[2046], address(3));
+    for (group, count) in [(1, 4 * WORDS), (3, 3 * WORDS + 9 * 17)] {
+        let base = group * 4 * WORDS;
+        for page in 0..4 {
+            assert_eq!(
+                result[2 * ROWS + group * index::TABLE_SIZE + slot + page],
+                keys.address.wrapping_add(base + page * WORDS) as u64
+            );
+        }
+        let mut actual = vec![0; count];
+        keys.download_into(base, &mut actual)?;
+        assert_eq!(actual, &data[..count]);
+    }
+    Ok(())
+}

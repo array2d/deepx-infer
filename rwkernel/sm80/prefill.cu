@@ -471,22 +471,32 @@ __global__ void stage_index(const ulonglong2* records, ulonglong2* local,
     int group = blockIdx.y;
     int i = group * 256;
     auto tail = records[i + 255];
+    // Reuse the last group's copy for earlier groups of the same request.
+    // A different table or a later position requires its own staging area.
+    int last = gridDim.y - 1;
+    auto end = records[last * 256 + 255];
+    int owner = tail.x == end.x && int(tail.y) <= int(end.y) ? last : group;
+    if (owner != group && blockIdx.x) return;
     int visible = (int(tail.y) + 1) / ratio;
     auto table = reinterpret_cast<const uint64_t*>(tail.x);
     auto slot = 256 + source * 32;
-    auto address = reinterpret_cast<uint64_t*>(local + gridDim.y * 256) + group * 384;
-    auto keys = segments + group * 32768 * 17;
+    auto address = reinterpret_cast<uint64_t*>(local + gridDim.y * 256) + owner * 384;
+    auto keys = segments + owner * 4 * 32768 * 17;
     if (!blockIdx.x) {
         auto row = records[i + t];
-        if (t == 0) address[slot] = reinterpret_cast<uint64_t>(keys);
+        if (group == owner && t < 4 && t * 32768 < visible)
+            address[slot + t] = reinterpret_cast<uint64_t>(keys + t * 32768 * 17);
         if (row.x == tail.x && int(row.y) <= int(tail.y) && visible > 512)
             row.x = reinterpret_cast<uint64_t>(address);
         local[i + t] = row;
     }
-    if (visible <= 512) return;
-    auto original = reinterpret_cast<const unsigned*>(table[slot]);
-    for (int j = blockIdx.x * 256 + t; j < visible * 17; j += gridDim.x * 256)
-        keys[j] = original[j];
+    if (group != owner || visible <= 512) return;
+    for (int page = 0; page * 32768 < visible; page++) {
+        auto original = reinterpret_cast<const unsigned*>(table[slot + page]);
+        int count = min(32768, visible - page * 32768);
+        for (int j = blockIdx.x * 256 + t; j < count * 17; j += gridDim.x * 256)
+            keys[page * 32768 * 17 + j] = original[j];
+    }
 }
 
 extern "C" int append_stage_index(cudaGraph_t graph, cudaGraphNode_t* last, const uint64_t* records,

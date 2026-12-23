@@ -944,9 +944,11 @@ mod tests {
     fn prefill_preserves_the_pair_before_an_odd_start() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = Store::open(directory.path())?;
-        for rows in [PAGE_ROWS, 256, 512, 1024, MAXIMUM_PREFILL] {
+        for rows in [PAGE_ROWS, 256, 512, 1024, 4096, 8192, MAXIMUM_PREFILL] {
             let layout = LAYOUT.with_prefill(rows)?;
-            let mut request = Session::start(&mut store, "prefill", &[3], 8192, layout, false)?;
+            // Include the last odd start as well as the largest prefill window.
+            let capacity = (rows + 4096).max(WINDOW_PAGES * PAGE_ROWS);
+            let mut request = Session::start(&mut store, "prefill", &[3], capacity, layout, false)?;
             let pages = &request.history.pages;
             assert_eq!(pages.len(), (1 + rows / PAGE_ROWS).next_power_of_two());
             request.attention_table(rows, &[])?;

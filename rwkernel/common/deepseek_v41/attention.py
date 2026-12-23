@@ -940,6 +940,9 @@ extern "C" int select_index_history(const uint64_t* records, const float* querie
     for (int peaks = write_candidates && blocks > limit; peaks >= 0; --peaks) {
         int groups = peaks ? blocks : std::min(blocks, limit);
         int stripe_limit = groups <= %d && batch > 32 ? (%d + batch - 1) / batch : %d;
+        // Large prefill batches supply parallelism across samples. Bound
+        // the number of CTAs that have to reload the same query and weights.
+        if (groups > %d && batch >= 128) stripe_limit = (4096 + batch - 1) / batch;
         int stripes = std::min((groups + 7) / 8, stripe_limit);
         int status = score_index(&recording, candidates, queries, records, scores, weights, batch, 0, groups, peaks, ratio, stride, source, stripes);
         if (status) return status;
@@ -1034,4 +1037,4 @@ extern "C" int append_attention_gather(KernelChain* chain, const float* source, 
                          &batch, &partitions, &rank, &vectors};
     return chain->append(reinterpret_cast<const void*>(gather_projection_kernel), dim3(width / 512, batch), 128, arguments);
 }
-""" % (segment_rows, score_rows, index_product_stride, score_rows, segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2 + 2 * selection_threads, score_rows, segment_rows // 8, 2 * index_stripes, index_stripes, history_launches)
+""" % (segment_rows, score_rows, index_product_stride, score_rows, segment_rows // 8, segment_rows // 8, index_stripes, selection_threads, selection_buckets + 2 + 2 * selection_threads, score_rows, segment_rows // 8, 2 * index_stripes, index_stripes, segment_rows // 8, history_launches)
