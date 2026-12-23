@@ -103,9 +103,10 @@ unsafe extern "C" {
         graph: Handle,
         last: *mut Handle,
         src: *const u8,
-        output: *mut f32,
+        output: *mut std::ffi::c_void,
         elements: i32,
         scale_offset: i32,
+        packed: i32,
     ) -> i32;
     fn open_projection(p: *mut Handle) -> i32;
     fn close_projection(p: Handle);
@@ -226,11 +227,7 @@ impl Prefill {
             check(unsafe { expand_mxfp8(w, scale, weight.address().cast(), rows, columns) })?;
             entry.insert(weight);
         }
-        let staging_rows = if packed_output && partitions == 1 {
-            0
-        } else {
-            rows
-        };
+        let staging_rows = if packed_output { 0 } else { rows };
         let bytes =
             (staging_rows + if packed_input { 0 } else { columns }) as usize * batch as usize * 2;
         let slot = (branch, bytes.next_power_of_two());
@@ -550,6 +547,7 @@ mod tests {
         let mut unpacked = DeviceBuffer::<u16>::new(N)?;
         let native = DeviceBuffer::<f32>::new(N)?;
         let actual = DeviceBuffer::<f32>::new(N)?;
+        let encoded = DeviceBuffer::<u16>::new(N)?;
         let bytes = data.host_mut(N + N / 32)?;
         let mut values = vec![0; N];
         for i in 0..N {
@@ -584,12 +582,23 @@ mod tests {
                 recording.graph,
                 &mut last,
                 data.address,
-                actual.address,
+                actual.address.cast(),
                 N as i32,
                 N as i32,
+                0,
+            ))?;
+            check(append_mapped_engram(
+                recording.graph,
+                &mut last,
+                data.address,
+                encoded.address.cast(),
+                N as i32,
+                N as i32,
+                1,
             ))
         })?;
         graph.launch()?;
+        let bits = encoded.download(N)?;
         for (i, (a, b)) in actual
             .download(N)?
             .into_iter()
@@ -597,6 +606,7 @@ mod tests {
             .enumerate()
         {
             assert_eq!(a, b, "engram index {i}");
+            assert_eq!(half::bf16::from_bits(bits[i]).to_f32(), b, "BF16 index {i}");
         }
         Ok(())
     }
@@ -762,6 +772,80 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "parallel-residual")]
+    #[test]
+    fn packed_mixing_matches_widened_bf16() -> Result<()> {
+        cuda_memory::select(0)?;
+        if cuda_memory::compute_capability(0)? != 80 {
+            return Ok(());
+        }
+        const B: usize = 3;
+        const N: usize = B * 5120;
+        let values = |n: usize| {
+            (0..n)
+                .map(|i| ((i * 127 % 251) as f32 - 125.) / 128.)
+                .collect::<Vec<_>>()
+        };
+        let mut a = DeviceBuffer::new(4 * N)?;
+        let mut b = DeviceBuffer::new(4 * N)?;
+        a.upload(0, &values(4 * N))?;
+        b.upload(0, &values(4 * N))?;
+        let mut weights = DeviceBuffer::new(4 * 5120)?;
+        weights.upload(0, &values(4 * 5120))?;
+        let mut coeff = DeviceBuffer::new(B * 24)?;
+        coeff.upload(0, &values(B * 24))?;
+        let mut wide = DeviceBuffer::new(5 * N)?;
+        let mut packed = DeviceBuffer::new(5 * N)?;
+        let v = values(5 * N);
+        wide.upload(0, &v)?;
+        packed.upload(
+            0,
+            &v.iter()
+                .map(|&x| half::bf16::from_f32(x).to_bits())
+                .collect::<Vec<_>>(),
+        )?;
+        let x = DeviceBuffer::new(N)?;
+        let y = DeviceBuffer::new(N)?;
+        let inject = Graph::define(|_| unsafe {
+            check(crate::rwkernel::inject_engram(
+                a.address,
+                wide.address,
+                weights.address,
+                B as i32,
+            ))?;
+            check(crate::rwkernel::inject_engram_bf16(
+                b.address,
+                packed.address,
+                weights.address,
+                B as i32,
+            ))
+        })?;
+        let mix = Graph::define(|_| unsafe {
+            check(crate::rwkernel::expand_and_collapse_streams(
+                a.address,
+                coeff.address,
+                wide.address,
+                x.address,
+                B as i32,
+            ))?;
+            check(crate::rwkernel::expand_and_collapse_streams_bf16(
+                b.address,
+                coeff.address,
+                packed.address,
+                y.address,
+                B as i32,
+            ))
+        })?;
+        for _ in 0..2 {
+            inject.launch()?;
+            assert_eq!(a.download(4 * N)?, b.download(4 * N)?);
+            mix.launch()?;
+            assert_eq!(a.download(4 * N)?, b.download(4 * N)?);
+            assert_eq!(x.download(N)?, y.download(N)?);
+        }
+        Ok(())
+    }
+
     #[test]
     fn cached_gemm_matches_native_projection_with_strided_output() -> Result<()> {
         cuda_memory::select(0)?;
@@ -786,6 +870,7 @@ mod tests {
         let mut dst = DeviceBuffer::<f32>::new(batch * rows * 2)?;
         let reference = DeviceBuffer::<f32>::new(batch * rows)?;
         let output = dst.address.wrapping_add(rows);
+        let mut packed = DeviceBuffer::<u16>::new(batch * rows * 2)?;
         let graph = Graph::define(|recording| {
             let mut chain = KernelChain {
                 graph: recording.graph,
@@ -821,6 +906,20 @@ mod tests {
                 false,
                 false,
             )?);
+            assert!(cache.append(
+                &mut chain,
+                "packed_stripe",
+                w.address,
+                scales.address,
+                x.address,
+                packed.address.wrapping_add(rows).cast(),
+                rows as i32,
+                columns as i32,
+                batch as i32,
+                2,
+                false,
+                true,
+            )?);
             Ok(())
         })?;
         for seed in [1, 37] {
@@ -831,9 +930,20 @@ mod tests {
                     .collect::<Vec<_>>(),
             )?;
             dst.upload(0, &vec![f32::NAN; dst.size])?;
+            packed.upload(0, &vec![0xffff; packed.size])?;
             graph.launch()?;
             let expected = reference.download(reference.size)?;
             let actual = dst.download(dst.size)?;
+            for (stripe, row) in packed
+                .download(packed.size)?
+                .chunks_exact(2 * rows)
+                .zip(expected.chunks_exact(rows))
+            {
+                assert!(stripe[..rows].iter().all(|&x| x == 0xffff));
+                for (&bits, &value) in stripe[rows..].iter().zip(row) {
+                    assert_eq!(half::bf16::from_bits(bits).to_f32(), value);
+                }
+            }
             for (stripe, row) in actual
                 .chunks_exact(2 * rows)
                 .zip(expected.chunks_exact(rows))

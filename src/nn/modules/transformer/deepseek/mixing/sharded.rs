@@ -83,7 +83,8 @@ impl Shards {
                     weights,
                     gain,
                     tmp: DeviceBuffer::new(rows * 6144)?,
-                    projected: DeviceBuffer::new(rows * 5 * WIDTH)?,
+                    // Shared between five BF16 Engram channels and the smaller FP32 latent.
+                    projected: DeviceBuffer::new(rows * 5 * WIDTH / 2)?,
                     input: DeviceBuffer::new(rows * WIDTH)?,
                     attention: DeviceBuffer::new(rows * WIDTH)?,
                 })
@@ -187,9 +188,10 @@ impl Shards {
                     r.graph,
                     &mut chain.previous,
                     src.add(rank * len),
-                    s.tmp.address,
+                    s.tmp.address.cast(),
                     len.try_into()?,
                     (8 * len + rank * len / 32 - rank * len).try_into()?,
+                    1,
                 )
             })?;
             anyhow::ensure!(
@@ -204,16 +206,16 @@ impl Shards {
                     6144,
                     rows.try_into()?,
                     1,
-                    false,
-                    false,
+                    true,
+                    true,
                 )?,
                 "sharded Engram"
             );
             r.resume(chain.previous);
             check(unsafe {
-                inject_engram(
+                crate::rwkernel::inject_engram_bf16(
                     s.streams.hidden.address,
-                    s.projected.address,
+                    s.projected.address.cast(),
                     gate.address,
                     rows.try_into()?,
                 )
@@ -419,11 +421,16 @@ impl Shards {
             } else {
                 (s.input.address, s.attention.address)
             };
-            if fused_input(stage + 1) {
+            if stage % 2 == 0 {
+                // The row-local wo_b GEMM produced BF16 directly. Its following
+                // expert input always uses the fused expand and collapse.
+                debug_assert!(fused_input(stage + 1));
+                check(unsafe {
+                    crate::rwkernel::expand_and_collapse_streams_bf16(h, c, update.cast(), next, n)
+                })?;
+            } else if fused_input(stage + 1) {
                 check(unsafe { expand_and_collapse_streams(h, c, update, next, n) })?;
-                if stage % 2 == 1 {
-                    std::mem::swap(&mut s.input, &mut s.attention);
-                }
+                std::mem::swap(&mut s.input, &mut s.attention);
             } else {
                 check(unsafe { expand_streams(h, c, update, n) })?;
             }

@@ -293,9 +293,10 @@ impl Decoder {
                                     recording.graph,
                                     &mut last,
                                     self.engram_inputs.address.add(index * elements).cast(),
-                                    work.output.address,
+                                    work.output.address.cast(),
                                     elements.try_into()?,
                                     elements.try_into()?,
+                                    0,
                                 )
                             })?;
                             recording.resume(last);

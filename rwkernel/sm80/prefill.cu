@@ -33,11 +33,6 @@ __global__ void bf16_output(const __nv_bfloat16* y, float* output, int rows, int
     output[(i / rows) * stride + i % rows] = __bfloat162float(y[i]);
 }
 
-__global__ void store_stripe(const uint4* input, uint4* output, int width, int stride) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    output[(i / width) * stride + i % width] = input[i];
-}
-
 struct Projection {
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
@@ -104,9 +99,11 @@ extern "C" int append_bf16(Projection* p, cudaGraph_t parent, cudaGraphNode_t* l
     // Every branch has private inputs, outputs and cuBLAS workspace.
     auto x = packed_input ? reinterpret_cast<const __nv_bfloat16*>(input) : scratch;
     auto staging = scratch + (packed_input ? 0 : batch * columns);
-    const bool direct = packed_output && partitions == 1;
-    auto y = direct ? reinterpret_cast<__nv_bfloat16*>(output) : staging;
-    auto workspace = staging + (direct ? 0 : batch * rows);
+    // The caller already offsets output to this rank's first column.
+    // cuBLAS stores one token per column, so ldc skips the other ranks.
+    auto y = packed_output ? reinterpret_cast<__nv_bfloat16*>(output) : staging;
+    const int ldc = packed_output ? rows * partitions : rows;
+    auto workspace = staging + (packed_output ? 0 : batch * rows);
     if (cublasSetWorkspace(p->blas, workspace, 4 << 20) != CUBLAS_STATUS_SUCCESS)
         return cudaErrorInvalidValue;
     auto status = cudaStreamBeginCapture(p->stream, cudaStreamCaptureModeThreadLocal);
@@ -115,12 +112,8 @@ extern "C" int append_bf16(Projection* p, cudaGraph_t parent, cudaGraphNode_t* l
     const float one = 1.f, zero = 0.f;
     auto gemm = cublasGemmEx(p->blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, batch, columns,
                              &one, weight, CUDA_R_16BF, columns, x, CUDA_R_16BF, columns,
-                             &zero, y, CUDA_R_16BF, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-    if (packed_output && !direct)
-        store_stripe<<<batch * rows / 2048, 256, 0, p->stream>>>(
-            reinterpret_cast<const uint4*>(y), reinterpret_cast<uint4*>(output),
-            rows / 8, (rows / 8) * partitions);
-    else if (!direct)
+                             &zero, y, CUDA_R_16BF, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (!packed_output)
         bf16_output<<<batch * rows / 256, 256, 0, p->stream>>>(y, output, rows, rows * partitions);
     cudaGraph_t graph = nullptr;
     status = cudaStreamEndCapture(p->stream, &graph);
@@ -356,7 +349,8 @@ extern "C" int append_unpack_rows(cudaGraph_t graph, cudaGraphNode_t* last,
 
 // Engram has a separate exponent per 32 elements. Keep codes and scales
 // compact across PCIe and apply the same BF16 rounding as gather_into.
-__global__ void quantize_mapped_engram(const uchar4* input, const uint8_t* exponents, float4* output) {
+template<bool Packed>
+__global__ void quantize_mapped_engram(const uchar4* input, const uint8_t* exponents, void* output) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     uchar4 packed = input[i];
     int code[4] = {packed.x, packed.y, packed.z, packed.w};
@@ -371,16 +365,17 @@ __global__ void quantize_mapped_engram(const uchar4* input, const uint8_t* expon
         if (mag == 127) v = __int_as_float(0x7fc00000);
         values[j] = ((code[j] & 128) ? -v : v) * factor;
     }
-    quantize_four(values);
-    output[i] = make_float4(values[0],values[1],values[2],values[3]);
+    auto result = quantize_four(values);
+    if constexpr (Packed) static_cast<uint2*>(output)[i] = result;
+    else static_cast<float4*>(output)[i] = make_float4(values[0],values[1],values[2],values[3]);
 }
 
 extern "C" int append_mapped_engram(cudaGraph_t graph, cudaGraphNode_t* last,
-                                    const uint8_t* src, float* output, int elements, int scale_offset) {
+                                    const uint8_t* src, void* output, int elements, int scale_offset, int packed) {
     auto exponents = src + scale_offset;
     void* args[] = {&src, &exponents, &output};
     cudaKernelNodeParams params{};
-    params.func = reinterpret_cast<void*>(quantize_mapped_engram);
+    params.func = reinterpret_cast<void*>(packed ? quantize_mapped_engram<true> : quantize_mapped_engram<false>);
     params.gridDim = dim3(elements / 1024);
     params.blockDim = dim3(256);
     params.kernelParams = args;

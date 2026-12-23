@@ -324,6 +324,14 @@ bindings! {
         output: *mut f32,
         batch: i32,
     ) -> i32;
+    #[cfg(feature = "parallel-residual")]
+    fn expand_and_collapse_streams_bf16(
+        hidden: *mut f32,
+        coefficients: *const f32,
+        update: *const u16,
+        output: *mut f32,
+        batch: i32,
+    ) -> i32;
     fn expand_streams(
         hidden: *mut f32,
         coefficients: *const f32,
@@ -365,6 +373,13 @@ bindings! {
     fn inject_engram(
         hidden: *mut f32,
         projection: *const f32,
+        weights: *const f32,
+        batch: i32,
+    ) -> i32;
+    #[cfg(feature = "parallel-residual")]
+    fn inject_engram_bf16(
+        hidden: *mut f32,
+        projection: *const u16,
         weights: *const f32,
         batch: i32,
     ) -> i32;

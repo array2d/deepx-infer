@@ -937,7 +937,7 @@ impl ParallelAttention {
                             input.batch / 8,
                             1,
                             true,
-                            false,
+                            true,
                         )?,
                         "row-sharded output projection"
                     );
@@ -967,6 +967,11 @@ impl ParallelAttention {
             recording.resume(last);
             return Ok(());
         }
+        #[cfg(feature = "parallel-residual")]
+        ensure!(
+            input.projections.prefill.residual.get().is_none(),
+            "row-sharded attention requires packed output"
+        );
         self.stage(recording, recording.last(), |worker, chain| {
             worker.project(chain, &input, 2, &worker.combined, &self.output)
         })

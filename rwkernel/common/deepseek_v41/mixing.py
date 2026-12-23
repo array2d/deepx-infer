@@ -140,7 +140,7 @@ def expand_column(hidden, coefficients, update, sample, column, expanded, store_
         total[0] = 0.0
         for source in language.unroll(4):
             total[0] += product(coefficients[sample, 8 + source * 4 + stream], previous[source])
-        delta = product(coefficients[sample, 4 + stream], rounded(update[sample, column]))
+        delta = product(coefficients[sample, 4 + stream], rounded(language.Cast("float32", update[sample, column])))
         expanded[stream] = rounded(delta + total[0])
         if store_hidden:
             hidden[sample, stream, column] = expanded[stream]
@@ -158,12 +158,12 @@ def expand_streams(
         expand_column(hidden, coefficients, update, sample, column, expanded, True)
 
 
-def expand_and_collapse_streams(store_hidden):
+def expand_and_collapse_streams(store_hidden, dtype="float32"):
     @language.prim_func
     def apply(
         hidden: language.Tensor((batch, 4, 5120), "float32"),
         coefficients: language.Tensor((batch, 24), "float32"),
-        update: language.Tensor((batch, 5120), "float32"),
+        update: language.Tensor((batch, 5120), dtype),
         output: language.Tensor((batch, 5120), "float32"),
     ):
         with language.Kernel(20, batch, threads=256) as (block, sample):
@@ -175,51 +175,54 @@ def expand_and_collapse_streams(store_hidden):
             for stream in language.unroll(4):
                 total[0] += product(expanded[stream], coefficients[sample, stream])
             output[sample, column] = rounded(total[0])
-    return apply.with_attr("global_symbol", "expand_and_collapse_streams" if store_hidden else "collapse_draft")
+    name = "expand_and_collapse_streams" if store_hidden else "collapse_draft"
+    return apply.with_attr("global_symbol", name + ("_bf16" if dtype == "bfloat16" else ""))
 
 
-@language.prim_func
-def inject_engram(
-    hidden: language.Tensor((batch, 4, 5120), "float32"),
-    projection: language.Tensor((batch, 5, 5120), "float32"),
-    weights: language.Tensor((4, 5120), "float32"),
-):
-    with language.Kernel(4, batch, threads=128) as (stream, sample):
-        lane = language.get_thread_binding()
-        sums = language.alloc_local((3,), "float32")
-        partial = language.alloc_shared((3, 1024), "float32")
-        for index in language.unroll(3):
-            sums[index] = 0.0
-        for section in language.serial(5):
-            for part in language.unroll(8):
-                slot = part * 128 + lane
-                column = 1024 * section + slot
-                value = hidden[sample, stream, column]
-                key = projection[sample, stream, column]
-                partial[0, slot] = value * value
-                partial[1, slot] = key * key
-                partial[2, slot] = value * weights[stream, column] * key
-            language.sync_threads()
+def inject_engram(dtype):
+    @language.prim_func
+    def apply(
+        hidden: language.Tensor((batch, 4, 5120), "float32"),
+        projection: language.Tensor((batch, 5, 5120), dtype),
+        weights: language.Tensor((4, 5120), "float32"),
+    ):
+        with language.Kernel(4, batch, threads=128) as (stream, sample):
+            lane = language.get_thread_binding()
+            sums = language.alloc_local((3,), "float32")
+            partial = language.alloc_shared((3, 1024), "float32")
+            for index in language.unroll(3):
+                sums[index] = 0.0
+            for section in language.serial(5):
+                for part in language.unroll(8):
+                    slot = part * 128 + lane
+                    column = 1024 * section + slot
+                    value = hidden[sample, stream, column]
+                    key = language.Cast("float32", projection[sample, stream, column])
+                    partial[0, slot] = value * value
+                    partial[1, slot] = key * key
+                    partial[2, slot] = value * weights[stream, column] * key
+                language.sync_threads()
+                if lane == 0:
+                    for group in language.serial(128):
+                        for offset in language.unroll(8):
+                            for index in language.unroll(3):
+                                sums[index] += partial[index, group * 8 + offset]
+                language.sync_threads()
             if lane == 0:
-                for group in language.serial(128):
-                    for offset in language.unroll(8):
-                        for index in language.unroll(3):
-                            sums[index] += partial[index, group * 8 + offset]
+                scale = (1.0 / language.sqrt(sums[0] / 5120.0 + 1.0e-20)) * (1.0 / language.sqrt(sums[1] / 5120.0 + 1.0e-20))
+                dot = sums[2] * scale * (5120 ** -0.5)
+                score = language.sqrt(language.max(language.abs(dot), 1.0e-6))
+                partial[0, 0] = 1.0 / (1.0 + language.exp(language.if_then_else(dot < 0, score, -score)))
             language.sync_threads()
-        if lane == 0:
-            scale = (1.0 / language.sqrt(sums[0] / 5120.0 + 1.0e-20)) * (1.0 / language.sqrt(sums[1] / 5120.0 + 1.0e-20))
-            dot = sums[2] * scale * (5120 ** -0.5)
-            score = language.sqrt(language.max(language.abs(dot), 1.0e-6))
-            partial[0, 0] = 1.0 / (1.0 + language.exp(language.if_then_else(dot < 0, score, -score)))
-        language.sync_threads()
-        for part in language.serial(40):
-            column = part * 128 + lane
-            delta = product(partial[0, 0], projection[sample, 4, column])
-            hidden[sample, stream, column] = rounded(hidden[sample, stream, column] + delta)
+            for part in language.serial(40):
+                column = part * 128 + lane
+                delta = product(partial[0, 0], language.Cast("float32", projection[sample, 4, column]))
+                hidden[sample, stream, column] = rounded(hidden[sample, stream, column] + delta)
+    return apply.with_attr("global_symbol", "inject_engram_bf16" if dtype == "bfloat16" else "inject_engram")
 
 
 mixing_functions = [collapse_streams, mixing_squared_norm, mix_coefficients, expand_streams,
-                    expand_and_collapse_streams(True), expand_and_collapse_streams(False), inject_engram]
+                    expand_and_collapse_streams(True), expand_and_collapse_streams(False), inject_engram("float32")]
 mixing_launches = """
 extern "C" int collapse_streams(const float* embedding, float* hidden, const float* coefficients, const int* indices,
                               float* output, int batch, int rows, int first, int select_rows) {
@@ -239,5 +242,19 @@ extern "C" int expand_and_collapse_streams(float* hidden, const float* coefficie
 }
 extern "C" int inject_engram(float* hidden, const float* projection, const float* weights, int batch) {
     return submit(inject_engram_kernel, dim3(4, batch), 128, 3072 * sizeof(float), hidden, projection, weights, batch);
+}
+extern "C" int expand_and_collapse_streams_bf16(float* hidden, const float* coefficients, const uint16_t* update, float* output, int batch) {
+#if RWKERNEL_BFLOAT16
+    return submit(expand_and_collapse_streams_bf16_kernel, dim3(20, batch), 256, 0, coefficients, hidden, output, update, batch);
+#else
+    return cudaErrorNotSupported;
+#endif
+}
+extern "C" int inject_engram_bf16(float* hidden, const uint16_t* projection, const float* weights, int batch) {
+#if RWKERNEL_BFLOAT16
+    return submit(inject_engram_bf16_kernel, dim3(4, batch), 128, 3072 * sizeof(float), hidden, projection, weights, batch);
+#else
+    return cudaErrorNotSupported;
+#endif
 }
 """
