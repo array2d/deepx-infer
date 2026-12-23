@@ -477,6 +477,23 @@ impl Decoder {
     }
 }
 
+// Local index scoring assigns one contiguous shard to each GPU. Reorder
+// only descriptors of unscored blocks, leaving tokens and KV in place.
+// If any rank would cross a shard boundary, preserve the original order.
+#[cfg(feature = "parallel-residual")]
+fn group_private_keys<T>(blocks: &mut [T], placement: impl Fn(&T) -> Option<(usize, usize)>) {
+    let mut sizes = [0; 8];
+    for block in blocks.iter() {
+        let Some((owner, rows)) = placement(block) else {
+            return;
+        };
+        sizes[owner] += rows;
+    }
+    if sizes == [1024; 8] {
+        blocks.sort_unstable_by_key(|block| placement(block).unwrap().0);
+    }
+}
+
 impl TransformerDecoder for Decoder {
     fn prefill_boundary(&self, tokens: usize) -> usize {
         self.attention.parallel.history.replay_start(Some(tokens))
@@ -536,6 +553,22 @@ impl TransformerDecoder for Decoder {
             self.graphs.clear();
         }
         self.experts.reserve(batch)?;
+        #[cfg(feature = "parallel-residual")]
+        if batch == 8192
+            && blocks.len() >= 8
+            && std::env::var("DEEPX_INFER_STAGE_INDEX").as_deref() != Ok("1")
+            && std::env::var("DEEPX_INFER_LOCAL_INDEX").as_deref() == Ok("1")
+        {
+            group_private_keys(blocks, |block| {
+                block.transient_prompt?;
+                if block.score_from != block.tokens.len()
+                    || block.configuration.speculative_tokens != 0
+                {
+                    return None;
+                }
+                Some((block.session.private_index_rank()?, block.tokens.len()))
+            });
+        }
         let (resized, layers) = self.attention.prepare(blocks)?;
         if resized {
             self.graphs.clear();
@@ -733,6 +766,26 @@ impl TransformerDecoder for Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "parallel-residual")]
+    #[test]
+    fn index_groups_require_complete_unscored_shards() {
+        for count in [8, 16, 32, 64] {
+            let mut ids: Vec<_> = (0..count).rev().collect();
+            let original = ids.clone();
+            let placement = |i: &usize| Some((i % 8, 8192 / count));
+            group_private_keys(&mut ids[..count - 1], placement);
+            assert_eq!(ids, original);
+            group_private_keys(&mut ids, |i| if *i == 0 { None } else { placement(i) });
+            assert_eq!(ids, original);
+            group_private_keys(&mut ids, placement);
+            for (rank, group) in ids.chunks_exact(count / 8).enumerate() {
+                assert!(group.iter().all(|i| i % 8 == rank));
+            }
+            ids.sort_unstable();
+            assert!(ids.into_iter().eq(0..count));
+        }
+    }
 
     #[test]
     fn mixed_prefill_reuses_layers_across_score_counts() {

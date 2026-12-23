@@ -348,6 +348,17 @@ impl super::Session {
             .map_or(0, |indexed| self.layout.window_rank(indexed.capacity))
     }
 
+    // Before the first full segment, every source uses the same index owner.
+    #[cfg(feature = "parallel-residual")]
+    pub(crate) fn private_index_rank(&self) -> Option<usize> {
+        let history = self.indexed.as_ref()?;
+        (history.capacity < SEGMENT_ROWS
+            && history.devices.count == 8
+            && history.devices.index_parallel_minimum > 0
+            && history.devices.index_parallel_minimum <= 8192)
+            .then_some(history.devices.private_rank)
+    }
+
     pub(crate) fn replicated_history(&self) -> bool {
         self.indexed
             .as_ref()
