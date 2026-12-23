@@ -230,10 +230,14 @@ impl Shards {
         p: &Projections,
         layer: usize,
         a: &Attention,
+        window_only: bool,
     ) -> Result<()> {
-        let q = p.shard_weight(&format!("layers/{layer}/attn/wq_a"), &self.peers)?;
+        let q = (!window_only)
+            .then(|| p.shard_weight(&format!("layers/{layer}/attn/wq_a"), &self.peers))
+            .transpose()?;
         let k = p.shard_weight(&format!("layers/{layer}/attn/wkv"), &self.peers)?;
-        let index_weight = if a.indexer.is_some() && index::LAYERS.contains(&layer) {
+        let index_weight = if !window_only && a.indexer.is_some() && index::LAYERS.contains(&layer)
+        {
             let source = p.index_score_weight(layer);
             source.share(&self.peers)?;
             Some(source)
@@ -252,6 +256,19 @@ impl Shards {
             }
             let n = rows.try_into()?;
             let start = rank * rows;
+            if window_only {
+                // The preceding FFN already collapsed the residual streams.
+                // Only normalize the inputs for Wkv, with no mixing update.
+                debug_assert!(fused_input(2 * layer));
+                check(unsafe {
+                    normalize_projection(
+                        s.input.address,
+                        s.gain.address.add(2 * layer * WIDTH),
+                        n,
+                        WIDTH as i32,
+                    )
+                })?;
+            }
             let packed = n >= 1024;
             if !packed {
                 check(unsafe {
@@ -274,10 +291,10 @@ impl Shards {
                     )
                 })?;
             }
-            for (w, channels, dst) in [
-                (k, 512, a.keys.address.wrapping_add(start * 512)),
-                (q, 1280, s.projected.address),
-            ] {
+            let keys = (k, 512, a.keys.address.wrapping_add(start * 512));
+            for (w, channels, dst) in
+                std::iter::once(keys).chain(q.map(|w| (w, 1280, s.projected.address)))
+            {
                 // Keep small local projections on the native tensor-core
                 // path to avoid a shape-dependent cuBLAS reduction.
                 if !packed {
@@ -318,6 +335,9 @@ impl Shards {
                 );
             }
             r.resume(chain.previous);
+            if window_only {
+                return Ok(());
+            }
             let dest = a.parallel.latent_destinations(start);
             check(unsafe {
                 distribute_attention_queries(

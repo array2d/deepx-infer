@@ -133,6 +133,18 @@ impl ForwardStage {
     }
 }
 
+// For a strict partial replay, depth counts the final layer whose window
+// keys are visible to a later chunk. No row in this chunk needs its output:
+// otherwise the next layer would also have a live key. Keep all source
+// layers and full-depth graphs (which may also feed the vocabulary) intact.
+fn window_only_tail(layers: usize, sharded: bool, execution: HistoryExecution) -> bool {
+    sharded
+        && execution == HistoryExecution::Replicated
+        && layers > super::LAST_SOURCE + 1
+        && layers < LAYERS
+        && super::mixing::fused_input(2 * (layers - 1))
+}
+
 struct ForwardGraph {
     executable: Graph,
     #[cfg(feature = "inference-profile")]
@@ -336,6 +348,29 @@ impl Decoder {
                 let stage = layer * 2 + branch;
                 #[cfg(feature = "parallel-residual")]
                 if sharded {
+                    if branch == 0
+                        && layer + 1 == layers
+                        && window_only_tail(layers, sharded, self.attention.parallel.execution)
+                    {
+                        self.shards.queries(
+                            recording,
+                            batch / 8,
+                            &self.projections,
+                            layer,
+                            &self.attention,
+                            true,
+                        )?;
+                        self.attention.store_window(
+                            recording,
+                            work,
+                            &self.projections,
+                            layer,
+                            batch,
+                        )?;
+                        #[cfg(feature = "inference-profile")]
+                        recording.mark("gpu_replay_window")?;
+                        return Ok(());
+                    }
                     let mixing =
                         self.shards
                             .prepare(recording, &self.streams, stage, &work.input)?;
@@ -346,6 +381,7 @@ impl Decoder {
                             &self.projections,
                             layer,
                             &self.attention,
+                            false,
                         )?;
                     }
                     let owners = self.shards.destinations(batch / 8, branch == 0);
@@ -739,7 +775,8 @@ impl TransformerDecoder for Decoder {
             for key in keys.clone() {
                 self.graphs[&key].executable.launch()?;
             }
-            self.experts.verify_schedule(0..layers, batch)?;
+            let scheduled = layers - usize::from(window_only_tail(layers, sharded, execution));
+            self.experts.verify_schedule(0..scheduled, batch)?;
             self.experts.observe(store, scored, batch)?;
         }
         #[cfg(feature = "inference-profile")]
@@ -785,6 +822,21 @@ mod tests {
             }
             ids.sort_unstable();
             assert!(ids.into_iter().eq(0..count));
+        }
+    }
+
+    #[test]
+    fn window_only_tail_requires_partial_replicated_prefill() {
+        use HistoryExecution::{Heads, Primary, Replicated, Rows};
+        for depth in super::super::LAST_SOURCE..=LAYERS {
+            assert!(!window_only_tail(depth, false, Replicated));
+            for execution in [Heads, Primary, Rows] {
+                assert!(!window_only_tail(depth, true, execution));
+            }
+            assert_eq!(
+                window_only_tail(depth, true, Replicated),
+                depth > super::super::LAST_SOURCE + 1 && depth < LAYERS
+            );
         }
     }
 

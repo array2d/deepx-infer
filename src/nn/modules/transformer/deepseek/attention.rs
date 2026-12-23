@@ -450,6 +450,56 @@ impl Attention {
         })
     }
 
+    #[cfg(feature = "parallel-residual")]
+    fn append_local_keys(
+        keys: &DeviceBuffer,
+        key_gain: &DeviceBuffer,
+        compressed: &DeviceBuffer,
+        recording: &crate::storage::cuda_graph::Recording,
+        inputs: &indexer::Inputs<'_>,
+    ) -> Result<crate::storage::cuda_graph::Handle> {
+        let layer = inputs.layer;
+        let mut ready = recording.last();
+        check(unsafe {
+            super::prefill::append_cache_keys(
+                recording.graph,
+                &mut ready,
+                inputs.records,
+                keys.address,
+                key_gain.address.add(layer * HEAD),
+                inputs.rotations,
+                compressed.address,
+                inputs.batch.try_into()?,
+                layer as i32,
+                inputs.ratio,
+                inputs.source,
+                SOURCES.contains(&layer).into(),
+            )
+        })?;
+        Ok(ready)
+    }
+
+    #[cfg(feature = "parallel-residual")]
+    pub(super) fn store_window(
+        &mut self,
+        recording: &crate::storage::cuda_graph::Recording,
+        work: &Workspace,
+        projections: &Projections,
+        layer: usize,
+        batch: usize,
+    ) -> Result<()> {
+        debug_assert!(layer > super::LAST_SOURCE);
+        let inputs = self.prepare_history(Some(recording), work, projections, layer, batch)?;
+        recording.resume(Self::append_local_keys(
+            &self.keys,
+            &self.key_gain,
+            &self.compressed,
+            recording,
+            &inputs,
+        )?);
+        Ok(())
+    }
+
     pub(super) fn forward(
         &mut self,
         recording: &crate::storage::cuda_graph::Recording,
@@ -514,24 +564,13 @@ impl Attention {
         // values. Index scoring can run concurrently on separate buffers.
         #[cfg(feature = "parallel-residual")]
         let stored = if local {
-            let mut ready = recording.last();
-            check(unsafe {
-                super::prefill::append_cache_keys(
-                    recording.graph,
-                    &mut ready,
-                    self.records.address,
-                    self.keys.address,
-                    self.key_gain.address.add(layer * HEAD),
-                    rotations,
-                    self.compressed.address,
-                    count,
-                    layer as i32,
-                    ratio,
-                    inputs.source,
-                    SOURCES.contains(&layer).into(),
-                )
-            })?;
-            Some(ready)
+            Some(Self::append_local_keys(
+                &self.keys,
+                &self.key_gain,
+                &self.compressed,
+                recording,
+                &inputs,
+            )?)
         } else {
             None
         };
