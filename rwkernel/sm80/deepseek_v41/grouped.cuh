@@ -6,7 +6,9 @@ namespace grouped_mxfp4 {
 // Decode eight E2M1 nibbles with a shared E8M0 exponent. PRMT looks up the
 // two high bytes of each float separately. The third lookup adds sign bits.
 __device__ __forceinline__ void decode(unsigned packed, unsigned exponent, float (&values)[8]) {
-    const float scale = __uint_as_float(max(exponent << 23, 0x400000u));
+    // E2M1 magnitudes have at most two significant bits. An E8M0
+    // power of two keeps the pair exactly representable in BF16.
+    const unsigned scale = max(exponent << 7, 64u) * 0x10001u;
     #pragma unroll
     for (int k = 0; k < 8; k += 4) {
         unsigned codes = packed >> (4 * k);
@@ -14,9 +16,13 @@ __device__ __forceinline__ void decode(unsigned packed, unsigned exponent, float
         unsigned high = __byte_perm(0x3f3f3f00u, 0x40404040u, codes)
                       | __byte_perm(0, 0x80808080u, codes >> 1);
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            unsigned bits = __byte_perm(low, high, 0x4044u + j * 0x1100u) & 0xffff0000u;
-            values[k + j] = __uint_as_float(bits) * scale;
+        for (int j = 0; j < 2; ++j) {
+            unsigned pair = __byte_perm(low, high, 0x5140u + 0x2222u * j);
+            auto product = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&pair),
+                                   *reinterpret_cast<const __nv_bfloat162*>(&scale));
+            float2 f = __bfloat1622float2(product);
+            values[k + 2 * j] = f.x;
+            values[k + 2 * j + 1] = f.y;
         }
     }
 }
@@ -97,7 +103,7 @@ __device__ __forceinline__ void project_group(const uint64_t* records, const voi
 }
 
 template<bool Down>
-__global__ void __launch_bounds__(128) project(const uint64_t* records, const void* input,
+__global__ void __launch_bounds__(128, 8) project(const uint64_t* records, const void* input,
                                               float* output, float* up) {
     // Dispatch records are one-based. Word 2 links the pair (self for a
     // follower), and word 1 holds a token index and the next pair link.
