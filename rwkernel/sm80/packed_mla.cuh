@@ -101,7 +101,11 @@ __global__ void __launch_bounds__(W * 32, 2)
     int head = (lane % 4) * 2;
     for (int start = 0; start < n; start += 64) {
         bool next = start + 64 < n;
-        if (next) ptr = history[min(start + 65 + first + lane, n)];
+        uint64_t lo = 0, hi = 0;
+        if (next) {
+            lo = history[min(start + 65 + lane, n)];
+            hi = history[min(start + 97 + lane, n)];
+        }
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
         // Each of four warps computes 16 scores for all eight heads.
@@ -158,20 +162,27 @@ __global__ void __launch_bounds__(W * 32, 2)
                 int col = 2 * (warp * D + i) + (lane / 8) % 2;
                 mma(accum[i], load4<true>(base + 16 * swizzle(r, col)), b);
             }
-        }
-        __syncthreads();
-        if (next) {
+            // QK is complete for every warp. Only this warp reads these
+            // 64 columns in PV. Begin fetching the next tile as each
+            // 16-row slice is consumed, reusing its shared storage.
+            if (next) {
+                __syncwarp();
+                int col = warp * 8 + (lane & 7);
 #pragma unroll
-            for (int i = 0; i < V; i++) {
-                int r = first + i, col = tid % 64;
-                int dest = swizzle(r, col);
-                auto src = reinterpret_cast<const uint4 *>(__shfl_sync(0xffffffff, ptr, i));
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(base + dest * 16),
-                             "l"(src + col), "r"(r + start + 64 < n ? 16 : 0));
-                if (i % 8 == 7) asm volatile("cp.async.commit_group;");
+                for (int j = 0; j < 4; ++j) {
+                    int row = 16 * k + 4 * j + lane / 8;
+                    auto src = reinterpret_cast<const uint4 *>(
+                        __shfl_sync(0xffffffff, k < 2 ? lo : hi, row & 31));
+                    unsigned at = base + 16 * swizzle(row, col);
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(at),
+                                 "l"(src + col), "r"(start + 64 + row < n ? 16 : 0));
+                }
+                if (k & 1) asm volatile("cp.async.commit_group;");
             }
         }
     }
+    // All warps must finish reading the last tile scale before factor is reused.
+    __syncthreads();
 #pragma unroll
     for (int i = 0; i < 8 / W; i++) {
         int h = i * W + warp;
