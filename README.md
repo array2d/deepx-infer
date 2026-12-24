@@ -1,12 +1,12 @@
 # deepx-infer
 
-deepx-infer 用 Rust 调度模型推理，用 TileLang 和 CUDA 实现算子，通过 [KVSpace](https://github.com/array2d/kvspace) 共享模型权重、执行计划和会话缓存。
+deepx-infer schedules model inference in Rust, runs kernels written in TileLang and CUDA, and shares model weights, execution plans, and session caches through [KVSpace](https://github.com/array2d/kvspace).
 
-[查看推理性能对比](https://array2d.github.io/deepx-infer/)
+[Compare inference benchmarks](https://array2d.github.io/deepx-infer/)
 
-## KVSpace 目录树
+## KVSpace directory tree
 
-下图列出主要逻辑路径。花括号表示运行时填入的值，分支随模型和执行策略而变。设置 `DEEPX_INFER_PROJECTION_STORE` 时，推理进程可用独立的 KVSpace 保存执行计划。
+The tree shows the main logical paths. Braces mark values supplied at runtime. The available branches depend on the model and execution strategy. Set `DEEPX_INFER_PROJECTION_STORE` to keep the execution plan in a separate KVSpace store.
 
 ```text
 /
@@ -105,7 +105,7 @@ deepx-infer 用 Rust 调度模型推理，用 TileLang 和 CUDA 实现算子，�
         └── device/{pci_address}
 ```
 
-- **模型与权重**　`/model` 描述模型结构和张量。以 DeepSeek 的 `wq_b` 为例，形状和类型在 `/model/deepseek` 下，对应的权重数据页在 `/weights/deepseek` 下。
-- **显存共享**　每个 xvalue 的 `attr.langtype` 标明数据类型。已发布的显存对象在 `body` 中保存 96 字节的跨进程句柄，读取进程将句柄映射为本进程地址。`/publications` 按发布者和分配记录反查对象路径。
-- **执行计划**　`/cluster` 记录设备和拓扑，`/inference` 保存推理配置。`/strategy` 记录选用的设备、通信方式和内核，`/execution` 记录计算图参数和专家放置。
-- **KV Cache**　`/sessions/{session}/prefixes` 列出会话引用的共享前缀。`/prefixes/{hash}` 的键由前一个摘要和本块 token 编号计算得出。普通分页缓存使用 `pages`，DeepSeek 索引缓存分别保存滑窗、压缩历史和索引键。完整段可在 `device/{pci_address}` 下发布显存句柄。
+- **Models and weights** — `/model` describes the model architecture and its tensors. For example, DeepSeek stores the shape and data type of `wq_b` under `/model/deepseek` and the corresponding weight pages under `/weights/deepseek`.
+- **Shared GPU memory** — Each xvalue records its data type in `attr.langtype`. For a published GPU allocation, the `body` holds a 96-byte handle that each reader maps into its own address space. The `/publications` index maps publisher and allocation identifiers back to object paths.
+- **Execution plans** — `/cluster` records devices and their topology. `/inference` holds runtime settings. `/strategy` records the selected devices, communication method, and kernels. `/execution` stores computation graph parameters and expert placement.
+- **KV cache** — `/sessions/{session}/prefixes` lists the shared prefixes a session references. The engine computes `{hash}` in `/prefixes/{hash}` from the previous digest and the current block’s token IDs. The paged cache uses `pages`. DeepSeek’s indexed cache stores the sliding window, compressed history, and index keys separately. Complete segments can publish GPU memory handles under `device/{pci_address}`.
