@@ -1,21 +1,14 @@
-"""Conservative source diagnostics for TileLang and native GPU transfers.
-
-Runs before lowering, without importing TileLang. A warning identifies a site
-to measure, not a byte count or proof that the compiler emits a transfer.
-"""
 import ast
 import re
 import sys
 from pathlib import Path
 
-# Also used on embedded launcher strings and generated CUDA.
 TRANSFER = re.compile(
     r"\b(?:(?:cuda|cu)(?:Graph\w*)?Memcpy\w*|(?:__builtin_)?mem(?:cpy|move)\w*"
     r"|(?:std::)?copy(?:_n|_backward)?|(?:cuda::)?memcpy_async"
     r"|(?:nccl|cublas)(?:Send|Recv|Broadcast|AllGather|[A-Z]copy)\w*)\s*\("
     r"|\b(?:cp\.async(?!\.(?:commit|wait))|(?:tl::)?cp_async\w*|(?:tl::)?tma_(?:load|store)\w*)\b"
 )
-# Catch handwritten stores such as keys[page * stride + j] = original[j].
 STORE = re.compile(r"\b\w+\s*\[[^;\n]+?\]\s*=\s*\w+\s*\[[^;\n]+?\]\s*;")
 COPY_OPS = {
     "copy", "async_copy", "copy_async", "memcpy", "memmove", "copy_",
@@ -110,7 +103,7 @@ def audit(root, cargo=False):
     for path in sorted(root.rglob("*")):
         if path.resolve() == Path(__file__).resolve():
             continue
-        if path.suffix not in {".py", ".cu", ".cuh"} or not path.is_file():
+        if path.suffix not in {".py", ".c", ".cu", ".cuh"} or not path.is_file():
             continue
         source = path.read_text(encoding="utf-8")
         sites = tile_sites(source, path) if path.suffix == ".py" else native_sites(source)
@@ -123,4 +116,5 @@ def audit(root, cargo=False):
 
 
 if __name__ == "__main__":
-    audit(Path("rwkernel"), cargo="--cargo" in sys.argv)
+    for root in ("rwkernel", "src"):
+        audit(Path(root), cargo="--cargo" in sys.argv)

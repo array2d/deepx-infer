@@ -1,12 +1,15 @@
 PYTHON ?= python3
 CUDA_HOME ?= /usr/local/cuda
-KVSPACE_COMMIT := 2a22076c654576bc6eb87e719f90b119ee03ba68
+KVSPACE_COMMIT := 33a8f0ce24db5d3392735a7efebf1b938b3b4fec
 KVSPACE_SOURCE := $(abspath target/kvspace-$(KVSPACE_COMMIT))
 KVSPACE_LIBRARY := $(KVSPACE_SOURCE)/build-library
+KVLANGXVALUE_COMMIT := 5e8c3425c8c11f0cbb29b38ea28a05532b1828aa
+KVLANGXVALUE_SOURCE := $(abspath target/kvlangxvalue-$(KVLANGXVALUE_COMMIT))
+KVLANGXVALUE_HEADER := $(KVLANGXVALUE_SOURCE)/include/kvlangxvalue/kvlangxvalue.h
 HEAP_COMMIT := 94997817cc4aa14e66b8321fce2718d1dfa260e7
 HEAP_SOURCE := $(abspath target/deepx-heap-cuda-$(HEAP_COMMIT))
 HEAP_LIBRARY := $(HEAP_SOURCE)/build-library
-STORAGE_LIBRARIES := $(KVSPACE_LIBRARY)/libkvspace.so.4 $(HEAP_LIBRARY)/libdeepx_heap_cuda.a
+STORAGE_LIBRARIES := $(KVSPACE_LIBRARY)/libkvspace.so.4 $(KVSPACE_LIBRARY)/libdeepx_xvalue.a $(HEAP_LIBRARY)/libdeepx_heap_cuda.a
 ARCHITECTURES ?= sm75 sm80 sm90 sm100
 KERNEL_LIBRARIES := $(foreach architecture,$(ARCHITECTURES),target/rwkernel/$(architecture)/libinference.so)
 KERNEL_SOURCES := $(shell find rwkernel -name '*.py' -o -name '*.cuh')
@@ -26,13 +29,25 @@ $(HEAP_LIBRARY)/libdeepx_heap_cuda.a:
 	cmake -S "$(HEAP_SOURCE)" -B "$(HEAP_LIBRARY)" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 	cmake --build "$(HEAP_LIBRARY)" --target deepx_heap_cuda -j
 
-$(KVSPACE_LIBRARY)/libkvspace.so.4:
+$(KVSPACE_SOURCE)/include/kvspace/kvspace.h:
 	git init -q "$(KVSPACE_SOURCE)"
 	git -C "$(KVSPACE_SOURCE)" fetch --depth 1 https://github.com/array2d/kvspace.git $(KVSPACE_COMMIT)
 	git -C "$(KVSPACE_SOURCE)" checkout --detach $(KVSPACE_COMMIT)
+
+$(KVSPACE_LIBRARY)/libkvspace.so.4: $(KVSPACE_SOURCE)/include/kvspace/kvspace.h
 	bash "$(KVSPACE_SOURCE)/ci/deps.sh"
-	cmake -S "$(KVSPACE_SOURCE)" -B "$(KVSPACE_SOURCE)/build-library" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
-	cmake --build "$(KVSPACE_SOURCE)/build-library" --target kvspace -j
+	cmake -S "$(KVSPACE_SOURCE)" -B "$(KVSPACE_LIBRARY)" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+	cmake --build "$(KVSPACE_LIBRARY)" --target kvspace -j
+
+$(KVLANGXVALUE_HEADER):
+	git init -q "$(KVLANGXVALUE_SOURCE)"
+	git -C "$(KVLANGXVALUE_SOURCE)" fetch --depth 1 https://github.com/array2d/kvlangxvalue.git $(KVLANGXVALUE_COMMIT)
+	git -C "$(KVLANGXVALUE_SOURCE)" checkout --detach $(KVLANGXVALUE_COMMIT)
+
+$(KVSPACE_LIBRARY)/libdeepx_xvalue.a: src/storage/kvspace/xvalue.c $(KVLANGXVALUE_HEADER) $(KVSPACE_SOURCE)/include/kvspace/kvspace.h Makefile
+	mkdir -p "$(@D)"
+	$(CC) -std=c11 -O3 -fPIC -fvisibility=hidden -I"$(KVLANGXVALUE_SOURCE)/include" -I"$(KVSPACE_SOURCE)/include" -c "$<" -o "$(@D)/xvalue.o"
+	$(AR) rcs "$@" "$(@D)/xvalue.o"
 
 .SECONDARY: $(KERNEL_LIBRARIES:libinference.so=inference.cu)
 

@@ -1,6 +1,6 @@
 use super::Store;
 use anyhow::{Context, Result, ensure};
-use std::ffi::{c_int, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr;
 
 const STRING: u32 = 0;
@@ -56,16 +56,16 @@ unsafe extern "C" {
         format: u32,
         offset: *mut u64,
     ) -> c_int;
-    fn kvspaceRealloc(
+    fn deepxNewXvalue(
         store: *mut c_void,
         key: *const c_void,
         length: u64,
         anchor: *const Anchor,
-        format: u32,
-        bytes: u64,
-        attributes: u64,
-        offset: *mut u64,
-    ) -> c_int;
+        bytes: u32,
+        langtype: *const c_char,
+        tensor_type: *const u8,
+        tensor_length: u16,
+    ) -> *mut u8;
     fn kvspaceFree(
         store: *mut c_void,
         key: *const c_void,
@@ -232,26 +232,31 @@ impl Store {
         self.key(path)?.resolve(self)
     }
 
-    pub(super) fn reserve(&self, path: &str, length: usize, attributes: usize) -> Result<usize> {
+    pub(in crate::storage) fn allocate_record(
+        &mut self,
+        path: &str,
+        length: usize,
+        langtype: &str,
+        tensor_type: Option<&str>,
+    ) -> Result<&mut [u8]> {
+        super::validate_langtype(langtype, length)?;
+        let langtype = CString::new(langtype)?;
+        self.forget_weight(path);
         let key = self.key(path)?;
-        let mut offset = 0;
-        let status = unsafe {
-            kvspaceRealloc(
+        let body = unsafe {
+            deepxNewXvalue(
                 self.handle.as_ptr(),
                 key.data(),
                 key.length(),
                 key.origin(),
-                SEGMENTS,
-                length as u64,
-                u16::try_from(attributes)? as u64,
-                &mut offset,
+                length.try_into()?,
+                langtype.as_ptr(),
+                tensor_type.map_or(ptr::null(), str::as_ptr),
+                tensor_type.map_or(0, str::len).try_into()?,
             )
         };
-        ensure!(
-            status == 0,
-            "allocate {path} ({length} bytes) returned {status}"
-        );
-        Ok(offset as usize)
+        ensure!(!body.is_null(), "allocate {path} ({length} bytes) failed");
+        Ok(unsafe { std::slice::from_raw_parts_mut(body, length) })
     }
 
     pub(in crate::storage) fn free_value(&mut self, path: &str) -> Result<()> {

@@ -157,9 +157,6 @@ impl DeviceMapping {
         Ok(Self::new(mapping, device))
     }
 
-    // A transient allocation can cover multiple independently addressed
-    // cache pages. All views share lifetime and peer permissions. They are
-    // never exported to the persistent weight or prefix stores.
     #[cfg(feature = "parallel-residual")]
     pub(super) fn transient_regions(sizes: &[usize]) -> Result<Vec<Self>> {
         ensure!(
@@ -280,10 +277,7 @@ impl DeviceMapping {
     fn publish_locked(&self, store: &mut Store, key: &str, langtype: &str) -> Result<Handle> {
         ensure!(self.1.is_none(), "cannot publish a temporary cache region");
         ensure!(Store::device_key(key), "invalid publication path {key}");
-        let mut tensor = super::kvspace::langtype_attribute(langtype, self.bytes())?;
-        tensor[0] = TENSOR_TYPE;
-        let mut attributes = super::kvspace::langtype_attribute("[96]uint8", 96)?;
-        attributes.extend(tensor);
+        super::kvspace::validate_langtype(langtype, self.bytes())?;
         ensure!(!store.contains(key)?, "already published: {key}");
         if store.devices.exchange.is_null() {
             Publications::prepare_descriptors()?;
@@ -303,7 +297,7 @@ impl DeviceMapping {
             handle.revoke()?;
             return Err(error);
         }
-        match store.allocate_record(key, handle.0.len(), &attributes, DEVICE_MEMORY) {
+        match store.allocate_record(key, handle.0.len(), "[96]uint8", Some(langtype)) {
             Ok(body) => body.copy_from_slice(&handle.0),
             Err(error) => {
                 handle.revoke()?;
@@ -377,7 +371,7 @@ impl Store {
                 return Ok(Some(mapping));
             }
         }
-        super::kvspace::langtype_attribute(langtype, bytes)?;
+        super::kvspace::validate_langtype(langtype, bytes)?;
         let mut mapping = ptr::null_mut();
         match unsafe { deepxCudaOpen(&handle, &mut mapping) } {
             0 => {
@@ -586,13 +580,33 @@ fn storage_separates_inline_bytes_from_shared_handles() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut store = Store::open(directory.path())?;
     let key = "/device/blocks/matrix/0/1";
-    let attributes = super::kvspace::langtype_attribute("[96]uint8", 96)?;
-    store.allocate_record(key, 96, &attributes, 0)?.fill(0);
+    store.allocate_record(key, 96, "[96]uint8", None)?.fill(0);
     assert_eq!(store.read(key)?.len(), 96);
     assert!(store.device_handle(key).is_err());
-    store.allocate_record(key, 95, &attributes, DEVICE_MEMORY)?;
-    assert!(store.device_handle(key).is_err());
-    store.free_value(key)?;
+    assert!(
+        store
+            .allocate_record(key, 95, "[96]uint8", Some("[8]float32"))
+            .is_err()
+    );
+    let handle = Handle([7; 96]);
+    store.put_text(&handle.index(key), key)?;
+    for tensor in ["[8,32]float8/e8m0", "[8]float32"] {
+        store
+            .allocate_record(key, handle.0.len(), "[96]uint8", Some(tensor))?
+            .copy_from_slice(&handle.0);
+        let mut reader = Store::open(directory.path())?;
+        assert!(reader.read(key).is_err());
+        assert_eq!(reader.device_handle(key)?.0, handle.0);
+        assert_eq!(reader.attribute(key, TENSOR_TYPE)?, tensor);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalidating_device_handles_removes_the_publication() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let key = "/device/blocks/matrix/0/1";
     DeviceMapping::allocate(8)?.publish_typed(&mut store, key, "[8]float32")?;
     assert!(store.read(key).is_err());
     let handle = store.device_handle(key)?;

@@ -239,8 +239,6 @@ fn main() {
             .success(),
         "GPU copy diagnostics failed"
     );
-    // Include disabled features, integration tests and files reached via
-    // include! or #[path], independently of the current module graph.
     for entry in ["src", "tests", "benches", "examples", "build.rs"] {
         let path = PathBuf::from(entry);
         if path.exists() {
@@ -273,5 +271,10 @@ fn main() {
         .unwrap();
     println!("cargo:rustc-link-search=native={}", directory.display());
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", directory.display());
+    println!(
+        "cargo:rerun-if-changed={}/libdeepx_xvalue.a",
+        directory.display()
+    );
+    println!("cargo:rustc-link-lib=static=deepx_xvalue");
     println!("cargo:rustc-link-lib=dylib:+verbatim=libkvspace.so.4");
 }

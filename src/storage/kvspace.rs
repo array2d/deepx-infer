@@ -3,20 +3,15 @@ use super::device_memory::{DeviceAllocation, Handle};
 use anyhow::{Context, Result, ensure};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CString, c_char, c_void};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::rc::Weak;
 
 unsafe extern "C" {
-    fn kvspaceXvalueGetAttr(
-        wire: *const u8,
-        length: u64,
-        tag: u8,
-        value: *mut *const u8,
-        size: *mut u16,
-    ) -> c_int;
+    fn deepxXvalueBody(wire: *mut u8, storage: u8, length: *mut u64) -> *mut u8;
+    fn deepxXvalueAttribute(wire: *const u8, tag: u8, value: *mut *const u8) -> u16;
     fn kvspaceConnect(address: *const c_char) -> *mut c_void;
     fn kvspaceClose(handle: *mut c_void);
     fn kvspaceXvalueInProcessAddress(handle: *mut c_void) -> *mut u8;
@@ -35,7 +30,7 @@ macro_rules! scalars {
 scalars!(bool => "bool", u8 => "uint8", u16 => "uint16", u32 => "uint32", u64 => "uint64",
     usize => "uint64", i32 => "int32", i64 => "int64", f32 => "float32", f64 => "float64");
 
-pub(super) fn langtype_attribute(langtype: &str, bytes: usize) -> Result<Vec<u8>> {
+pub(super) fn validate_langtype(langtype: &str, bytes: usize) -> Result<()> {
     let (shape, kind) = langtype
         .split_once(']')
         .map_or((None, langtype), |(shape, kind)| (Some(shape), kind));
@@ -64,8 +59,7 @@ pub(super) fn langtype_attribute(langtype: &str, bytes: usize) -> Result<Vec<u8>
         bytes == expected,
         "{langtype} requires {expected} bytes, received {bytes}"
     );
-    let length = u16::try_from(langtype.len())?.to_le_bytes();
-    Ok([&[1, length[0], length[1]], langtype.as_bytes()].concat())
+    Ok(())
 }
 
 type WeightPages = HashMap<String, HashMap<usize, NonNull<[u8]>>>;
@@ -177,14 +171,11 @@ impl Store {
     }
 
     fn body_at(&self, key: &str, offset: usize, storage: u8) -> Result<(*mut u8, usize)> {
-        let header = self.base.as_ptr().wrapping_add(offset);
-        ensure!(
-            unsafe { std::slice::from_raw_parts(header.add(10), 6) } == [storage, 0, 0, 0, 0, 0],
-            "invalid xvalue storage or padding at {key}"
-        );
-        let length = unsafe { header.cast::<u64>().read_unaligned() } as usize;
-        ensure!(length <= i32::MAX as usize, "invalid length for {key}");
-        Ok((header.wrapping_add(16), length))
+        let wire = self.base.as_ptr().wrapping_add(offset);
+        let mut length = 0;
+        let body = unsafe { deepxXvalueBody(wire, storage, &mut length) };
+        ensure!(!body.is_null(), "invalid xvalue or storage at {key}");
+        Ok((body, length as usize))
     }
 
     pub(crate) fn bind_body(&self, key: &str) -> Result<NonNull<[u8]>> {
@@ -234,33 +225,7 @@ impl Store {
             !Self::device_key(key),
             "device publication required at {key}"
         );
-        let attributes = langtype_attribute(langtype, length)?;
-        self.allocate_record(key, length, &attributes, 0)
-    }
-
-    pub(super) fn allocate_record(
-        &mut self,
-        key: &str,
-        length: usize,
-        attributes: &[u8],
-        storage: u8,
-    ) -> Result<&mut [u8]> {
-        self.forget_weight(key);
-        ensure!(
-            length <= i32::MAX as usize - 16 - attributes.len(),
-            "{key} exceeds one KVSpace value"
-        );
-        let offset = self.reserve(key, length, attributes.len())?;
-        let value = unsafe {
-            self.base.as_ptr().add(offset + 10).write(storage);
-            std::slice::from_raw_parts_mut(
-                self.base.as_ptr().add(offset + 16),
-                length + attributes.len(),
-            )
-        };
-        let (body, tail) = value.split_at_mut(length);
-        tail.copy_from_slice(attributes);
-        Ok(body)
+        self.allocate_record(key, length, langtype, None)
     }
 
     fn forget_weight(&mut self, key: &str) {
@@ -337,21 +302,10 @@ impl Store {
         let offset = self
             .resolve(key)?
             .with_context(|| format!("missing {key}"))?;
-        let header = self.base.as_ptr().wrapping_add(offset);
-        let length = unsafe { header.cast::<u64>().read_unaligned() };
-        let attributes = unsafe { header.add(8).cast::<u16>().read_unaligned() };
+        let wire = self.base.as_ptr().wrapping_add(offset);
         let mut value = ptr::null();
-        let mut size = 0;
-        let status = unsafe {
-            kvspaceXvalueGetAttr(
-                header,
-                16 + length + u64::from(attributes),
-                tag,
-                &mut value,
-                &mut size,
-            )
-        };
-        ensure!(status == 0 && size > 0, "missing attribute {tag} at {key}");
+        let size = unsafe { deepxXvalueAttribute(wire, tag, &mut value) };
+        ensure!(size > 0, "missing attribute {tag} at {key}");
         Ok(std::str::from_utf8(unsafe {
             std::slice::from_raw_parts(value, usize::from(size))
         })?)
@@ -421,7 +375,40 @@ mod tests {
         ] {
             assert!(store.allocate_typed(key, 68, kind).is_err());
         }
+        for length in [i32::MAX as usize, u32::MAX as usize + 1] {
+            assert!(store.allocate_typed(key, length, "[]uint8").is_err());
+        }
         assert_eq!(store.read(key)?, &[5; 68]);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_array_reshapes_without_moving_the_body() -> Result<()> {
+        unsafe extern "C" {
+            fn kvlangXvalueReshapeCompactArray(
+                wire: *mut u8,
+                dimensions: *const u64,
+                rank: u32,
+            ) -> std::ffi::c_int;
+        }
+
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let key = "/model/layers/3/matrix";
+        let values = [1u32, 2, 3, 4, 5, 6];
+        store.put_slice(key, &values)?;
+        let body = store.bind_body(key)?;
+        let wire = store
+            .base
+            .as_ptr()
+            .wrapping_add(store.resolve(key)?.unwrap());
+        assert_eq!(
+            unsafe { kvlangXvalueReshapeCompactArray(wire, [2, 3].as_ptr(), 2) },
+            0
+        );
+        assert_eq!(store.langtype(key)?, "[2,3]uint32");
+        assert_eq!(store.bind_body(key)?, body);
+        assert_eq!(store.array::<u32>(key)?, values);
         Ok(())
     }
 
