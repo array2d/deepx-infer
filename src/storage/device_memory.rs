@@ -1,9 +1,9 @@
 use super::Store;
 use crate::rwkernel::share_device_mapping;
 use crate::storage::cuda_memory::{current_device, initialize, select, synchronize, upload};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     ffi::{c_int, c_void},
     fmt::Write,
     ptr::{self, NonNull},
@@ -16,30 +16,38 @@ struct Mapping {
     length: u64,
 }
 
-#[repr(C, align(8))]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct Handle([u8; 96]);
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct Handle {
+    endpoint: [u8; 24],
+    allocation: [u8; 32],
+    capacity: u64,
+    device: [u8; 16],
+    offset: u64,
+    length: u64,
+}
 
-const DEVICE_MEMORY: u8 = 3;
-const TENSOR_TYPE: u8 = 3;
 const PUBLICATIONS: &str = "device-publications";
 
 unsafe extern "C" {
     fn deepxCudaAllocate(length: u64, mapping: *mut *mut Mapping) -> c_int;
     fn deepxCudaExport(
         exchange: *mut *mut c_void,
-        mapping: *const Mapping,
+        mapping: *mut Mapping,
         handle: *mut Handle,
     ) -> c_int;
     fn deepxCudaOpen(handle: *const Handle, mapping: *mut *mut Mapping) -> c_int;
-    fn deepxCudaRevoke(endpoint: *const u8, allocation: *const u8) -> c_int;
+    fn deepxCudaRelease(endpoint: *const u8, allocation: *const u8) -> c_int;
     fn deepxCudaClose(mapping: *mut Mapping) -> c_int;
     fn deepxCudaShutdown(exchange: *mut c_void) -> c_int;
 }
 
+#[derive(Debug, Default)]
+struct Exchange(Cell<*mut c_void>);
+
 #[derive(Default)]
 pub(super) struct Publications {
-    exchange: *mut c_void,
+    exchange: Rc<Exchange>,
     publisher: Option<[u8; 24]>,
 }
 
@@ -63,9 +71,9 @@ impl Publications {
     }
 }
 
-impl Drop for Publications {
+impl Drop for Exchange {
     fn drop(&mut self) {
-        let status = unsafe { deepxCudaShutdown(self.exchange) };
+        let status = unsafe { deepxCudaShutdown(self.0.get()) };
         if status != 0 {
             eprintln!("close CUDA exchange returned {status}");
         }
@@ -80,21 +88,7 @@ fn hexadecimal(bytes: &[u8]) -> String {
     text
 }
 
-fn revoke(publisher: &[u8; 24], allocation: &[u8; 32]) -> Result<()> {
-    let status = unsafe { deepxCudaRevoke(publisher.as_ptr(), allocation.as_ptr()) };
-    ensure!(status == 0, "revoke CUDA export returned {status}");
-    Ok(())
-}
-
 impl Handle {
-    fn publisher(&self) -> &[u8; 24] {
-        self.0[..24].try_into().unwrap()
-    }
-
-    fn allocation(&self) -> &[u8; 32] {
-        self.0[24..56].try_into().unwrap()
-    }
-
     fn index(&self, key: &str) -> String {
         let group = if key.starts_with("/device/blocks/") {
             "blocks"
@@ -103,13 +97,9 @@ impl Handle {
         };
         format!(
             "/publications/{}/{group}/{}",
-            hexadecimal(self.publisher()),
-            hexadecimal(self.allocation())
+            hexadecimal(&self.endpoint),
+            hexadecimal(&self.allocation)
         )
-    }
-
-    fn revoke(&self) -> Result<()> {
-        revoke(self.publisher(), self.allocation())
     }
 }
 
@@ -117,6 +107,7 @@ pub(super) struct DeviceAllocation {
     handle: NonNull<Mapping>,
     device: i32,
     access: OnceCell<(Vec<i32>, i32)>,
+    unbound: OnceCell<Box<(Handle, Rc<Exchange>)>>,
 }
 
 pub struct DeviceMapping(Rc<DeviceAllocation>, Option<std::ops::Range<usize>>);
@@ -130,6 +121,7 @@ impl DeviceMapping {
                 handle: NonNull::new(mapping).unwrap(),
                 device,
                 access: OnceCell::new(),
+                unbound: OnceCell::new(),
             }),
             None,
         )
@@ -279,31 +271,24 @@ impl DeviceMapping {
         ensure!(Store::device_key(key), "invalid publication path {key}");
         super::kvspace::validate_langtype(langtype, self.bytes())?;
         ensure!(!store.contains(key)?, "already published: {key}");
-        if store.devices.exchange.is_null() {
+        if store.devices.exchange.0.get().is_null() {
             Publications::prepare_descriptors()?;
         }
-        let mut handle = Handle([0; 96]);
+        let mut handle = Handle::default();
         let status = unsafe {
             deepxCudaExport(
-                &mut store.devices.exchange,
+                store.devices.exchange.0.as_ptr(),
                 self.0.handle.as_ptr(),
                 &mut handle,
             )
         };
         ensure!(status == 0, "export {key} returned {status}");
-        store.devices.publisher = Some(*handle.publisher());
-        let index = handle.index(key);
-        if let Err(error) = store.put_text(&index, key) {
-            handle.revoke()?;
+        if let Err(error) = store.publish_handle(key, &handle, langtype) {
+            self.0
+                .unbound
+                .set(Box::new((handle, Rc::clone(&store.devices.exchange))))
+                .unwrap();
             return Err(error);
-        }
-        match store.allocate_record(key, handle.0.len(), "[96]uint8", Some(langtype)) {
-            Ok(body) => body.copy_from_slice(&handle.0),
-            Err(error) => {
-                handle.revoke()?;
-                store.free_value(&index)?;
-                return Err(error);
-            }
         }
         Ok(handle)
     }
@@ -317,11 +302,34 @@ impl Drop for DeviceAllocation {
         select(previous).expect("restore CUDA device");
         if status != 0 {
             eprintln!("close device mapping returned {status}");
+            return;
+        }
+        if let Some(export) = self.unbound.get() {
+            let handle = &export.0;
+            let status =
+                unsafe { deepxCudaRelease(handle.endpoint.as_ptr(), handle.allocation.as_ptr()) };
+            if status != 0 {
+                eprintln!("release unbound CUDA allocation returned {status}");
+            }
         }
     }
 }
 
 impl Store {
+    fn publish_handle(&mut self, key: &str, handle: &Handle, langtype: &str) -> Result<()> {
+        if self.devices.publisher.is_none() {
+            self.serve_device_resources(handle)?;
+            self.devices.publisher = Some(handle.endpoint);
+        }
+        let index = handle.index(key);
+        self.put_text(&index, key)?;
+        if let Err(error) = self.bind_device(key, handle, langtype) {
+            self.free_value(&index)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(super) fn prefix_device(
         &mut self,
         key: &str,
@@ -356,13 +364,12 @@ impl Store {
         prefix_type: Option<&str>,
     ) -> Result<Option<DeviceMapping>> {
         let _guard = self.lock(PUBLICATIONS)?;
-        if !self.contains(key)? {
+        ensure!(Self::device_key(key), "invalid device path {key}");
+        let Some((handle, langtype)) = self.device_resource(key)? else {
             return Ok(None);
-        }
-        let handle = self.device_handle(key)?;
+        };
         let device = initialize()?;
         let identity = (device, handle);
-        let langtype = self.attribute(key, TENSOR_TYPE)?;
         if let Some(expected) = prefix_type {
             ensure!(langtype == expected, "invalid prefix type at {key}");
             if let Some(allocation) = self.prefix_mappings.get(&identity).and_then(Weak::upgrade) {
@@ -371,42 +378,17 @@ impl Store {
                 return Ok(Some(mapping));
             }
         }
-        super::kvspace::validate_langtype(langtype, bytes)?;
+        super::kvspace::validate_langtype(&langtype, bytes)?;
         let mut mapping = ptr::null_mut();
-        match unsafe { deepxCudaOpen(&handle, &mut mapping) } {
-            0 => {
-                let mapping = DeviceMapping::new(mapping, device);
-                ensure!(mapping.bytes() == bytes, "invalid device length for {key}");
-                if prefix_type.is_some() {
-                    self.prefix_mappings
-                        .insert(identity, Rc::downgrade(&mapping.0));
-                }
-                Ok(Some(mapping))
-            }
-            -116 => {
-                self.remove_publication(key, handle)?;
-                Ok(None)
-            }
-            status => anyhow::bail!("open device mapping {key} returned {status}"),
+        let status = unsafe { deepxCudaOpen(&handle, &mut mapping) };
+        ensure!(status == 0, "open device mapping {key} returned {status}");
+        let mapping = DeviceMapping::new(mapping, device);
+        ensure!(mapping.bytes() == bytes, "invalid device length for {key}");
+        if prefix_type.is_some() {
+            self.prefix_mappings
+                .insert(identity, Rc::downgrade(&mapping.0));
         }
-    }
-
-    fn device_handle(&mut self, key: &str) -> Result<Handle> {
-        ensure!(
-            Self::device_key(key) && self.langtype(key)? == "[96]uint8",
-            "invalid CUDA descriptor at {key}"
-        );
-        let (body, length) = self.record(key, DEVICE_MEMORY)?;
-        ensure!(
-            length == size_of::<Handle>(),
-            "invalid CUDA handle length at {key}"
-        );
-        let handle = unsafe { body.cast::<Handle>().read_unaligned() };
-        ensure!(
-            self.text(&handle.index(key))? == key,
-            "invalid publication at {key}"
-        );
-        Ok(handle)
+        Ok(Some(mapping))
     }
 
     pub(super) fn device_key(key: &str) -> bool {
@@ -425,15 +407,12 @@ impl Store {
     }
 
     fn withdraw(&mut self, key: &str) -> Result<()> {
-        let handle = self.device_handle(key)?;
-        handle.revoke()?;
-        self.remove_publication(key, handle)
-    }
-
-    fn remove_publication(&mut self, key: &str, handle: Handle) -> Result<()> {
+        let (handle, _) = self
+            .device_resource(key)?
+            .with_context(|| format!("missing CUDA resource at {key}"))?;
+        self.free_value(key)?;
         self.prefix_mappings
             .retain(|(_, published), _| *published != handle);
-        self.free_value(key)?;
         self.free_value(&handle.index(key))
     }
 
@@ -477,23 +456,12 @@ impl Store {
         }
     }
 
-    fn withdraw_index(&mut self, publisher: &[u8; 24], index: &str) -> Result<()> {
+    fn withdraw_index(&mut self, index: &str) -> Result<()> {
         let key = self.text(index)?.to_owned();
-        let name = index.rsplit('/').next().unwrap();
-        ensure!(
-            name.len() == 64 && name.is_ascii(),
-            "invalid publication index"
-        );
-        let mut allocation = [0; 32];
-        for (position, byte) in allocation.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&name[position * 2..position * 2 + 2], 16)?;
-        }
-        revoke(publisher, &allocation)?;
-        if self.contains(&key)? {
-            let handle = self.device_handle(&key)?;
-            if handle.publisher() == publisher && handle.allocation() == &allocation {
-                return self.remove_publication(&key, handle);
-            }
+        if let Some((handle, _)) = self.device_resource(&key)?
+            && handle.index(&key) == index
+        {
+            self.free_value(&key)?;
         }
         self.free_value(index)
     }
@@ -511,12 +479,18 @@ impl Store {
                 hexadecimal(&publisher)
             ))?;
             blocks.sort_unstable();
-            for index in blocks
-                .iter()
-                .take((blocks.len() + 1).saturating_sub(retained_blocks))
-            {
-                self.withdraw_index(&publisher, index)?;
+            let mut evictions = (blocks.len() + 1).saturating_sub(retained_blocks);
+            for index in blocks {
+                if evictions == 0 {
+                    break;
+                }
+                match self.withdraw_index(&index) {
+                    Ok(()) => evictions -= 1,
+                    Err(error) if busy(&error) => continue,
+                    Err(error) => return Err(error),
+                }
             }
+            ensure!(evictions == 0, "all retained weight blocks are in use");
         }
         mapping
             .publish_locked(self, &key, &format!("[{}]float32", mapping.elements()))
@@ -531,88 +505,215 @@ impl Store {
         let root = format!("/publications/{}/", hexadecimal(&publisher));
         for group in self.children(&root)? {
             for index in self.children(&group)? {
-                self.withdraw_index(&publisher, &index)?;
+                self.withdraw_index(&index)?;
             }
         }
         Ok(())
     }
+
+    pub(crate) fn drain_publications(&mut self) -> Result<()> {
+        self.page_pools.clear();
+        let mut result = self.close_publications();
+        if let Err(error) = &result
+            && busy(error)
+        {
+            eprintln!("waiting for active CUDA mappings at shutdown: {error:#}");
+            while result.as_ref().is_err_and(busy) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                result = self.close_publications();
+            }
+        }
+        result
+    }
+}
+
+fn busy(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+        == Some(libc::EBUSY)
 }
 
 #[test]
-fn replacing_a_publication_keeps_existing_imports_and_uses_the_new_handle() -> Result<()> {
+fn managed_prefix_survives_busy_deletion_until_every_mapping_closes() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let mut first = Store::open(directory.path())?;
-    let mut second = Store::open(directory.path())?;
+    let mut owner = Store::open(directory.path())?;
     let mut reader = Store::open(directory.path())?;
     let key = "/prefixes/demo/compressed/20/0/device/synthetic";
     let tensor = "[8]float32";
     let allocation = DeviceMapping::allocate(8)?;
-    allocation.publish_typed(&mut first, key, tensor)?;
-    assert!(allocation.publish_typed(&mut second, key, tensor).is_err());
-    let original = first.device_handle(key)?;
-    let (old, hit) = reader.prefix_device(key, 32, tensor, |_| unreachable!())?;
+    allocation.publish_typed(&mut owner, key, tensor)?;
+    assert!(
+        allocation
+            .publish_typed(&mut owner, "/device/test/duplicate", tensor)
+            .is_err()
+    );
+    assert!(!owner.contains("/device/test/duplicate")?);
+    let (handle, kind) = reader.device_resource(key)?.unwrap();
+    assert_eq!(kind, tensor);
+    assert_eq!(reader.langtype(key)?, "[96]uint8");
+    assert!(reader.read(key).is_err());
+    assert!(
+        reader
+            .copy_tree("/prefixes/demo/", "/prefixes/copy/")
+            .is_err()
+    );
+    assert!(busy(&reader.invalidate(key).unwrap_err()));
+    assert!(reader.contains(key)?);
+    let (mapping, hit) = reader.prefix_device(key, 32, tensor, |_| unreachable!())?;
     assert!(hit);
     assert!(
         reader
             .prefix_device(key, 32, "[8]uint32", |_| unreachable!())
             .is_err()
     );
-    assert!(
-        second
-            .copy_tree("/prefixes/demo/", "/prefixes/copy/")
-            .is_err()
-    );
-    second.delete_tree("/prefixes/demo/")?;
-    let mut mapping = ptr::null_mut();
-    assert_eq!(unsafe { deepxCudaOpen(&original, &mut mapping) }, -116);
-    DeviceMapping::allocate(8)?.publish_typed(&mut second, key, tensor)?;
-    drop(first);
-    let (new, hit) = reader.prefix_device(key, 32, tensor, |_| unreachable!())?;
+    drop(allocation);
+    assert!(busy(&owner.delete_tree("/prefixes/demo/").unwrap_err()));
+    assert!(busy(&owner.close_publications().unwrap_err()));
+    assert_eq!(owner.device_resource(key)?.unwrap().0, handle);
+    assert_eq!(owner.text(&handle.index(key))?, key);
+    let (shared, hit) = reader.prefix_device(key, 32, tensor, |_| unreachable!())?;
     assert!(hit);
-    assert_ne!(old.address(), new.address());
-    drop(second);
-    assert!(!reader.contains(key)?);
-    Ok(())
-}
-
-#[test]
-fn storage_separates_inline_bytes_from_shared_handles() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let mut store = Store::open(directory.path())?;
-    let key = "/device/blocks/matrix/0/1";
-    store.allocate_record(key, 96, "[96]uint8", None)?.fill(0);
-    assert_eq!(store.read(key)?.len(), 96);
-    assert!(store.device_handle(key).is_err());
-    assert!(
-        store
-            .allocate_record(key, 95, "[96]uint8", Some("[8]float32"))
-            .is_err()
+    assert_eq!(shared.address(), mapping.address());
+    drop(mapping);
+    assert!(busy(&reader.invalidate(key).unwrap_err()));
+    drop(shared);
+    reader.delete_tree("/prefixes/demo/")?;
+    assert!(!owner.contains(key)?);
+    assert!(!owner.contains(&handle.index(key))?);
+    let mut expired = ptr::null_mut();
+    assert_eq!(
+        unsafe { deepxCudaOpen(&handle, &mut expired) },
+        -libc::ESTALE
     );
-    let handle = Handle([7; 96]);
-    store.put_text(&handle.index(key), key)?;
-    for tensor in ["[8,32]float8/e8m0", "[8]float32"] {
-        store
-            .allocate_record(key, handle.0.len(), "[96]uint8", Some(tensor))?
-            .copy_from_slice(&handle.0);
-        let mut reader = Store::open(directory.path())?;
-        assert!(reader.read(key).is_err());
-        assert_eq!(reader.device_handle(key)?.0, handle.0);
-        assert_eq!(reader.attribute(key, TENSOR_TYPE)?, tensor);
-    }
+    DeviceMapping::allocate(8)?.publish_typed(&mut reader, key, tensor)?;
+    drop(owner);
+    assert!(reader.open_device(key, 8)?.is_some());
+    reader.invalidate(key)?;
     Ok(())
 }
 
 #[test]
-fn invalidating_device_handles_removes_the_publication() -> Result<()> {
+fn inline_bytes_cannot_publish_or_replace_a_device_resource() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let key = "/device/test/scales";
+    let inline = "/weights/scales";
+    store.write_typed(inline, &[0; 96], "[96]uint8")?;
+    assert!(store.device_resource(inline)?.is_none());
+    assert!(store.open_device_bytes(inline, 96).is_err());
+    let tensor = "[8,32]float8/e8m0";
+    DeviceMapping::allocate_bytes(256)?.publish_typed(&mut store, key, tensor)?;
+    assert!(store.write_typed(key, &[0; 96], "[96]uint8").is_err());
+    assert_eq!(store.device_resource(key)?.unwrap().1, tensor);
+    assert_eq!(store.open_device_bytes(key, 256)?.unwrap().bytes(), 256);
+    store.invalidate(key)?;
+    assert_eq!(store.read(inline)?, &[0; 96]);
+    Ok(())
+}
+
+#[test]
+fn failed_device_binding_releases_the_unbound_export() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut store = Store::open(directory.path())?;
     let key = "/device/blocks/matrix/0/1";
-    DeviceMapping::allocate(8)?.publish_typed(&mut store, key, "[8]float32")?;
-    assert!(store.read(key).is_err());
-    let handle = store.device_handle(key)?;
-    assert_eq!(store.text(&handle.index(key))?, key);
-    store.invalidate(key)?;
-    assert!(!store.contains(&handle.index(key))?);
+    let mapping = DeviceMapping::allocate(8)?;
+    let oversized = format!("[{}8]float32", "0".repeat(u16::MAX as usize));
+    assert!(mapping.publish_typed(&mut store, key, &oversized).is_err());
+    assert!(!store.contains(key)?);
+    assert!(store.children("/publications/")?.is_empty());
+    let handle = mapping.0.unbound.get().unwrap().0;
+    drop(store);
+    drop(mapping);
+    let mut expired = ptr::null_mut();
+    assert_eq!(
+        unsafe { deepxCudaOpen(&handle, &mut expired) },
+        -libc::ESTALE
+    );
+    Ok(())
+}
+
+#[test]
+fn device_attributes_roundtrip_beyond_the_initial_read_buffer() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut owner = Store::open(directory.path())?;
+    let mut reader = Store::open(directory.path())?;
+    let key = "/device/blocks/matrix/0/1";
+    let tensor = format!("[{}8]float32", "1,".repeat(80));
+    DeviceMapping::allocate(8)?.publish_typed(&mut owner, key, &tensor)?;
+    let (handle, kind) = reader.device_resource(key)?.unwrap();
+    assert_eq!(kind, tensor);
+    assert_eq!(reader.text(&handle.index(key))?, key);
+    reader.invalidate(key)?;
+    assert!(!owner.contains(&handle.index(key))?);
+    assert!(owner.device_resource(key)?.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an idle CUDA device for free memory measurements"]
+fn another_process_deletes_the_binding_and_releases_physical_memory() -> Result<()> {
+    const KEY: &str = "/device/blocks/matrix/0/1";
+    const TREE: &str = "/device/blocks/matrix/";
+    const BYTES: usize = 256 * 1024 * 1024;
+    const DIRECTORY: &str = "DEEPX_INFER_RESOURCE_TEST_DIRECTORY";
+    if let Some(path) = std::env::var_os(DIRECTORY) {
+        let mut client = Store::open(std::path::Path::new(&path))?;
+        let result = match std::env::var("DEEPX_INFER_RESOURCE_TARGET")?.as_str() {
+            KEY => client.free_value(KEY),
+            TREE => client.erase_tree(TREE),
+            _ => unreachable!(),
+        };
+        if std::env::var_os("DEEPX_INFER_RESOURCE_BUSY").is_some() {
+            assert!(busy(&result.unwrap_err()));
+            assert!(client.contains(KEY)?);
+        } else {
+            result?;
+            assert!(!client.contains(KEY)?);
+        }
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let delete = |target: &str, in_use: bool| -> Result<()> {
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command.env("DEEPX_INFER_RESOURCE_TARGET", target);
+        command.env(DIRECTORY, directory.path()).args([
+            "another_process_deletes_the_binding_and_releases_physical_memory",
+            "--ignored",
+            "--test-threads=1",
+        ]);
+        if in_use {
+            command.env("DEEPX_INFER_RESOURCE_BUSY", "1");
+        }
+        ensure!(command.status()?.success(), "resource deletion process");
+        Ok(())
+    };
+    let mut owner = Store::open(directory.path())?;
+    let mut reader = Store::open(directory.path())?;
+    for target in [KEY, TREE] {
+        let allocation = DeviceMapping::allocate_bytes(BYTES)?;
+        allocation.publish_typed(&mut owner, KEY, &format!("[{BYTES}]uint8"))?;
+        let handle = owner.device_resource(KEY)?.unwrap().0;
+        let imported = reader.open_device_bytes(KEY, BYTES)?.unwrap();
+        drop(allocation);
+        delete(target, true)?;
+        assert_eq!(owner.device_resource(KEY)?.unwrap().0, handle);
+        drop(imported);
+        let before = super::cuda_memory::available_bytes()?;
+        delete(target, false)?;
+        let after = super::cuda_memory::available_bytes()?;
+        println!("cross-process KVSpace deletion {target}: {before} -> {after} free bytes");
+        assert!(after >= before + BYTES);
+        assert!(!owner.contains(KEY)?);
+        assert!(reader.open_device_bytes(KEY, BYTES)?.is_none());
+        let mut expired = ptr::null_mut();
+        assert_eq!(
+            unsafe { deepxCudaOpen(&handle, &mut expired) },
+            -libc::ESTALE
+        );
+    }
+    owner.close_publications()?;
+    assert!(reader.children("/publications/")?.is_empty());
     Ok(())
 }
 
@@ -626,7 +727,7 @@ fn weight_block_eviction_uses_the_publication_tree() -> Result<()> {
         publisher.publish_block(block(number), &DeviceMapping::allocate(8)?, 2)?;
     }
     assert!(!reader.contains(&block(9))?);
-    let original = reader.device_handle(&block(3))?;
+    let original = reader.device_resource(&block(3))?.unwrap().0;
     assert_eq!(reader.text(&original.index(&block(3)))?, block(3));
     reader.free_value(&block(3))?;
     DeviceMapping::allocate(8)?.publish_typed(&mut reader, &block(3), "[8]float32")?;
@@ -635,7 +736,10 @@ fn weight_block_eviction_uses_the_publication_tree() -> Result<()> {
     assert!(!reader.contains(&original.index(&block(3)))?);
     assert!(reader.open_device(&block(3), 8)?.is_some());
     let mut mapping = ptr::null_mut();
-    assert_eq!(unsafe { deepxCudaOpen(&original, &mut mapping) }, -116);
+    assert_eq!(
+        unsafe { deepxCudaOpen(&original, &mut mapping) },
+        -libc::ESTALE
+    );
     drop(reader);
     assert!(
         Store::open(directory.path())?
@@ -650,12 +754,12 @@ fn weight_block_eviction_uses_the_publication_tree() -> Result<()> {
 fn concurrent_publications_exceed_the_default_descriptor_limit() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut reader = Store::open(directory.path())?;
-    let mapping = DeviceMapping::allocate(8)?;
+    initialize()?;
     let descriptors = || std::fs::read_dir("/proc/self/fd").map(|entries| entries.count());
     let before = descriptors()?;
     let mut publisher = Store::open(directory.path())?;
     for number in 0..640 {
-        mapping.publish_typed(
+        DeviceMapping::allocate(8)?.publish_typed(
             &mut publisher,
             &format!("/device/test/{number}"),
             "[8]float32",

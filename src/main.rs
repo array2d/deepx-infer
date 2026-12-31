@@ -233,7 +233,7 @@ fn main() -> Result<()> {
             let prompt = model.prepare(name, prompt, configuration)?;
             let result = model.generate(prompt, |_| Ok(()))?;
             println!("{}", serde_json::to_string(&result)?);
-            Ok(())
+            model.shutdown()
         }
         _ => anyhow::bail!(
             "expert-frame STORE FRAME | model-tree STORE PATH | deepseek-experts STORE [LAYER] | lookup-engram STORE TOKENS_JSON | record-projection-benchmark STORE | record-context-benchmark STORE DIRECTORY | record-expert-load STORE | kernel-plan STORE | initialize-decoding STORE | configuration STORE | configure STORE PATH VALUE | generate STORE SESSION [COUNT] (PROMPT | --stdin) | serve STORE [PORT] | fork-session STORE SOURCE DESTINATION | release-session STORE SESSION"

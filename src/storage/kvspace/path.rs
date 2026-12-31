@@ -1,4 +1,4 @@
-use super::Store;
+use super::{Handle, Store};
 use anyhow::{Context, Result, ensure};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr;
@@ -63,9 +63,28 @@ unsafe extern "C" {
         anchor: *const Anchor,
         bytes: u32,
         langtype: *const c_char,
+    ) -> *mut u8;
+    fn deepxServeDeviceResources(store: *mut c_void, handle: *const Handle) -> c_int;
+    fn deepxBindDevice(
+        store: *mut c_void,
+        key: *const c_void,
+        length: u64,
+        anchor: *const Anchor,
+        handle: *const Handle,
         tensor_type: *const u8,
         tensor_length: u16,
-    ) -> *mut u8;
+    ) -> c_int;
+    fn deepxReadDevice(
+        store: *mut c_void,
+        key: *const c_void,
+        length: u64,
+        anchor: *const Anchor,
+        buffer: *mut u64,
+        capacity: u64,
+        required: *mut u64,
+        handle: *mut Handle,
+        tensor_type: *mut *const u8,
+    ) -> c_int;
     fn kvspaceFree(
         store: *mut c_void,
         key: *const c_void,
@@ -101,6 +120,19 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+pub(super) enum Binding {
+    Missing,
+    Inline(usize),
+    Managed,
+}
+
+fn check(status: c_int) -> Result<()> {
+    match status {
+        0 => Ok(()),
+        _ => Err(std::io::Error::from_raw_os_error(-status).into()),
+    }
+}
+
 struct Key<'a> {
     path: &'a str,
     anchor: Option<&'a Anchor>,
@@ -133,6 +165,14 @@ impl Key<'_> {
     }
 
     fn resolve(&self, store: &Store) -> Result<Option<usize>> {
+        match self.binding(store)? {
+            Binding::Missing => Ok(None),
+            Binding::Inline(offset) => Ok(Some(offset)),
+            Binding::Managed => anyhow::bail!("managed resource at {}", self.path),
+        }
+    }
+
+    fn binding(&self, store: &Store) -> Result<Binding> {
         let mut offset = 0;
         match unsafe {
             kvspaceResolveOffset(
@@ -144,8 +184,9 @@ impl Key<'_> {
                 &mut offset,
             )
         } {
-            0 => Ok(Some(offset as usize)),
-            -2 => Ok(None),
+            0 => Ok(Binding::Inline(offset as usize)),
+            status if status == -libc::ENOENT => Ok(Binding::Missing),
+            status if status == -libc::EPERM => Ok(Binding::Managed),
             status => anyhow::bail!("resolve {} returned {status}", self.path),
         }
     }
@@ -232,12 +273,15 @@ impl Store {
         self.key(path)?.resolve(self)
     }
 
-    pub(in crate::storage) fn allocate_record(
+    pub(super) fn binding(&self, path: &str) -> Result<Binding> {
+        self.key(path)?.binding(self)
+    }
+
+    pub(super) fn allocate_record(
         &mut self,
         path: &str,
         length: usize,
         langtype: &str,
-        tensor_type: Option<&str>,
     ) -> Result<&mut [u8]> {
         super::validate_langtype(langtype, length)?;
         let langtype = CString::new(langtype)?;
@@ -251,12 +295,76 @@ impl Store {
                 key.origin(),
                 length.try_into()?,
                 langtype.as_ptr(),
-                tensor_type.map_or(ptr::null(), str::as_ptr),
-                tensor_type.map_or(0, str::len).try_into()?,
             )
         };
         ensure!(!body.is_null(), "allocate {path} ({length} bytes) failed");
         Ok(unsafe { std::slice::from_raw_parts_mut(body, length) })
+    }
+
+    pub(in crate::storage) fn serve_device_resources(&self, handle: &Handle) -> Result<()> {
+        check(unsafe { deepxServeDeviceResources(self.handle.as_ptr(), handle) })
+            .context("serve CUDA releases")
+    }
+
+    pub(in crate::storage) fn bind_device(
+        &mut self,
+        path: &str,
+        handle: &Handle,
+        tensor_type: &str,
+    ) -> Result<()> {
+        let key = self.key(path)?;
+        let status = unsafe {
+            deepxBindDevice(
+                self.handle.as_ptr(),
+                key.data(),
+                key.length(),
+                key.origin(),
+                handle,
+                tensor_type.as_ptr(),
+                tensor_type.len().try_into()?,
+            )
+        };
+        check(status).with_context(|| format!("bind CUDA allocation at {path}"))
+    }
+
+    pub(in crate::storage) fn device_resource(
+        &self,
+        path: &str,
+    ) -> Result<Option<(Handle, String)>> {
+        let key = self.key(path)?;
+        let mut buffer = Vec::<u64>::with_capacity(32);
+        let mut handle = Handle::default();
+        let mut tensor = ptr::null();
+        let mut required = 0;
+        loop {
+            let status = unsafe {
+                deepxReadDevice(
+                    self.handle.as_ptr(),
+                    key.data(),
+                    key.length(),
+                    key.origin(),
+                    buffer.as_mut_ptr(),
+                    (buffer.capacity() * size_of::<u64>()) as u64,
+                    &mut required,
+                    &mut handle,
+                    &mut tensor,
+                )
+            };
+            match status {
+                size if size > 0 => {
+                    let bytes = unsafe { std::slice::from_raw_parts(tensor, size as usize) };
+                    return Ok(Some((handle, std::str::from_utf8(bytes)?.to_owned())));
+                }
+                missing if missing == -libc::ENOENT => return Ok(None),
+                capacity if capacity == -libc::ENOBUFS => {
+                    buffer.try_reserve_exact((required as usize).div_ceil(size_of::<u64>()))?;
+                }
+                error => {
+                    return Err(std::io::Error::from_raw_os_error(-error))
+                        .with_context(|| format!("read CUDA allocation at {path}"));
+                }
+            }
+        }
     }
 
     pub(in crate::storage) fn free_value(&mut self, path: &str) -> Result<()> {
@@ -271,8 +379,7 @@ impl Store {
                 SEGMENTS,
             )
         };
-        ensure!(status == 0, "release {path} returned {status}");
-        Ok(())
+        check(status).with_context(|| format!("release {path}"))
     }
 
     pub(in crate::storage) fn copy_tree(&mut self, source: &str, target: &str) -> Result<()> {
@@ -315,8 +422,7 @@ impl Store {
                 SEGMENTS,
             )
         };
-        ensure!(status == 0, "delete {path} returned {status}");
-        Ok(())
+        check(status).with_context(|| format!("delete {path}"))
     }
 
     fn list(&self, path: &str, listing: &mut Listing) -> Result<()> {

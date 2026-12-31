@@ -147,7 +147,11 @@ impl Weights {
 
     pub fn projection_matrices(&self, store: &mut Store) -> Result<BTreeMap<String, Linear>> {
         let _guard = store.lock("device-weights")?;
-        let directory = "/device/projections/";
+        let device = crate::storage::cuda_memory::initialize()?;
+        let key = format!(
+            "/device/projections/{}",
+            crate::storage::cuda_memory::identity(device)?
+        );
         let mut bytes = 0;
         let mut layout = Vec::new();
         for (name, tensor) in &self.tensors {
@@ -161,14 +165,7 @@ impl Weights {
                 bytes += tensor.rows * format.stride(tensor.columns);
             }
         }
-        let mut shared = None;
-        for key in store.children(directory)? {
-            shared = store.open_device_bytes(&key, bytes)?;
-            if shared.is_some() {
-                break;
-            }
-        }
-        let mapping = match shared {
+        let mapping = match store.open_device_bytes(&key, bytes)? {
             Some(mapping) => {
                 eprintln!("opened shared projection weights: {bytes} bytes");
                 mapping
@@ -189,15 +186,11 @@ impl Weights {
                         }
                     }
                 }
+                mapping.publish_typed(store, &key, &format!("[{bytes}]uint8"))?;
                 eprintln!("published shared projection weights: {bytes} bytes");
                 mapping
             }
         };
-        mapping.publish_typed(
-            store,
-            &format!("{directory}{:016x}", rand::random::<u64>()),
-            &format!("[{bytes}]uint8"),
-        )?;
         let mapping = Rc::new(mapping);
         layout
             .into_iter()
@@ -289,7 +282,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn streamed_block_outlives_its_published_key() -> Result<()> {
+    fn streamed_block_eviction_skips_active_mappings() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut first = Store::open(directory.path())?;
         let mut second = Store::open(directory.path())?;
@@ -306,9 +299,13 @@ mod tests {
         for index in 1..9 {
             weights.projection_block(&mut first, "matrix", index, 1, 8)?;
         }
-        assert!(!second.contains("/device/blocks/matrix/0/1")?);
+        assert!(second.contains("/device/blocks/matrix/0/1")?);
+        assert!(!second.contains("/device/blocks/matrix/1/1")?);
         let mut work = crate::nn::Workspace::new(64)?;
         assert_eq!(imported.forward(&[1.0; 64], &mut work)?, [128.0]);
+        drop(imported);
+        weights.projection_block(&mut first, "matrix", 1, 1, 8)?;
+        assert!(!second.contains("/device/blocks/matrix/0/1")?);
         Ok(())
     }
 

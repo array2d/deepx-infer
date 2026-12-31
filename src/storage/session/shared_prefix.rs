@@ -270,7 +270,10 @@ mod tests {
         assert_eq!(first.langtype(path)?, "[1,128,128]float32");
         let device_key = path.replace("/layers/values", "/device");
         assert_eq!(first.langtype(&device_key)?, "[96]uint8");
-        assert_eq!(first.attribute(&device_key, 3)?, "[1,128,128]float32");
+        assert_eq!(
+            first.device_resource(&device_key)?.unwrap().1,
+            "[1,128,128]float32"
+        );
         assert_eq!(fill(&mut second, right, &tokens)?, 0);
         assert_eq!(second.resolve(path)?, Some(offset));
         let shared = Session::start(&mut second, "other", &[1; 129], 129, LAYOUT, true)?;

@@ -4,6 +4,12 @@ deepx-infer schedules model inference in Rust, runs kernels written in TileLang 
 
 [Compare inference benchmarks](https://array2d.github.io/deepx-infer/)
 
+## Upgrading to KVSpace v0.3.48
+
+Rebuild the loader and inference processes together. Load the model into a fresh store and keep the old files separate. [KVSpace v0.3.48](https://github.com/array2d/kvspace/releases/tag/v0.3.48) cannot open older key regions.
+
+Deleting a GPU key releases its XValue and device memory before the call returns. An open mapping makes deletion fail with `EBUSY` and preserves the binding. Stop readers before publishers. Use `SIGTERM` or `SIGINT` so the publisher can finish serving release requests. A forced exit leaves bindings that a new publisher cannot reclaim.
+
 ## KVSpace directory tree
 
 The tree shows the main logical paths. Braces mark values supplied at runtime. The available branches depend on the model and execution strategy. Set `DEEPX_INFER_PROJECTION_STORE` to keep the execution plan in a separate KVSpace store.
@@ -43,6 +49,7 @@ The tree shows the main logical paths. Braces mark values supplied at runtime. T
 │       └── attn/wq_b/weight/{page}
 ├── device/
 │   ├── cuda/{pci_address}/kernels/plan/
+│   ├── projections/{pci_address}
 │   ├── blocks/{tensor}/
 │   │   └── {first_row}/{rows}
 │   └── deepseek/{pci_address}/
@@ -97,6 +104,7 @@ The tree shows the main logical paths. Braces mark values supplied at runtime. T
 │       └── index/{layer}/{segment}
 └── prefixes/{hash}/
     ├── tokens
+    ├── device
     ├── owners/{session}
     ├── layers/values
     ├── compressed/{layer}/{segment}

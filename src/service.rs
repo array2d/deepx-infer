@@ -12,6 +12,7 @@ use std::{
     io::{Read, Write},
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -20,6 +21,11 @@ use tiny_http_dh::{Header, Method, Request, Response, Server};
 
 const CONNECTIONS: usize = crate::inference::configuration::ACTIVE_LIMIT + 2;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn request_shutdown(_: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::Relaxed);
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +131,13 @@ fn serve_request(
     temporary_batch: Option<usize>,
     encode: &impl Fn(&[Message], &Configuration) -> Result<Vec<u32>>,
 ) -> Result<()> {
+    if STOP_REQUESTED.load(Ordering::Relaxed) {
+        return respond(
+            request,
+            503,
+            json!({"error":{"message":"server shutting down"}}),
+        );
+    }
     let raw = match (request.method(), request.url()) {
         (&Method::Get, "/health") => return respond(request, 200, json!({"status":"ok"})),
         (&Method::Get, "/v1/models") => {
@@ -564,7 +577,11 @@ fn step_submissions(
     submissions: &Receiver<Submission>,
     idle: bool,
 ) -> Result<impl FnMut() -> Option<Submission> + '_> {
-    let mut first = idle.then(|| submissions.recv()).transpose()?;
+    let mut first = match idle.then(|| submissions.recv_timeout(Duration::from_millis(100))) {
+        Some(Ok(submission)) => Some(submission),
+        Some(Err(RecvTimeoutError::Disconnected)) => anyhow::bail!("submission channel closed"),
+        _ => None,
+    };
     let mut remaining = CONNECTIONS;
     Ok(move || {
         let next = remaining.checked_sub(1)?;
@@ -575,14 +592,19 @@ fn step_submissions(
 }
 
 fn listener(port: u16, connections: usize) -> Result<Server> {
-    // tiny_http_dh defaults to 64 workers. Keep two slots available while
-    // a full group of 64 streaming requests is holding the connections.
     let mut pool = tiny_http_dh::PoolConfig::default();
     pool.max_threads = pool.max_threads.max(connections);
     Server::http_with_pool(("127.0.0.1", port), pool).map_err(anyhow::Error::from_boxed)
 }
 
 pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let previous =
+            unsafe { libc::signal(signal, request_shutdown as *const () as libc::sighandler_t) };
+        if previous == libc::SIG_ERR {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
     let mut engine = Engine::load(Store::open(directory)?)?;
     let directory = directory.to_owned();
     let (read, requests) = mpsc::channel::<SyncSender<Result<Configuration>>>();
@@ -630,7 +652,11 @@ pub fn serve(directory: &std::path::Path, port: Option<u16>) -> Result<()> {
     let mut waiting = VecDeque::new();
     let mut admission_changed = false;
     loop {
-        let mut receive = step_submissions(&submissions, prompts.is_empty() && waiting.is_empty())?;
+        let idle = prompts.is_empty() && waiting.is_empty();
+        if idle && STOP_REQUESTED.load(Ordering::Relaxed) {
+            return engine.shutdown();
+        }
+        let mut receive = step_submissions(&submissions, idle)?;
         while let Some(submission) = receive() {
             enqueue(&engine, &cache_budget, &mut waiting, &clients, submission);
             admission_changed = true;

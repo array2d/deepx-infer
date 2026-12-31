@@ -250,6 +250,11 @@ impl Engine {
         crate::storage::session::release(self.store.storage(), name)
     }
 
+    pub fn shutdown(mut self) -> Result<()> {
+        drop(self.decoder);
+        self.store.storage().drain_publications()
+    }
+
     pub(crate) fn release_uncommitted(&mut self, name: &str) -> Result<()> {
         crate::storage::session::release_uncommitted(self.store.storage(), name)
     }

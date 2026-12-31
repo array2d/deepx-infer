@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 parser = argparse.ArgumentParser()
@@ -51,7 +52,11 @@ def server(store, expected):
         finally:
             if process.poll() is None:
                 process.terminate()
-            process.wait(timeout=15)
+            status = process.wait(timeout=15)
+            log.seek(0)
+            evidence = log.read().decode()
+            assert status == 0, evidence
+            assert "close device" not in evidence and "close CUDA" not in evidence, evidence
 
 
 def generate(address, session):
@@ -78,17 +83,29 @@ with tempfile.TemporaryDirectory(dir="target") as store:
             assert output == reference and shared["device_page_hits"] >= 2
             assert shared["shared_tokens"] == shared["device_page_hits"] * 128
             double = free_memory()
-            owner.kill()
-            owner.wait(timeout=15)
-            output, recovered = generate(second, "recovered")
-            assert output == reference and recovered["device_page_hits"] == 0
-            assert recovered["shared_tokens"] == shared["shared_tokens"]
-            with server(store, "opened") as (_, replacement):
-                output, reopened = generate(replacement, "reopened")
-                assert output == reference and reopened["device_page_hits"] == shared["device_page_hits"]
-            for name in ["first", "second", "recovered", "reopened"]:
+            for name in ["first", "second"]:
                 subprocess.run([binary, "release-session", store, name], check=True)
             output, released = generate(second, "released")
-            assert output == reference and released["shared_tokens"] == 0
-            subprocess.run([binary, "release-session", store, "released"], check=True)
+            assert output == reference and released["shared_tokens"] == released["device_page_hits"] == 0
+            owner.terminate()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    urllib.request.urlopen(first + "/health", timeout=2).close()
+                except urllib.error.HTTPError as error:
+                    assert error.code == 503
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("publisher did not stop accepting requests")
+            output, live = generate(second, "live")
+            assert output == reference and live["device_page_hits"] == shared["device_page_hits"]
+            assert owner.poll() is None
+        assert owner.wait(timeout=15) == 0
+    with server(store, "published") as (_, replacement):
+        output, restored = generate(replacement, "restored")
+        assert output == reference and restored["device_page_hits"] == 0
+        assert restored["shared_tokens"] == shared["shared_tokens"]
+        for name in ["released", "live", "restored"]:
+            subprocess.run([binary, "release-session", store, name], check=True)
     print(dict(free_before=before, free_one=single, free_two=double, free_after=free_memory()))

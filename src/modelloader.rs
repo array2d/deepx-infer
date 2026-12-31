@@ -231,7 +231,7 @@ impl Request {
 
 struct Publication {
     response: CString,
-    _owner: Option<Store>,
+    owner: Option<Store>,
 }
 
 #[unsafe(no_mangle)]
@@ -250,7 +250,7 @@ unsafe extern "C" fn deepx_infer_model_load(
     };
     let publication = Box::new(Publication {
         response: CString::new(body.to_string()).unwrap(),
-        _owner: owner,
+        owner,
     });
     unsafe { *response = publication.response.as_ptr() };
     Box::into_raw(publication)
@@ -258,7 +258,12 @@ unsafe extern "C" fn deepx_infer_model_load(
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn deepx_infer_model_close(publication: *mut Publication) {
-    drop(unsafe { Box::from_raw(publication) });
+    let mut publication = unsafe { Box::from_raw(publication) };
+    if let Some(owner) = &mut publication.owner
+        && let Err(error) = owner.drain_publications()
+    {
+        eprintln!("close model publications: {error:#}");
+    }
 }
 
 #[cfg(test)]

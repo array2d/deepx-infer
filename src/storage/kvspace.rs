@@ -10,8 +10,8 @@ use std::ptr::{self, NonNull};
 use std::rc::Weak;
 
 unsafe extern "C" {
-    fn deepxXvalueBody(wire: *mut u8, storage: u8, length: *mut u64) -> *mut u8;
-    fn deepxXvalueAttribute(wire: *const u8, tag: u8, value: *mut *const u8) -> u16;
+    fn deepxXvalueBody(wire: *mut u8, length: *mut u64) -> *mut u8;
+    fn deepxXvalueLangtype(wire: *const u8, value: *mut *const u8) -> u16;
     fn kvspaceConnect(address: *const c_char) -> *mut c_void;
     fn kvspaceClose(handle: *mut c_void);
     fn kvspaceXvalueInProcessAddress(handle: *mut c_void) -> *mut u8;
@@ -156,24 +156,20 @@ impl Store {
     }
 
     pub fn contains(&mut self, key: &str) -> Result<bool> {
-        Ok(self.resolve(key)?.is_some())
+        Ok(!matches!(self.binding(key)?, path::Binding::Missing))
     }
 
     fn body(&self, key: &str) -> Result<(*mut u8, usize)> {
-        self.record(key, 0)
-    }
-
-    pub(super) fn record(&self, key: &str, storage: u8) -> Result<(*mut u8, usize)> {
         let offset = self
             .resolve(key)?
             .with_context(|| format!("missing {key}"))?;
-        self.body_at(key, offset, storage)
+        self.body_at(key, offset)
     }
 
-    fn body_at(&self, key: &str, offset: usize, storage: u8) -> Result<(*mut u8, usize)> {
+    fn body_at(&self, key: &str, offset: usize) -> Result<(*mut u8, usize)> {
         let wire = self.base.as_ptr().wrapping_add(offset);
         let mut length = 0;
-        let body = unsafe { deepxXvalueBody(wire, storage, &mut length) };
+        let body = unsafe { deepxXvalueBody(wire, &mut length) };
         ensure!(!body.is_null(), "invalid xvalue or storage at {key}");
         Ok((body, length as usize))
     }
@@ -192,7 +188,7 @@ impl Store {
             Some(&address) => address,
             None => {
                 let root = format!("/weights/{name}/");
-                let (address, length) = self.body_at(&root, self.page_offset(&root, page)?, 0)?;
+                let (address, length) = self.body_at(&root, self.page_offset(&root, page)?)?;
                 let address = NonNull::slice_from_raw_parts(NonNull::new(address).unwrap(), length);
                 weights
                     .entry(name.to_owned())
@@ -225,7 +221,7 @@ impl Store {
             !Self::device_key(key),
             "device publication required at {key}"
         );
-        self.allocate_record(key, length, langtype, None)
+        self.allocate_record(key, length, langtype)
     }
 
     fn forget_weight(&mut self, key: &str) {
@@ -295,17 +291,19 @@ impl Store {
     }
 
     pub fn langtype(&self, key: &str) -> Result<&str> {
-        self.attribute(key, 1)
-    }
-
-    pub(super) fn attribute(&self, key: &str, tag: u8) -> Result<&str> {
-        let offset = self
-            .resolve(key)?
-            .with_context(|| format!("missing {key}"))?;
+        let offset = match self.binding(key)? {
+            path::Binding::Missing => anyhow::bail!("missing {key}"),
+            path::Binding::Inline(offset) => offset,
+            path::Binding::Managed => {
+                self.device_resource(key)?
+                    .with_context(|| format!("missing {key}"))?;
+                return Ok("[96]uint8");
+            }
+        };
         let wire = self.base.as_ptr().wrapping_add(offset);
         let mut value = ptr::null();
-        let size = unsafe { deepxXvalueAttribute(wire, tag, &mut value) };
-        ensure!(size > 0, "missing attribute {tag} at {key}");
+        let size = unsafe { deepxXvalueLangtype(wire, &mut value) };
+        ensure!(size > 0, "missing langtype at {key}");
         Ok(std::str::from_utf8(unsafe {
             std::slice::from_raw_parts(value, usize::from(size))
         })?)
